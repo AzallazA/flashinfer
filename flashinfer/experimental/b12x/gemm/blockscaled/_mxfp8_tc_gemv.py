@@ -33,7 +33,21 @@ from b12x._lib.utils.pointers import make_ptr
 MXFP8_TC_GEMV_MAX_ROWS = 32
 _LANES = 32
 
-_FLAGS_CACHE: dict[tuple[int, int, int, int, int], torch.Tensor] = {}
+_FLAGS_CACHE: dict[tuple[int, int, int, int, int], tuple[torch.Tensor, ...]] = {}
+
+
+def _resolve_flags(ordinal: int, flags, stream):
+    if isinstance(flags, tuple):
+        from b12x.gemm.bf16_gemv._tensor_core import select_tc_splitk_stream_slot
+
+        if hasattr(stream, "cuda_stream"):
+            stream_ptr = int(stream.cuda_stream)
+        elif stream is not None:
+            stream_ptr = int(stream)
+        else:
+            stream_ptr = int(torch.cuda.current_stream(ordinal).cuda_stream)
+        return flags[select_tc_splitk_stream_slot(ordinal, stream_ptr)]
+    return flags
 
 
 def mxfp8_tc_gemv_workspace_bytes(
@@ -63,7 +77,9 @@ def cached_mxfp8_tc_gemv_flags(
     padded_k: int,
     split_k: int,
     n_per_cta: int = 16,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, ...]:
+    from b12x.gemm.bf16_gemv._tensor_core import _TC_SPLITK_MAX_STREAMS
+
     n_per_cta = int(n_per_cta)
     key = (
         int(device.index or 0),
@@ -75,10 +91,13 @@ def cached_mxfp8_tc_gemv_flags(
     cached = _FLAGS_CACHE.get(key)
     if cached is not None:
         return cached
-    flags = torch.zeros(
-        ((int(out_features) + n_per_cta - 1) // n_per_cta,),
-        dtype=torch.uint32,
-        device=device,
+    flags = tuple(
+        torch.zeros(
+            ((int(out_features) + n_per_cta - 1) // n_per_cta,),
+            dtype=torch.uint32,
+            device=device,
+        )
+        for _ in range(_TC_SPLITK_MAX_STREAMS)
     )
     _FLAGS_CACHE[key] = flags
     return flags
@@ -900,6 +919,7 @@ def compile_mxfp8_tc_gemv(
         )
 
     def run(source, values, scale_bytes, output, scratch, flags, stream):
+        flags = _resolve_flags(ordinal, flags, stream)
         sc_ptr = (
             make_ptr(
                 Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
@@ -1015,6 +1035,7 @@ def compile_mxfp8_tc_gemv_rope(
     def run(source, values, scale_bytes, output, cos_sin, scratch, flags, stream):
         if split_k > 1 and (scratch is None or flags is None):
             raise ValueError("split_k > 1 requires scratch and flags buffers")
+        flags = _resolve_flags(ordinal, flags, stream)
         sc_ptr = (
             make_ptr(
                 Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16

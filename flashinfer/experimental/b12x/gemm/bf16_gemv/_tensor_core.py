@@ -35,7 +35,49 @@ TC_K_MULTIPLE = 32
 TC_SPLIT_K_VALUES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 28, 56)
 _LANES = 32
 
-_TC_SPLITK_BUFFERS: dict[tuple[int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_TC_SPLITK_MAX_STREAMS = 4
+_TC_SPLITK_BUFFERS: dict[
+    tuple[int, int, int, int, int],
+    tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]],
+] = {}
+_TC_CAPTURE_STREAMS: dict[int, tuple[int, dict[int, int]]] = {}
+_TC_EAGER_STREAMS: dict[int, dict[int, int]] = {}
+
+
+def select_tc_splitk_stream_slot(device_ordinal: int, stream_ptr: int) -> int:
+    """Assign each concurrent stream inside a CUDA graph capture a disjoint buffer slot.
+
+    Prevent concurrent side-stream and main-stream split-K TC-GEMV launches of the same
+    shape (e.g. ``compressor.project_gates`` on a side stream beside ``compressor.project_values``
+    on the main stream) from racing on a shared process-global scratch/flags buffer.
+    """
+    stream_ptr = int(stream_ptr)
+    res = cuda.cuStreamGetCaptureInfo(cuda.CUstream(stream_ptr))
+    if (
+        res[0] == cuda.CUresult.CUDA_SUCCESS
+        and res[1] == cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+    ):
+        cap_id = int(res[2])
+        cur = _TC_CAPTURE_STREAMS.get(device_ordinal)
+        if cur is None or cur[0] != cap_id:
+            _TC_CAPTURE_STREAMS[device_ordinal] = (cap_id, {stream_ptr: 0})
+            return 0
+        mapping = cur[1]
+        slot = mapping.get(stream_ptr)
+        if slot is None:
+            slot = len(mapping)
+            if slot >= _TC_SPLITK_MAX_STREAMS:
+                raise RuntimeError(
+                    f"split-K stream pool exhausted ({_TC_SPLITK_MAX_STREAMS} concurrent streams in capture)"
+                )
+            mapping[stream_ptr] = slot
+        return slot
+    mapping = _TC_EAGER_STREAMS.setdefault(device_ordinal, {})
+    slot = mapping.get(stream_ptr)
+    if slot is None:
+        slot = len(mapping) % _TC_SPLITK_MAX_STREAMS
+        mapping[stream_ptr] = slot
+    return slot
 
 
 def tc_chunk_k(k: int) -> int:
@@ -59,20 +101,28 @@ def tc_splitk_flags_bytes(n: int, split_k: int) -> int:
 
 def tc_splitk_buffers(
     device: torch.device, max_rows: int, n: int, k: int, split_k: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return reusable per-(device, shape, split_k) scratch and zero-initialized flags."""
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+    """Return a stream-isolated pool of scratch and zero-initialized flags tensors."""
     m_tiles = (int(max_rows) + 7) // 8
     key = (int(device.index or 0), int(n), int(k), m_tiles, int(split_k))
     cached = _TC_SPLITK_BUFFERS.get(key)
     if cached is not None:
         return cached
     n_blocks = (int(n) + 15) // 16
-    scratch = torch.empty(
-        (n_blocks * int(split_k) * m_tiles * 128,), dtype=torch.float32, device=device
+    scratches = tuple(
+        torch.empty(
+            (n_blocks * int(split_k) * m_tiles * 128,),
+            dtype=torch.float32,
+            device=device,
+        )
+        for _ in range(_TC_SPLITK_MAX_STREAMS)
     )
-    flags = torch.zeros((n_blocks,), dtype=torch.uint32, device=device)
-    _TC_SPLITK_BUFFERS[key] = (scratch, flags)
-    return scratch, flags
+    flags = tuple(
+        torch.zeros((n_blocks,), dtype=torch.uint32, device=device)
+        for _ in range(_TC_SPLITK_MAX_STREAMS)
+    )
+    _TC_SPLITK_BUFFERS[key] = (scratches, flags)
+    return scratches, flags
 
 
 @dsl_user_op
@@ -465,17 +515,26 @@ def compile_tc_projection(
 
     def run(x, weight, out, bias=None, *, scratch=None, flags=None):
         del bias
-        sc_ptr = (
-            make_ptr(Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
-            if scratch is not None
-            else make_ptr(Float32, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-        )
-        fl_ptr = (
-            make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-            if flags is not None
-            else make_ptr(Uint32, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-        )
         with torch.cuda.device(ordinal):
+            stream_ptr = int(torch.cuda.current_stream(ordinal).cuda_stream)
+            if isinstance(scratch, tuple):
+                slot = select_tc_splitk_stream_slot(ordinal, stream_ptr)
+                scratch = scratch[slot]
+                if isinstance(flags, tuple):
+                    flags = flags[slot]
+            elif isinstance(flags, tuple):
+                slot = select_tc_splitk_stream_slot(ordinal, stream_ptr)
+                flags = flags[slot]
+            sc_ptr = (
+                make_ptr(Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+                if scratch is not None
+                else make_ptr(Float32, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
+            )
+            fl_ptr = (
+                make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
+                if flags is not None
+                else make_ptr(Uint32, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
+            )
             run_compiled(
                 raw,
                 (

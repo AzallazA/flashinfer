@@ -110,8 +110,8 @@ class _GemvExecutionState:
     query: GemvQuery
     device: torch.device
     launcher: object
-    tc_scratch: torch.Tensor | None = None
-    tc_flags: torch.Tensor | None = None
+    tc_scratch: torch.Tensor | tuple[torch.Tensor, ...] | None = None
+    tc_flags: torch.Tensor | tuple[torch.Tensor, ...] | None = None
 
     def run(self, x, weight, *, out=None, bias=None):
         from ._kernel import _validate
@@ -185,14 +185,18 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         if config.backend == "tc" and config.split_k > 1:
             from ._tensor_core import (
                 _TC_SPLITK_BUFFERS,
+                _TC_SPLITK_MAX_STREAMS,
                 tc_splitk_flags_bytes,
                 tc_splitk_scratch_bytes,
             )
 
             m_tiles = (query.max_rows + 7) // 8
-            total = tc_splitk_scratch_bytes(
-                query.max_rows, query.out_features, config.split_k
-            ) + tc_splitk_flags_bytes(query.out_features, config.split_k)
+            total = (
+                tc_splitk_scratch_bytes(
+                    query.max_rows, query.out_features, config.split_k
+                )
+                + tc_splitk_flags_bytes(query.out_features, config.split_k)
+            ) * _TC_SPLITK_MAX_STREAMS
             key = (
                 device.ordinal,
                 query.out_features,

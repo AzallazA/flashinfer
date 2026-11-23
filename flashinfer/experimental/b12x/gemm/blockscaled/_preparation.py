@@ -393,7 +393,7 @@ class _PackedExecutionState:
     mxfp8_bases: tuple | None = None
     short_dense: object | None = None
     iq2_lut: torch.Tensor | None = None
-    tc_flags: torch.Tensor | None = None
+    tc_flags: torch.Tensor | tuple[torch.Tensor, ...] | None = None
 
     @property
     def owned_nbytes(self) -> int:
@@ -836,11 +836,15 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             and config.a16_backend == "tc_gemv"
             and config.split_k > 1
         ):
+            from b12x.gemm.bf16_gemv._tensor_core import _TC_SPLITK_MAX_STREAMS
             from ._mxfp8_tc_gemv import _FLAGS_CACHE, mxfp8_tc_gemv_flags_bytes
 
             n_per_cta = config.tile_n or 16
-            fbytes = mxfp8_tc_gemv_flags_bytes(
-                query.out_features, config.split_k, n_per_cta
+            fbytes = (
+                mxfp8_tc_gemv_flags_bytes(
+                    query.out_features, config.split_k, n_per_cta
+                )
+                * _TC_SPLITK_MAX_STREAMS
             )
             fkey = (
                 device.ordinal,
