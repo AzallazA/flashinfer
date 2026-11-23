@@ -73,6 +73,7 @@ def _lookup(
     END: tl.constexpr,
     COMPACT: tl.constexpr,
     RESIDENT_SCALES: tl.constexpr,
+    PACKED_FP4: tl.constexpr = False,
 ):
     t, head = tl.program_id(0), tl.program_id(1)
     col = tl.arange(0, 256)
@@ -84,9 +85,20 @@ def _lookup(
         local_row = t.to(tl.int64) * 24 + head
     else:
         local_row = tl.where(local, row - tl.full((), START, tl.int64), 0)
-    quant = tl.load(weight + local_row * 256 + col.to(tl.int64), local, 0.0).to(
-        tl.float32
-    )
+    if PACKED_FP4:
+        # MXFP4 rows: 128 bytes of E2M1 nibbles, even column in the low nibble (ds41 engram-nvidia tables).
+        # e = bits 2:1, m = bit 0: m*0.5 if e == 0 else (2+m)*2**(e-2); bit 3 is the sign.
+        byte = tl.load(weight + local_row * 128 + (col // 2).to(tl.int64), local, 0).to(tl.int32)
+        nib = tl.where(col % 2 == 0, byte & 0xF, (byte >> 4) & 0xF)
+        e = (nib & 0x7) >> 1
+        m = (nib & 0x1).to(tl.float32)
+        pow2 = ((e - 2 + 127) << 23).to(tl.float32, bitcast=True)
+        mag = tl.where(e == 0, m * 0.5, (2.0 + m) * pow2)
+        quant = tl.where((nib & 0x8) != 0, -mag, mag)
+    else:
+        quant = tl.load(weight + local_row * 256 + col.to(tl.int64), local, 0.0).to(
+            tl.float32
+        )
     scale_row = local_row
     if RESIDENT_SCALES:
         scale_row = tl.where(local, row - tl.full((), START, tl.int64), 0)

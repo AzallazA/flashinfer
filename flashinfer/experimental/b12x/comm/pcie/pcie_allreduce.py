@@ -505,8 +505,10 @@ class PCIeAllReduce:
             raise ValueError(f"unsupported all-reduce operation {operation!r}")
         if self.algorithm == "oneshot" and self.single_channel:
             from ._collective_tuning import (
+                TWOSHOT_PULL,
                 oneshot_alternatives,
                 plan as collective_plan,
+                twoshot_pull_enabled,
             )
 
             target = self._runtime._prepared_channel_for_stream(stream, channel_id)
@@ -541,6 +543,15 @@ class PCIeAllReduce:
                         call={"inp": inp, **addend_call, **call},
                     )
                     alternatives["twoshot"] = (native, twoshot)
+                    if twoshot_pull_enabled():
+                        alternatives[TWOSHOT_PULL] = (
+                            query_from_runtime(
+                                twoshot,
+                                surface="PCIeTwoShotBF16.all_reduce",
+                                call={"inp": inp, **call, "transport": "pull"},
+                            ),
+                            twoshot,
+                        )
                     if (
                         self.world_size == 4
                         and native.call["transport"] == "push"

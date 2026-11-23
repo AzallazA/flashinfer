@@ -385,7 +385,7 @@ def _lower_dense_gemm(
             or sf_dtype != "float8_e8m0fnu"
             or sf_vec_size != 32
             or l != 1
-            or m > 8
+            or m > 32
             or out is None
             or alpha is not None
             or load_path != "tma"
@@ -592,7 +592,7 @@ def _lower_dense_gemm(
                 f"{_split_k_slices_override}"
             )
         if _split_k_slices_override > 1:
-            row_limit = 16 if mxfp8_autotune else 8
+            row_limit = 32 if mxfp8_autotune else 8
             if m > row_limit or m > mma_tiler_mn[0] or l != 1 or swap_ab:
                 raise ValueError(
                     f"split-K FP8 autotuning requires M<={row_limit} within one M tile, "

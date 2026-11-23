@@ -1,5 +1,6 @@
 """Logical PCIe operations with native transport and launch candidates."""
 
+import os
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 
@@ -34,6 +35,19 @@ ISLAND_VARIANTS = {
     "island_push_rsag": (True, True, False),
     "island_hybrid_rsag": (True, True, True),
 }
+
+TWOSHOT_PULL = "twoshot_pull"
+TWOSHOT_ALTERNATIVES = ("twoshot", TWOSHOT_PULL)
+
+
+def twoshot_pull_enabled() -> bool:
+    """Race the BF16 two-shot pull transport beside the upstream push entry (TP3)."""
+    mode = os.environ.get("B12X_PCIE_TWOSHOT_PULL", "0").strip().lower()
+    if mode in ("", "0", "off", "false", "no"):
+        return False
+    if mode in ("1", "on", "true", "yes"):
+        return True
+    raise ValueError("B12X_PCIE_TWOSHOT_PULL must be 0 or 1")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -213,7 +227,7 @@ def _configs(query, device=None):
                     yield CollectiveConfig(
                         implementation=name, threads=count_threads, blocks=count_blocks
                     )
-        elif name == "twoshot":
+        elif name in TWOSHOT_ALTERNATIVES:
             from math import prod
 
             packs = prod(call["shape"]) // 8
@@ -450,10 +464,10 @@ def _validate_config(query, config, device):
 
 
 def _equivalence_key(query, device, config):
-    if config.implementation == "twoshot":
+    if config.implementation in TWOSHOT_ALTERNATIVES:
         from math import prod
 
-        packs = prod(query.alternatives["twoshot"]["call"]["shape"]) // 8
+        packs = prod(query.alternatives[config.implementation]["call"]["shape"]) // 8
         shard = -(-packs // query.world_size)
         return (
             config.implementation,

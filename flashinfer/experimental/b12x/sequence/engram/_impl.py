@@ -72,13 +72,14 @@ class _State:
     _scratch_specs: tuple[ScratchBufferSpec, ...]
     programs: tuple
     resident_scales: bool = False
+    packed_fp4: bool = False
 
     def scratch_specs(self):
         return self._scratch_specs
 
     @property
     def weight_shape(self):
-        return (self.shard_rows, 256)
+        return (self.shard_rows, 128 if self.packed_fp4 else 256)
 
     @property
     def scale_shape(self):

@@ -22,6 +22,8 @@ class EngramQuery:
     pad_id: int
     resident_scales: bool = False
     max_requests: int = 1
+    # TP3 MXFP4 Engram: rows are 128 bytes of packed E2M1 (two values per byte) instead of 256 FP8 bytes.
+    packed_fp4: bool = False
 
 
 def _validate_query(query, device):

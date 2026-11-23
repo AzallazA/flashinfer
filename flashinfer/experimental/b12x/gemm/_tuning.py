@@ -436,7 +436,7 @@ def knob_values(query):
         query.recipe == "mxfp8"
         and query.rhs_prefetch_ready
         and query.batch == 1
-        and query.max_rows <= 8
+        and query.max_rows <= 32
         and query.output_mode == "provided"
         and query.alpha_mode == "unit"
     )
@@ -602,7 +602,7 @@ def validate_config(query, config, device):
         )
     if config.split_k_slices is not None and config.split_k_slices > 1:
         if (
-            query.max_rows > min(16 if query.recipe == "mxfp8" else 8, config.tile_m)
+            query.max_rows > min(32 if query.recipe == "mxfp8" else 8, config.tile_m)
             or query.batch != 1
             or config.swap_ab
             or query.in_features % (config.tile_k * config.split_k_slices)

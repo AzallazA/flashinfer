@@ -14,7 +14,7 @@ from ._dcp_a2a_cute import _AllGatherHeadsLaunch
 
 class SelectedGather(_AllGatherHeadsLaunch):
     def __init__(self, world, rank, row_words, threads, blocks, chunks, transport):
-        if world not in (2, 4, 8, 9, 10, 12, 16) or not 0 <= rank < world:
+        if world not in (2, 3, 4, 8, 9, 10, 12, 16) or not 0 <= rank < world:
             raise ValueError("gather requires a supported TP size and rank")
         if threads not in (32, 64, 128, 256, 512):
             raise ValueError("gather requires 32, 64, 128, 256, or 512 threads")

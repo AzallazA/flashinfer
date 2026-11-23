@@ -94,7 +94,7 @@ def _ld_relaxed_sys_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
         llvm.inline_asm(
             T.i32(),
             [Int64(address).ir_value(loc=loc, ip=ip)],
-            "ld.relaxed.sys.global.u32 $0, [$1];",
+            "ld.acquire.sys.global.u32 $0, [$1];",
             "=r,l",
             has_side_effects=True,
             is_align_stack=False,

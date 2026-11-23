@@ -102,6 +102,7 @@ class _Obligation:
     selection: Selection | None = None
     finalists: tuple[FinalistRecord, ...] = ()
     key: str | None = None
+    race_key: str | None = None
     candidate_program_identity: str | None = None
     programs: dict = field(default_factory=dict)
     compiled: dict = field(default_factory=dict)
@@ -503,6 +504,7 @@ class PreparationSession:
         self._plans = {}
         self._scratch_limit = None
         self._scratch_limit_locked = False
+        self._scratch_preference = None
         self._shared = {}
         self._guard = None
         self._tuning_rank = 0
@@ -557,6 +559,38 @@ class PreparationSession:
                 "scratch limit must be configured before preparation begins"
             )
         self._scratch_limit = max_bytes
+
+    def configure_scratch_preference(self, preference) -> None:
+        """Let a caller policy pick among near-equal race candidates (tp3 patch).
+
+        ``preference`` is ``None`` (fastest wins) or an object with an
+        ``identity`` mapping, which joins the selection cache key, and
+        ``choose(entries, reference)``, which returns a position in
+        ``entries``: ``(latency_us, candidate_index, scratch_nbytes)`` tuples.
+        ``reference`` is a faster latency measured elsewhere, or ``None``. The
+        policy applies after each local race, to every measured candidate; the
+        race and its checkpoint keep the fastest champion and a policy-free key,
+        so recorded measurements are re-selected without racing again.
+        """
+        self._check_thread()
+        if preference is not None and (
+            not callable(getattr(preference, "choose", None))
+            or getattr(preference, "identity", None) is None
+        ):
+            raise TypeError("scratch preference needs choose() and an identity")
+        if getattr(self, "_scratch_limit_locked", False) and preference is not getattr(
+            self, "_scratch_preference", None
+        ):
+            raise RuntimeError(
+                "scratch preference must be configured before preparation begins"
+            )
+        self._scratch_preference = preference
+
+    def _candidate_scratch_nbytes(self, requests, config):
+        try:
+            return self._candidate_memory(requests, config).scratch_nbytes
+        except CandidateResourceIneligibleError:
+            return math.inf
 
     def _candidate_memory(self, requests, config):
         if (
@@ -1508,6 +1542,13 @@ class PreparationJob:
                 "per_family": policy.per_family,
                 "max_total": policy.max_total,
             }
+        # Measurements do not depend on the selection policy; checkpoints keep
+        # the policy-free key so a policy change re-selects recorded races.
+        obligation.race_key = digest(identity)
+        preference = self._scratch_policy(obligation)
+        if preference is None:
+            return obligation.race_key
+        identity["scratch_preference"] = dict(preference.identity)
         return digest(identity)
 
     def _selection(self, obligation, config, source, assignment=None):
@@ -2168,7 +2209,7 @@ class PreparationJob:
     def _checkpoint_key(self, obligation, rank_index, rank_count):
         return digest(
             {
-                "race": obligation.key,
+                "race": obligation.race_key or obligation.key,
                 "shard_index": rank_index,
                 "shard_count": rank_count,
                 "rounds": self.session.rounds,
@@ -2558,6 +2599,30 @@ class PreparationJob:
             with self._timing.span("race_cleanup"):
                 _close_all(closers)
 
+    def _scratch_policy(self, obligation):
+        # Finalist races keep latency order: a later contextual stage chooses
+        # among their finalists, which must include the ordinary winner.
+        if obligation.request.finalist_policy is not None:
+            return None
+        return getattr(self.session, "_scratch_preference", None)
+
+    def _scratch_of(self, obligation, index):
+        return self.session._candidate_scratch_nbytes(
+            obligation.requests or (obligation.request,),
+            obligation.candidates[index][1],
+        )
+
+    def _prefer_scratch(self, obligation, timed, reference):
+        """Position chosen by the session scratch preference among timed candidates."""
+        entries = [
+            (latency, index, self._scratch_of(obligation, index))
+            for latency, index in timed
+        ]
+        position = self._scratch_policy(obligation).choose(entries, reference)
+        if type(position) is not int or not 0 <= position < len(entries):
+            raise ValueError("scratch preference returned an invalid position")
+        return position
+
     def _race_finalists(self, obligation, measurements, champion, live):
         policy = obligation.request.finalist_policy
         if policy is None:
@@ -2842,6 +2907,21 @@ class PreparationJob:
                     winner=champion.index,
                 )
                 yield from self._pump_pipeline(obligation)
+            if (
+                best_index is not None
+                and measurements
+                and self._scratch_policy(obligation) is not None
+            ):
+                # The tournament and its checkpoint keep the fastest champion;
+                # the policy then picks among every recorded measurement.
+                timed = sorted(measurements.items())
+                best_index = timed[
+                    self._prefer_scratch(
+                        obligation,
+                        [(latency, index) for index, latency in timed],
+                        None,
+                    )
+                ][0]
             obligation.coverage["measured_count"] = len(measurements)
             if cache is not None and best_index is not None:
                 ledger.commit(
@@ -2873,6 +2953,13 @@ class PreparationJob:
                 obligation.coverage["finalist_count"] = len(obligation.finalists)
             assignment, config = obligation.candidates[best_index]
             candidate_index, latency_us = best_index, measurements[best_index]
+            scratch_fields = {}
+            if self._scratch_policy(obligation) is not None:
+                scratch = self._scratch_of(obligation, best_index)
+                scratch_fields = {
+                    "scratch_nbytes": None if math.isinf(scratch) else scratch,
+                    "fastest_latency_us": float(min(measurements.values())),
+                }
             if rank_count > 1:
                 return TuningRequirement(
                     obligation.key,
@@ -2890,6 +2977,7 @@ class PreparationJob:
                     ),
                     finalists=obligation.finalists,
                     finalist_policy=request.finalist_policy,
+                    **scratch_fields,
                 )
             selection = self._selection(obligation, config, "tuned", assignment)
             obligation.cache_pending = rejected_count == 0

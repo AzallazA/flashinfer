@@ -80,7 +80,7 @@ def compile_engram(query_payload, config_payload, ordinal):
                 gather = (compile_gather(ordinal),)
             return (
                 kernels._lookup.warmup(
-                    p["weight"],
+                    _CompilePointer(torch.uint8) if query.packed_fp4 else p["weight"],
                     p["scales"],
                     p["hashes"],
                     p["num_tokens"],
@@ -92,6 +92,7 @@ def compile_engram(query_payload, config_payload, ordinal):
                     END=shard_end,
                     COMPACT=query.compact_rows,
                     RESIDENT_SCALES=query.resident_scales,
+                    PACKED_FP4=query.packed_fp4,
                     num_warps=4,
                     grid=(t, 24, 1),
                 ),
@@ -143,7 +144,7 @@ def make_plan(
     invocation=FrozenMapping(),
     override=None,
 ):
-    unknown = set(invocation) - {"operation", "compact_rows", "resident_scales"}
+    unknown = set(invocation) - {"operation", "compact_rows", "resident_scales", "packed_fp4"}
     if unknown:
         raise ValueError(f"unknown Engram invocation fields: {sorted(unknown)!r}")
     operation = invocation.get("operation", "hash")
@@ -194,6 +195,7 @@ def make_plan(
         compact_rows=compact_rows,
         pad_id=token_map[2],
         resident_scales=invocation.get("resident_scales", False),
+        packed_fp4=invocation.get("packed_fp4", False),
     )
 
     def memory(config, device):
@@ -268,6 +270,7 @@ def make_plan(
                 caps.device.index,
             ),
             query.resident_scales,
+            query.packed_fp4,
         )
 
     return Plan(

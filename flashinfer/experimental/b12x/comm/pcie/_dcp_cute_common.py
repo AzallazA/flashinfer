@@ -86,7 +86,7 @@ def _load_relaxed_sys_u32(
         llvm.inline_asm(
             T.i32(),
             [ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
-            "ld.relaxed.sys.global.u32 $0, [$1];",
+            "ld.acquire.sys.global.u32 $0, [$1];",
             "=r,l",
             has_side_effects=True,
             is_align_stack=False,
