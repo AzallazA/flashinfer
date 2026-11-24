@@ -12245,8 +12245,10 @@ def _launch_dynamic_flat(
         planned_num_tokens=planned_num_tokens,
     )
     if volatile_launch_state and not external_route_plan:
-        barrier_count.zero_()
-        barrier_epoch.zero_()
+        # _resident_grid_barrier reads barrier_epoch[0] as an arbitrary initial
+        # epoch and increments it on the last arriver, so only barrier_count[0]
+        # must start at zero across shared-arena reuse.
+        barrier_count[:1].zero_()
 
     if external_route_plan:
         block_e = 1 << (int(E) - 1).bit_length()
@@ -13159,8 +13161,10 @@ def _launch_compact_micro_flat(
     ):
         raise RuntimeError("compiled direct micro MoE kernel cannot launch")
     if volatile_launch_state:
-        barrier_count.zero_()
-        barrier_epoch.zero_()
+        # Both _token_publish_fc1_ready/_token_wait_fc1_ready and
+        # _resident_grid_barrier read barrier_epoch[0] as an arbitrary initial
+        # epoch, so only barrier_count[0] must start at zero.
+        barrier_count[:1].zero_()
     micro_cls.launch(
         compiled,
         x=a,

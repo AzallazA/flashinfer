@@ -788,7 +788,11 @@ class _PreparedWO:
             )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
         tokens = binding.source_tgd.shape[0]
-        self.quantizers.quantize_a(binding.source_tgd, binding.x_q)
+        self.quantizers.quantize_a(
+            binding.source_tgd,
+            binding.x_q,
+            write_scale_rows=binding.x_q.scale_rows is not None,
+        )
         a_values = binding.weights.wo_a.values
         if a_values.ndim == 2:
             a_values = a_values.unsqueeze(-1)
@@ -827,7 +831,11 @@ class _PreparedWO:
                 ),
             )
         else:
-            self.quantizers.quantize_b(binding.tmp, binding.tmp_q)
+            self.quantizers.quantize_b(
+                binding.tmp,
+                binding.tmp_q,
+                write_scale_rows=binding.tmp_q.scale_rows is not None,
+            )
             self.ordinary_b.run(
                 (binding.tmp_q.values.unsqueeze(-1), binding.tmp_q.scale_mma),
                 (
@@ -885,6 +893,7 @@ class _PreparedWO:
             heads_per_group=binding.heads_per_group,
             nope_dim=binding.nope_dim,
             rope_dim=binding.rope_dim,
+            write_scale_rows=binding.x_q.scale_rows is not None,
         )
         a_values = binding.weights.wo_a.values
         if a_values.ndim == 2:
@@ -925,7 +934,11 @@ class _PreparedWO:
                 ),
             )
         else:
-            self.quantizers.quantize_b(binding.tmp, binding.tmp_q)
+            self.quantizers.quantize_b(
+                binding.tmp,
+                binding.tmp_q,
+                write_scale_rows=binding.tmp_q.scale_rows is not None,
+            )
             self.ordinary_b.run(
                 (binding.tmp_q.values.unsqueeze(-1), binding.tmp_q.scale_mma),
                 (
