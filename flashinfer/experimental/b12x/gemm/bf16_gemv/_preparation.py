@@ -104,19 +104,24 @@ def compile_gemv(query_payload, config_payload, ordinal):
 
 
 def _torch_projection(x, weight, out, bias, *, alpha=1.0):
-    if out.dtype == torch.float32:
+    if out.dtype == torch.float32 and x.dtype != torch.float32:
         torch.mm(x, weight.T, out_dtype=torch.float32, out=out)
         if alpha != 1.0:
             out.mul_(alpha)
+        if bias is not None:
+            out.add_(bias)
     elif bias is None:
-        torch.mm(x, weight.T, out=out)
-        if alpha != 1.0:
-            out.mul_(alpha)
-    elif alpha == 1.0:
-        torch.addmm(bias, x, weight.T, out=out)
+        if alpha == 1.0:
+            torch.mm(x, weight.T, out=out)
+        else:
+            torch.addmm(out, x, weight.T, beta=0.0, alpha=alpha, out=out)
+    elif bias.dtype == out.dtype:
+        torch.addmm(bias, x, weight.T, beta=1.0, alpha=alpha, out=out)
     else:
-        torch.mm(x, weight.T, out=out)
-        out.mul_(alpha)
+        if alpha == 1.0:
+            torch.mm(x, weight.T, out=out)
+        else:
+            torch.addmm(out, x, weight.T, beta=0.0, alpha=alpha, out=out)
         out.add_(bias)
 
 
