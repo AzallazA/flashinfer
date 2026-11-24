@@ -252,7 +252,7 @@ def _tp2_plain_remote_push_rows(inp: torch.Tensor) -> Optional[int]:
     if (
         inp.dtype not in (torch.float16, torch.bfloat16)
         or inp.ndim == 0
-        or int(inp.shape[-1]) not in (2560, TP2_PLAIN_REMOTE_PUSH_HIDDEN_SIZE)
+        or int(inp.shape[-1]) not in (2560, TP2_PLAIN_REMOTE_PUSH_HIDDEN_SIZE, 5120)
         or inp.numel() % int(inp.shape[-1]) != 0
     ):
         return None

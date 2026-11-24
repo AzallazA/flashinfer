@@ -548,7 +548,7 @@ class PCIeAllReduce:
                             query_from_runtime(
                                 twoshot,
                                 surface="PCIeTwoShotBF16.all_reduce",
-                                call={"inp": inp, **call, "transport": "pull"},
+                                call={"inp": inp, **addend_call, **call, "transport": "pull"},
                             ),
                             twoshot,
                         )

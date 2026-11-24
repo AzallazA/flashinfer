@@ -61,7 +61,7 @@ from ._kernels import (
     _warp_quad_allreduce_sum,
 )
 
-SPLIT_LAGGED_MAX_TOKENS = 8
+SPLIT_LAGGED_MAX_TOKENS = 96
 SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
 _PARTIAL_STRIDE = 32
 
@@ -131,6 +131,8 @@ class ClusterMhcPostYNorm:
         norm_is_bf16: bool,
         cluster_size: int = 8,
         emit_mxfp8: bool = False,
+        emit_mxfp8_dense: bool = False,
+        min_amax: float = 0.0,
     ):
         self.hidden = int(hidden)
         self.pre_only = bool(pre_only)
@@ -149,7 +151,11 @@ class ClusterMhcPostYNorm:
             )
         self.threads = ((self.packs_per_cta + 31) // 32) * 32
         self.num_warps = self.threads // 32
-        self.emit_mxfp8 = bool(emit_mxfp8)
+        self.emit_mxfp8_dense = bool(emit_mxfp8_dense)
+        self.emit_mxfp8 = bool(emit_mxfp8) or self.emit_mxfp8_dense
+        self.min_amax = float(min_amax)
+        self.groups_k = self.hidden // 32
+        self.mma_tile_m_stride = ((self.groups_k + 3) // 4) * 512
 
     @cute.jit
     def __call__(
@@ -164,6 +170,7 @@ class ClusterMhcPostYNorm:
         y_ptr: cute.Pointer,
         a_values_u32_ptr: cute.Pointer,
         a_scales_ptr: cute.Pointer,
+        a_scales_mma_ptr: cute.Pointer,
         tokens: Int32,
         stream: cuda.CUstream,
     ):
@@ -181,6 +188,9 @@ class ClusterMhcPostYNorm:
                 a_values_u32_ptr, cute.make_layout((Int64(1) << Int64(30),))
             ),
             cute.make_tensor(a_scales_ptr, cute.make_layout((Int64(1) << Int64(30),))),
+            cute.make_tensor(
+                a_scales_mma_ptr, cute.make_layout((Int64(1) << Int64(30),))
+            ),
         ).launch(
             grid=(self.cluster_size, tokens, 1),
             block=(self.threads, 1, 1),
@@ -202,6 +212,7 @@ class ClusterMhcPostYNorm:
         y_ptr: cute.Pointer,
         a_values_u32: cute.Tensor,
         a_scales: cute.Tensor,
+        a_scales_mma: cute.Tensor,
     ):
         c_rank, row, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -479,6 +490,8 @@ class ClusterMhcPostYNorm:
             max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
             max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
             if active:
+                if const_expr(self.min_amax > 0.0):
+                    max_abs = fmax_f32(max_abs, Float32(self.min_amax))
                 _, scale_byte = pow2_ceil_ue8m0(
                     max_abs * Float32(1.0 / FLOAT8_E4M3_MAX)
                 )
@@ -499,9 +512,25 @@ class ClusterMhcPostYNorm:
                     vals_f[7] * inv_sc,
                 )
                 if (lane & Int32(3)) == Int32(0):
+                    group = pack >> Int32(2)
+                    scale_u8 = scale_byte.to(Uint8)
                     a_scales[
-                        Int64(row) * Int64(self.hidden // 32) + Int64(pack >> Int32(2))
-                    ] = scale_byte.to(Uint8)
+                        Int64(row) * Int64(self.groups_k) + Int64(group)
+                    ] = scale_u8
+                    if const_expr(self.emit_mxfp8_dense):
+                        mma_r32 = row % Int32(32)
+                        mma_r4 = (row // Int32(32)) % Int32(4)
+                        mma_tm = row // Int32(128)
+                        mma_k4 = group % Int32(4)
+                        mma_tk = group // Int32(4)
+                        scale_mma_offset = (
+                            mma_r32 * Int32(16)
+                            + mma_r4 * Int32(4)
+                            + mma_tm * Int32(self.mma_tile_m_stride)
+                            + mma_k4
+                            + mma_tk * Int32(512)
+                        )
+                        a_scales_mma[Int64(scale_mma_offset)] = scale_u8
 
         # Hold shared memory until every CTA in the cluster has read cta_sq
         cute.arch.cluster_arrive()
@@ -509,7 +538,7 @@ class ClusterMhcPostYNorm:
 
 
 class ReadOnlyFnPartialM8:
-    """Read-only ``residual_out @ fn.T`` partial projection for M <= 8 (6 compensated TF32 warps)."""
+    """Read-only ``residual_out @ fn.T`` partial projection for M <= 32 (6 compensated TF32 warps, 16 rows/block)."""
 
     def __init__(self, hidden: int):
         self.hidden = int(hidden)
@@ -524,13 +553,14 @@ class ReadOnlyFnPartialM8:
         tokens: Int32,
         stream: cuda.CUstream,
     ):
+        m_blocks = (tokens + Int32(15)) // Int32(16)
         self.kernel(
             cute.make_tensor(res_ptr, cute.make_layout((Int64(1) << Int64(30),))),
             fn_ptr,
             cute.make_tensor(partials_ptr, cute.make_layout((Int64(1) << Int64(30),))),
             tokens,
         ).launch(
-            grid=(self.splits, 1, 1),
+            grid=(self.splits, m_blocks, 1),
             block=(256, 1, 1),
             stream=stream,
         )
@@ -543,18 +573,19 @@ class ReadOnlyFnPartialM8:
         partials: cute.Tensor,
         tokens: Int32,
     ):
-        split, _, _ = cute.arch.block_idx()
+        split, m_blk, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         lane, warp = tid % 32, tid // 32
+        row_base = m_blk * Int32(16)
         smem = utils.SmemAllocator()
         a = smem.allocate_tensor(
-            BFloat16, cute.make_layout((8, 128), stride=(132, 1)), 16
+            BFloat16, cute.make_layout((16, 128), stride=(132, 1)), 16
         )
         b = smem.allocate_tensor(
             Float32, cute.make_layout((24, 128), stride=(132, 1)), 16
         )
         half_sum = smem.allocate_tensor(
-            Float32, cute.make_layout((8, 24), stride=(24, 1)), 16
+            Float32, cute.make_layout((16, 24), stride=(24, 1)), 16
         )
         bbase = shared_ptr_to_u32(b.iterator)
         fn_base = Int64(fn_ptr.toint())
@@ -576,21 +607,37 @@ class ReadOnlyFnPartialM8:
                     cp_async_u32_shared_global(
                         dst + part * 4, address + Int64(part * 4)
                     )
-        row = warp
         h = hbase + lane
+        row_lo = row_base + warp
         r0, r1, r2, r3 = Float32(0), Float32(0), Float32(0), Float32(0)
-        sq_r_acc = Float32(0.0)
-        if row < tokens:
-            rbase = Int64(row) * Int64(4 * self.hidden) + Int64(h)
+        sq_r_acc_lo = Float32(0.0)
+        if row_lo < tokens:
+            rbase = Int64(row_lo) * Int64(4 * self.hidden) + Int64(h)
             r0 = Float32(residual_out[rbase + Int64(0 * self.hidden)])
             r1 = Float32(residual_out[rbase + Int64(1 * self.hidden)])
             r2 = Float32(residual_out[rbase + Int64(2 * self.hidden)])
             r3 = Float32(residual_out[rbase + Int64(3 * self.hidden)])
-            sq_r_acc = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3
-        a[row, 0 + lane] = r0.to(BFloat16)
-        a[row, 32 + lane] = r1.to(BFloat16)
-        a[row, 64 + lane] = r2.to(BFloat16)
-        a[row, 96 + lane] = r3.to(BFloat16)
+            sq_r_acc_lo = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3
+        a[warp, 0 + lane] = r0.to(BFloat16)
+        a[warp, 32 + lane] = r1.to(BFloat16)
+        a[warp, 64 + lane] = r2.to(BFloat16)
+        a[warp, 96 + lane] = r3.to(BFloat16)
+
+        row_hi = row_base + warp + Int32(8)
+        s0, s1, s2, s3 = Float32(0), Float32(0), Float32(0), Float32(0)
+        sq_r_acc_hi = Float32(0.0)
+        if row_hi < tokens:
+            rbase_hi = Int64(row_hi) * Int64(4 * self.hidden) + Int64(h)
+            s0 = Float32(residual_out[rbase_hi + Int64(0 * self.hidden)])
+            s1 = Float32(residual_out[rbase_hi + Int64(1 * self.hidden)])
+            s2 = Float32(residual_out[rbase_hi + Int64(2 * self.hidden)])
+            s3 = Float32(residual_out[rbase_hi + Int64(3 * self.hidden)])
+            sq_r_acc_hi = s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3
+        a[warp + 8, 0 + lane] = s0.to(BFloat16)
+        a[warp + 8, 32 + lane] = s1.to(BFloat16)
+        a[warp + 8, 64 + lane] = s2.to(BFloat16)
+        a[warp + 8, 96 + lane] = s3.to(BFloat16)
+
         cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
@@ -600,6 +647,7 @@ class ReadOnlyFnPartialM8:
         n_grp = warp % 3
         mix = n_grp * 8 + group
         total0, total1 = Float32(0.0), Float32(0.0)
+        total2, total3 = Float32(0.0), Float32(0.0)
         if warp < 6:
             hi0, hi1, hi2, hi3 = Float32(0), Float32(0), Float32(0), Float32(0)
             lo0, lo1, lo2, lo3 = Float32(0), Float32(0), Float32(0), Float32(0)
@@ -607,12 +655,14 @@ class ReadOnlyFnPartialM8:
                 k0 = (k_half * 8 + kk) * 8 + sub
                 k1 = k0 + 4
                 a0 = f32_to_raw_bits(Float32(a[group, k0]))
+                a1 = f32_to_raw_bits(Float32(a[group + 8, k0]))
                 a2 = f32_to_raw_bits(Float32(a[group, k1]))
+                a3 = f32_to_raw_bits(Float32(a[group + 8, k1]))
                 b0 = Float32(b[mix, k0])
                 b1 = Float32(b[mix, k1])
                 h0, h1 = f32_to_tf32_bits(b0), f32_to_tf32_bits(b1)
                 hi0, hi1, hi2, hi3 = tf32_mma_m16n8k8_f32(
-                    hi0, hi1, hi2, hi3, a0, Uint32(0), a2, Uint32(0), h0, h1
+                    hi0, hi1, hi2, hi3, a0, a1, a2, a3, h0, h1
                 )
                 lo0, lo1, lo2, lo3 = tf32_mma_m16n8k8_f32(
                     lo0,
@@ -620,15 +670,17 @@ class ReadOnlyFnPartialM8:
                     lo2,
                     lo3,
                     a0,
-                    Uint32(0),
+                    a1,
                     a2,
-                    Uint32(0),
+                    a3,
                     _tf32_residual_bits(b0, h0),
                     _tf32_residual_bits(b1, h1),
                 )
                 if const_expr(kk % 4 == 3):
                     total0 += hi0 + lo0
                     total1 += hi1 + lo1
+                    total2 += hi2 + lo2
+                    total3 += hi3 + lo3
                     hi0, hi1, hi2, hi3 = Float32(0), Float32(0), Float32(0), Float32(0)
                     lo0, lo1, lo2, lo3 = Float32(0), Float32(0), Float32(0), Float32(0)
 
@@ -636,20 +688,38 @@ class ReadOnlyFnPartialM8:
             n0 = n_grp * 8 + sub * 2
             half_sum[group, n0] = total0
             half_sum[group, n0 + 1] = total1
-        sq_r = _warp_allreduce_sum(sq_r_acc)
+            half_sum[group + 8, n0] = total2
+            half_sum[group + 8, n0 + 1] = total3
+        sq_r_lo = _warp_allreduce_sum(sq_r_acc_lo)
+        sq_r_hi = _warp_allreduce_sum(sq_r_acc_hi)
         cute.arch.sync_threads()
-        if warp < 3 and group < tokens:
+        if warp < 3:
             n0 = n_grp * 8 + sub * 2
-            pbase = (Int64(group) * Int64(self.splits) + Int64(split)) * Int64(
-                _PARTIAL_STRIDE
-            )
-            partials[pbase + Int64(n0 + 1)] = total0 + half_sum[group, n0]
-            partials[pbase + Int64(n0 + 2)] = total1 + half_sum[group, n0 + 1]
-        if lane == 0 and row < tokens:
-            pbase = (Int64(row) * Int64(self.splits) + Int64(split)) * Int64(
-                _PARTIAL_STRIDE
-            )
-            partials[pbase] = sq_r
+            g_lo = row_base + group
+            if g_lo < tokens:
+                pbase = (Int64(g_lo) * Int64(self.splits) + Int64(split)) * Int64(
+                    _PARTIAL_STRIDE
+                )
+                partials[pbase + Int64(n0 + 1)] = total0 + half_sum[group, n0]
+                partials[pbase + Int64(n0 + 2)] = total1 + half_sum[group, n0 + 1]
+            g_hi = row_base + group + Int32(8)
+            if g_hi < tokens:
+                pbase_hi = (Int64(g_hi) * Int64(self.splits) + Int64(split)) * Int64(
+                    _PARTIAL_STRIDE
+                )
+                partials[pbase_hi + Int64(n0 + 1)] = total2 + half_sum[group + 8, n0]
+                partials[pbase_hi + Int64(n0 + 2)] = total3 + half_sum[group + 8, n0 + 1]
+        if lane == 0:
+            if row_lo < tokens:
+                pbase = (Int64(row_lo) * Int64(self.splits) + Int64(split)) * Int64(
+                    _PARTIAL_STRIDE
+                )
+                partials[pbase] = sq_r_lo
+            if row_hi < tokens:
+                pbase_hi = (Int64(row_hi) * Int64(self.splits) + Int64(split)) * Int64(
+                    _PARTIAL_STRIDE
+                )
+                partials[pbase_hi] = sq_r_hi
 
 
 class _SplitFinalize:
@@ -778,13 +848,17 @@ def compile_cluster_post_y_norm(
     *,
     cluster_size: int = 8,
     emit_mxfp8: bool = False,
+    emit_mxfp8_dense: bool = False,
+    min_amax: float = 0.0,
 ):
     hidden = int(hidden)
     pre_only = bool(pre_only)
     norm_eps = float(norm_eps)
     norm_is_bf16 = norm_dtype == torch.bfloat16
     cluster_size = int(cluster_size)
-    emit_mxfp8 = bool(emit_mxfp8)
+    emit_mxfp8_dense = bool(emit_mxfp8_dense)
+    emit_mxfp8 = bool(emit_mxfp8) or emit_mxfp8_dense
+    min_amax = float(min_amax)
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
 
     kernel = ClusterMhcPostYNorm(
@@ -794,6 +868,8 @@ def compile_cluster_post_y_norm(
         norm_is_bf16,
         cluster_size=cluster_size,
         emit_mxfp8=emit_mxfp8,
+        emit_mxfp8_dense=emit_mxfp8_dense,
+        min_amax=min_amax,
     )
     key = (
         hidden,
@@ -802,6 +878,8 @@ def compile_cluster_post_y_norm(
         "bf16" if norm_is_bf16 else "fp32",
         cluster_size,
         emit_mxfp8,
+        emit_mxfp8_dense,
+        min_amax,
     )
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -814,6 +892,7 @@ def compile_cluster_post_y_norm(
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
     )
     with torch.cuda.device(ordinal):
         raw = b12x_compile(
@@ -822,7 +901,7 @@ def compile_cluster_post_y_norm(
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "norm.mhc.cluster_post_y_norm", 1, key
+                "norm.mhc.cluster_post_y_norm", 2, key
             ),
         )
 
@@ -837,6 +916,7 @@ def compile_cluster_post_y_norm(
         y,
         a_values=None,
         a_scales=None,
+        a_scales_mma=None,
         stream=None,
     ):
         tokens = int(residual.shape[0])
@@ -847,6 +927,7 @@ def compile_cluster_post_y_norm(
         pc_t = incoming if pre_only else prev_comb
         av_t = a_values if (emit_mxfp8 and a_values is not None) else y
         as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
+        am_t = a_scales_mma if (emit_mxfp8_dense and a_scales_mma is not None) else as_t
         stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
         run_compiled(
             raw,
@@ -889,6 +970,9 @@ def compile_cluster_post_y_norm(
                 ),
                 make_ptr(
                     Uint8, as_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                ),
+                make_ptr(
+                    Uint8, am_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
                 ),
                 Int32(tokens),
                 cuda_stream_from_int_or_current(stream_int),
@@ -934,7 +1018,7 @@ def compile_readonly_fn_sinkhorn(
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "norm.mhc.readonly_fn_partial_m8", 1, (hidden,)
+                "norm.mhc.readonly_fn_partial_m16", 1, (hidden,)
             ),
         )
         raw_finalize = b12x_compile(
