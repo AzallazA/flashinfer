@@ -3570,7 +3570,9 @@ def s7_epilogue(
                 staging_base_addr + (h * Int32(d_v) + d8) * Int32(2)
             )
             st_global_v4_u32(
-                get_ptr_as_int64(out_o, h.to(Int64) * Int64(d_v) + d8.to(Int64)),
+                get_ptr_as_int64(
+                    out_o, h.to(Int64) * Int64(out_o.stride[0]) + d8.to(Int64)
+                ),
                 v0,
                 v1,
                 v2,

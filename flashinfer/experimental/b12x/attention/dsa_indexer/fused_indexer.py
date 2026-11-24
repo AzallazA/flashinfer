@@ -4451,8 +4451,7 @@ class DSAFusedIndexerKernel:
                         local_output=True,
                         output_base=carry_count + Int32(score_pass * self.mxfp4_chunk),
                         logical_indices=s_c0_gindex,
-                        hardware_scale_select=self.candidates
-                        and self.score_width <= 512,
+                        hardware_scale_select=True,
                         weight_pairs=weight_pairs,
                         aligned_q=self.mxfp4_aligned_q,
                         carry_query_offsets=self.mxfp4_query_offset_mode != 0,

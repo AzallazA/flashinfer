@@ -19,6 +19,7 @@ from cutlass._mlir.dialects import llvm
 from ..._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from ..._lib.program_cache import program_cache
 from b12x._lib.intrinsics.conversion import (
+    cvt_e2m1x8_f32,
     cvt_fp32x2_to_e2m1x2,
     f16x2_to_f32x2,
     pow2_ceil_ue8m0,
@@ -28,8 +29,10 @@ from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_u32,
+    ld_global_nc_v4_u32,
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
+    st_global_u32,
     st_global_v4_u32,
     u32_as_f32,
 )
@@ -89,7 +92,7 @@ class _Quantize:
             rows,
             pool_pages,
             page_stride,
-        ).launch(grid=((rows * 4 + 7) // 8, 1, 1), block=(256, 1, 1), stream=stream)
+        ).launch(grid=((rows + 15) // 16, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -104,21 +107,72 @@ class _Quantize:
     ):
         tx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
-        group = Int32(bx) * Int32(8) + Int32(tx) // Int32(32)
+        # 4 lanes per 32-element MXFP4 group -> 16 lanes (4 groups) per row,
+        # 2 rows per warp, 16 rows per 256-thread CTA.
+        group = Int32(bx) * Int32(64) + Int32(tx) // Int32(4)
         row = group // Int32(4)
+        g_in_row = group % Int32(4)
+        sublane = Int32(tx) % Int32(4)
         lane = Int32(tx) % Int32(32)
-        if row < rows:
-            v = Float32(x[Int64(group) * Int64(32) + Int64(lane)])
-            amax = fabs_f32(v)
-            for shift in cutlass.range_constexpr(5):
-                amax = fmax_f32(
-                    amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift)
+        in_bounds = row < rows
+
+        v0 = Float32(0.0)
+        v1 = Float32(0.0)
+        v2 = Float32(0.0)
+        v3 = Float32(0.0)
+        v4 = Float32(0.0)
+        v5 = Float32(0.0)
+        v6 = Float32(0.0)
+        v7 = Float32(0.0)
+        if in_bounds:
+            w0, w1, w2, w3 = ld_global_nc_v4_u32(
+                get_ptr_as_int64(
+                    x, Int64(group) * Int64(32) + Int64(sublane) * Int64(8)
                 )
-            amax = fmax_f32(amax, Float32(6.0 * 2.0**-126))
-            _, sf = pow2_ceil_ue8m0(amax * Float32(1.0 / 6.0))
-            scaled = v * ue8m0_to_output_scale(sf)
-            other = cute.arch.shuffle_sync_bfly(scaled, offset=1)
-            packed = cvt_fp32x2_to_e2m1x2(scaled, other)
+            )
+            v0 = u32_as_f32(w0 << Uint32(16))
+            v1 = u32_as_f32(w0 & Uint32(0xFFFF0000))
+            v2 = u32_as_f32(w1 << Uint32(16))
+            v3 = u32_as_f32(w1 & Uint32(0xFFFF0000))
+            v4 = u32_as_f32(w2 << Uint32(16))
+            v5 = u32_as_f32(w2 & Uint32(0xFFFF0000))
+            v6 = u32_as_f32(w3 << Uint32(16))
+            v7 = u32_as_f32(w3 & Uint32(0xFFFF0000))
+
+        # Keep all warp shuffles outside `if in_bounds:` so odd row counts stay
+        # warp-uniform and deadlock-free under full-mask shfl.sync.
+        amax = fmax_f32(
+            fmax_f32(
+                fmax_f32(fabs_f32(v0), fabs_f32(v1)),
+                fmax_f32(fabs_f32(v2), fabs_f32(v3)),
+            ),
+            fmax_f32(
+                fmax_f32(fabs_f32(v4), fabs_f32(v5)),
+                fmax_f32(fabs_f32(v6), fabs_f32(v7)),
+            ),
+        )
+        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
+        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
+        amax = fmax_f32(amax, Float32(6.0 * 2.0**-126))
+        _, sf = pow2_ceil_ue8m0(amax * Float32(1.0 / 6.0))
+        inv_sf = ue8m0_to_output_scale(sf)
+        packed = cvt_e2m1x8_f32(
+            v0 * inv_sf,
+            v1 * inv_sf,
+            v2 * inv_sf,
+            v3 * inv_sf,
+            v4 * inv_sf,
+            v5 * inv_sf,
+            v6 * inv_sf,
+            v7 * inv_sf,
+        )
+
+        row_base_lane = (lane // Int32(16)) * Int32(16)
+        sf1 = cute.arch.shuffle_sync(sf, row_base_lane + Int32(4))
+        sf2 = cute.arch.shuffle_sync(sf, row_base_lane + Int32(8))
+        sf3 = cute.arch.shuffle_sync(sf, row_base_lane + Int32(12))
+
+        if in_bounds:
             data_base = Int64(row) * Int64(64)
             scale_base = Int64(row) * Int64(4)
             valid = True
@@ -132,14 +186,23 @@ class _Quantize:
                     page * page_stride + Int64(self.page_size * 64) + token * Int64(4)
                 )
             if valid:
-                if lane % Int32(2) == Int32(0):
-                    q[
+                st_global_u32(
+                    get_ptr_as_int64(
+                        q,
                         data_base
-                        + Int64(group % Int32(4)) * Int64(16)
-                        + Int64(lane // Int32(2))
-                    ] = Uint8(packed)
-                if lane == Int32(0):
-                    scales[scale_base + Int64(group % Int32(4))] = Uint8(sf)
+                        + Int64(g_in_row) * Int64(16)
+                        + Int64(sublane) * Int64(4),
+                    ),
+                    packed,
+                )
+                if lane % Int32(16) == Int32(0):
+                    sf_word = (
+                        (sf & Uint32(0xFF))
+                        | ((sf1 & Uint32(0xFF)) << Uint32(8))
+                        | ((sf2 & Uint32(0xFF)) << Uint32(16))
+                        | ((sf3 & Uint32(0xFF)) << Uint32(24))
+                    )
+                    st_global_u32(get_ptr_as_int64(scales, scale_base), sf_word)
 
 
 @dsl_user_op
@@ -390,6 +453,13 @@ class _TensorCorePagedScore:
             if lane % Int32(2) != Int32(0):
                 selected_scale_base = sb[1]
                 selected_scale_valid = valid_key[1]
+        # Hoist K-scale word above the head_tile loop: replaces Int64
+        # selected_scale_base + selected_scale_valid (3 regs) with 1 u32 reg
+        # (-2 net regs) and eliminates 8x redundant K-scale loads.
+        sfa_word = Uint32(0x7F7F7F7F)
+        if selected_scale_valid:
+            sfa_word = _packed_word(pool, selected_scale_base)
+
         query_head_index = Int64(row) * Int64(self.heads) + Int64(lane // Int32(4))
         qb = (Int64(row) * Int64(self.heads) + Int64(lane // Int32(4))) * Int64(64)
         qsb = (Int64(row) * Int64(self.heads) + Int64(lane // Int32(4))) * Int64(4)
@@ -413,17 +483,17 @@ class _TensorCorePagedScore:
                     a3 = _packed_word(pool, kb[1] + byte_col + Int64(16))
                 b0, b1 = Uint32(0), Uint32(0)
                 scale_default = 0x7F7F7F7F if hardware_scale_select else 0x7F7F
-                sfa, sfb = Uint32(scale_default), Uint32(scale_default)
-                if selected_scale_valid:
-                    sfa = _packed_word(pool, selected_scale_base)
-                    if cutlass.const_expr(not hardware_scale_select):
-                        sfa = (sfa >> Uint32(kstep * 16)) & Uint32(65535)
+                sfb = Uint32(scale_default)
                 if head < Int32(self.heads):
                     b0 = _fused_qword(q, qb + byte_col, aligned_q)
                     b1 = _fused_qword(q, qb + byte_col + Int64(16), aligned_q)
                     sfb = _fused_qword(qs, qsb, aligned_q)
                     if cutlass.const_expr(not hardware_scale_select):
                         sfb = (sfb >> Uint32(kstep * 16)) & Uint32(65535)
+                if cutlass.const_expr(hardware_scale_select):
+                    sfa = sfa_word
+                else:
+                    sfa = (sfa_word >> Uint32(kstep * 16)) & Uint32(65535)
                 d0, d1, d2, d3 = _mxfp4_mma(
                     d0,
                     d1,
@@ -720,7 +790,7 @@ def _compile(kind: str, recipe: tuple, device_index: int):
         *pointers,
         *scalars,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("attention.indexer.mxfp4", 9, key),
+        compile_spec=KernelCompileSpec.from_key("attention.indexer.mxfp4", 10, key),
     )
     return _CompiledLauncher(raw, dtypes)
 
@@ -1095,7 +1165,7 @@ def prepare_fused_mxfp4(
             kernel,
             *args,
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.fused_indexer", 11, key
+                "attention.indexer.fused_indexer", 14, key
             ),
         )
         _check_mxfp4_cooperative_residency(kernel, launcher, num_rows=rows, num_sms=sms)
