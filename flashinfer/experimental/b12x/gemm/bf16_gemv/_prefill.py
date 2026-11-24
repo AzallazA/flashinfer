@@ -112,7 +112,7 @@ class Bf16PrefillKernel:
     unroll_k = False
     buffer_align_bytes = 1024
 
-    def __init__(self, n: int, k: int, split_k: int = 1):
+    def __init__(self, n: int, k: int, split_k: int = 1, has_alpha: bool = False):
         self.n, self.k = int(n), int(k)
         if self.n <= 0 or self.k <= 0 or self.k % self.tile_k:
             raise ValueError("BF16 prefill needs positive N and K divisible by 64")
@@ -120,6 +120,7 @@ class Bf16PrefillKernel:
         if split_k < 1 or self.k_tiles % split_k:
             raise ValueError("split K must divide the number of reduction tiles")
         self.split_k = split_k
+        self.has_alpha = bool(has_alpha)
         self.slice_k_tiles = self.k_tiles // split_k
         self.n_tiles = (self.n + self.tile_n - 1) // self.tile_n
 
@@ -184,6 +185,7 @@ class Bf16PrefillKernel:
         output: cute.Tensor,
         num_tokens: Int32,
         stream: cuda.CUstream,
+        alpha: Float32 = Float32(1.0),
         epilogue: cutlass.Constexpr = None,
         epilogue_args: tuple = (),
     ):
@@ -229,6 +231,7 @@ class Bf16PrefillKernel:
             num_tokens,
             epilogue,
             epilogue_args,
+            alpha,
         ).launch(
             grid=(grid_m, self.n_tiles, self.split_k),
             block=[self.num_threads, 1, 1],
@@ -251,6 +254,7 @@ class Bf16PrefillKernel:
         num_tokens: Int32,
         epilogue: cutlass.Constexpr,
         epilogue_args: tuple,
+        alpha: Float32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, k_slice = cute.arch.block_idx()
@@ -365,9 +369,12 @@ class Bf16PrefillKernel:
                 token = m_tile * Int32(self.tile_m) + coord[0]
                 column = n_tile * Int32(self.tile_n) + coord[1]
                 if token < num_tokens and column < Int32(self.n):
-                    output[Int64(k_slice * num_tokens + token), Int64(column)] = acc[
-                        index
-                    ].to(output.element_type)
+                    val = acc[index]
+                    if const_expr(self.has_alpha):
+                        val = val * alpha
+                    output[Int64(k_slice * num_tokens + token), Int64(column)] = (
+                        val.to(output.element_type)
+                    )
 
         elif warp_idx == Int32(self.producer_warp):
             producer_state = pipeline.make_pipeline_state(
@@ -401,8 +408,8 @@ class Bf16PrefillKernel:
 
 
 @cache
-def _kernel(n, k):
-    return Bf16PrefillKernel(n, k)
+def _kernel(n, k, has_alpha=False):
+    return Bf16PrefillKernel(n, k, has_alpha=has_alpha)
 
 
 def supports_prefill(x, weight, out, bias) -> bool:
@@ -451,6 +458,7 @@ def prefill_mm(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None
         ),
         Int32(x.shape[0]),
         current_cuda_stream(),
+        Float32(1.0),
     )
     key = tuple(
         tensor_key(
@@ -471,7 +479,7 @@ def prefill_mm(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None
     )
 
 
-def _prepared_args(x, weight, out):
+def _prepared_args(x, weight, out, alpha=1.0):
     # Match the eager descriptor's singleton-row handling during fake compilation.
     return (
         _to_kernel_tensor(x, cutlass.BFloat16, dynamic_layout=True),
@@ -485,14 +493,16 @@ def _prepared_args(x, weight, out):
         ),
         Int32(x.shape[0]),
         current_cuda_stream(),
+        Float32(float(alpha)),
     )
 
 
 @program_cache
-def compile_prefill(ordinal, max_rows, n, k, output_dtype):
+def compile_prefill(ordinal, max_rows, n, k, output_dtype, has_alpha: bool = False):
     """Retain the native TMA prefill launcher without allocating CUDA operands."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
+    has_alpha = bool(has_alpha)
     with torch.cuda.device(ordinal), FakeTensorMode():
         device = torch.device("cuda", ordinal)
         x = torch.empty((max_rows, k), dtype=torch.bfloat16, device=device)
@@ -511,17 +521,17 @@ def compile_prefill(ordinal, max_rows, n, k, output_dtype):
                 ),
             )
             for name, t in (("source", x), ("weight", weight), ("output", out))
-        )
+        ) + (has_alpha,)
         raw = b12x_compile(
-            _kernel(n, k),
+            _kernel(n, k, has_alpha),
             *args,
-            compile_spec=KernelCompileSpec.from_key("gemm.bf16_prefill", 3, key),
+            compile_spec=KernelCompileSpec.from_key("gemm.bf16_prefill", 4, key),
         )
 
-    def run(x, weight, out, bias=None):
+    def run(x, weight, out, bias=None, *, alpha=1.0):
         if bias is not None:
             raise ValueError("TMA prefill projection does not consume bias")
         with torch.cuda.device(ordinal):
-            run_compiled(raw, _prepared_args(x, weight, out))
+            run_compiled(raw, _prepared_args(x, weight, out, alpha=alpha))
 
     return attach_programs(run, raw)

@@ -1267,9 +1267,20 @@ def test_rounded_swiglu_rejects_incompatible_sources():
     )
     with pytest.raises(ValueError, match="contiguous"):
         _preparation.TUNING.validate_query(query, detect_device(source.device).identity)
-    other_weight, _, _ = make_weight("mxfp8", 128, 256)
-    query = blockscaled.query_from_call(
-        source, other_weight, source_activation="swiglu_bf16"
+    mxfp4_weight = blockscaled.pack_weight(
+        torch.zeros((128, 128), device="cuda", dtype=torch.uint8),
+        swizzle_block_scale(torch.full((128, 8), 127, device="cuda", dtype=torch.uint8)),
+        recipe="mxfp4",
     )
-    with pytest.raises(ValueError, match="NVFP4"):
+    query = blockscaled.query_from_call(
+        source, mxfp4_weight, source_activation="swiglu_bf16"
+    )
+    with pytest.raises(ValueError, match="NVFP4 or MXFP8"):
         _preparation.TUNING.validate_query(query, detect_device(source.device).identity)
+    with pytest.raises(ValueError, match="swiglu_limit"):
+        _preparation.TUNING.validate_query(
+            blockscaled.query_from_call(
+                source[:, :256], weight, swiglu_limit=10.0
+            ),
+            detect_device(source.device).identity,
+        )

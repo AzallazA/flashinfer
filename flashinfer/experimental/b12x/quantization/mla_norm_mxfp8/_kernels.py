@@ -22,6 +22,9 @@ def mla_norm_mxfp8_kernel(
     MIN_AMAX: tl.constexpr,
     INCOMING_PDL: tl.constexpr,
     RELEASE_DEPENDENTS: tl.constexpr,
+    ANGLES=None,
+    FUSE_KV_ROPE: tl.constexpr = False,
+    SPLIT_ANGLES: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     task = tl.program_id(1)
@@ -66,5 +69,36 @@ def mla_norm_mxfp8_kernel(
         kx = tl.load(X + row * (Q_FEATURES + KV_FEATURES) + Q_FEATURES + kc).to(
             tl.float32
         )
-        ky = kx * tl.rsqrt(tl.sum(kx * kx, 0) / KV_FEATURES + EPSILON) * kw
-        tl.store(KV + row * KV_FEATURES + kc, ky)
+        inv_rms = tl.rsqrt(tl.sum(kx * kx, 0) / KV_FEATURES + EPSILON)
+        ky = (kx * inv_rms * kw).to(KV.dtype.element_ty)
+        if FUSE_KV_ROPE:
+            tl.store(KV + row * KV_FEATURES + kc, ky, kc < KV_FEATURES - 64)
+            pair = tl.arange(0, 32)
+            ro = KV_FEATURES - 64 + 2 * pair
+            rx_a = tl.load(
+                X + row * (Q_FEATURES + KV_FEATURES) + Q_FEATURES + ro
+            ).to(tl.float32)
+            rx_b = tl.load(
+                X + row * (Q_FEATURES + KV_FEATURES) + Q_FEATURES + ro + 1
+            ).to(tl.float32)
+            a = (
+                (rx_a * inv_rms * tl.load(KW + ro).to(tl.float32))
+                .to(KV.dtype.element_ty)
+                .to(tl.float32)
+            )
+            b = (
+                (rx_b * inv_rms * tl.load(KW + ro + 1).to(tl.float32))
+                .to(KV.dtype.element_ty)
+                .to(tl.float32)
+            )
+            if SPLIT_ANGLES:
+                cos = tl.load(ANGLES + row * 64 + pair)
+                sin = tl.load(ANGLES + row * 64 + 32 + pair)
+            else:
+                cos = tl.load(ANGLES + row * 64 + 2 * pair)
+                sin = tl.load(ANGLES + row * 64 + 2 * pair + 1)
+            base = KV + row * KV_FEATURES + ro
+            tl.store(base, (a * cos - b * sin).to(KV.dtype.element_ty))
+            tl.store(base + 1, (a * sin + b * cos).to(KV.dtype.element_ty))
+        else:
+            tl.store(KV + row * KV_FEATURES + kc, ky)

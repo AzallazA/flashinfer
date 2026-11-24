@@ -127,9 +127,18 @@ def compile_packed(
             from b12x.norm.hyperconnection import _cute as activation
 
             activation_program["swiglu"] = activation._compile(
-                ("blockscaled_swiglu_bf16", query.in_features),
+                (
+                    "blockscaled_swiglu_bf16",
+                    query.in_features,
+                    query.swiglu_limit,
+                    query.round_silu,
+                ),
                 activation._Pointwise(
-                    "swiglu", cutlass.BFloat16, query.in_features, float("inf"), True
+                    "swiglu",
+                    cutlass.BFloat16,
+                    query.in_features,
+                    float("inf") if query.swiglu_limit is None else query.swiglu_limit,
+                    query.round_silu,
                 ),
                 3,
                 torch.device("cuda", ordinal),
@@ -282,6 +291,8 @@ def compile_packed(
                         dense_payload
                     ),
                 ),
+                SWIGLU_LIMIT=query.swiglu_limit,
+                ROUND_SILU=query.round_silu,
                 grid=(
                     query.num_tokens,
                     triton.cdiv(query.padded_in_features // group, 16),
@@ -710,6 +721,8 @@ class _PackedExecutionState:
                 16,
                 config.fuse_swiglu,
                 _pad_activation_scale_rows(q, core.lowering),
+                q.swiglu_limit,
+                q.round_silu,
             )
             grid = (m, triton.cdiv(q.padded_in_features // group, 16), 1)
             self.programs["quantize"][grid](
@@ -1005,6 +1018,8 @@ def _query_bf16_from_call(
     *,
     allow_bf16_atomic_reduction=True,
     source_activation="identity",
+    swiglu_limit=None,
+    round_silu=True,
     activation_mode="auto",
     activation_global_scale=None,
     out=None,
@@ -1048,6 +1063,8 @@ def _query_bf16_from_call(
         out_features=weight.out_features,
         activation_mode=activation_mode,
         source_activation=source_activation,
+        swiglu_limit=swiglu_limit,
+        round_silu=round_silu,
         allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
         activation_scale_available=activation_global_scale is not None,
         global_scale_kind=weight.global_scale_kind if fp4 else "none",
@@ -1708,6 +1725,8 @@ def query_from_call(
     weight,
     *,
     source_activation="identity",
+    swiglu_limit=None,
+    round_silu=True,
     activation_mode="auto",
     activation_global_scale=None,
     out=None,
@@ -1737,14 +1756,18 @@ def query_from_call(
             weight,
             activation_mode=activation_mode,
             source_activation=source_activation,
+            swiglu_limit=swiglu_limit,
+            round_silu=round_silu,
             allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
             activation_global_scale=activation_global_scale,
             out=out,
             workspace=workspace,
             expected_m=expected_m,
         )
-    if source_activation != "identity":
-        raise ValueError("source activation requires a packed BF16 NVFP4 projection")
+    if source_activation != "identity" or swiglu_limit is not None or not round_silu:
+        raise ValueError(
+            "source activation requires a packed BF16 NVFP4 or MXFP8 projection"
+        )
     if isinstance(source, tuple) and isinstance(weight, tuple) and source[0].ndim == 3:
         from b12x.gemm._tuning import query_from_call as dense_query
 

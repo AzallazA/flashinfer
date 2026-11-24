@@ -41,8 +41,11 @@ def mm(
     bias: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     output_dtype: torch.dtype | None = None,
+    alpha: float | None = None,
 ) -> torch.Tensor:
     """Run the selected native projection; caller-owned output supports replay."""
+    if alpha is not None and float(alpha) != plan.query.alpha:
+        raise ValueError("alpha differs from preparation")
     if output_dtype is None:
         output_dtype = getattr(torch, plan.query.output_dtype)
     if out is None:

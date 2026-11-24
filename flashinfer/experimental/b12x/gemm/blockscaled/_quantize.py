@@ -36,6 +36,8 @@ def _quantize(
     CHUNKS: tl.constexpr,
     SWIGLU: tl.constexpr = False,
     PAD_SCALE_ROWS: tl.constexpr = True,
+    SWIGLU_LIMIT: tl.constexpr = None,
+    ROUND_SILU: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     group = tl.program_id(1) * CHUNKS + tl.arange(0, CHUNKS)
@@ -47,9 +49,12 @@ def _quantize(
         up = tl.load(
             X + row * (2 * INPUT_K) + INPUT_K + k, (row < M) & (k < INPUT_K), 0
         ).to(tl.float32)
-        activated = (
-            (gate * tl.div_rn(1.0, 1.0 + tl.exp(-gate))).to(tl.bfloat16).to(tl.float32)
-        )
+        if SWIGLU_LIMIT is not None:
+            gate = tl.minimum(gate, SWIGLU_LIMIT)
+            up = tl.minimum(tl.maximum(up, -SWIGLU_LIMIT), SWIGLU_LIMIT)
+        activated = gate * tl.div_rn(1.0, 1.0 + tl.exp(-gate))
+        if ROUND_SILU:
+            activated = activated.to(tl.bfloat16).to(tl.float32)
         x = (activated * up).to(tl.bfloat16).to(tl.float32)
     else:
         x = tl.load(X + row * INPUT_K + k, (row < M) & (k < INPUT_K), 0).to(tl.float32)

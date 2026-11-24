@@ -1,5 +1,6 @@
 """Startup selection for unquantized BF16 and FP32 projections."""
 
+import math
 from dataclasses import asdict, dataclass, field, fields
 
 from b12x.preparation import Knob, ParameterBinding, ParameterSpace, TuningContract
@@ -24,12 +25,15 @@ class GemvQuery:
     output_contiguous: bool = True
     output_aligned: bool = True
     bias_dtype: str | None = None
+    alpha: float = 1.0
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self):
         object.__setattr__(
             self, "autotune_effort", AutotuneEffort(self.autotune_effort).value
         )
+        if type(self.alpha) in (int, float):
+            object.__setattr__(self, "alpha", float(self.alpha))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -69,6 +73,8 @@ def validate_query(query):
     ):
         if type(getattr(query, name)) is not bool:
             raise TypeError(f"projection {name} must be a boolean")
+    if type(query.alpha) is not float or not math.isfinite(query.alpha):
+        raise ValueError("projection alpha must be a finite float")
 
 
 def _mma_eligible(query):
@@ -308,7 +314,7 @@ def _parameters(query, device):
 
 TUNING = TuningContract(
     component_id="gemm.bf16_gemv",
-    query_schema_version=23,
+    query_schema_version=24,
     config_schema_version=24,
     query_fields=frozenset(field.name for field in fields(GemvQuery)),
     config_fields=frozenset(field.name for field in fields(GemvConfig)),
@@ -326,11 +332,11 @@ TUNING = TuningContract(
         Knob(name="block_threads", values=(128, 256), binding=ParameterBinding.COMPILE),
         Knob(
             name="split_k",
-            values=(1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 28, 56),
+            values=(1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 28, 40, 56, 80),
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=18,
+    candidate_contract_version=19,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
 
 from dataclasses import asdict, dataclass, field, replace
@@ -31,6 +33,8 @@ class BlockscaledQuery:
     out_features: int
     activation_mode: str = "auto"
     source_activation: str = "identity"
+    swiglu_limit: float | None = None
+    round_silu: bool = True
     allow_bf16_atomic_reduction: bool = True
     activation_scale_available: bool = False
     global_scale_kind: str | None = None
@@ -47,6 +51,13 @@ class BlockscaledQuery:
         object.__setattr__(
             self, "autotune_effort", AutotuneEffort(self.autotune_effort).value
         )
+        if self.swiglu_limit is not None and type(self.swiglu_limit) in (int, float):
+            limit = float(self.swiglu_limit)
+            object.__setattr__(
+                self,
+                "swiglu_limit",
+                None if math.isinf(limit) and limit > 0 else limit,
+            )
         if self.global_scale_kind is None:
             object.__setattr__(
                 self,
@@ -165,13 +176,27 @@ def _validate_query(query, device):
         raise ValueError("FP32 split-K reduction is qualified for MXFP8 only")
     if query.source_activation not in ("identity", "swiglu_bf16"):
         raise ValueError("unsupported packed source activation")
+    if type(query.round_silu) is not bool:
+        raise TypeError("round_silu must be a boolean")
+    if query.swiglu_limit is not None and (
+        type(query.swiglu_limit) is not float
+        or not math.isfinite(query.swiglu_limit)
+        or query.swiglu_limit <= 0
+    ):
+        raise ValueError("swiglu_limit must be a positive finite float, inf, or None")
+    if query.source_activation != "swiglu_bf16" and (
+        query.swiglu_limit is not None or not query.round_silu
+    ):
+        raise ValueError(
+            "swiglu_limit and round_silu require source_activation='swiglu_bf16'"
+        )
     if query.source_activation == "swiglu_bf16" and (
-        query.recipe != "nvfp4"
+        query.recipe not in ("nvfp4", "mxfp8")
         or not query.source_contiguous
         or not query.source_aligned
     ):
         raise ValueError(
-            "rounded SwiGLU requires contiguous aligned BF16 gate-first NVFP4 input"
+            "rounded SwiGLU requires contiguous aligned BF16 gate-first NVFP4 or MXFP8 input"
         )
     if any(
         type(value) is not int or value <= 0
@@ -382,6 +407,7 @@ def functional_mxfp8_quantization(query, config):
         and config.mode == "quantized"
         and query.output_mode == "functional"
         and query.workspace_form == "owned"
+        and query.source_activation == "identity"
     )
 
 
@@ -823,7 +849,7 @@ def _equivalence(query, device, config):
 
 TUNING = TuningContract(
     component_id="gemm.blockscaled_precision",
-    query_schema_version=25,
+    query_schema_version=26,
     config_schema_version=27,
     query_fields=frozenset(BlockscaledQuery.__dataclass_fields__),
     config_fields=frozenset(BlockscaledConfig.__dataclass_fields__),
@@ -835,7 +861,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=61,
+    candidate_contract_version=62,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

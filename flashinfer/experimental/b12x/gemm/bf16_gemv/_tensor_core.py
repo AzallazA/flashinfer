@@ -214,9 +214,16 @@ def _flat(pointer: cute.Pointer):
 
 
 class TensorCoreGemvKernel:
-    """``out[m, n] = sum_k x[m, k] * w[n, k]`` for up to 32 live rows."""
+    """``out[m, n] = alpha * sum_k x[m, k] * w[n, k]`` for up to 32 live rows."""
 
-    def __init__(self, n: int, k: int, max_rows: int = 8, split_k: int = 1):
+    def __init__(
+        self,
+        n: int,
+        k: int,
+        max_rows: int = 8,
+        split_k: int = 1,
+        has_alpha: bool = False,
+    ):
         if k <= 0 or k % TC_K_MULTIPLE:
             raise ValueError(
                 f"tensor-core GEMV requires K to be a positive multiple of {TC_K_MULTIPLE}"
@@ -228,6 +235,7 @@ class TensorCoreGemvKernel:
         if split_k <= 0 or chunks % int(split_k):
             raise ValueError(f"split_k={split_k} must divide K/{self.chunk_k}={chunks}")
         self.n, self.k = int(n), int(k)
+        self.has_alpha = bool(has_alpha)
         self.max_m_tiles = (int(max_rows) + 7) // 8
         self.split_k = int(split_k)
         self.chunks_per_split = chunks // self.split_k
@@ -263,6 +271,7 @@ class TensorCoreGemvKernel:
         x_stride: Int64,
         weight_stride: Int64,
         output_stride: Int64,
+        alpha: Float32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -275,6 +284,7 @@ class TensorCoreGemvKernel:
             x_stride,
             weight_stride,
             output_stride,
+            alpha,
         ).launch(
             grid=((self.n + 15) // 16, self.split_k, 1),
             block=(self.warps * _LANES, 1, 1),
@@ -293,6 +303,7 @@ class TensorCoreGemvKernel:
         x_stride: Int64,
         weight_stride: Int64,
         output_stride: Int64,
+        alpha: Float32,
     ):
         result_dtype = output.element_type
         thread, _, _ = cute.arch.thread_idx()
@@ -406,6 +417,8 @@ class TensorCoreGemvKernel:
                         feature = first + group + (8 if e >= 2 else 0)
                         row = Int32(mt * 8) + quad * 2 + (e % 2)
                         if feature < self.n and row < rows:
+                            if cutlass.const_expr(self.has_alpha):
+                                total = total * alpha
                             output[Int64(row) * output_stride + Int64(feature)] = (
                                 total.to(result_dtype)
                             )
@@ -456,6 +469,11 @@ class TensorCoreGemvKernel:
                             s1 = s1 + v1
                             s2 = s2 + v2
                             s3 = s3 + v3
+                        if cutlass.const_expr(self.has_alpha):
+                            s0 = s0 * alpha
+                            s1 = s1 * alpha
+                            s2 = s2 * alpha
+                            s3 = s3 * alpha
                         f_lo = first + group
                         f_hi = first + group + 8
                         r0 = Int32(mt * 8) + quad * 2
@@ -483,13 +501,17 @@ def compile_tc_projection(
     n: int,
     k: int,
     output_dtype: str,
+    has_alpha: bool = False,
 ):
     """Compile one TensorCoreGemvKernel for up to 32 rows and optional split-K."""
     y_type = getattr(torch, output_dtype)
     ct_y = Float32 if y_type == torch.float32 else BFloat16
     max_m_tiles = (int(max_rows) + 7) // 8
-    kernel = TensorCoreGemvKernel(n, k, max_rows=max_m_tiles * 8, split_k=split_k)
-    key = (max_m_tiles, int(split_k), int(n), int(k), output_dtype)
+    has_alpha = bool(has_alpha)
+    kernel = TensorCoreGemvKernel(
+        n, k, max_rows=max_m_tiles * 8, split_k=split_k, has_alpha=has_alpha
+    )
+    key = (max_m_tiles, int(split_k), int(n), int(k), output_dtype, has_alpha)
     fake_x = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_w = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_y = make_ptr(ct_y, 16, cute.AddressSpace.gmem, assumed_align=y_type.itemsize)
@@ -507,13 +529,14 @@ def compile_tc_projection(
             Int64(k),
             Int64(k),
             Int64(n),
+            Float32(1.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.tc_multirow", 2, key
+                "gemm.bf16_projection.tc_multirow", 3, key
             ),
         )
 
-    def run(x, weight, out, bias=None, *, scratch=None, flags=None):
+    def run(x, weight, out, bias=None, *, scratch=None, flags=None, alpha=1.0):
         del bias
         with torch.cuda.device(ordinal):
             stream_ptr = int(torch.cuda.current_stream(ordinal).cuda_stream)
@@ -547,6 +570,7 @@ def compile_tc_projection(
                     Int64(x.stride(0)),
                     Int64(weight.stride(0)),
                     Int64(out.stride(0)),
+                    Float32(float(alpha)),
                     current_cuda_stream(),
                 ),
             )

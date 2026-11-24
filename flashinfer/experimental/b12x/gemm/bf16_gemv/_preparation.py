@@ -18,7 +18,9 @@ def _is_aligned(tensor):
     return tensor.data_ptr() % 16 == 0
 
 
-def query_from_call(x, weight, *, bias=None, out=None, output_dtype=None):
+def query_from_call(
+    x, weight, *, bias=None, out=None, output_dtype=None, alpha=1.0
+):
     """Capture geometry, numerical types and layout eligibility without GPU work."""
     if x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]:
         raise ValueError("projection requires source[M,K] and weight[N,K]")
@@ -43,6 +45,7 @@ def query_from_call(x, weight, *, bias=None, out=None, output_dtype=None):
         output_contiguous=out is None or out.is_contiguous(),
         output_aligned=out is None or _is_aligned(out),
         bias_dtype=None if bias is None else str(bias.dtype).removeprefix("torch."),
+        alpha=alpha,
     )
     TUNING.validate_query(query, None)
     return query
@@ -55,6 +58,7 @@ def compile_gemv(query_payload, config_payload, ordinal):
     config = GemvConfig(**dict(config_payload))
     TUNING.validate_query(query, None)
     TUNING.validate_config(query, config, None)
+    has_alpha = query.alpha != 1.0
     if config.backend == "torch":
         return {}
     if config.backend == "prefill":
@@ -66,6 +70,7 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.out_features,
             query.in_features,
             query.output_dtype,
+            has_alpha=has_alpha,
         )
     elif config.backend == "tc":
         from ._tensor_core import compile_tc_projection
@@ -77,6 +82,7 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.out_features,
             query.in_features,
             query.output_dtype,
+            has_alpha=has_alpha,
         )
     else:
         from ._kernel import compile_projection
@@ -92,17 +98,26 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.output_dtype,
             query.bias_dtype,
             config.block_threads,
+            has_alpha=has_alpha,
         )
     return {"gemv": launcher}
 
 
-def _torch_projection(x, weight, out, bias):
+def _torch_projection(x, weight, out, bias, *, alpha=1.0):
     if out.dtype == torch.float32:
         torch.mm(x, weight.T, out_dtype=torch.float32, out=out)
+        if alpha != 1.0:
+            out.mul_(alpha)
     elif bias is None:
         torch.mm(x, weight.T, out=out)
-    else:
+        if alpha != 1.0:
+            out.mul_(alpha)
+    elif alpha == 1.0:
         torch.addmm(bias, x, weight.T, out=out)
+    else:
+        torch.mm(x, weight.T, out=out)
+        out.mul_(alpha)
+        out.add_(bias)
 
 
 @dataclass(frozen=True)
@@ -113,10 +128,12 @@ class _GemvExecutionState:
     tc_scratch: torch.Tensor | tuple[torch.Tensor, ...] | None = None
     tc_flags: torch.Tensor | tuple[torch.Tensor, ...] | None = None
 
-    def run(self, x, weight, *, out=None, bias=None):
+    def run(self, x, weight, *, out=None, bias=None, alpha=None):
         from ._kernel import _validate
 
         query = self.query
+        if alpha is not None and float(alpha) != query.alpha:
+            raise ValueError("projection alpha differs from preparation")
         if x.device != self.device or weight.device != self.device:
             raise ValueError("projection operands differ from the prepared device")
         if (
@@ -153,10 +170,16 @@ class _GemvExecutionState:
         if x.shape[0]:
             if self.tc_scratch is not None:
                 self.launcher(
-                    x, weight, out, bias, scratch=self.tc_scratch, flags=self.tc_flags
+                    x,
+                    weight,
+                    out,
+                    bias,
+                    scratch=self.tc_scratch,
+                    flags=self.tc_flags,
+                    alpha=query.alpha,
                 )
             else:
-                self.launcher(x, weight, out, bias)
+                self.launcher(x, weight, out, bias, alpha=query.alpha)
         return out
 
 

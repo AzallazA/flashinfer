@@ -17,6 +17,9 @@ class Query:
     affine_prefetch_ready: bool = False
     # A dependent GEMM may start early but waits before reading encoded rows.
     release_dependents: bool = False
+    # Fuse rotary embeddings on the last 64 KV features (BF16 seam preserved).
+    fuse_kv_rope: bool = False
+    split_angles: bool = False
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,12 @@ def validate_query(query, device):
         raise TypeError("affine prefetch readiness must be boolean")
     if type(query.release_dependents) is not bool:
         raise TypeError("dependent launch release must be boolean")
+    if type(query.fuse_kv_rope) is not bool:
+        raise TypeError("fused KV RoPE setting must be boolean")
+    if type(query.split_angles) is not bool:
+        raise TypeError("split rotary angles setting must be boolean")
+    if query.split_angles and not query.fuse_kv_rope:
+        raise ValueError("split rotary angles require fused KV RoPE")
     if (
         type(query.rows) is not int
         or not 0 < query.rows <= 2**31 - 1
@@ -59,7 +68,7 @@ def validate_config(query, config, device):
 
 TUNING = TuningContract(
     component_id="quantization.mla_norm_mxfp8",
-    query_schema_version=2,
+    query_schema_version=3,
     config_schema_version=1,
     query_fields=frozenset(f.name for f in fields(Query)),
     config_fields=frozenset({"programmatic_serialization"}),

@@ -33,6 +33,9 @@ def compile_norm(payload, pdl, ordinal):
             query.min_amax,
             pdl,
             query.release_dependents,
+            torch.float32 if query.fuse_kv_rope else torch.bfloat16,
+            query.fuse_kv_rope,
+            query.split_angles,
             grid=(query.rows, 2, 1),
             num_warps=8,
             enable_fp_fusion=False,
@@ -48,7 +51,17 @@ class State:
     program: object
 
     def run(
-        self, projected, qw, kw, query, kv, values_base, scale_rows_base, scale_mma_base
+        self,
+        projected,
+        qw,
+        kw,
+        query,
+        kv,
+        values_base,
+        scale_rows_base,
+        scale_mma_base,
+        *,
+        angles=None,
     ):
         q = self.query
         from b12x.quantization import mxfp8
@@ -66,6 +79,15 @@ class State:
             (scale_rows_base, rows_shape, torch.uint8),
             (scale_mma_base, mma_shape, torch.uint8),
         ]
+        if q.fuse_kv_rope:
+            if angles is None:
+                raise ValueError(
+                    "MLA normalization with fuse_kv_rope=True requires angles"
+                )
+            angles_shape = (q.rows, 64) if q.split_angles else (q.rows, 32, 2)
+            facts.append((angles, angles_shape, torch.float32))
+        elif angles is not None:
+            raise ValueError("MLA normalization angles require fuse_kv_rope=True")
         for tensor, shape, dtype in facts:
             if (
                 tensor.device != self.device
@@ -102,6 +124,9 @@ class State:
             q.min_amax,
             self.programmatic_serialization,
             q.release_dependents,
+            angles if q.fuse_kv_rope else projected,
+            q.fuse_kv_rope,
+            q.split_angles,
         )
 
 
@@ -161,24 +186,52 @@ def _execute(
     scale_rows_base: torch.Tensor,
     scale_mma_base: torch.Tensor,
     handle: int,
+    angles: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(
         plan_from_handle(handle), "quantization.mla_norm_mxfp8", projected.device
     )
     state.run(
-        projected, qw, kw, query, kv, values_base, scale_rows_base, scale_mma_base
+        projected,
+        qw,
+        kw,
+        query,
+        kv,
+        values_base,
+        scale_rows_base,
+        scale_mma_base,
+        angles=angles,
     )
 
 
 @_execute.register_fake
 def _fake(
-    projected, qw, kw, query, kv, values_base, scale_rows_base, scale_mma_base, handle
+    projected,
+    qw,
+    kw,
+    query,
+    kv,
+    values_base,
+    scale_rows_base,
+    scale_mma_base,
+    handle,
+    angles=None,
 ):
     pass
 
 
 def run(
-    projected, qw, kw, query, kv, values_base, scale_rows_base, scale_mma_base, *, plan
+    projected,
+    qw,
+    kw,
+    query,
+    kv,
+    values_base,
+    scale_rows_base,
+    scale_mma_base,
+    *,
+    plan,
+    angles=None,
 ):
     _execute(
         projected,
@@ -190,4 +243,5 @@ def run(
         scale_rows_base,
         scale_mma_base,
         plan.handle,
+        angles,
     )
