@@ -229,13 +229,30 @@ class PCIeDmaAllReduce:
             FLAG_SLOTS, dtype=torch.int32, device=self.device
         )
         self._wait_done = torch.zeros(FLAG_SLOTS, dtype=torch.int32, device=self.device)
-        self._copy_stream = torch.cuda.Stream(device=self.device)
-        self._flag_stream = torch.cuda.Stream(device=self.device)
+        # Dedicated non-blocking streams outside PyTorch's 32-slot round-robin
+        # stream pool so a later capture stream can never alias a DMA helper
+        # stream and accidentally serialize concurrent pipelined all-reduces.
+        from cuda.bindings import driver as cuda
+
+        self._owned_stream_handles = []
+
+        def _dedicated_stream():
+            with torch.cuda.device(self.device):
+                status, handle = cuda.cuStreamCreate(
+                    cuda.CUstream_flags.CU_STREAM_NON_BLOCKING
+                )
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"cannot create PCIe DMA stream: {status}")
+            self._owned_stream_handles.append(handle)
+            return torch.cuda.ExternalStream(int(handle), device=self.device)
+
+        self._copy_stream = _dedicated_stream()
+        self._flag_stream = _dedicated_stream()
         # Separate CE/flag streams for the a2a broadcast phase so allgather
         # traffic overlaps reduce-scatter traffic instead of queueing
         # behind it.
-        self._ag_copy_stream = torch.cuda.Stream(device=self.device)
-        self._ag_flag_stream = torch.cuda.Stream(device=self.device)
+        self._ag_copy_stream = _dedicated_stream()
+        self._ag_flag_stream = _dedicated_stream()
         # Persistent cross-stream events: captured graphs keep references to
         # recorded events, so per-call temporaries must not be destroyed.
         self._piece_events = [torch.cuda.Event() for _ in range(MAX_PIECES)]
@@ -1337,6 +1354,12 @@ class PCIeDmaAllReduce:
         dist.barrier(group=self.group)
         with suppress(Exception):
             self._ipc.cudaFree(self._slab.local_ptr)
+        from cuda.bindings import driver as cuda
+
+        for handle in getattr(self, "_owned_stream_handles", ()):
+            with suppress(Exception):
+                cuda.cuStreamDestroy(handle)
+        self._owned_stream_handles = []
         dist.barrier(group=self.group)
 
     def __enter__(self) -> "PCIeDmaAllReduce":
