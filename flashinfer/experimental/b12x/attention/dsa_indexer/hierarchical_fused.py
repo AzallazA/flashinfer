@@ -267,10 +267,6 @@ class HierarchicalFusedMXFP4:
         if cutlass.const_expr(not merge):
             if (row == Int32(0)) & (partition == Int32(0)) & (tx < Int32(2)):
                 state[tx] = Int32(0)
-            visible = cutlass.min(
-                cutlass.max(Int32(lengths[row]), Int32(0)),
-                cutlass.max(Int32(active[0]), Int32(0)),
-            )
             extent = cutlass.min(visible, width)
             blocks = (extent + Int32(7)) // Int32(8)
             begin = (Int64(blocks) * Int64(partition) // Int64(self.ctas)) * Int64(8)
@@ -279,6 +275,14 @@ class HierarchicalFusedMXFP4:
                 (Int64(blocks) * Int64(partition + Int32(1)) // Int64(self.ctas))
                 * Int64(8),
             )
+            weights_2d = cute.make_tensor(
+                weights.iterator,
+                cute.make_layout(
+                    (Int64(1) << Int64(30), Int64(self.scorer.heads)),
+                    stride=(Int64(self.scorer.heads), Int64(1)),
+                ),
+            )
+            weight_pairs = self.scorer._load_weight_pairs(weights_2d, row)
             tile = Int32(begin)
             while Int64(tile) < end:
                 n = cutlass.min(Int32(512), Int32(end - Int64(tile)))
@@ -298,10 +302,6 @@ class HierarchicalFusedMXFP4:
                         scalars,
                         priority_id=newest,
                     )
-                if tx < n:
-                    ov[on + tx] = Float32(-float("inf"))
-                    oi[on + tx] = Int32(-1)
-                cute.arch.sync_threads()
                 self.scorer._score_tile_fused(
                     q,
                     qs,
@@ -324,6 +324,11 @@ class HierarchicalFusedMXFP4:
                     local_output=True,
                     output_base=on,
                     logical_indices=oi,
+                    hardware_scale_select=True,
+                    weight_pairs=weight_pairs,
+                    aligned_q=True,
+                    carry_query_offsets=True,
+                    visible_limit=visible,
                 )
                 cute.arch.sync_threads()
                 if tx < nb:
