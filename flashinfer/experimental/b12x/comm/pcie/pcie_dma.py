@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from typing import Optional
 
 import torch
@@ -235,6 +235,10 @@ class PCIeDmaAllReduce:
         from cuda.bindings import driver as cuda
 
         self._owned_stream_handles = []
+        self._copy_stream = None
+        self._flag_stream = None
+        self._ag_copy_stream = None
+        self._ag_flag_stream = None
 
         def _dedicated_stream():
             with torch.cuda.device(self.device):
@@ -246,38 +250,43 @@ class PCIeDmaAllReduce:
             self._owned_stream_handles.append(handle)
             return torch.cuda.ExternalStream(int(handle), device=self.device)
 
-        self._copy_stream = _dedicated_stream()
-        self._flag_stream = _dedicated_stream()
-        # Separate CE/flag streams for the a2a broadcast phase so allgather
-        # traffic overlaps reduce-scatter traffic instead of queueing
-        # behind it.
-        self._ag_copy_stream = _dedicated_stream()
-        self._ag_flag_stream = _dedicated_stream()
-        # Persistent cross-stream events: captured graphs keep references to
-        # recorded events, so per-call temporaries must not be destroyed.
-        self._piece_events = [torch.cuda.Event() for _ in range(MAX_PIECES)]
-        self._copied_events = [
-            torch.cuda.Event() for _ in range(2 * (self.world_size - 1) * MAX_PIECES)
-        ]
-        self._input_ready = torch.cuda.Event()
-        self._ag_ready = torch.cuda.Event()
-        self._a2a_qdone = [torch.cuda.Event() for _ in range(MAX_PIECES)]
-        self._a2a_ownq = [torch.cuda.Event() for _ in range(MAX_PIECES)]
-        # Explicit argument wins over the environment so integrations can
-        # plumb the mode through their own configuration.
-        self._fp8 = _normalize_fp8_mode(fp8) if fp8 is not None else _fp8_mode()
-        self._fp8_stage = None
-        self._fp8_stage_stride = 0
-        if self._fp8:
-            max_shard_elems = self.max_bytes // 2 // self.world_size
-            stride = _align_up(
-                max_shard_elems + max_shard_elems // FP8_QUANT_BLOCK * 4,
-                SCRATCH_ALIGN,
-            )
-            self._fp8_stage = torch.empty(
-                self.world_size * stride, dtype=torch.uint8, device=self.device
-            )
-            self._fp8_stage_stride = stride
+        try:
+            self._copy_stream = _dedicated_stream()
+            self._flag_stream = _dedicated_stream()
+            # Separate CE/flag streams for the a2a broadcast phase so allgather
+            # traffic overlaps reduce-scatter traffic instead of queueing
+            # behind it.
+            self._ag_copy_stream = _dedicated_stream()
+            self._ag_flag_stream = _dedicated_stream()
+            # Persistent cross-stream events: captured graphs keep references to
+            # recorded events, so per-call temporaries must not be destroyed.
+            self._piece_events = [torch.cuda.Event() for _ in range(MAX_PIECES)]
+            self._copied_events = [
+                torch.cuda.Event()
+                for _ in range(2 * (self.world_size - 1) * MAX_PIECES)
+            ]
+            self._input_ready = torch.cuda.Event()
+            self._ag_ready = torch.cuda.Event()
+            self._a2a_qdone = [torch.cuda.Event() for _ in range(MAX_PIECES)]
+            self._a2a_ownq = [torch.cuda.Event() for _ in range(MAX_PIECES)]
+            # Explicit argument wins over the environment so integrations can
+            # plumb the mode through their own configuration.
+            self._fp8 = _normalize_fp8_mode(fp8) if fp8 is not None else _fp8_mode()
+            self._fp8_stage = None
+            self._fp8_stage_stride = 0
+            if self._fp8:
+                max_shard_elems = self.max_bytes // 2 // self.world_size
+                stride = _align_up(
+                    max_shard_elems + max_shard_elems // FP8_QUANT_BLOCK * 4,
+                    SCRATCH_ALIGN,
+                )
+                self._fp8_stage = torch.empty(
+                    self.world_size * stride, dtype=torch.uint8, device=self.device
+                )
+                self._fp8_stage_stride = stride
+        except BaseException:
+            self._destroy_owned_streams()
+            raise
         self._pieces_override = int(os.getenv("B12X_PCIE_DMA_PIECES", "0"))
         self._a2a_chunks_override = int(os.getenv("B12X_PCIE_DMA_A2A_CHUNKS", "0"))
         self.min_bytes = 0
@@ -1089,6 +1098,7 @@ class PCIeDmaAllReduce:
             )
             scratch = flag + 16
             self._kernels.dma_copy(scratch, scratch, 16)
+            self._kernels.dma_sm_copy(scratch, scratch, 16)
             for dtype_code, elems in ((0, 8), (1, 8), (2, 4)):
                 self._kernels.dma_add(scratch, scratch, scratch, elems, dtype_code)
                 self._kernels.dma_set_flag(
@@ -1343,6 +1353,29 @@ class PCIeDmaAllReduce:
         main.wait_stream(ag_flag)
         return out
 
+    def _destroy_owned_streams(self) -> None:
+        handles = getattr(self, "_owned_stream_handles", None)
+        self._copy_stream = None
+        self._flag_stream = None
+        self._ag_copy_stream = None
+        self._ag_flag_stream = None
+        if not handles:
+            return
+        self._owned_stream_handles = []
+        with suppress(Exception):
+            from cuda.bindings import driver as cuda
+
+            device = getattr(self, "device", None)
+            ctx = (
+                torch.cuda.device(device)
+                if device is not None and device.type == "cuda"
+                else nullcontext()
+            )
+            with ctx:
+                for handle in handles:
+                    with suppress(Exception):
+                        cuda.cuStreamDestroy(handle)
+
     def close(self) -> None:
         if self._closed:
             return
@@ -1361,12 +1394,7 @@ class PCIeDmaAllReduce:
         dist.barrier(group=self.group)
         with suppress(Exception):
             self._ipc.cudaFree(self._slab.local_ptr)
-        from cuda.bindings import driver as cuda
-
-        for handle in getattr(self, "_owned_stream_handles", ()):
-            with suppress(Exception):
-                cuda.cuStreamDestroy(handle)
-        self._owned_stream_handles = []
+        self._destroy_owned_streams()
         dist.barrier(group=self.group)
 
     def __enter__(self) -> "PCIeDmaAllReduce":
@@ -1377,8 +1405,10 @@ class PCIeDmaAllReduce:
 
     def __del__(self) -> None:
         # Distributed barriers are unsafe during asymmetric interpreter
-        # teardown. Explicit/context-manager close owns coordinated release.
-        return None
+        # teardown. Explicit/context-manager close owns coordinated IPC
+        # release, while local unclosed raw CUDA stream handles can still be
+        # released safely here.
+        self._destroy_owned_streams()
 
 
 __all__ = ["PCIeDmaAllReduce"]

@@ -948,6 +948,14 @@ def compile_cluster_post_y_norm(
         x_t = residual if pre_only else x
         pp_t = incoming if pre_only else prev_post
         pc_t = incoming if pre_only else prev_comb
+        if emit_mxfp8 and a_values is None:
+            raise ValueError("emit_mxfp8=True requires a_values to be allocated")
+        if emit_mxfp8 and emit_scale_rows_resolved and a_scales is None:
+            raise ValueError("emit_scale_rows=True requires a_scales to be allocated")
+        if emit_mxfp8_dense and a_scales_mma is None:
+            raise ValueError(
+                "emit_mxfp8_dense=True requires a_scales_mma to be allocated"
+            )
         av_t = a_values if (emit_mxfp8 and a_values is not None) else y
         as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
         am_t = a_scales_mma if (emit_mxfp8_dense and a_scales_mma is not None) else as_t

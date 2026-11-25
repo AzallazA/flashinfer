@@ -54,6 +54,7 @@ def mla_norm_mxfp8_kernel(
             - 127
             + ((bits & 0x7FFFFF) != 0).to(tl.int32)
         )
+        exponent = tl.minimum(tl.maximum(exponent, -127), 127)
         inv_scale_bits = tl.where(
             exponent == 127,
             bits * 0 + 0x00400000,

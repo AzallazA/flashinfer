@@ -549,6 +549,10 @@ def _get_compiled_mxfp8_rows_quant(
         else:
             total_blocks = int(source.shape[0]) * (k // 32)
             grid_x = max(1, (total_blocks + threads - 1) // threads)
+        if write_scale_rows and scale_rows is None:
+            raise ValueError(
+                "write_scale_rows=True requires scale_rows to be allocated"
+            )
         scale_rows_tensor = scale_rows if scale_rows is not None else scale_mma
         raw(
             make_ptr(

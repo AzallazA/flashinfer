@@ -233,17 +233,62 @@ def _fake(
 
 
 @torch.library.custom_op(
-    "b12x::mla_norm_mxfp8_prepared_opt",
-    mutates_args=("kv", "values_base", "scale_mma_base"),
+    "b12x::mla_norm_mxfp8_prepared_no_qbf",
+    mutates_args=("kv", "values_base", "scale_rows_base", "scale_mma_base"),
 )
-def _execute_opt(
+def _execute_no_qbf(
     projected: torch.Tensor,
     qw: torch.Tensor,
     kw: torch.Tensor,
-    query: torch.Tensor | None,
     kv: torch.Tensor,
     values_base: torch.Tensor,
-    scale_rows_base: torch.Tensor | None,
+    scale_rows_base: torch.Tensor,
+    scale_mma_base: torch.Tensor,
+    handle: int,
+    angles: torch.Tensor | None = None,
+) -> None:
+    state = require_prepared(
+        plan_from_handle(handle), "quantization.mla_norm_mxfp8", projected.device
+    )
+    state.run(
+        projected,
+        qw,
+        kw,
+        None,
+        kv,
+        values_base,
+        scale_rows_base,
+        scale_mma_base,
+        angles=angles,
+    )
+
+
+@_execute_no_qbf.register_fake
+def _fake_no_qbf(
+    projected,
+    qw,
+    kw,
+    kv,
+    values_base,
+    scale_rows_base,
+    scale_mma_base,
+    handle,
+    angles=None,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "b12x::mla_norm_mxfp8_prepared_no_scale_rows",
+    mutates_args=("query", "kv", "values_base", "scale_mma_base"),
+)
+def _execute_no_scale_rows(
+    projected: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    query: torch.Tensor,
+    kv: torch.Tensor,
+    values_base: torch.Tensor,
     scale_mma_base: torch.Tensor,
     handle: int,
     angles: torch.Tensor | None = None,
@@ -258,7 +303,52 @@ def _execute_opt(
         query,
         kv,
         values_base,
-        scale_rows_base,
+        None,
+        scale_mma_base,
+        angles=angles,
+    )
+
+
+@_execute_no_scale_rows.register_fake
+def _fake_no_scale_rows(
+    projected,
+    qw,
+    kw,
+    query,
+    kv,
+    values_base,
+    scale_mma_base,
+    handle,
+    angles=None,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "b12x::mla_norm_mxfp8_prepared_opt",
+    mutates_args=("kv", "values_base", "scale_mma_base"),
+)
+def _execute_opt(
+    projected: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    kv: torch.Tensor,
+    values_base: torch.Tensor,
+    scale_mma_base: torch.Tensor,
+    handle: int,
+    angles: torch.Tensor | None = None,
+) -> None:
+    state = require_prepared(
+        plan_from_handle(handle), "quantization.mla_norm_mxfp8", projected.device
+    )
+    state.run(
+        projected,
+        qw,
+        kw,
+        None,
+        kv,
+        values_base,
+        None,
         scale_mma_base,
         angles=angles,
     )
@@ -269,10 +359,8 @@ def _fake_opt(
     projected,
     qw,
     kw,
-    query,
     kv,
     values_base,
-    scale_rows_base,
     scale_mma_base,
     handle,
     angles=None,
@@ -293,15 +381,39 @@ def run(
     plan,
     angles=None,
 ):
-    if query is None or scale_rows_base is None:
+    if query is None and scale_rows_base is None:
         _execute_opt(
+            projected,
+            qw,
+            kw,
+            kv,
+            values_base,
+            scale_mma_base,
+            plan.handle,
+            angles,
+        )
+        return
+    if query is None:
+        _execute_no_qbf(
+            projected,
+            qw,
+            kw,
+            kv,
+            values_base,
+            scale_rows_base,
+            scale_mma_base,
+            plan.handle,
+            angles,
+        )
+        return
+    if scale_rows_base is None:
+        _execute_no_scale_rows(
             projected,
             qw,
             kw,
             query,
             kv,
             values_base,
-            scale_rows_base,
             scale_mma_base,
             plan.handle,
             angles,

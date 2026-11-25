@@ -871,11 +871,12 @@ class _WOQuantizers:
         write_scale_rows: bool = True,
     ) -> None:
         chunks = self.a_chunks
-        launcher = (
-            self.grouped
-            if write_scale_rows or self.grouped_no_scale_rows is None
-            else self.grouped_no_scale_rows
-        )
+        use_write_scale_rows = write_scale_rows or self.grouped_no_scale_rows is None
+        launcher = self.grouped if use_write_scale_rows else self.grouped_no_scale_rows
+        if use_write_scale_rows and out.scale_rows is None:
+            raise ValueError(
+                "write_scale_rows=True requires out.scale_rows to be allocated"
+            )
         scale_rows_arg = (
             out.scale_rows.view(torch.uint8)
             if out.scale_rows is not None
@@ -909,7 +910,7 @@ class _WOQuantizers:
             out.scale_mma.stride(5),
             chunks,
             self.fast_b16_scale,
-            write_scale_rows,
+            use_write_scale_rows,
         )
 
     def quantize_a_inv_rope(
@@ -928,11 +929,14 @@ class _WOQuantizers:
         group_width = int(out.values.shape[1])
         chunks = self.a_chunks
         tokens = int(o.shape[0])
+        use_write_scale_rows = write_scale_rows or self.inv_rope_no_scale_rows is None
         launcher = (
-            self.inv_rope
-            if write_scale_rows or self.inv_rope_no_scale_rows is None
-            else self.inv_rope_no_scale_rows
+            self.inv_rope if use_write_scale_rows else self.inv_rope_no_scale_rows
         )
+        if use_write_scale_rows and out.scale_rows is None:
+            raise ValueError(
+                "write_scale_rows=True requires out.scale_rows to be allocated"
+            )
         scale_rows_arg = (
             out.scale_rows.view(torch.uint8)
             if out.scale_rows is not None
@@ -973,7 +977,7 @@ class _WOQuantizers:
             False,
             0,
             1,
-            write_scale_rows,
+            use_write_scale_rows,
         )
 
     def quantize_b(
@@ -986,11 +990,18 @@ class _WOQuantizers:
         tokens, rank, groups = map(int, source_trg.shape)
         width = rank * groups
         chunks = self.b_chunks
+        use_write_scale_rows = (
+            write_scale_rows or self.group_major_no_scale_rows is None
+        )
         launcher = (
             self.group_major
-            if write_scale_rows or self.group_major_no_scale_rows is None
+            if use_write_scale_rows
             else self.group_major_no_scale_rows
         )
+        if use_write_scale_rows and out.scale_rows is None:
+            raise ValueError(
+                "write_scale_rows=True requires out.scale_rows to be allocated"
+            )
         scale_rows_arg = (
             out.scale_rows.view(torch.uint8)
             if out.scale_rows is not None
@@ -1015,7 +1026,7 @@ class _WOQuantizers:
             out.scale_mma.stride(5),
             chunks,
             self.fast_b16_scale,
-            write_scale_rows,
+            use_write_scale_rows,
         )
 
 
