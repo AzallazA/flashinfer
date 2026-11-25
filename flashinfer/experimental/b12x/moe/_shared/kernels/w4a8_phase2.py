@@ -911,26 +911,23 @@ class W4A8MaterializedPhase2Kernel:
             + warp_idx * Int32(self.tile_n // 4)
             + (c << Int32(1))
         )
-        for nt in cutlass.range_constexpr(n_fragments):
-            col = col_base + Int32(nt * 8)
-            for blk in cutlass.range_constexpr(m_blocks):
-                fragment = facc[blk][nt]
-                row_lo = Int32(blk * 16) + q
-                row_hi = row_lo + Int32(8)
-                if row_lo < valid_rows:
-                    physical_row = physical_row_base + row_lo
-                    tok = (
-                        source_m_tile
-                        if cutlass.const_expr(self.direct_routes)
-                        else token_map[physical_row].to(Int32)
-                    )
-                    scale = down_scale * token_weights[physical_row].to(cutlass.Float32)
+        for blk in cutlass.range_constexpr(m_blocks):
+            row_lo = Int32(blk * 16) + q
+            row_hi = row_lo + Int32(8)
+            if row_lo < valid_rows:
+                physical_row = physical_row_base + row_lo
+                tok = (
+                    source_m_tile
+                    if cutlass.const_expr(self.direct_routes)
+                    else token_map[physical_row].to(Int32)
+                )
+                scale = down_scale * token_weights[physical_row].to(cutlass.Float32)
+                row_off = Int64(tok) * Int64(scatter_n) + Int64(col_base)
+                local_col_base = warp_idx * Int32(self.tile_n // 4) + (c << Int32(1))
+                for nt in cutlass.range_constexpr(n_fragments):
+                    fragment = facc[blk][nt]
                     if cutlass.const_expr(self.fused_topk > 0):
-                        local_col = (
-                            warp_idx * Int32(self.tile_n // 4)
-                            + (c << Int32(1))
-                            + Int32(nt * 8)
-                        )
+                        local_col = local_col_base + Int32(nt * 8)
                         route_sum[local_col] = cutlass.BFloat16(scale * fragment[0])
                         route_sum[local_col + Int32(1)] = cutlass.BFloat16(
                             scale * fragment[1]
@@ -944,7 +941,7 @@ class W4A8MaterializedPhase2Kernel:
                         st_global_u32(
                             get_ptr_as_int64(
                                 scatter_output,
-                                Int64(tok) * Int64(scatter_n) + Int64(col),
+                                row_off + Int64(nt * 8),
                             ),
                             pack_f32x2_to_bfloat2(
                                 scale * fragment[0], scale * fragment[1]
@@ -954,24 +951,27 @@ class W4A8MaterializedPhase2Kernel:
                         scatter_add_bf16x2(
                             get_ptr_as_int64(
                                 scatter_output,
-                                Int64(tok) * Int64(scatter_n) + Int64(col),
+                                row_off + Int64(nt * 8),
                             ),
                             scale * fragment[0],
                             scale * fragment[1],
                         )
-                if row_hi < valid_rows:
-                    physical_row = physical_row_base + row_hi
-                    tok = (
-                        source_m_tile
-                        if cutlass.const_expr(self.direct_routes)
-                        else token_map[physical_row].to(Int32)
-                    )
-                    scale = down_scale * token_weights[physical_row].to(cutlass.Float32)
+            if row_hi < valid_rows:
+                physical_row = physical_row_base + row_hi
+                tok = (
+                    source_m_tile
+                    if cutlass.const_expr(self.direct_routes)
+                    else token_map[physical_row].to(Int32)
+                )
+                scale = down_scale * token_weights[physical_row].to(cutlass.Float32)
+                row_off = Int64(tok) * Int64(scatter_n) + Int64(col_base)
+                for nt in cutlass.range_constexpr(n_fragments):
+                    fragment = facc[blk][nt]
                     if cutlass.const_expr(self.deterministic_output):
                         st_global_u32(
                             get_ptr_as_int64(
                                 scatter_output,
-                                Int64(tok) * Int64(scatter_n) + Int64(col),
+                                row_off + Int64(nt * 8),
                             ),
                             pack_f32x2_to_bfloat2(
                                 scale * fragment[2], scale * fragment[3]
@@ -981,7 +981,7 @@ class W4A8MaterializedPhase2Kernel:
                         scatter_add_bf16x2(
                             get_ptr_as_int64(
                                 scatter_output,
-                                Int64(tok) * Int64(scatter_n) + Int64(col),
+                                row_off + Int64(nt * 8),
                             ),
                             scale * fragment[2],
                             scale * fragment[3],

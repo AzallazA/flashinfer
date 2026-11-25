@@ -57,12 +57,14 @@ def _route_topk_values(
         ).to(tl.float32)
     if HAS_IMAGE_BIAS:
         is_image = tl.load(image_mask_ptr + pid * image_mask_stride)
-        image_bias = tl.load(
-            image_correction_bias_ptr + expert_offsets * image_correction_bias_stride,
-            mask=expert_offsets < num_experts,
-            other=0.0,
-        ).to(tl.float32)
-        selection_scores = tl.where(is_image, scores + image_bias, selection_scores)
+        if is_image:
+            image_bias = tl.load(
+                image_correction_bias_ptr
+                + expert_offsets * image_correction_bias_stride,
+                mask=expert_offsets < num_experts,
+                other=0.0,
+            ).to(tl.float32)
+            selection_scores = scores + image_bias
     eligible = expert_offsets < num_experts
     remaining = tl.where(eligible, selection_scores, neg_inf)
 

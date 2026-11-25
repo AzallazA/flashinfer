@@ -409,55 +409,48 @@ class Nvfp4MaterializedPhase2Kernel:
         col_base = (
             output_tile * Int32(self.tile_n) + warp_idx * Int32(32) + (c << Int32(1))
         )
-        for nt in cutlass.range_constexpr(4):
-            col = col_base + Int32(nt * 8)
-            for blk in cutlass.range_constexpr(4):
-                fragment = facc[blk][nt]
-                row_lo = Int32(blk * 16) + q
-                row_hi = row_lo + Int32(8)
-                if row_lo < valid_rows:
-                    phys_row = physical_row_base + row_lo
-                    tok = token_map[phys_row].to(Int32)
-                    scale = down_scale * token_weights[phys_row].to(cutlass.Float32)
+        for blk in cutlass.range_constexpr(4):
+            row_lo = Int32(blk * 16) + q
+            row_hi = row_lo + Int32(8)
+            if row_lo < valid_rows:
+                phys_row = physical_row_base + row_lo
+                tok = token_map[phys_row].to(Int32)
+                scale = down_scale * token_weights[phys_row].to(cutlass.Float32)
+                row_off = Int64(tok) * Int64(scatter_n) + Int64(col_base)
+                for nt in cutlass.range_constexpr(4):
+                    fragment = facc[blk][nt]
+                    addr = get_ptr_as_int64(scatter_output, row_off + Int64(nt * 8))
                     if cutlass.const_expr(self.deterministic_output):
                         st_global_u32(
-                            get_ptr_as_int64(
-                                scatter_output,
-                                Int64(tok) * Int64(scatter_n) + Int64(col),
-                            ),
+                            addr,
                             pack_f32x2_to_bfloat2(
                                 scale * fragment[0], scale * fragment[1]
                             ),
                         )
                     else:
                         scatter_add_bf16x2(
-                            get_ptr_as_int64(
-                                scatter_output,
-                                Int64(tok) * Int64(scatter_n) + Int64(col),
-                            ),
+                            addr,
                             scale * fragment[0],
                             scale * fragment[1],
                         )
-                if row_hi < valid_rows:
-                    phys_row = physical_row_base + row_hi
-                    tok = token_map[phys_row].to(Int32)
-                    scale = down_scale * token_weights[phys_row].to(cutlass.Float32)
+            if row_hi < valid_rows:
+                phys_row = physical_row_base + row_hi
+                tok = token_map[phys_row].to(Int32)
+                scale = down_scale * token_weights[phys_row].to(cutlass.Float32)
+                row_off = Int64(tok) * Int64(scatter_n) + Int64(col_base)
+                for nt in cutlass.range_constexpr(4):
+                    fragment = facc[blk][nt]
+                    addr = get_ptr_as_int64(scatter_output, row_off + Int64(nt * 8))
                     if cutlass.const_expr(self.deterministic_output):
                         st_global_u32(
-                            get_ptr_as_int64(
-                                scatter_output,
-                                Int64(tok) * Int64(scatter_n) + Int64(col),
-                            ),
+                            addr,
                             pack_f32x2_to_bfloat2(
                                 scale * fragment[2], scale * fragment[3]
                             ),
                         )
                     else:
                         scatter_add_bf16x2(
-                            get_ptr_as_int64(
-                                scatter_output,
-                                Int64(tok) * Int64(scatter_n) + Int64(col),
-                            ),
+                            addr,
                             scale * fragment[2],
                             scale * fragment[3],
                         )

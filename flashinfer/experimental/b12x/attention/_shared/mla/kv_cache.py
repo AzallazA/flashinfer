@@ -259,6 +259,13 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
+        grid_x = (
+            (num_tokens + Int32(3)) // Int32(4)
+            if cutlass.const_expr(
+                self.dsv41 and not self.has_rope and not self.per_token_scale
+            )
+            else num_tokens
+        )
         self.kernel(
             kv_c,
             k_pe,
@@ -269,8 +276,9 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
             block_stride,
             entry_stride,
             slot_capacity,
+            num_tokens,
         ).launch(
-            grid=(num_tokens, 1, 1),
+            grid=(grid_x, 1, 1),
             block=[_THREADS, 1, 1],
             stream=stream,
         )
@@ -287,11 +295,70 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
         block_stride: Int64,
         entry_stride: Int64,
         slot_capacity: Int64,
+        num_tokens: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        token_idx, _, _ = cute.arch.block_idx()
+        bidx, _, _ = cute.arch.block_idx()
         tid = Int32(tidx)
-        token = Int32(token_idx)
+
+        if cutlass.const_expr(
+            self.dsv41 and not self.has_rope and not self.per_token_scale
+        ):
+            # 4 tokens per 128-thread CTA (1 warp per token, 32 lanes = 32 groups).
+            warp_id = tid >> Int32(5)
+            lane = tid & Int32(31)
+            token = Int32(bidx) * Int32(4) + warp_id
+            if token < num_tokens:
+                slot = Int64(slot_mapping[token])
+                if (slot >= Int64(0)) & (slot < slot_capacity):
+                    dst = _glm_next_cache_record_address(
+                        get_ptr_as_int64(kv_cache, 0),
+                        slot,
+                        block_stride,
+                        entry_stride,
+                        block_size=self.block_size,
+                    )
+                    src_elem = token.to(Int64) * kv_c_stride + lane.to(Int64) * Int64(
+                        _GROUP_SIZE
+                    )
+                    src_addr = get_ptr_as_int64(kv_c, src_elem)
+                    vals = cute.make_rmem_tensor((_GROUP_SIZE,), Float32)
+                    if (src_addr & Int64(15)) == Int64(0):
+                        w0, w1, w2, w3 = ld_global_nc_v4_u32(src_addr)
+                        w4, w5, w6, w7 = ld_global_nc_v4_u32(src_addr + Int64(16))
+                        pairs = (w0, w1, w2, w3, w4, w5, w6, w7)
+                        for i in cutlass.range_constexpr(_GROUP_SIZE // 2):
+                            if cutlass.const_expr(self.is_bf16):
+                                f0, f1 = _bf16x2_to_f32x2(pairs[i])
+                            else:
+                                f0, f1 = f16x2_to_f32x2(pairs[i])
+                            vals[2 * i] = f0
+                            vals[2 * i + 1] = f1
+                    else:
+                        for i in cutlass.range_constexpr(_GROUP_SIZE // 2):
+                            pair = _ld_global_u32(src_addr + Int64(4 * i))
+                            if cutlass.const_expr(self.is_bf16):
+                                f0, f1 = _bf16x2_to_f32x2(pair)
+                            else:
+                                f0, f1 = f16x2_to_f32x2(pair)
+                            vals[2 * i] = f0
+                            vals[2 * i + 1] = f1
+                    group_amax = max_abs_16(vals)
+                    group_amax = fmax_f32(group_amax, Float32(6.0 * 2.0**-9))
+                    scale_f32 = div_rn_f32(group_amax, Float32(6.0))
+                    scale_u32 = cvt_f32_to_e4m3(scale_f32)
+                    decoded_scale = cvt_e4m3_to_f32_via_f16(scale_u32)
+                    packed64 = Uint64(0)
+                    if decoded_scale != Float32(0.0):
+                        packed64 = quantize_and_pack_16_div_rn(vals, decoded_scale)
+                    st_global_u64(dst + lane.to(Int64) * Int64(8), packed64)
+                    st_global_u8(
+                        dst + Int64(_NOPE_BYTES) + lane.to(Int64),
+                        cutlass.Uint8(scale_u32 & Uint32(0xFF)),
+                    )
+            return
+
+        token = Int32(bidx)
 
         slot = Int64(slot_mapping[token])
         if (slot >= Int64(0)) & (slot < slot_capacity):

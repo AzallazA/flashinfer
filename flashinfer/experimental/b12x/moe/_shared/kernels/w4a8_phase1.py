@@ -38,6 +38,8 @@ from b12x._lib.intrinsics.memory import (
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
+    st_global_v2_u32,
+    u32_as_f32,
 )
 from b12x._lib.intrinsics.mma import (
     e2m1x8_to_qmma_e2m1x8,
@@ -1410,16 +1412,25 @@ class W4A8MaterializedPhase1Kernel:
                     for block in cutlass.range_constexpr(self.tile_n // 32):
                         values = cute.make_rmem_tensor((8,), cutlass.Float32)
                         block_max = cutlass.Float32(0.0)
-                        for elem in cutlass.range_constexpr(8):
-                            col = Int32(block * 32 + elem) + subgroup_lane * Int32(8)
-                            value = cutlass.Float32(0.0)
-                            if row < valid_rows:
-                                value = ld_shared_bf16_to_f32(
-                                    epilogue_base
-                                    + (row * Int32(self.tile_n) + col) * Int32(2)
-                                )
-                            values[elem] = value
-                            block_max = fmax_f32(block_max, fabs_f32(value))
+                        if row < valid_rows:
+                            col0 = Int32(block * 32) + subgroup_lane * Int32(8)
+                            sw0, sw1, sw2, sw3 = ld_shared_v4_u32(
+                                epilogue_base
+                                + (row * Int32(self.tile_n) + col0) * Int32(2)
+                            )
+                            values[0] = u32_as_f32(sw0 << Uint32(16))
+                            values[1] = u32_as_f32(sw0 & Uint32(0xFFFF0000))
+                            values[2] = u32_as_f32(sw1 << Uint32(16))
+                            values[3] = u32_as_f32(sw1 & Uint32(0xFFFF0000))
+                            values[4] = u32_as_f32(sw2 << Uint32(16))
+                            values[5] = u32_as_f32(sw2 & Uint32(0xFFFF0000))
+                            values[6] = u32_as_f32(sw3 << Uint32(16))
+                            values[7] = u32_as_f32(sw3 & Uint32(0xFFFF0000))
+                            for elem in cutlass.range_constexpr(8):
+                                block_max = fmax_f32(block_max, fabs_f32(values[elem]))
+                        else:
+                            for elem in cutlass.range_constexpr(8):
+                                values[elem] = cutlass.Float32(0.0)
                         for shift in cutlass.range_constexpr(2):
                             block_max = fmax_f32(
                                 block_max,
@@ -1438,15 +1449,21 @@ class W4A8MaterializedPhase1Kernel:
                             + subgroup_lane * Int32(2)
                         )
                         if row < valid_rows:
-                            for word in cutlass.range_constexpr(2):
-                                intermediate_u32[dst_word + Int32(word)] = (
-                                    cvt_f32x4_to_e4m3x4(
-                                        values[word * 4] * inv_scale,
-                                        values[word * 4 + 1] * inv_scale,
-                                        values[word * 4 + 2] * inv_scale,
-                                        values[word * 4 + 3] * inv_scale,
-                                    )
-                                )
+                            q0 = cvt_f32x4_to_e4m3x4(
+                                values[0] * inv_scale,
+                                values[1] * inv_scale,
+                                values[2] * inv_scale,
+                                values[3] * inv_scale,
+                            )
+                            q1 = cvt_f32x4_to_e4m3x4(
+                                values[4] * inv_scale,
+                                values[5] * inv_scale,
+                                values[6] * inv_scale,
+                                values[7] * inv_scale,
+                            )
+                            st_global_v2_u32(
+                                get_ptr_as_int64(intermediate_u32, dst_word), q0, q1
+                            )
                         scale_word = scale_word | (
                             (scale_byte & Uint32(0xFF)) << Uint32(block * 8)
                         )
@@ -1464,16 +1481,41 @@ class W4A8MaterializedPhase1Kernel:
                 for block in cutlass.range_constexpr(self.tile_n // 32):
                     values = cute.make_rmem_tensor((32,), cutlass.Float32)
                     block_max = cutlass.Float32(0.0)
-                    for elem in cutlass.range_constexpr(32):
-                        value = ld_shared_bf16_to_f32(
+                    for grp in cutlass.range_constexpr(4):
+                        sw0, sw1, sw2, sw3 = ld_shared_v4_u32(
                             epilogue_base
-                            + (tid * Int32(self.tile_n) + Int32(block * 32 + elem))
+                            + (tid * Int32(self.tile_n) + Int32(block * 32 + grp * 8))
                             * Int32(2)
                         )
-                        values[elem] = value
-                        abs_value = fabs_f32(value)
-                        if abs_value > block_max:
-                            block_max = abs_value
+                        v0 = u32_as_f32(sw0 << Uint32(16))
+                        v1 = u32_as_f32(sw0 & Uint32(0xFFFF0000))
+                        v2 = u32_as_f32(sw1 << Uint32(16))
+                        v3 = u32_as_f32(sw1 & Uint32(0xFFFF0000))
+                        v4 = u32_as_f32(sw2 << Uint32(16))
+                        v5 = u32_as_f32(sw2 & Uint32(0xFFFF0000))
+                        v6 = u32_as_f32(sw3 << Uint32(16))
+                        v7 = u32_as_f32(sw3 & Uint32(0xFFFF0000))
+                        values[grp * 8 + 0] = v0
+                        values[grp * 8 + 1] = v1
+                        values[grp * 8 + 2] = v2
+                        values[grp * 8 + 3] = v3
+                        values[grp * 8 + 4] = v4
+                        values[grp * 8 + 5] = v5
+                        values[grp * 8 + 6] = v6
+                        values[grp * 8 + 7] = v7
+                        block_max = fmax_f32(
+                            block_max,
+                            fmax_f32(
+                                fmax_f32(
+                                    fmax_f32(fabs_f32(v0), fabs_f32(v1)),
+                                    fmax_f32(fabs_f32(v2), fabs_f32(v3)),
+                                ),
+                                fmax_f32(
+                                    fmax_f32(fabs_f32(v4), fabs_f32(v5)),
+                                    fmax_f32(fabs_f32(v6), fabs_f32(v7)),
+                                ),
+                            ),
+                        )
                     if cutlass.const_expr(self.w4a8_trellis):
                         payload, scale_byte = quantize_block_fp8_mx(
                             _w4a8_trellis_permute_k32(values), block_max
@@ -1485,8 +1527,13 @@ class W4A8MaterializedPhase1Kernel:
                         + output_tile * Int32(self.tile_n // 4)
                         + Int32(block * 8)
                     )
-                    for word in cutlass.range_constexpr(8):
-                        intermediate_u32[dst_word + Int32(word)] = payload[word]
+                    dst_addr = get_ptr_as_int64(intermediate_u32, dst_word)
+                    for pair in cutlass.range_constexpr(4):
+                        st_global_v2_u32(
+                            dst_addr + Int64(pair * 8),
+                            payload[pair * 2],
+                            payload[pair * 2 + 1],
+                        )
                     scale_word = scale_word | (
                         (scale_byte & Uint32(0xFF)) << Uint32(block * 8)
                     )

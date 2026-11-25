@@ -6,7 +6,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass.cutlass_dsl import Int32, Uint8, Uint32
+from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
@@ -17,10 +17,19 @@ from b12x._lib.compiler import (
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.conversion import (
     cvt_f32x4_to_e4m3x4,
+    f16x2_to_f32x2,
     pow2_ceil_ue8m0,
     ue8m0_to_output_scale,
 )
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_nc_v2_u32,
+    ld_global_nc_v4_u32,
+    st_global_u32,
+    st_global_v2_u32,
+    u32_as_f32,
+)
 from b12x._lib.intrinsics.quantization import max_abs_32, quantize_block_fp8_mx
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
@@ -44,6 +53,7 @@ class _MXFP8RowsQuantLaunch:
         trellis_native_mma_order: bool,
         min_amax: float,
         release_dependents: bool = False,
+        write_scale_rows: bool = True,
     ) -> None:
         self._k = int(k)
         self._groups_k = self._k // 32
@@ -54,6 +64,7 @@ class _MXFP8RowsQuantLaunch:
         self._trellis_native_mma_order = bool(trellis_native_mma_order)
         self._min_amax = float(min_amax)
         self._release_dependents = bool(release_dependents)
+        self._write_scale_rows = bool(write_scale_rows)
 
     @cute.jit
     def __call__(
@@ -120,51 +131,105 @@ class _MXFP8RowsQuantLaunch:
             total_tasks = m * group_tiles
             while task < total_tasks:
                 row = task // group_tiles
-                group = (task % group_tiles) * Int32(8) + subgroup
-                if group < Int32(self._groups_k):
-                    values = cute.make_rmem_tensor((8,), cutlass.Float32)
-                    k0 = group * Int32(32) + lane8 * Int32(8)
-                    for elem in cutlass.range_constexpr(8):
-                        values[elem] = cutlass.Float32(0.0)
-                        if k0 + Int32(elem) < source_k:
-                            values[elem] = cutlass.Float32(
-                                source[row, k0 + Int32(elem)]
-                            )
-                    max_abs = fabs_f32(values[0])
-                    for elem in cutlass.range_constexpr(1, 8):
-                        max_abs = fmax_f32(max_abs, fabs_f32(values[elem]))
-                    for shift in cutlass.range_constexpr(2):
-                        max_abs = fmax_f32(
-                            max_abs,
-                            cute.arch.shuffle_sync_bfly(max_abs, offset=1 << shift),
-                        )
-
-                    if cutlass.const_expr(self._min_amax > 0.0):
-                        max_abs = fmax_f32(max_abs, cutlass.Float32(self._min_amax))
-                    if k0 >= source_k:
-                        max_abs = cutlass.Float32(0.0)
-                    _, scale_byte = pow2_ceil_ue8m0(
-                        max_abs * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
+                group_base = (task % group_tiles) * Int32(8)
+                group = group_base + subgroup
+                in_bounds = group < Int32(self._groups_k)
+                values = cute.make_rmem_tensor((8,), cutlass.Float32)
+                for elem in cutlass.range_constexpr(8):
+                    values[elem] = cutlass.Float32(0.0)
+                k0 = group * Int32(32) + lane8 * Int32(8)
+                if in_bounds:
+                    row_addr = get_ptr_as_int64(
+                        source, Int64(row) * Int64(source_k) + Int64(k0)
                     )
-                    if max_abs == cutlass.Float32(0.0):
-                        scale_byte = Uint32(127)
+                    if (k0 + Int32(8) <= source_k) and (
+                        (row_addr & Int64(15)) == Int64(0)
+                    ):
+                        w0, w1, w2, w3 = ld_global_nc_v4_u32(row_addr)
+                        if cutlass.const_expr(self._source_type is cutlass.BFloat16):
+                            values[0] = u32_as_f32(w0 << Uint32(16))
+                            values[1] = u32_as_f32(w0 & Uint32(0xFFFF0000))
+                            values[2] = u32_as_f32(w1 << Uint32(16))
+                            values[3] = u32_as_f32(w1 & Uint32(0xFFFF0000))
+                            values[4] = u32_as_f32(w2 << Uint32(16))
+                            values[5] = u32_as_f32(w2 & Uint32(0xFFFF0000))
+                            values[6] = u32_as_f32(w3 << Uint32(16))
+                            values[7] = u32_as_f32(w3 & Uint32(0xFFFF0000))
+                        else:
+                            values[0], values[1] = f16x2_to_f32x2(w0)
+                            values[2], values[3] = f16x2_to_f32x2(w1)
+                            values[4], values[5] = f16x2_to_f32x2(w2)
+                            values[6], values[7] = f16x2_to_f32x2(w3)
+                    else:
+                        for elem in cutlass.range_constexpr(8):
+                            if k0 + Int32(elem) < source_k:
+                                values[elem] = cutlass.Float32(
+                                    source[row, k0 + Int32(elem)]
+                                )
+                # Keep all warp shuffles outside `if in_bounds:` so partial
+                # group tiles stay warp-uniform under full-mask shfl.sync.
+                max_abs = fabs_f32(values[0])
+                for elem in cutlass.range_constexpr(1, 8):
+                    max_abs = fmax_f32(max_abs, fabs_f32(values[elem]))
+                for shift in cutlass.range_constexpr(2):
+                    max_abs = fmax_f32(
+                        max_abs,
+                        cute.arch.shuffle_sync_bfly(max_abs, offset=1 << shift),
+                    )
+
+                if cutlass.const_expr(self._min_amax > 0.0):
+                    max_abs = fmax_f32(max_abs, cutlass.Float32(self._min_amax))
+                if k0 >= source_k:
+                    max_abs = cutlass.Float32(0.0)
+                _, scale_byte = pow2_ceil_ue8m0(
+                    max_abs * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
+                )
+                if max_abs == cutlass.Float32(0.0):
+                    scale_byte = Uint32(127)
+                if in_bounds:
                     inv_scale = ue8m0_to_output_scale(scale_byte)
                     word0 = group * Int32(8) + lane8 * Int32(2)
-                    values_u32[row, word0] = cvt_f32x4_to_e4m3x4(
+                    q0 = cvt_f32x4_to_e4m3x4(
                         values[0] * inv_scale,
                         values[1] * inv_scale,
                         values[2] * inv_scale,
                         values[3] * inv_scale,
                     )
-                    values_u32[row, word0 + Int32(1)] = cvt_f32x4_to_e4m3x4(
+                    q1 = cvt_f32x4_to_e4m3x4(
                         values[4] * inv_scale,
                         values[5] * inv_scale,
                         values[6] * inv_scale,
                         values[7] * inv_scale,
                     )
-
-                    if lane8 == Int32(0):
-                        self._store_scale(scale_rows, scale_mma, row, group, scale_byte)
+                    st_global_v2_u32(
+                        get_ptr_as_int64(
+                            values_u32,
+                            Int64(row) * Int64(self._k // 4) + Int64(word0),
+                        ),
+                        q0,
+                        q1,
+                    )
+                # Pack 4 consecutive group scale bytes across the half-warp
+                # (uniform shuffles across all 32 lanes).
+                half_lane0 = (lane >> Int32(4)) << Int32(4)
+                sb0 = scale_byte & Uint32(0xFF)
+                sb1 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(4))
+                sb2 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(8))
+                sb3 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(12))
+                packed_sf = (
+                    sb0
+                    | (sb1 << Uint32(8))
+                    | (sb2 << Uint32(16))
+                    | (sb3 << Uint32(24))
+                )
+                half_group0 = group_base + ((lane >> Int32(4)) << Int32(2))
+                if half_group0 + Int32(3) < Int32(self._groups_k):
+                    if (lane & Int32(15)) == Int32(0):
+                        self._store_scale_u32(
+                            scale_rows, scale_mma, row, half_group0, packed_sf
+                        )
+                elif in_bounds and lane8 == Int32(0):
+                    self._store_scale(scale_rows, scale_mma, row, group, scale_byte)
                 task += Int32(gdim) * Int32(self._warps_per_cta)
         elif cutlass.const_expr(self._subgroup_width == 8):
             # Four 8-lane subgroups per warp each quantize one 32-value block.
@@ -179,10 +244,16 @@ class _MXFP8RowsQuantLaunch:
             total_tasks = m * group_tiles
             while task < total_tasks:
                 row = task // group_tiles
-                group = (task % group_tiles) * Int32(4) + subgroup
-                if group < Int32(self._groups_k):
-                    values = cute.make_rmem_tensor((4,), cutlass.Float32)
-                    k0 = group * Int32(32)
+                group_base = (task % group_tiles) * Int32(4)
+                group = group_base + subgroup
+                in_bounds = group < Int32(self._groups_k)
+                values = cute.make_rmem_tensor((4,), cutlass.Float32)
+                for elem in cutlass.range_constexpr(4):
+                    values[elem] = cutlass.Float32(0.0)
+                k0 = group * Int32(32)
+                if cutlass.const_expr(not self._trellis_native_mma_order):
+                    k0 += lane4 * Int32(4)
+                if in_bounds:
                     if cutlass.const_expr(self._trellis_native_mma_order):
                         # Match the direct native-trellis B assignment.  Each
                         # output word contains one native EXL lane's four K
@@ -199,10 +270,6 @@ class _MXFP8RowsQuantLaunch:
                             )
                             tile = Int32(16)
                         base = k0 + tile + (r << Int32(1))
-                        values[0] = cutlass.Float32(0.0)
-                        values[1] = cutlass.Float32(0.0)
-                        values[2] = cutlass.Float32(0.0)
-                        values[3] = cutlass.Float32(0.0)
                         if base < source_k:
                             values[0] = cutlass.Float32(source[row, base])
                         if base + Int32(1) < source_k:
@@ -212,30 +279,47 @@ class _MXFP8RowsQuantLaunch:
                         if base + Int32(9) < source_k:
                             values[3] = cutlass.Float32(source[row, base + Int32(9)])
                     else:
-                        k0 += lane4 * Int32(4)
-                        for elem in cutlass.range_constexpr(4):
-                            values[elem] = cutlass.Float32(0.0)
-                            if k0 + Int32(elem) < source_k:
-                                values[elem] = cutlass.Float32(
-                                    source[row, k0 + Int32(elem)]
-                                )
-
-                    max_abs = fabs_f32(values[0])
-                    for elem in cutlass.range_constexpr(1, 4):
-                        max_abs = fmax_f32(max_abs, fabs_f32(values[elem]))
-                    for shift in cutlass.range_constexpr(3):
-                        max_abs = fmax_f32(
-                            max_abs,
-                            cute.arch.shuffle_sync_bfly(max_abs, offset=1 << shift),
+                        row_addr = get_ptr_as_int64(
+                            source, Int64(row) * Int64(source_k) + Int64(k0)
                         )
+                        if (k0 + Int32(4) <= source_k) and (
+                            (row_addr & Int64(7)) == Int64(0)
+                        ):
+                            w0, w1 = ld_global_nc_v2_u32(row_addr)
+                            if cutlass.const_expr(
+                                self._source_type is cutlass.BFloat16
+                            ):
+                                values[0] = u32_as_f32(w0 << Uint32(16))
+                                values[1] = u32_as_f32(w0 & Uint32(0xFFFF0000))
+                                values[2] = u32_as_f32(w1 << Uint32(16))
+                                values[3] = u32_as_f32(w1 & Uint32(0xFFFF0000))
+                            else:
+                                values[0], values[1] = f16x2_to_f32x2(w0)
+                                values[2], values[3] = f16x2_to_f32x2(w1)
+                        else:
+                            for elem in cutlass.range_constexpr(4):
+                                if k0 + Int32(elem) < source_k:
+                                    values[elem] = cutlass.Float32(
+                                        source[row, k0 + Int32(elem)]
+                                    )
 
-                    if cutlass.const_expr(self._min_amax > 0.0):
-                        max_abs = fmax_f32(max_abs, cutlass.Float32(self._min_amax))
-                    if k0 >= source_k:
-                        max_abs = cutlass.Float32(0.0)
-                    _, scale_byte = pow2_ceil_ue8m0(
-                        max_abs * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
+                max_abs = fabs_f32(values[0])
+                for elem in cutlass.range_constexpr(1, 4):
+                    max_abs = fmax_f32(max_abs, fabs_f32(values[elem]))
+                for shift in cutlass.range_constexpr(3):
+                    max_abs = fmax_f32(
+                        max_abs,
+                        cute.arch.shuffle_sync_bfly(max_abs, offset=1 << shift),
                     )
+
+                if cutlass.const_expr(self._min_amax > 0.0):
+                    max_abs = fmax_f32(max_abs, cutlass.Float32(self._min_amax))
+                if k0 >= source_k:
+                    max_abs = cutlass.Float32(0.0)
+                _, scale_byte = pow2_ceil_ue8m0(
+                    max_abs * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
+                )
+                if in_bounds:
                     inv_scale = ue8m0_to_output_scale(scale_byte)
                     payload = cvt_f32x4_to_e4m3x4(
                         values[0] * inv_scale,
@@ -245,8 +329,23 @@ class _MXFP8RowsQuantLaunch:
                     )
                     values_u32[row, group * Int32(8) + lane4] = payload
 
-                    if lane4 == Int32(0):
-                        self._store_scale(scale_rows, scale_mma, row, group, scale_byte)
+                sb0 = scale_byte & Uint32(0xFF)
+                sb1 = cute.arch.shuffle_sync(sb0, Int32(8))
+                sb2 = cute.arch.shuffle_sync(sb0, Int32(16))
+                sb3 = cute.arch.shuffle_sync(sb0, Int32(24))
+                packed_sf = (
+                    sb0
+                    | (sb1 << Uint32(8))
+                    | (sb2 << Uint32(16))
+                    | (sb3 << Uint32(24))
+                )
+                if group_base + Int32(3) < Int32(self._groups_k):
+                    if lane == Int32(0):
+                        self._store_scale_u32(
+                            scale_rows, scale_mma, row, group_base, packed_sf
+                        )
+                elif in_bounds and lane4 == Int32(0):
+                    self._store_scale(scale_rows, scale_mma, row, group, scale_byte)
                 task += Int32(gdim) * Int32(self._warps_per_cta)
         else:
             block = Int32(bidx) * Int32(self._threads) + Int32(tidx)
@@ -283,7 +382,8 @@ class _MXFP8RowsQuantLaunch:
         scale_byte: Uint32,
     ) -> None:
         scale_u8 = Uint8(scale_byte)
-        scale_rows[row, group] = scale_u8
+        if cutlass.const_expr(self._write_scale_rows):
+            scale_rows[row, group] = scale_u8
         row32 = row % Int32(32)
         row4 = (row // Int32(32)) % Int32(4)
         tile_m = row // Int32(128)
@@ -298,6 +398,40 @@ class _MXFP8RowsQuantLaunch:
         )
         scale_mma[scale_mma_offset] = scale_u8
 
+    @cute.jit
+    def _store_scale_u32(
+        self,
+        scale_rows: cute.Tensor,
+        scale_mma: cute.Tensor,
+        row: Int32,
+        group0: Int32,
+        packed_sf: Uint32,
+    ) -> None:
+        if cutlass.const_expr(self._write_scale_rows):
+            if cutlass.const_expr(self._groups_k % 4 == 0):
+                st_global_u32(
+                    get_ptr_as_int64(
+                        scale_rows, Int64(row) * Int64(self._groups_k) + Int64(group0)
+                    ),
+                    packed_sf,
+                )
+            else:
+                for i in cutlass.range_constexpr(4):
+                    scale_rows[row, group0 + Int32(i)] = Uint8(
+                        (packed_sf >> Uint32(i * 8)) & Uint32(0xFF)
+                    )
+        row32 = row % Int32(32)
+        row4 = (row // Int32(32)) % Int32(4)
+        tile_m = row // Int32(128)
+        tile_k = group0 // Int32(4)
+        scale_mma_offset = (
+            row32 * Int32(16)
+            + row4 * Int32(4)
+            + tile_m * Int32(((self._groups_k + 3) // 4) * 512)
+            + tile_k * Int32(512)
+        )
+        st_global_u32(get_ptr_as_int64(scale_mma, Int64(scale_mma_offset)), packed_sf)
+
 
 @program_cache
 def _get_compiled_mxfp8_rows_quant(
@@ -309,6 +443,7 @@ def _get_compiled_mxfp8_rows_quant(
     min_amax: float = 0.0,
     release_dependents: bool = False,
     *,
+    write_scale_rows: bool = True,
     device_ordinal: int | None = None,
     sm_count: int | None = None,
 ) -> Callable:
@@ -352,6 +487,8 @@ def _get_compiled_mxfp8_rows_quant(
         raise ValueError("MXFP8 min_amax must be 0.0 or 1e-4")
     if type(release_dependents) is not bool:
         raise TypeError("MXFP8 dependent release must be a boolean")
+    if type(write_scale_rows) is not bool:
+        raise TypeError("MXFP8 write_scale_rows must be a boolean")
     launch = _MXFP8RowsQuantLaunch(
         k,
         source_type,
@@ -360,6 +497,7 @@ def _get_compiled_mxfp8_rows_quant(
         value_order == "trellis_native_mma",
         min_amax,
         release_dependents,
+        write_scale_rows,
     )
     cache_key = (
         k,
@@ -369,6 +507,7 @@ def _get_compiled_mxfp8_rows_quant(
         value_order,
         min_amax,
         release_dependents,
+        write_scale_rows,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile",
@@ -396,7 +535,7 @@ def _get_compiled_mxfp8_rows_quant(
     def launch_tensors(
         source: torch.Tensor,
         values: torch.Tensor,
-        scale_rows: torch.Tensor,
+        scale_rows: torch.Tensor | None,
         scale_mma: torch.Tensor,
     ) -> None:
         if subgroup_width:
@@ -410,6 +549,7 @@ def _get_compiled_mxfp8_rows_quant(
         else:
             total_blocks = int(source.shape[0]) * (k // 32)
             grid_x = max(1, (total_blocks + threads - 1) // threads)
+        scale_rows_tensor = scale_rows if scale_rows is not None else scale_mma
         raw(
             make_ptr(
                 source_type,
@@ -425,7 +565,7 @@ def _get_compiled_mxfp8_rows_quant(
             ),
             make_ptr(
                 cutlass.Uint8,
-                scale_rows.data_ptr(),
+                scale_rows_tensor.data_ptr(),
                 cute.AddressSpace.gmem,
                 assumed_align=16,
             ),
@@ -463,7 +603,7 @@ def mxfp8_rows_quant_launch_options(
 def quantize_mxfp8_rows_cute(
     source: torch.Tensor,
     values: torch.Tensor,
-    scale_rows: torch.Tensor,
+    scale_rows: torch.Tensor | None,
     scale_mma: torch.Tensor,
     *,
     value_order: str = "linear",
@@ -502,6 +642,7 @@ def quantize_mxfp8_rows_cute(
         threads,
         value_order,
         min_amax,
+        write_scale_rows=scale_rows is not None,
         device_ordinal=source.device.index,
     )(
         source,

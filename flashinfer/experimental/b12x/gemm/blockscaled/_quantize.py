@@ -97,11 +97,20 @@ def _quantize(
                     weight_scale = tl.div_rn(1.0, weight_scale)
                 tl.store(ALPHA, tl.div_rn(weight_scale, g))
     else:
-        ratio = tl.where(amax > 0, amax / 448.0, 1.0)
-        exponent = tl.minimum(tl.maximum(tl.ceil(tl.log2(ratio)), -127.0), 127.0)
-        scale = tl.exp2(exponent)
-        sf_byte = (exponent + 127).to(tl.uint8)
-        values = (x / scale[:, None]).to(tl.float8e4nv)
+        max_bits = amax.to(tl.uint32, bitcast=True)
+        biased_exp = (max_bits >> 23) & 0xFF
+        mantissa = max_bits & 0x7FFFFF
+        scale_exp = biased_exp.to(tl.int32) - 135 + (mantissa > 0x600000).to(tl.int32)
+        scale_exp = tl.minimum(tl.maximum(scale_exp, -127), 127)
+        scale_exp = tl.where(amax > 0.0, scale_exp, 0)
+        sf_byte = (scale_exp + 127).to(tl.uint8)
+        inv_scale_bits = tl.where(
+            scale_exp == 127,
+            max_bits * 0 + 0x00400000,
+            (127 - scale_exp).to(tl.uint32) << 23,
+        )
+        inv_scale = inv_scale_bits.to(tl.float32, bitcast=True)
+        values = (x * inv_scale[:, None]).to(tl.float8e4nv)
         tl.store(Q + row * K + k, values, (row < M) & (k < K))
         if (row == 0) & (tl.program_id(1) == 0):
             tl.store(ALPHA, 1.0)

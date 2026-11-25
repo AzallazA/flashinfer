@@ -145,12 +145,18 @@ class _Compress:
                 use_pending = Boolean(True)
                 valid = Int64(pending_position[state_id]) == position - Int64(1)
 
-        rounded = cute.make_rmem_tensor((4,), Float32)
-        square_sum = Float32(0.0)
-        for item in cutlass.range_constexpr(4):
-            col = Int64(tid + item * 128)
-            value = Float32(0.0)
-            if valid:
+        if not valid:
+            for item in cutlass.range_constexpr(4):
+                col = Int64(tid + item * 128)
+                out[Int64(token) * Int64(512) + col] = BFloat16(0.0)
+            if tid == 0:
+                emitted[token] = Boolean(False)
+                emitted_slots[token] = Int64(-1)
+        else:
+            rounded = cute.make_rmem_tensor((4,), Float32)
+            square_sum = Float32(0.0)
+            for item in cutlass.range_constexpr(4):
+                col = Int64(tid + item * 128)
                 offset = Int64(token) * Int64(512) + col
                 value = Float32(values[offset])
                 if cutlass.const_expr(self.ratio == 2):
@@ -167,34 +173,29 @@ class _Compress:
                     maximum = fmax_f32(gate0, gate1)
                     e0 = cute.math.exp(gate0 - maximum, fastmath=True)
                     e1 = cute.math.exp(gate1 - maximum, fastmath=True)
-                    denominator = e0 + e1
-                    value = value0 * (e0 / denominator) + value * (e1 / denominator)
+                    inv_d = Float32(1.0) / (e0 + e1)
+                    value = value0 * (e0 * inv_d) + value * (e1 * inv_d)
                 # The reference rounds the pooled vector BEFORE computing RMS.
                 value = Float32(BFloat16(value))
-            rounded[item] = value
-            square_sum += value * value
-        allocator = cutlass.utils.SmemAllocator()
-        reduction = allocator.allocate_tensor(
-            Float32, cute.make_layout((1, 4)), byte_alignment=16
-        )
-        total = block_reduce(
-            warp_reduce(square_sum, _add), _add, reduction, Float32(0.0)
-        )
-        inverse = cute.math.rsqrt(
-            total / Float32(512.0) + Float32(1e-20), fastmath=True
-        )
-        for item in cutlass.range_constexpr(4):
-            col = Int64(tid + item * 128)
-            normalized = Float32(0.0)
-            if valid:
+                rounded[item] = value
+                square_sum += value * value
+            allocator = cutlass.utils.SmemAllocator()
+            reduction = allocator.allocate_tensor(
+                Float32, cute.make_layout((1, 4)), byte_alignment=16
+            )
+            total = block_reduce(
+                warp_reduce(square_sum, _add), _add, reduction, Float32(0.0)
+            )
+            inverse = cute.math.rsqrt(
+                total / Float32(512.0) + Float32(1e-20), fastmath=True
+            )
+            for item in cutlass.range_constexpr(4):
+                col = Int64(tid + item * 128)
                 normalized = rounded[item] * inverse * Float32(weight[col])
-            out[Int64(token) * Int64(512) + col] = BFloat16(normalized)
-        if tid == 0:
-            emitted[token] = valid
-            destination = Int64(-1)
-            if valid:
-                destination = Int64(slots[token])
-            emitted_slots[token] = destination
+                out[Int64(token) * Int64(512) + col] = BFloat16(normalized)
+            if tid == 0:
+                emitted[token] = Boolean(True)
+                emitted_slots[token] = Int64(slots[token])
 
     @cute.kernel
     def commit(
