@@ -20,6 +20,8 @@ class Query:
     # Fuse rotary embeddings on the last 64 KV features (BF16 seam preserved).
     fuse_kv_rope: bool = False
     split_angles: bool = False
+    write_qbf: bool = True
+    write_scale_rows: bool = True
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,10 @@ def validate_query(query, device):
         raise TypeError("fused KV RoPE setting must be boolean")
     if type(query.split_angles) is not bool:
         raise TypeError("split rotary angles setting must be boolean")
+    if type(query.write_qbf) is not bool:
+        raise TypeError("write_qbf setting must be boolean")
+    if type(query.write_scale_rows) is not bool:
+        raise TypeError("write_scale_rows setting must be boolean")
     if query.split_angles and not query.fuse_kv_rope:
         raise ValueError("split rotary angles require fused KV RoPE")
     if (

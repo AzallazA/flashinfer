@@ -289,7 +289,7 @@ def _merge_accumulate_pass(
     head_idx: Int32,
     slot_base: Int32,
     slot_lane: Int32,
-    last_slot: Int32,
+    num_chunks: Int32,
     dim0: Int32,
     *,
     slots_per_lane: cutlass.Constexpr,
@@ -297,47 +297,37 @@ def _merge_accumulate_pass(
 ):
     """Accumulate this thread's slots ``slot_base + slot_lane + 8k`` into ``acc``.
 
-    Load indices are clamped to ``last_slot`` so absent slots re-read a valid
-    partial; their weight is zero and the zero-weight guard keeps a poisoned
-    partial of an empty split out of the sum.
+    Only in-bounds slots with non-zero softmax weights issue global loads,
+    eliminating redundant HBM traffic for absent or empty splits.
     """
     if cutlass.const_expr(vector_partials):
-        loaded = []
         for k in cutlass.range_constexpr(slots_per_lane):
             slot = slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)
-            if slot > last_slot:
-                slot = last_slot
-            src = get_ptr_as_int64(
-                tmp_output,
-                cute.crd2idx((q_idx, head_idx, slot, dim0), tmp_output.layout),
-            )
-            loaded.append(ld_global_v4_u32(src))
-        for k in cutlass.range_constexpr(slots_per_lane):
-            w = ld_shared_f32(
-                weights_addr
-                + (slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)) * Int32(4)
-            )
-            if w != Float32(0.0):
-                x0, x1, x2, x3 = loaded[k]
-                i = 0
-                for x in (x0, x1, x2, x3):
-                    acc[i] = acc[i] + w * _u32_to_f32(x << Uint32(16))
-                    acc[i + 1] = acc[i + 1] + w * _u32_to_f32(x & Uint32(0xFFFF0000))
-                    i += 2
+            if slot < num_chunks:
+                w = ld_shared_f32(weights_addr + slot * Int32(4))
+                if w != Float32(0.0):
+                    src = get_ptr_as_int64(
+                        tmp_output,
+                        cute.crd2idx((q_idx, head_idx, slot, dim0), tmp_output.layout),
+                    )
+                    x0, x1, x2, x3 = ld_global_v4_u32(src)
+                    i = 0
+                    for x in (x0, x1, x2, x3):
+                        acc[i] = acc[i] + w * _u32_to_f32(x << Uint32(16))
+                        acc[i + 1] = acc[i + 1] + w * _u32_to_f32(
+                            x & Uint32(0xFFFF0000)
+                        )
+                        i += 2
     else:
         for k in cutlass.range_constexpr(slots_per_lane):
             slot = slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)
-            if slot > last_slot:
-                slot = last_slot
-            w = ld_shared_f32(
-                weights_addr
-                + (slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)) * Int32(4)
-            )
-            if w != Float32(0.0):
-                for i in cutlass.range_constexpr(8):
-                    acc[i] = acc[i] + w * Float32(
-                        tmp_output[q_idx, head_idx, slot, dim0 + Int32(i)]
-                    )
+            if slot < num_chunks:
+                w = ld_shared_f32(weights_addr + slot * Int32(4))
+                if w != Float32(0.0):
+                    for i in cutlass.range_constexpr(8):
+                        acc[i] = acc[i] + w * Float32(
+                            tmp_output[q_idx, head_idx, slot, dim0 + Int32(i)]
+                        )
 
 
 @cute.jit
@@ -367,6 +357,21 @@ def _merge_split_partials(
     through shared memory before the sixteen output vectors are stored.
     """
     static_passes, slots_per_lane = _merge_pass_plan(static_num_chunks)
+    lse_per_lane = (
+        _MERGE_LSE_PER_LANE
+        if static_num_chunks is None
+        else (
+            max(1, min(int(static_num_chunks), _SPLIT_MAX_CHUNKS))
+            + _MLA_WARP_THREADS
+            - 1
+        )
+        // _MLA_WARP_THREADS
+    )
+    active_slot_lanes = (
+        _MERGE_SLOT_LANES
+        if static_num_chunks is None
+        else max(1, min(int(static_num_chunks), _MERGE_SLOT_LANES))
+    )
     tid = Int32(cute.arch.thread_idx()[0])
     lane = cute.arch.lane_idx()
     warp_id = tid >> Int32(5)
@@ -383,31 +388,34 @@ def _merge_split_partials(
 
     if num_chunks > Int32(_SPLIT_MAX_CHUNKS):
         num_chunks = Int32(_SPLIT_MAX_CHUNKS)
-    last_slot = num_chunks - Int32(1)
-    if last_slot < Int32(0):
-        last_slot = Int32(0)
 
-    lane_w = cute.make_rmem_tensor(_MERGE_LSE_PER_LANE, Float32)
+    lane_w = cute.make_rmem_tensor(lse_per_lane, Float32)
     acc = cute.make_rmem_tensor(8, Float32)
     for i in cutlass.range_constexpr(8):
         acc[i] = Float32(0.0)
 
     if warp_id == Int32(0):
         m = Float32(_NEG_INF)
-        for j in cutlass.range_constexpr(_MERGE_LSE_PER_LANE):
-            c = lane + Int32(j * _MLA_WARP_THREADS)
+        for j in cutlass.range_constexpr(lse_per_lane):
             lse_j = Float32(_NEG_INF)
-            if c < num_chunks:
-                lse_j = Float32(tmp_lse[q_idx, head_idx, c])
+            if cutlass.const_expr(static_num_chunks is not None) or (
+                Int32(j * _MLA_WARP_THREADS) < num_chunks
+            ):
+                c = lane + Int32(j * _MLA_WARP_THREADS)
+                if c < num_chunks:
+                    lse_j = Float32(tmp_lse[q_idx, head_idx, c])
             lane_w[j] = lse_j
             m = attention_ops.fmax(m, lse_j)
         for off in (16, 8, 4, 2, 1):
             m = attention_ops.fmax(m, cute.arch.shuffle_sync_bfly(m, offset=off))
         d = Float32(0.0)
-        for j in cutlass.range_constexpr(_MERGE_LSE_PER_LANE):
+        for j in cutlass.range_constexpr(lse_per_lane):
             w_j = Float32(0.0)
-            if lane_w[j] != Float32(_NEG_INF):
-                w_j = _exp2_approx_ftz_f32(lane_w[j] - m)
+            if cutlass.const_expr(static_num_chunks is not None) or (
+                Int32(j * _MLA_WARP_THREADS) < num_chunks
+            ):
+                if lane_w[j] != Float32(_NEG_INF):
+                    w_j = _exp2_approx_ftz_f32(lane_w[j] - m)
             lane_w[j] = w_j
             d = d + w_j
         for off in (16, 8, 4, 2, 1):
@@ -422,74 +430,152 @@ def _merge_split_partials(
                 scale = prev_scale * cute.arch.rcp_approx(d * prev_scale + sink_scale)
             else:
                 scale = cute.arch.rcp_approx(d)
-        for j in cutlass.range_constexpr(_MERGE_LSE_PER_LANE):
-            st_shared_f32(
-                weights_addr + (lane + Int32(j * _MLA_WARP_THREADS)) * Int32(4),
-                lane_w[j] * scale,
-            )
-    cute.arch.barrier()
-
-    vec = tid & Int32(_MERGE_VECTORS - 1)
-    slot_lane = tid >> Int32(4)
-    dim0 = group_idx * Int32(_MLA_GROUP_SIZE) + vec * Int32(8)
-    if cutlass.const_expr(static_passes is None):
-        num_passes = (num_chunks + Int32(_MERGE_PASS_SLOTS - 1)) >> Int32(
-            _MERGE_PASS_SHIFT
-        )
-        for p in cutlass.range(num_passes, unroll=1):
-            _merge_accumulate_pass(
-                tmp_output,
-                acc,
-                weights_addr,
-                q_idx,
-                head_idx,
-                Int32(p) * Int32(_MERGE_PASS_SLOTS),
-                slot_lane,
-                last_slot,
-                dim0,
-                slots_per_lane=slots_per_lane,
-                vector_partials=vector_partials,
-            )
-    else:
-        for p in cutlass.range_constexpr(static_passes):
-            _merge_accumulate_pass(
-                tmp_output,
-                acc,
-                weights_addr,
-                q_idx,
-                head_idx,
-                Int32(p * _MERGE_PASS_SLOTS),
-                slot_lane,
-                last_slot,
-                dim0,
-                slots_per_lane=slots_per_lane,
-                vector_partials=vector_partials,
-            )
-
-    red_base = red_addr + (slot_lane * Int32(_MERGE_VECTORS) + vec) * Int32(32)
-    for i in cutlass.range_constexpr(8):
-        st_shared_f32(red_base + Int32(i * 4), acc[i])
-    cute.arch.barrier()
-
-    if tid < Int32(_MERGE_VECTORS):
-        out = [Float32(0.0) for _ in range(8)]
-        for sl in cutlass.range_constexpr(_MERGE_SLOT_LANES):
-            base = red_addr + (Int32(sl * _MERGE_VECTORS) + tid) * Int32(32)
-            for i in cutlass.range_constexpr(8):
-                out[i] = out[i] + ld_shared_f32(base + Int32(i * 4))
-        out_dim0 = group_idx * Int32(_MLA_GROUP_SIZE) + tid * Int32(8)
-        if cutlass.const_expr(vector_output):
-            dst = get_ptr_as_int64(
-                output, cute.crd2idx((q_idx, head_idx, out_dim0), output.layout)
-            )
-            store_v4_bf16x2(
-                dst, out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]
-            )
-        else:
-            for i in cutlass.range_constexpr(8):
-                output[q_idx, head_idx, out_dim0 + Int32(i)] = out[i].to(
-                    output.element_type
+        for j in cutlass.range_constexpr(lse_per_lane):
+            if cutlass.const_expr(static_num_chunks is not None) or (
+                Int32(j * _MLA_WARP_THREADS) < num_chunks
+            ):
+                st_shared_f32(
+                    weights_addr + (lane + Int32(j * _MLA_WARP_THREADS)) * Int32(4),
+                    lane_w[j] * scale,
                 )
+    cute.arch.barrier()
+
+    gdim_z = Int32(cute.arch.grid_dim()[2])
+    if gdim_z == Int32(1):
+        vec = tid & Int32(63)
+        slot_lane = tid >> Int32(6)
+        dim0 = vec * Int32(8)
+        slot = slot_lane
+        if cutlass.const_expr(vector_partials):
+            while slot < num_chunks:
+                w = ld_shared_f32(weights_addr + slot * Int32(4))
+                if w != Float32(0.0):
+                    src = get_ptr_as_int64(
+                        tmp_output,
+                        cute.crd2idx((q_idx, head_idx, slot, dim0), tmp_output.layout),
+                    )
+                    x0, x1, x2, x3 = ld_global_v4_u32(src)
+                    i = 0
+                    for x in (x0, x1, x2, x3):
+                        acc[i] = acc[i] + w * _u32_to_f32(x << Uint32(16))
+                        acc[i + 1] = acc[i + 1] + w * _u32_to_f32(
+                            x & Uint32(0xFFFF0000)
+                        )
+                        i += 2
+                slot += Int32(2)
+        else:
+            while slot < num_chunks:
+                w = ld_shared_f32(weights_addr + slot * Int32(4))
+                if w != Float32(0.0):
+                    for i in cutlass.range_constexpr(8):
+                        acc[i] = acc[i] + w * Float32(
+                            tmp_output[q_idx, head_idx, slot, dim0 + Int32(i)]
+                        )
+                slot += Int32(2)
+
+        if slot_lane == Int32(1):
+            red_base = red_addr + vec * Int32(32)
+            for i in cutlass.range_constexpr(8):
+                st_shared_f32(red_base + Int32(i * 4), acc[i])
+        cute.arch.barrier()
+
+        if slot_lane == Int32(0):
+            base = red_addr + vec * Int32(32)
+            for i in cutlass.range_constexpr(8):
+                acc[i] = acc[i] + ld_shared_f32(base + Int32(i * 4))
+            if cutlass.const_expr(vector_output):
+                dst = get_ptr_as_int64(
+                    output, cute.crd2idx((q_idx, head_idx, dim0), output.layout)
+                )
+                store_v4_bf16x2(
+                    dst,
+                    acc[0],
+                    acc[1],
+                    acc[2],
+                    acc[3],
+                    acc[4],
+                    acc[5],
+                    acc[6],
+                    acc[7],
+                )
+            else:
+                for i in cutlass.range_constexpr(8):
+                    output[q_idx, head_idx, dim0 + Int32(i)] = acc[i].to(
+                        output.element_type
+                    )
+    else:
+        vec = tid & Int32(_MERGE_VECTORS - 1)
+        slot_lane = tid >> Int32(4)
+        dim0 = group_idx * Int32(_MLA_GROUP_SIZE) + vec * Int32(8)
+        if cutlass.const_expr(static_passes is None):
+            num_passes = (num_chunks + Int32(_MERGE_PASS_SLOTS - 1)) >> Int32(
+                _MERGE_PASS_SHIFT
+            )
+            for p in cutlass.range(num_passes, unroll=1):
+                _merge_accumulate_pass(
+                    tmp_output,
+                    acc,
+                    weights_addr,
+                    q_idx,
+                    head_idx,
+                    Int32(p) * Int32(_MERGE_PASS_SLOTS),
+                    slot_lane,
+                    num_chunks,
+                    dim0,
+                    slots_per_lane=slots_per_lane,
+                    vector_partials=vector_partials,
+                )
+        else:
+            for p in cutlass.range_constexpr(static_passes):
+                _merge_accumulate_pass(
+                    tmp_output,
+                    acc,
+                    weights_addr,
+                    q_idx,
+                    head_idx,
+                    Int32(p * _MERGE_PASS_SLOTS),
+                    slot_lane,
+                    num_chunks,
+                    dim0,
+                    slots_per_lane=slots_per_lane,
+                    vector_partials=vector_partials,
+                )
+
+        if cutlass.const_expr(active_slot_lanes == _MERGE_SLOT_LANES) or (
+            slot_lane < Int32(active_slot_lanes)
+        ):
+            red_base = red_addr + (slot_lane * Int32(_MERGE_VECTORS) + vec) * Int32(32)
+            for i in cutlass.range_constexpr(8):
+                st_shared_f32(red_base + Int32(i * 4), acc[i])
+        cute.arch.barrier()
+
+        if tid < Int32(_MERGE_VECTORS):
+            out = [Float32(0.0) for _ in range(8)]
+            for sl in cutlass.range_constexpr(active_slot_lanes):
+                base = red_addr + (Int32(sl * _MERGE_VECTORS) + tid) * Int32(32)
+                for i in cutlass.range_constexpr(8):
+                    out[i] = out[i] + ld_shared_f32(base + Int32(i * 4))
+            out_dim0 = group_idx * Int32(_MLA_GROUP_SIZE) + tid * Int32(8)
+            if cutlass.const_expr(vector_output):
+                dst = get_ptr_as_int64(
+                    output, cute.crd2idx((q_idx, head_idx, out_dim0), output.layout)
+                )
+                store_v4_bf16x2(
+                    dst,
+                    out[0],
+                    out[1],
+                    out[2],
+                    out[3],
+                    out[4],
+                    out[5],
+                    out[6],
+                    out[7],
+                )
+            else:
+                for i in cutlass.range_constexpr(8):
+                    output[q_idx, head_idx, out_dim0 + Int32(i)] = out[i].to(
+                        output.element_type
+                    )
 
 
 class SparseMLASplitDecodeMergeKernel:
@@ -514,13 +600,16 @@ class SparseMLASplitDecodeMergeKernel:
         output: cute.Tensor,
         stream: cuda.CUstream,
     ):
+        grid_z = Int32(_MLA_SCALE_GROUPS)
+        if output.shape[0] >= Int32(8) and output.shape[2] == Int32(_MLA_NOPE_DIM):
+            grid_z = Int32(1)
         self.kernel(
             tmp_output,
             tmp_lse,
             num_chunks_ptr,
             output,
         ).launch(
-            grid=(output.shape[0], output.shape[1], _MLA_SCALE_GROUPS),
+            grid=(output.shape[0], output.shape[1], grid_z),
             block=[_MERGE_THREADS, 1, 1],
             stream=stream,
         )
@@ -578,6 +667,9 @@ class SparseMLASplitDecodeSinkMergeKernel:
         output: cute.Tensor,
         stream: cuda.CUstream,
     ):
+        grid_z = Int32(_MLA_SCALE_GROUPS)
+        if output.shape[0] >= Int32(8) and output.shape[2] == Int32(_MLA_NOPE_DIM):
+            grid_z = Int32(1)
         self.kernel(
             tmp_output,
             tmp_lse,
@@ -585,7 +677,7 @@ class SparseMLASplitDecodeSinkMergeKernel:
             attn_sink,
             output,
         ).launch(
-            grid=(output.shape[0], output.shape[1], _MLA_SCALE_GROUPS),
+            grid=(output.shape[0], output.shape[1], grid_z),
             block=[_MERGE_THREADS, 1, 1],
             stream=stream,
         )

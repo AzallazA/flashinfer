@@ -25,6 +25,8 @@ def mla_norm_mxfp8_kernel(
     ANGLES=None,
     FUSE_KV_ROPE: tl.constexpr = False,
     SPLIT_ANGLES: tl.constexpr = False,
+    WRITE_QBF: tl.constexpr = True,
+    WRITE_SCALE_ROWS: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     task = tl.program_id(1)
@@ -42,7 +44,8 @@ def mla_norm_mxfp8_kernel(
         )
         variance = tl.sum(x * x, 0) / Q_FEATURES
         y = (x * tl.rsqrt(variance + EPSILON) * w).to(QBF.dtype.element_ty)
-        tl.store(QBF + row * Q_FEATURES + c, y, c < Q_FEATURES)
+        if WRITE_QBF:
+            tl.store(QBF + row * Q_FEATURES + c, y, c < Q_FEATURES)
         grouped = tl.reshape(y.to(tl.float32), (64, 32))
         amax = tl.maximum(tl.max(tl.abs(grouped), 1), MIN_AMAX)
         bits = (amax * (1.0 / 448.0)).to(tl.uint32, bitcast=True)
@@ -51,15 +54,21 @@ def mla_norm_mxfp8_kernel(
             - 127
             + ((bits & 0x7FFFFF) != 0).to(tl.int32)
         )
-        scale = ((exponent + 127).to(tl.uint32) << 23).to(tl.float32, bitcast=True)
+        inv_scale_bits = tl.where(
+            exponent == 127,
+            bits * 0 + 0x00400000,
+            (127 - exponent).to(tl.uint32) << 23,
+        )
+        inv_scale = inv_scale_bits.to(tl.float32, bitcast=True)
         quant = tl.minimum(
-            tl.maximum(tl.div_rn(grouped, scale[:, None]), -448.0), 448.0
+            tl.maximum(grouped * inv_scale[:, None], -448.0), 448.0
         ).to(tl.float8e4nv)
         tl.store(Q8 + row * Q_FEATURES + c, tl.reshape(quant, (2048,)), c < Q_FEATURES)
         group = tl.arange(0, 64)
         byte = (exponent + 127).to(tl.uint8)
         groups: tl.constexpr = Q_FEATURES // 32
-        tl.store(ROWS + row * groups + group, byte, group < groups)
+        if WRITE_SCALE_ROWS:
+            tl.store(ROWS + row * groups + group, byte, group < groups)
         tl.store(S + _scale_offset(row, group, groups), byte, group < groups)
     else:
         kc = tl.arange(0, 512)
@@ -72,33 +81,21 @@ def mla_norm_mxfp8_kernel(
         inv_rms = tl.rsqrt(tl.sum(kx * kx, 0) / KV_FEATURES + EPSILON)
         ky = (kx * inv_rms * kw).to(KV.dtype.element_ty)
         if FUSE_KV_ROPE:
-            tl.store(KV + row * KV_FEATURES + kc, ky, kc < KV_FEATURES - 64)
-            pair = tl.arange(0, 32)
-            ro = KV_FEATURES - 64 + 2 * pair
-            rx_a = tl.load(
-                X + row * (Q_FEATURES + KV_FEATURES) + Q_FEATURES + ro
-            ).to(tl.float32)
-            rx_b = tl.load(
-                X + row * (Q_FEATURES + KV_FEATURES) + Q_FEATURES + ro + 1
-            ).to(tl.float32)
-            a = (
-                (rx_a * inv_rms * tl.load(KW + ro).to(tl.float32))
-                .to(KV.dtype.element_ty)
-                .to(tl.float32)
-            )
-            b = (
-                (rx_b * inv_rms * tl.load(KW + ro + 1).to(tl.float32))
-                .to(KV.dtype.element_ty)
-                .to(tl.float32)
-            )
+            ev, od = tl.split(tl.reshape(ky, (256, 2)))
+            pair_idx = tl.arange(0, 256)
+            is_rope = pair_idx >= (KV_FEATURES - 64) // 2
+            rp = pair_idx - (KV_FEATURES - 64) // 2
             if SPLIT_ANGLES:
-                cos = tl.load(ANGLES + row * 64 + pair)
-                sin = tl.load(ANGLES + row * 64 + 32 + pair)
+                cos = tl.load(ANGLES + row * 64 + rp, mask=is_rope, other=1.0)
+                sin = tl.load(ANGLES + row * 64 + 32 + rp, mask=is_rope, other=0.0)
             else:
-                cos = tl.load(ANGLES + row * 64 + 2 * pair)
-                sin = tl.load(ANGLES + row * 64 + 2 * pair + 1)
-            base = KV + row * KV_FEATURES + ro
-            tl.store(base, (a * cos - b * sin).to(KV.dtype.element_ty))
-            tl.store(base + 1, (a * sin + b * cos).to(KV.dtype.element_ty))
+                cos = tl.load(ANGLES + row * 64 + 2 * rp, mask=is_rope, other=1.0)
+                sin = tl.load(ANGLES + row * 64 + 2 * rp + 1, mask=is_rope, other=0.0)
+            a = ev.to(tl.float32)
+            b = od.to(tl.float32)
+            out_ev = tl.where(is_rope, (a * cos - b * sin).to(KV.dtype.element_ty), ev)
+            out_od = tl.where(is_rope, (a * sin + b * cos).to(KV.dtype.element_ty), od)
+            ky_out = tl.reshape(tl.join(out_ev, out_od), (512,))
+            tl.store(KV + row * KV_FEATURES + kc, ky_out)
         else:
             tl.store(KV + row * KV_FEATURES + kc, ky)

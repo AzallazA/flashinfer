@@ -36,6 +36,8 @@ def compile_norm(payload, pdl, ordinal):
             torch.float32 if query.fuse_kv_rope else torch.bfloat16,
             query.fuse_kv_rope,
             query.split_angles,
+            query.write_qbf,
+            query.write_scale_rows,
             grid=(query.rows, 2, 1),
             num_warps=8,
             enable_fp_fusion=False,
@@ -73,12 +75,20 @@ class State:
             (projected, (q.rows, q.query_features + q.kv_features), torch.bfloat16),
             (qw, (q.query_features,), getattr(torch, q.query_weight_dtype)),
             (kw, (q.kv_features,), getattr(torch, q.kv_weight_dtype)),
-            (query, (q.rows, q.query_features), torch.bfloat16),
             (kv, (q.rows, q.kv_features), torch.bfloat16),
             (values_base, values_shape, torch.float8_e4m3fn),
-            (scale_rows_base, rows_shape, torch.uint8),
             (scale_mma_base, mma_shape, torch.uint8),
         ]
+        if q.write_qbf or query is not None:
+            if query is None:
+                raise ValueError("MLA normalization with write_qbf=True requires query")
+            facts.append((query, (q.rows, q.query_features), torch.bfloat16))
+        if q.write_scale_rows or scale_rows_base is not None:
+            if scale_rows_base is None:
+                raise ValueError(
+                    "MLA normalization with write_scale_rows=True requires scale_rows_base"
+                )
+            facts.append((scale_rows_base, rows_shape, torch.uint8))
         if q.fuse_kv_rope:
             if angles is None:
                 raise ValueError(
@@ -113,10 +123,10 @@ class State:
             projected,
             qw,
             kw,
-            query,
+            query if query is not None else projected,
             kv,
             values_base,
-            scale_rows_base,
+            scale_rows_base if scale_rows_base is not None else scale_mma_base,
             scale_mma_base,
             q.query_features,
             q.kv_features,
@@ -127,6 +137,8 @@ class State:
             angles if q.fuse_kv_rope else projected,
             q.fuse_kv_rope,
             q.split_angles,
+            q.write_qbf,
+            q.write_scale_rows,
         )
 
 
@@ -220,6 +232,54 @@ def _fake(
     pass
 
 
+@torch.library.custom_op(
+    "b12x::mla_norm_mxfp8_prepared_opt",
+    mutates_args=("kv", "values_base", "scale_mma_base"),
+)
+def _execute_opt(
+    projected: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    query: torch.Tensor | None,
+    kv: torch.Tensor,
+    values_base: torch.Tensor,
+    scale_rows_base: torch.Tensor | None,
+    scale_mma_base: torch.Tensor,
+    handle: int,
+    angles: torch.Tensor | None = None,
+) -> None:
+    state = require_prepared(
+        plan_from_handle(handle), "quantization.mla_norm_mxfp8", projected.device
+    )
+    state.run(
+        projected,
+        qw,
+        kw,
+        query,
+        kv,
+        values_base,
+        scale_rows_base,
+        scale_mma_base,
+        angles=angles,
+    )
+
+
+@_execute_opt.register_fake
+def _fake_opt(
+    projected,
+    qw,
+    kw,
+    query,
+    kv,
+    values_base,
+    scale_rows_base,
+    scale_mma_base,
+    handle,
+    angles=None,
+):
+    pass
+
+
 def run(
     projected,
     qw,
@@ -233,6 +293,20 @@ def run(
     plan,
     angles=None,
 ):
+    if query is None or scale_rows_base is None:
+        _execute_opt(
+            projected,
+            qw,
+            kw,
+            query,
+            kv,
+            values_base,
+            scale_rows_base,
+            scale_mma_base,
+            plan.handle,
+            angles,
+        )
+        return
     _execute(
         projected,
         qw,

@@ -37,8 +37,10 @@ from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
     cp_async_u32_shared_global,
+    get_ptr_as_int64,
     ld_global_v4_u32,
     shared_ptr_to_u32,
+    st_global_v2_u32,
     st_global_v4_u32,
     u32_as_f32,
 )
@@ -133,6 +135,7 @@ class ClusterMhcPostYNorm:
         emit_mxfp8: bool = False,
         emit_mxfp8_dense: bool = False,
         min_amax: float = 0.0,
+        emit_scale_rows: bool | None = None,
     ):
         self.hidden = int(hidden)
         self.pre_only = bool(pre_only)
@@ -153,6 +156,11 @@ class ClusterMhcPostYNorm:
         self.num_warps = self.threads // 32
         self.emit_mxfp8_dense = bool(emit_mxfp8_dense)
         self.emit_mxfp8 = bool(emit_mxfp8) or self.emit_mxfp8_dense
+        self.emit_scale_rows = (
+            (not self.emit_mxfp8_dense)
+            if emit_scale_rows is None
+            else bool(emit_scale_rows)
+        )
         self.min_amax = float(min_amax)
         self.groups_k = self.hidden // 32
         self.mma_tile_m_stride = ((self.groups_k + 3) // 4) * 512
@@ -214,6 +222,11 @@ class ClusterMhcPostYNorm:
         a_scales: cute.Tensor,
         a_scales_mma: cute.Tensor,
     ):
+        if const_expr(self.emit_mxfp8_dense):
+            # Allow downstream PDL-enabled dense GEMM (qkv_a) to prefetch immutable
+            # weights while this producer runs; it calls griddepcontrol_wait()
+            # before reading a_values / a_scales_mma.
+            cute.arch.griddepcontrol_launch_dependents()
         c_rank, row, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         lane, warp = tid % 32, tid // 32
@@ -499,24 +512,28 @@ class ClusterMhcPostYNorm:
                     scale_byte = Uint32(127)
                 inv_sc = ue8m0_to_output_scale(scale_byte)
                 word_base = Int64(row) * Int64(self.hidden // 4) + Int64(pack * 2)
-                a_values_u32[word_base] = cvt_f32x4_to_e4m3x4(
+                w_lo = cvt_f32x4_to_e4m3x4(
                     vals_f[0] * inv_sc,
                     vals_f[1] * inv_sc,
                     vals_f[2] * inv_sc,
                     vals_f[3] * inv_sc,
                 )
-                a_values_u32[word_base + Int64(1)] = cvt_f32x4_to_e4m3x4(
+                w_hi = cvt_f32x4_to_e4m3x4(
                     vals_f[4] * inv_sc,
                     vals_f[5] * inv_sc,
                     vals_f[6] * inv_sc,
                     vals_f[7] * inv_sc,
                 )
+                st_global_v2_u32(
+                    get_ptr_as_int64(a_values_u32, word_base), w_lo, w_hi
+                )
                 if (lane & Int32(3)) == Int32(0):
                     group = pack >> Int32(2)
                     scale_u8 = scale_byte.to(Uint8)
-                    a_scales[
-                        Int64(row) * Int64(self.groups_k) + Int64(group)
-                    ] = scale_u8
+                    if const_expr(self.emit_scale_rows):
+                        a_scales[
+                            Int64(row) * Int64(self.groups_k) + Int64(group)
+                        ] = scale_u8
                     if const_expr(self.emit_mxfp8_dense):
                         mma_r32 = row % Int32(32)
                         mma_r4 = (row // Int32(32)) % Int32(4)
@@ -850,6 +867,7 @@ def compile_cluster_post_y_norm(
     emit_mxfp8: bool = False,
     emit_mxfp8_dense: bool = False,
     min_amax: float = 0.0,
+    emit_scale_rows: bool | None = None,
 ):
     hidden = int(hidden)
     pre_only = bool(pre_only)
@@ -858,6 +876,9 @@ def compile_cluster_post_y_norm(
     cluster_size = int(cluster_size)
     emit_mxfp8_dense = bool(emit_mxfp8_dense)
     emit_mxfp8 = bool(emit_mxfp8) or emit_mxfp8_dense
+    emit_scale_rows_resolved = (
+        (not emit_mxfp8_dense) if emit_scale_rows is None else bool(emit_scale_rows)
+    )
     min_amax = float(min_amax)
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
 
@@ -870,6 +891,7 @@ def compile_cluster_post_y_norm(
         emit_mxfp8=emit_mxfp8,
         emit_mxfp8_dense=emit_mxfp8_dense,
         min_amax=min_amax,
+        emit_scale_rows=emit_scale_rows_resolved,
     )
     key = (
         hidden,
@@ -880,6 +902,7 @@ def compile_cluster_post_y_norm(
         emit_mxfp8,
         emit_mxfp8_dense,
         min_amax,
+        emit_scale_rows_resolved,
     )
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
