@@ -499,12 +499,25 @@ class _TensorCorePagedScore:
         if selected_scale_valid:
             sfa_word = _packed_word(pool, selected_scale_base)
 
-        # Pre-resolve 64-bit K pointers (folding pool base + (lane%4)*4) before
-        # the head_tile loop to eliminate pool base + byte_col arithmetic inside.
+        # Pre-resolve 64-bit K pointers and hoist all 8 K-data words above the
+        # head_tile loop: eliminates 4x redundant K loads for 32-head DS4.1
+        # while killing kb[0..1] (4 regs) before head_tile begins.
         pool_base = get_ptr_as_int64(pool, Int64(0))
         lane_col_bytes = Int64(lane % Int32(4)) * Int64(4)
-        kb[0] = pool_base + kb[0] + lane_col_bytes
-        kb[1] = pool_base + kb[1] + lane_col_bytes
+        kb0 = pool_base + kb[0] + lane_col_bytes
+        kb1 = pool_base + kb[1] + lane_col_bytes
+        k0_a0, k0_a2, k1_a0, k1_a2 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+        if valid_key[0]:
+            k0_a0 = ld_global_nc_u32(kb0)
+            k0_a2 = ld_global_nc_u32(kb0 + Int64(16))
+            k1_a0 = ld_global_nc_u32(kb0 + Int64(32))
+            k1_a2 = ld_global_nc_u32(kb0 + Int64(48))
+        k0_a1, k0_a3, k1_a1, k1_a3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+        if valid_key[1]:
+            k0_a1 = ld_global_nc_u32(kb1)
+            k0_a3 = ld_global_nc_u32(kb1 + Int64(16))
+            k1_a1 = ld_global_nc_u32(kb1 + Int64(32))
+            k1_a3 = ld_global_nc_u32(kb1 + Int64(48))
 
         query_head_index = Int64(row) * Int64(self.heads) + Int64(lane // Int32(4))
         qb = query_head_index * Int64(64)
@@ -538,13 +551,10 @@ class _TensorCorePagedScore:
                         sfb_word = _fused_qword(qs, qsb, aligned_q)
             d0, d1, d2, d3 = Float32(0), Float32(0), Float32(0), Float32(0)
             for kstep in cutlass.range_constexpr(2):
-                a0, a1, a2, a3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                if valid_key[0]:
-                    a0 = ld_global_nc_u32(kb[0] + Int64(kstep * 32))
-                    a2 = ld_global_nc_u32(kb[0] + Int64(kstep * 32 + 16))
-                if valid_key[1]:
-                    a1 = ld_global_nc_u32(kb[1] + Int64(kstep * 32))
-                    a3 = ld_global_nc_u32(kb[1] + Int64(kstep * 32 + 16))
+                if cutlass.const_expr(kstep == 0):
+                    a0, a1, a2, a3 = k0_a0, k0_a1, k0_a2, k0_a3
+                else:
+                    a0, a1, a2, a3 = k1_a0, k1_a1, k1_a2, k1_a3
                 b0, b1 = Uint32(0), Uint32(0)
                 if cutlass.const_expr(self.heads % 8 == 0):
                     if cutlass.const_expr(
