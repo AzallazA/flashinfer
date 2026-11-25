@@ -2032,9 +2032,6 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             world_size=self._world_size,
             max_blocks=_MAX_BLOCKS,
         )
-        if Int32(tidx) == Int32(0):
-            _membar_sys()
-        cute.arch.sync_threads()
         tile = warp_first
         while tile < tiles:
             batch_index = tile // tiles_per_rank
@@ -2101,10 +2098,6 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             world_size=self._world_size,
             max_blocks=_MAX_BLOCKS,
         )
-        # Acquire the peers' staged segments before reading them remotely.
-        if Int32(tidx) == Int32(0):
-            _membar_sys()
-        cute.arch.sync_threads()
 
         tile = warp_first
         while tile < tiles:
@@ -2193,10 +2186,6 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             world_size=self._world_size,
             max_blocks=_MAX_BLOCKS,
         )
-        # Acquire the peers' pushed segments before reading them locally.
-        if Int32(tidx) == Int32(0):
-            _membar_sys()
-        cute.arch.sync_threads()
 
         tile = warp_first
         while tile < tiles:

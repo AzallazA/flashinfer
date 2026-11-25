@@ -138,35 +138,37 @@ def block_pair_barrier(
     # matches CUDA's runtime-indexed RankSignals path without cloning the
     # fence/store/poll sequence once per peer.
     if Int32(tidx) < Int32(world_size):
-        peer_signal_address = Int64(signals[0].toint())
-        for peer in cutlass.range_constexpr(1, world_size):
-            if Int32(tidx) == Int32(peer):
-                peer_signal_address = Int64(signals[peer].toint())
-        peer_signal = cute.make_ptr(
-            Uint32,
-            peer_signal_address,
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        )
+        if Int32(tidx) != Int32(rank):
+            peer_signal_address = Int64(signals[0].toint())
+            for peer in cutlass.range_constexpr(1, world_size):
+                if Int32(tidx) == Int32(peer):
+                    peer_signal_address = Int64(signals[peer].toint())
+            peer_signal = cute.make_ptr(
+                Uint32,
+                peer_signal_address,
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            )
 
-        # CUDA's __threadfence_system precedes the local generation update.
-        # All scaled address calculations remain Int64.
-        _membar_sys()
-        self_index = Int64(bidx) * Int64(_MAX_RANKS) + Int64(tidx)
-        self_ptr = self_signal + self_index
-        value = Uint32(cute.arch.load(self_ptr, Uint32)) + Uint32(1)
-        cute.arch.store(self_ptr, value)
+            # CUDA's __threadfence_system precedes the local generation update.
+            # All scaled address calculations remain Int64.
+            _membar_sys()
+            self_index = Int64(bidx) * Int64(_MAX_RANKS) + Int64(tidx)
+            self_ptr = self_signal + self_index
+            value = Uint32(cute.arch.load(self_ptr, Uint32)) + Uint32(1)
+            cute.arch.store(self_ptr, value)
 
-        slot = Int64(value % Uint32(2))
-        common_index = Int64(max_blocks * _MAX_RANKS) + (
-            (slot * Int64(max_blocks) + Int64(bidx)) * Int64(_MAX_RANKS * _FLAG_STRIDE)
-        )
-        peer_index = common_index + Int64(rank * _FLAG_STRIDE)
-        mine_index = common_index + Int64(tidx) * Int64(_FLAG_STRIDE)
-        _store_relaxed_sys_u32(peer_signal + peer_index, value)
-        observed = _load_relaxed_sys_u32(self_signal + mine_index)
-        while observed != value:
+            slot = Int64(value % Uint32(2))
+            common_index = Int64(max_blocks * _MAX_RANKS) + (
+                (slot * Int64(max_blocks) + Int64(bidx))
+                * Int64(_MAX_RANKS * _FLAG_STRIDE)
+            )
+            peer_index = common_index + Int64(rank * _FLAG_STRIDE)
+            mine_index = common_index + Int64(tidx) * Int64(_FLAG_STRIDE)
+            _store_relaxed_sys_u32(peer_signal + peer_index, value)
             observed = _load_relaxed_sys_u32(self_signal + mine_index)
+            while observed != value:
+                observed = _load_relaxed_sys_u32(self_signal + mine_index)
 
     cute.arch.sync_threads()
 

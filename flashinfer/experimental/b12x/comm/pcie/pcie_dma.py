@@ -733,11 +733,14 @@ class PCIeDmaAllReduce:
                     send_bytes = piece_slice_bytes
                     send_dst = fp8_scratch_piece(nxt, k, p)
                 elif not compressed_step:
-                    send_src = (
-                        in_piece_ptr(send_chunk, p)
-                        if k == 0
-                        else piece_ptr(send_chunk, p)
-                    )
+                    if k == 0:
+                        send_src = in_piece_ptr(send_chunk, p)
+                    elif k > world - 1:
+                        # Forward directly from the received AG scratch buffer,
+                        # overlapping the next hop's CE copy with local output copy.
+                        send_src = scratch_piece(rank, k - 1, p)
+                    else:
+                        send_src = piece_ptr(send_chunk, p)
                     send_bytes = piece_bytes
                     send_dst = scratch_piece(nxt, k, p)
                 elif k == world - 1:
@@ -811,12 +814,16 @@ class PCIeDmaAllReduce:
                         piece_elems,
                     )
                 else:
-                    kernels.dma_copy(
+                    # Forwarding reads scratch_piece(rank, k, p) verbatim, so
+                    # publish readiness right after dma_wait_flag to overlap the
+                    # next hop's CE copy with this rank's local SM copy into out.
+                    add_done[p].record(main)
+                    kernels.dma_sm_copy(
                         piece_ptr(recv_chunk, p),
                         scratch_piece(rank, k, p),
                         piece_bytes,
                     )
-                if reduce_phase or not compressed_step:
+                if reduce_phase:
                     add_done[p].record(main)
 
         # Neighbor handshake so the next call (or graph replay) cannot

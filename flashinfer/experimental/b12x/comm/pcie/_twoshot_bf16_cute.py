@@ -1088,27 +1088,36 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
 
         self._barrier(signals, local_rank)
 
-        # Copy the other ranks' published reduced shards into the output.
-        for peer_index in cutlass.range_constexpr(1, self._world_size):
-            source_rank = (local_rank + Int32(peer_index)) % Int32(self._world_size)
-            peer_reduced = (
-                self._select_address(staging, source_rank)
-                + staging_slot_offset
-                + reduced_offset
-            )
-            destination = output_address + Int64(source_rank) * shard_packs * Int64(16)
-            index = flat
-            while index < shard_packs:
-                if Int64(source_rank) * shard_packs + index < total_packs:
-                    words = ld_global_v4_u32(peer_reduced + index * Int64(16))
-                    st_global_v4_u32(
-                        destination + index * Int64(16),
-                        words[0],
-                        words[1],
-                        words[2],
-                        words[3],
+        # Copy the other ranks' published reduced shards into the output,
+        # interleaving peer loads so every lane keeps world-1 PCIe reads in flight.
+        index = flat
+        while index < shard_packs:
+            peer_words = []
+            peer_valid = []
+            for peer_index in cutlass.range_constexpr(1, self._world_size):
+                source_rank = (local_rank + Int32(peer_index)) % Int32(self._world_size)
+                valid = Int64(source_rank) * shard_packs + index < total_packs
+                peer_valid.append(valid)
+                w0, w1, w2, w3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if valid:
+                    peer_reduced = (
+                        self._select_address(staging, source_rank)
+                        + staging_slot_offset
+                        + reduced_offset
                     )
-                index += grid_threads
+                    w0, w1, w2, w3 = ld_global_v4_u32(peer_reduced + index * Int64(16))
+                peer_words.append((w0, w1, w2, w3))
+            for peer_index in cutlass.range_constexpr(1, self._world_size):
+                source_rank = (local_rank + Int32(peer_index)) % Int32(self._world_size)
+                if peer_valid[peer_index - 1]:
+                    destination = (
+                        output_address
+                        + Int64(source_rank) * shard_packs * Int64(16)
+                        + index * Int64(16)
+                    )
+                    w0, w1, w2, w3 = peer_words[peer_index - 1]
+                    st_global_v4_u32(destination, w0, w1, w2, w3)
+            index += grid_threads
 
 
 @program_cache

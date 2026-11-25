@@ -645,6 +645,50 @@ class _FlagLaunch:
             _publish_flag_sys(flag_addr, counter_addr)
 
 
+class _CopyLaunch:
+    """Vectorized 16-byte SM D2D copy for local AG scratch -> output materialization."""
+
+    @cute.jit
+    def __call__(
+        self,
+        dst_ptr: cute.Pointer,
+        src_ptr: cute.Pointer,
+        packs: Int64,
+        grid_x: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            _one_tensor(dst_ptr),
+            _one_tensor(src_ptr),
+            packs,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(_THREADS, 1, 1),
+            cluster=(1, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        dst: cute.Tensor,
+        src: cute.Tensor,
+        packs: Int64,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        idx = Int64(bidx) * Int64(_THREADS) + Int64(tidx)
+        step = Int64(gdim) * Int64(_THREADS)
+        dst_base = get_ptr_as_int64(dst, Int64(0))
+        src_base = get_ptr_as_int64(src, Int64(0))
+        while idx < packs:
+            byte_off = idx * Int64(16)
+            v0, v1, v2, v3 = ld_global_v4_u32(src_base + byte_off)
+            st_global_v4_u32(dst_base + byte_off, v0, v1, v2, v3)
+            idx += step
+
+
 class _AddLaunch:
     def __init__(self, dtype_name: str, wait=False) -> None:
         self._dtype_name = dtype_name
@@ -1292,6 +1336,20 @@ def _compiled_flag(wait: bool) -> Callable:
 
 
 @functools.cache
+def _compiled_copy() -> Callable:
+    launch = _CopyLaunch()
+    return _compile(
+        "comm.pcie_dma.copy",
+        (),
+        launch,
+        _fake_ptr(Uint32, 16),
+        _fake_ptr(Uint32, 16),
+        Int64(1),
+        Int32(1),
+    )
+
+
+@functools.cache
 def _compiled_add(dtype_name: str, wait=False) -> Callable:
     dtype = _dtype_type(dtype_name)
     launch = _AddLaunch(dtype_name, wait)
@@ -1409,6 +1467,7 @@ class DmaLaunchers:
     dequant_accum: Callable | None = None
     dequant_add_quant_false: Callable | None = None
     dequant_add_quant_true: Callable | None = None
+    copy: Callable | None = None
 
     @property
     def __b12x_dependencies__(self):
@@ -1422,6 +1481,7 @@ class DmaLaunchers:
             self.dequant_accum,
             self.dequant_add_quant_false,
             self.dequant_add_quant_true,
+            self.copy,
         )
 
     @property
@@ -1456,6 +1516,7 @@ def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
         dequant_add_quant_true=_compiled_dequant_add_quant(codec, True)
         if compressed
         else None,
+        copy=_compiled_copy(),
     )
 
 
@@ -1479,6 +1540,31 @@ class DmaKernels:
     def dma_copy(self, dst_ptr: int, src_ptr: int, bytes_: int) -> None:
         stream = int(current_cuda_stream())
         self._ipc.cudaMemcpyAsync(int(dst_ptr), int(src_ptr), int(bytes_), stream)
+
+    def dma_sm_copy(self, dst_ptr: int, src_ptr: int, bytes_: int) -> None:
+        """Local D2D 16-byte SM copy (frees CE for concurrent peer ring traffic)."""
+        nbytes = int(bytes_)
+        dst_addr = int(dst_ptr)
+        src_addr = int(src_ptr)
+        raw = self._require_launchers().copy
+        if (
+            raw is not None
+            and nbytes > 0
+            and (nbytes & 15) == 0
+            and (dst_addr & 15) == 0
+            and (src_addr & 15) == 0
+        ):
+            packs = nbytes >> 4
+            grid_x = max(1, min(256, (packs + _THREADS - 1) // _THREADS))
+            raw(
+                _ptr(Uint32, dst_addr, 16),
+                _ptr(Uint32, src_addr, 16),
+                packs,
+                grid_x,
+                current_cuda_stream(),
+            )
+            return
+        self.dma_copy(dst_addr, src_addr, nbytes)
 
     def dma_set_flag(self, peer_flag_ptr: int, counter_ptr: int) -> None:
         raw = self._require_launchers().set_flag
