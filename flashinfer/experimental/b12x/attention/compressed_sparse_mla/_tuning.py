@@ -333,7 +333,7 @@ TUNING = TuningContract(
         Knob(name="v41_compute_mode", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="v41_heads_per_block", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=6,
+    candidate_contract_version=7,
     parameters=_parameters,
     materialize=_materialize,
     equivalence_key=lambda query, _device, config: (

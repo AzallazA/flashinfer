@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
+from b12x.gemm._shared.wo_mxfp8 import materialize_mxfp8_scale_rows
 from b12x.preparation import PreparationRequest, PreparedCall
 
 
@@ -290,7 +291,8 @@ def test_expected(call: PreparedCall) -> torch.Tensor:
     elif context.recipe == "mxfp8":
         packed = context.weight
         scale = (
-            packed.weight.scale_rows.reshape(packed.out_features, -1)
+            materialize_mxfp8_scale_rows(packed.weight)
+            .reshape(packed.out_features, -1)
             .float()
             .repeat_interleave(32, -1)
         )

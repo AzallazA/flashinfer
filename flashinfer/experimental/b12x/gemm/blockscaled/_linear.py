@@ -311,6 +311,7 @@ def pack_mxfp8_linear_weight(
     *,
     allocate=None,
     k_alignment: int = 128,
+    retain_scale_rows: bool = False,
 ) -> MXFP8LinearWeight:
     """Pack ModelOpt ``[N,K]`` MXFP8 values and compact ``[N,K/32]`` scales."""
 
@@ -318,6 +319,8 @@ def pack_mxfp8_linear_weight(
         raise ValueError(
             f"MXFP8 weight k_alignment must be 64 or 128, got {k_alignment}"
         )
+    if type(retain_scale_rows) is not bool:
+        raise ValueError("retain_scale_rows must be a bool")
     _check_gpu_tensor("weight", weight)
     _check_gpu_tensor("weight_scale", weight_scale)
     if weight.ndim != 2:
@@ -377,10 +380,18 @@ def pack_mxfp8_linear_weight(
         if scale_k == padded_scale_k and source_scale.is_contiguous():
             scale_rows = source_scale.view(torch.float8_e8m0fnu)
         else:
-            scale_rows = allocate(
-                (out_features, padded_scale_k),
-                dtype=torch.float8_e8m0fnu,
-                device=weight.device,
+            scale_rows = (
+                allocate(
+                    (out_features, padded_scale_k),
+                    dtype=torch.float8_e8m0fnu,
+                    device=weight.device,
+                )
+                if retain_scale_rows
+                else torch.empty(
+                    (out_features, padded_scale_k),
+                    dtype=torch.float8_e8m0fnu,
+                    device=weight.device,
+                )
             )
             scale_bytes = scale_rows.view(torch.uint8)
             if scale_k != padded_scale_k:
@@ -396,7 +407,11 @@ def pack_mxfp8_linear_weight(
     return MXFP8LinearWeight(
         weight=MXFP8Rows(
             values=weight_values,
-            scale_rows=scale_rows.reshape(1, out_features, padded_scale_k),
+            scale_rows=(
+                scale_rows.reshape(1, out_features, padded_scale_k)
+                if retain_scale_rows
+                else None
+            ),
             scale_mma=scale_mma,
         ),
         in_features=in_features,
@@ -478,6 +493,7 @@ def pack_weight(
     activation_global_scale: torch.Tensor | None = None,
     allocate=None,
     k_alignment: int = 128,
+    retain_scale_rows: bool = False,
 ) -> Weight:
     """Pack a serialized dense weight for ``blockscaled.mm``.
 
@@ -547,7 +563,11 @@ def pack_weight(
         and recipe != "tensor_fp8"
     ):
         return pack_mxfp8_linear_weight(
-            weight, scale, allocate=allocate, k_alignment=k_alignment
+            weight,
+            scale,
+            allocate=allocate,
+            k_alignment=k_alignment,
+            retain_scale_rows=retain_scale_rows,
         )
     raise ValueError(
         "unsupported blockscaled weight scale: expected one FP32 combined "
