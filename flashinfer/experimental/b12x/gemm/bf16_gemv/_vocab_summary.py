@@ -38,7 +38,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 from cutlass.cutlass_dsl import T, dsl_user_op
-from cutlass.tensor_utils import LayoutEnum
+from cutlass.utils import LayoutEnum
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import (

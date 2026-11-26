@@ -721,7 +721,7 @@ def validate_moe_decode_config(
         prequant_triton_ok = bool(
             query.prequantized_input
             and query.quant_mode == "w4a8_mx"
-            and config.dynamic_tile_m in {32, 64, 128}
+            and config.dynamic_tile_m in {16, 32, 64, 128}
             and not query.deterministic_output
             and query.activation in {"silu", "situ"}
             and 0 < query.routed_rows <= 131072
