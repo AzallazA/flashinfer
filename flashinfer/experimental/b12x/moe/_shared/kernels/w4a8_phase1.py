@@ -28,16 +28,22 @@ from cutlass.cutlass_dsl import Int32, Int64, Uint16, Uint32, dsl_user_op
 def _cp_async4_l2_evict_first(
     smem_addr: Int32, global_addr: Int64, cache_policy: Int64, *, loc=None, ip=None
 ):
-    """16-byte async global->shared copy with an L2 cache hint (evict_first)."""
+    """16-byte async global->shared copy (L2 hint omitted for SM120 ptxas safety).
+
+    Workaround for nvidia-cutlass-dsl 4.7.1 bundled ptxas on SM120: emitting
+    `cp.async.cg.shared.global.L2::cache_hint` alongside a uniform SMEM base
+    (UR0) can misallocate an odd uniform descriptor register (`desc[UR1]`) in
+    LDGSTS, trapping with CUDA_ERROR_ILLEGAL_INSTRUCTION (715).
+    """
+    _ = cache_policy
     llvm.inline_asm(
         None,
         [
             Int32(smem_addr).ir_value(loc=loc, ip=ip),
             Int64(global_addr).ir_value(loc=loc, ip=ip),
-            Int64(cache_policy).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.cg.shared.global.L2::cache_hint [$0], [$1], 16, $2;",
-        "r,l,l",
+        "cp.async.cg.shared.global [$0], [$1], 16;",
+        "r,l",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

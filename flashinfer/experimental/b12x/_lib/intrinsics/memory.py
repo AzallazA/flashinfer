@@ -1215,16 +1215,23 @@ def cp_async_u32_shared_global_l2hint(
     loc=None,
     ip=None,
 ):
-    """4-byte `cp.async.ca.shared.global.L2::cache_hint` copy."""
+    """4-byte `cp.async.ca.shared.global` copy.
+
+    Workaround for nvidia-cutlass-dsl 4.7.1 bundled ptxas on SM120: emitting
+    `cp.async.*.shared.global.L2::cache_hint` alongside a uniform SMEM base
+    (UR0) can misallocate an odd uniform descriptor register (`desc[UR1]`) in
+    LDGSTS, trapping with CUDA_ERROR_ILLEGAL_INSTRUCTION (715). Omit the L2
+    hint on per-thread LDGSTS while keeping exact transfer semantics.
+    """
+    _ = cache_policy
     llvm.inline_asm(
         None,
         [
             Int32(smem_addr).ir_value(loc=loc, ip=ip),
             Int64(gmem_addr).ir_value(loc=loc, ip=ip),
-            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.ca.shared.global.L2::cache_hint [$0], [$1], 4, $2;",
-        "r,l,l",
+        "cp.async.ca.shared.global [$0], [$1], 4;",
+        "r,l",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1304,16 +1311,23 @@ def cp_async4_shared_global_l2hint(
     loc=None,
     ip=None,
 ):
-    """16-byte `cp.async.cg.shared.global.L2::cache_hint` copy."""
+    """16-byte `cp.async.cg.shared.global` copy.
+
+    Workaround for nvidia-cutlass-dsl 4.7.1 bundled ptxas on SM120: emitting
+    `cp.async.*.shared.global.L2::cache_hint` alongside a uniform SMEM base
+    (UR0) can misallocate an odd uniform descriptor register (`desc[UR1]`) in
+    LDGSTS, trapping with CUDA_ERROR_ILLEGAL_INSTRUCTION (715). Omit the L2
+    hint on per-thread LDGSTS while keeping exact transfer semantics.
+    """
+    _ = cache_policy
     llvm.inline_asm(
         None,
         [
             Int32(smem_addr).ir_value(loc=loc, ip=ip),
             Int64(gmem_addr).ir_value(loc=loc, ip=ip),
-            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.cg.shared.global.L2::cache_hint [$0], [$1], 16, $2;",
-        "r,l,l",
+        "cp.async.cg.shared.global [$0], [$1], 16;",
+        "r,l",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
