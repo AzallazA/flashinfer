@@ -133,15 +133,14 @@ class _PackedMath:
                         | ((words[word] & Uint32(0xFFFF)) == Uint32(0))
                         | ((words[word] & Uint32(0xFFFF0000)) == Uint32(0))
                     )
-        for peer_index in cutlass.range_constexpr(self._world_size):
-            peer = (self._rank + peer_index) % self._world_size
+        for source_rank in cutlass.range_constexpr(self._world_size):
             self._accumulate_words(
                 accumulator,
-                incoming[peer, 0],
-                incoming[peer, 1],
-                incoming[peer, 2],
-                incoming[peer, 3],
-                peer_index == 0,
+                incoming[source_rank, 0],
+                incoming[source_rank, 1],
+                incoming[source_rank, 2],
+                incoming[source_rank, 3],
+                source_rank == 0,
             )
         for peer in cutlass.range_constexpr(self._world_size):
             address = local_base + (Int64(peer) * shard_packs + index) * Int64(16)
@@ -181,24 +180,25 @@ class _PackedMath:
                 | (Uint32((value & Uint32(0xFFFF)) == Uint32(0)) << Uint32(15))
                 | (Uint32((value & Uint32(0xFFFF0000)) == Uint32(0)) << Uint32(31))
             )
-        self._accumulate_words(
-            accumulator,
-            encoded_self[0],
-            encoded_self[1],
-            encoded_self[2],
-            encoded_self[3],
-            True,
-        )
-        for peer_index in cutlass.range_constexpr(1, self._world_size):
-            peer = (self._rank + peer_index) % self._world_size
-            self._accumulate_words(
-                accumulator,
-                incoming[peer, 0],
-                incoming[peer, 1],
-                incoming[peer, 2],
-                incoming[peer, 3],
-                False,
-            )
+        for source_rank in cutlass.range_constexpr(self._world_size):
+            if cutlass.const_expr(source_rank == self._rank):
+                self._accumulate_words(
+                    accumulator,
+                    encoded_self[0],
+                    encoded_self[1],
+                    encoded_self[2],
+                    encoded_self[3],
+                    source_rank == 0,
+                )
+            else:
+                self._accumulate_words(
+                    accumulator,
+                    incoming[source_rank, 0],
+                    incoming[source_rank, 1],
+                    incoming[source_rank, 2],
+                    incoming[source_rank, 3],
+                    source_rank == 0,
+                )
         for peer_index in cutlass.range_constexpr(1, self._world_size):
             peer = (self._rank + peer_index) % self._world_size
             address = local_base + (Int64(peer) * shard_packs + index) * Int64(16)
@@ -254,6 +254,30 @@ class _PackedMath:
             words[3],
             initialize,
         )
+
+    @cute.jit
+    def _pull_accumulate(
+        self,
+        accumulator: cute.Tensor,
+        peer_ptrs: cute.Pointer,
+        offset: Int64,
+    ) -> None:
+        # Loads rotate to spread peer reads; a fixed sum order keeps ranks bit-identical.
+        words = cute.make_rmem_tensor((self._world_size * 4,), cutlass.Uint32)
+        for peer_index in cutlass.range_constexpr(self._world_size):
+            peer_rank = (self._rank + peer_index) % self._world_size
+            loaded = ld_global_v4_u32(Int64(peer_ptrs[peer_rank]) + offset)
+            for word in cutlass.range_constexpr(4):
+                words[peer_rank * 4 + word] = loaded[word]
+        for source_rank in cutlass.range_constexpr(self._world_size):
+            self._accumulate_words(
+                accumulator,
+                words[source_rank * 4],
+                words[source_rank * 4 + 1],
+                words[source_rank * 4 + 2],
+                words[source_rank * 4 + 3],
+                source_rank == 0,
+            )
 
     @cute.jit
     def _store_accumulator(self, address: Int64, accumulator: cute.Tensor) -> None:
@@ -611,14 +635,7 @@ class _OneshotLaunch(_PackedMath):
                 accumulator = cute.make_rmem_tensor(
                     (self._pack_elems,), cutlass.Float32
                 )
-                for peer_index in cutlass.range_constexpr(self._world_size):
-                    peer_rank = (self._rank + peer_index) % self._world_size
-                    peer_base = Int64(peer_ptrs[peer_rank])
-                    self._load_accumulate(
-                        accumulator,
-                        peer_base + Int64(index) * Int64(16),
-                        peer_index == 0,
-                    )
+                self._pull_accumulate(accumulator, peer_ptrs, Int64(index) * Int64(16))
                 self._store_accumulator(
                     output_base + Int64(index) * Int64(16), accumulator
                 )
@@ -878,51 +895,59 @@ class _OneshotLaunch(_PackedMath):
 
             while index < size_packs:
                 accumulator = cute.make_rmem_tensor((self._pack_elems,), Float32)
-                self_words = self._load_pack(
-                    input_base, addend_base, Int64(index) * Int64(16)
-                )
-                self._accumulate_words(
-                    accumulator,
-                    self_words[0],
-                    self_words[1],
-                    self_words[2],
-                    self_words[3],
-                    True,
-                )
-                for source_index in cutlass.range_constexpr(1, self._world_size):
-                    source = (self._rank + source_index) % self._world_size
-                    source_slot = source - int(source > self._rank)
-                    address = local_base + Int64(source_slot) * source_bytes
-                    words = cute.make_rmem_tensor((4,), Uint32)
-                    if cutlass.const_expr(self._transport == "remote_push_simple"):
-                        incoming = ld_relaxed_sys_global_v4_u32(
-                            address + Int64(index) * Int64(16)
+                for source in cutlass.range_constexpr(self._world_size):
+                    if cutlass.const_expr(source == self._rank):
+                        self_words = self._load_pack(
+                            input_base, addend_base, Int64(index) * Int64(16)
                         )
-                        for word in cutlass.range_constexpr(4):
-                            words[word] = incoming[word]
-                        # Arbitrary dense bits must never remain as a later LL wire tag.
-                        st_global_v4_u32(
-                            address + Int64(index) * Int64(16),
-                            Uint32(0),
-                            Uint32(0),
-                            Uint32(0),
-                            Uint32(0),
+                        self._accumulate_words(
+                            accumulator,
+                            self_words[0],
+                            self_words[1],
+                            self_words[2],
+                            self_words[3],
+                            source == 0,
                         )
                     else:
-                        for half in cutlass.range_constexpr(2):
-                            line_address = address + (
-                                Int64(index) * Int64(2) + Int64(half)
-                            ) * Int64(16)
-                            line = ld_relaxed_sys_global_v4_u32(line_address)
-                            waiting = (line[1] ^ expected) | (line[3] ^ expected)
-                            while waiting != Uint32(0):
+                        source_slot = source - int(source > self._rank)
+                        address = local_base + Int64(source_slot) * source_bytes
+                        words = cute.make_rmem_tensor((4,), Uint32)
+                        if cutlass.const_expr(self._transport == "remote_push_simple"):
+                            incoming = ld_relaxed_sys_global_v4_u32(
+                                address + Int64(index) * Int64(16)
+                            )
+                            for word in cutlass.range_constexpr(4):
+                                words[word] = incoming[word]
+                            # Arbitrary dense bits must never remain as a later LL wire tag.
+                            st_global_v4_u32(
+                                address + Int64(index) * Int64(16),
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                            )
+                        else:
+                            for half in cutlass.range_constexpr(2):
+                                line_address = address + (
+                                    Int64(index) * Int64(2) + Int64(half)
+                                ) * Int64(16)
                                 line = ld_relaxed_sys_global_v4_u32(line_address)
                                 waiting = (line[1] ^ expected) | (line[3] ^ expected)
-                            words[half * 2] = line[0]
-                            words[half * 2 + 1] = line[2]
-                    self._accumulate_words(
-                        accumulator, words[0], words[1], words[2], words[3], False
-                    )
+                                while waiting != Uint32(0):
+                                    line = ld_relaxed_sys_global_v4_u32(line_address)
+                                    waiting = (line[1] ^ expected) | (
+                                        line[3] ^ expected
+                                    )
+                                words[half * 2] = line[0]
+                                words[half * 2 + 1] = line[2]
+                        self._accumulate_words(
+                            accumulator,
+                            words[0],
+                            words[1],
+                            words[2],
+                            words[3],
+                            source == 0,
+                        )
                 self._store_accumulator(
                     output_base + Int64(index) * Int64(16), accumulator
                 )
@@ -1704,13 +1729,12 @@ class _FusedOneshotLaunch(_PackedMath):
                 )
                 for lane in cutlass.range_constexpr(self._pack_elems):
                     inputs[source, lane] = term[lane]
-            for recipient in cutlass.range_constexpr(4):
+            for lane in cutlass.range_constexpr(self._pack_elems):
+                term[lane] = inputs[0, lane]
+            for source in cutlass.range_constexpr(1, 4):
                 for lane in cutlass.range_constexpr(self._pack_elems):
-                    term[lane] = inputs[recipient, lane]
-                for peer_index in cutlass.range_constexpr(1, 4):
-                    source = (recipient + peer_index) % 4
-                    for lane in cutlass.range_constexpr(self._pack_elems):
-                        term[lane] = term[lane] + inputs[source, lane]
+                    term[lane] = term[lane] + inputs[source, lane]
+            for recipient in cutlass.range_constexpr(4):
                 self._store_accumulator(
                     Int64(peer_ptrs[recipient]) + (shard_packs + index) * Int64(16),
                     term,
@@ -1878,58 +1902,37 @@ class _FusedOneshotLaunch(_PackedMath):
                 Int64(peer_ptrs[self._rank]) + (shard_packs + index) * Int64(16),
                 True,
             )
-        elif cutlass.const_expr(self._mode == "stage_remote_push"):
-            words = self._input_words(
-                input_base,
-                input_addend_base,
-                index,
-                group_weights_base,
-                group_ids_base,
-                hidden_packs,
-            )
-            self._accumulate_words(
-                accumulator, words[0], words[1], words[2], words[3], True
-            )
+        elif cutlass.const_expr(
+            self._mode == "stage_remote_push" or self._mode == "stage_push"
+        ):
             local_stage = Int64(peer_ptrs[self._rank])
-            for peer_index in cutlass.range_constexpr(1, self._world_size):
-                source_rank = (self._rank + peer_index) % self._world_size
-                self._load_accumulate(
-                    accumulator,
-                    local_stage
-                    + (Int64(source_rank) * shard_packs + index) * Int64(16),
-                    False,
-                )
-        elif cutlass.const_expr(self._mode == "stage_push"):
-            words = self._input_words(
-                input_base,
-                input_addend_base,
-                index,
-                group_weights_base,
-                group_ids_base,
-                hidden_packs,
-            )
-            self._accumulate_words(
-                accumulator, words[0], words[1], words[2], words[3], True
-            )
-            local_stage = Int64(peer_ptrs[self._rank])
-            initialized = True
             for source_rank in cutlass.range_constexpr(self._world_size):
-                if cutlass.const_expr(source_rank != self._rank):
+                if cutlass.const_expr(source_rank == self._rank):
+                    words = self._input_words(
+                        input_base,
+                        input_addend_base,
+                        index,
+                        group_weights_base,
+                        group_ids_base,
+                        hidden_packs,
+                    )
+                    self._accumulate_words(
+                        accumulator,
+                        words[0],
+                        words[1],
+                        words[2],
+                        words[3],
+                        source_rank == 0,
+                    )
+                else:
                     self._load_accumulate(
                         accumulator,
                         local_stage
                         + (Int64(source_rank) * shard_packs + index) * Int64(16),
-                        not initialized,
+                        source_rank == 0,
                     )
-                    initialized = True
         else:
-            for peer_index in cutlass.range_constexpr(self._world_size):
-                peer_rank = (self._rank + peer_index) % self._world_size
-                self._load_accumulate(
-                    accumulator,
-                    Int64(peer_ptrs[peer_rank]) + index * Int64(16),
-                    peer_index == 0,
-                )
+            self._pull_accumulate(accumulator, peer_ptrs, index * Int64(16))
         for lane in cutlass.range_constexpr(self._pack_elems):
             if cutlass.const_expr(self._reduction_dtype == "bfloat16"):
                 accumulator[lane] = accumulator[lane].to(cutlass.BFloat16).to(Float32)
