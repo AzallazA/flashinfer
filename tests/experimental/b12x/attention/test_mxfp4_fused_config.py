@@ -462,3 +462,50 @@ def test_multiquery_dense_small_p_and_optional_request_operands():
         8, torch.zeros((1, pt_width), dtype=torch.int32), mode="prefill"
     )
     assert spec_prefill is not None
+
+
+def test_multiquery_dense_tuning_space_stays_on_multiquery_path():
+    from types import SimpleNamespace
+    import torch
+    from b12x.attention import dsa_indexer
+    from b12x.attention.dsa_indexer._mxfp4_preparation import _multiquery_dense_spec
+    from b12x.attention.dsa_indexer._tuning import TUNING, DsaIndexerConfig
+    from b12x.preparation import DeviceIdentity
+
+    device_id = DeviceIdentity("nvidia", (12, 0), 188, "Blackwell")
+    device = SimpleNamespace(identity=device_id)
+    rows, reqs, pt_width = 96, 16, 4096
+    caps = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=32,
+        max_q_rows=rows,
+        max_page_table_width=pt_width,
+        topk=512,
+        page_size=128,
+        cache_format="mxfp4",
+        mode="decode",
+    )
+    inv = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_mxfp4=torch.empty((rows, 32, 64), dtype=torch.uint8),
+        q_scales=torch.empty((rows, 32, 4), dtype=torch.uint8),
+        query_weights=torch.empty((rows, 32), dtype=torch.bfloat16),
+        index_k_cache=torch.empty((1, 128 * 68), dtype=torch.uint8),
+        page_table=torch.empty((reqs, pt_width), dtype=torch.int32),
+        cache_lengths=torch.empty((rows,), dtype=torch.int32),
+        active_width=torch.empty((1,), dtype=torch.int32),
+        output_indices=torch.empty((rows, 512), dtype=torch.int32),
+        query_start_loc=torch.empty((reqs + 1,), dtype=torch.int32),
+    )
+    query = dsa_indexer.plan(caps, invocation=inv).query
+    cfg_space = TUNING.configure(query, device=device_id, search=True)
+    candidates = [cfg_space.default, *(cfg for _, cfg in TUNING.iterate(cfg_space))]
+    assert len(candidates) >= 2
+    for cfg in candidates:
+        TUNING.validate_config(query, cfg, device_id)
+        assert _multiquery_dense_spec(query, cfg, device) is not None
+
+    # Single-query schedule variant (cyclic on serial grid) must be rejected.
+    bad_mxfp4 = replace(cfg_space.default.mxfp4, ctas_per_row=3, tile_schedule="cyclic", mxfp4_serial_state_words=2)
+    with pytest.raises(ValueError, match="canonical multi-query CTA"):
+        TUNING.validate_config(query, DsaIndexerConfig(backend="native", mxfp4=bad_mxfp4), device_id)

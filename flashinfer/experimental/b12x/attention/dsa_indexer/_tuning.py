@@ -134,6 +134,37 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
             raise ValueError("MXFP4 source and reindex candidates are exclusive")
 
 
+def _requires_multiquery_dense(query: DsaIndexerQuery) -> bool:
+    """Return True when a dense MXFP4 query requires the multi-query path.
+
+    Explicit ``request_ids`` / ``query_start_loc`` mappings or compact
+    request-indexed page tables (``1 < pt_rows != max_q_rows``) cannot run on
+    the single-query ``DSAFusedIndexerKernel``; tuning and validation must stay
+    within the canonical ``default_fused_config(..., ctas_per_row=...)`` space
+    that dispatches to ``MultiQueryFusedMXFP4``.
+    """
+    if (
+        query.cache_format != "mxfp4"
+        or query.candidate_topk_blocks
+        or query.max_candidates
+    ):
+        return False
+    if query.max_q_rows < 2 or query.max_page_table_width * query.page_size <= 512:
+        return False
+    if (
+        query.operands.get("request_ids") is not None
+        or query.operands.get("query_start_loc") is not None
+    ):
+        return True
+    pt = query.operands.get("page_table")
+    if pt is not None:
+        pt_rows = int(pt["shape"][0])
+        pt_row_stride = int(pt["strides"][0])
+        if pt_rows != 1 and pt_row_stride != 0 and pt_rows != query.max_q_rows:
+            return True
+    return False
+
+
 def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
     if not isinstance(config, DsaIndexerConfig):
         raise TypeError("config must be DsaIndexerConfig")
@@ -153,6 +184,14 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
             or fused != FusedMXFP4Config(ctas_per_row=fused.ctas_per_row)
         ):
             raise ValueError("hierarchical MXFP4 supports only CTA configuration")
+        if _requires_multiquery_dense(query) and (
+            config.fused_merge != FUSED_MERGE_AUTO
+            or fused
+            != default_fused_config(query, _device, ctas_per_row=fused.ctas_per_row)
+        ):
+            raise ValueError(
+                "explicit request-mapped dense MXFP4 supports only canonical multi-query CTA configurations"
+            )
         width = query.max_candidates or query.max_page_table_width * query.page_size
         if fused.mxfp4_small_output and (
             config.fused_merge != FUSED_MERGE_AUTO
@@ -304,9 +343,10 @@ def _parameters(query, device):
     choices = (None,)
     if query.cache_format == "mxfp4":
         configs = []
+        requires_mq_dense = _requires_multiquery_dense(query)
         for ctas in configuration_values(query, device):
             base = default_fused_config(query, device, ctas_per_row=ctas)
-            if query.candidate_topk_blocks:
+            if query.candidate_topk_blocks or requires_mq_dense:
                 configs.append(FrozenMapping(base.to_dict()))
                 continue
             for schedule in ("contiguous", "cyclic") if ctas > 1 else ("contiguous",):
@@ -325,7 +365,7 @@ def _parameters(query, device):
                             ).to_dict()
                         )
                     )
-        if not query.candidate_topk_blocks:
+        if not query.candidate_topk_blocks and not requires_mq_dense:
             base = default_fused_config(query, device)
             variants = [
                 replace(base, mxfp4_warp_weights=not base.mxfp4_warp_weights),
