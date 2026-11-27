@@ -2274,19 +2274,19 @@ class MoEDynamicKernelBackend:
                 and down_rp is not None
                 and down_sfb_rp is not None
             ), "repacked w4a8_mx requires all four prepared weight tensors"
+        frontend_clusters = max_active_clusters
+        # Reserve 8 SMs for concurrent streams (e.g., prefill DMA wait_flag)
+        # so a full-device resident-grid cooperative launch and external
+        # materialized phase1/phase2 launches cannot starve or deadlock them,
+        # while preserving a positive grid for small explicit cluster caps (<= 8).
+        if max_active_clusters > Int32(8):
+            frontend_clusters = max_active_clusters - Int32(8)
         if cutlass.const_expr(not self.external_full_route_plan):
             # Raw u32 views over the packed-FP4 weight bytes for the w4a8 direct
             # global-load path (the TMA-derived gB tensors are coordinate tensors
             # and not byte-addressable).
             b_w13_u32 = cute.recast_tensor(b_w13, cutlass.Uint32)
             b_down_u32 = cute.recast_tensor(b_down, cutlass.Uint32)
-            frontend_clusters = max_active_clusters
-            # Reserve 8 SMs for concurrent streams (e.g., prefill DMA wait_flag)
-            # so a full-device resident-grid cooperative launch cannot deadlock
-            # them, while preserving a positive grid for small explicit cluster
-            # caps (<= 8).
-            if max_active_clusters > Int32(8):
-                frontend_clusters = max_active_clusters - Int32(8)
             grid = (*self.cluster_shape_mn, frontend_clusters)
             self.kernel(
                 a_input,
@@ -2415,7 +2415,7 @@ class MoEDynamicKernelBackend:
                     Int32(a_input.shape[1]) // Int32(128),
                     gate_tile_cnt,
                     Int32(b_w13.shape[0]) // Int32(128),
-                    max_active_clusters,
+                    frontend_clusters,
                     stream,
                 )
             else:
@@ -2437,7 +2437,7 @@ class MoEDynamicKernelBackend:
                     Int32(a_input.shape[1]) // Int32(128),
                     gate_tile_cnt,
                     Int32(b_w13.shape[0]) // Int32(256),
-                    max_active_clusters,
+                    frontend_clusters,
                     stream,
                 )
         if cutlass.const_expr(self.external_materialized_fc2):
@@ -2455,7 +2455,7 @@ class MoEDynamicKernelBackend:
                     down_alpha,
                     gate_tile_cnt,
                     Int32(b_down.shape[0]) // Int32(128),
-                    max_active_clusters,
+                    frontend_clusters,
                     stream,
                 )
             else:
@@ -2474,7 +2474,7 @@ class MoEDynamicKernelBackend:
                     trellis_lut,
                     gate_tile_cnt,
                     Int32(b_down.shape[0]) // Int32(256),
-                    max_active_clusters,
+                    frontend_clusters,
                     Int32(0),
                     stream,
                 )
