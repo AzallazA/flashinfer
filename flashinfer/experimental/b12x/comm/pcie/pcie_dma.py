@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import logging
 import os
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from typing import Optional
+from weakref import finalize
 
+import cuda.bindings.driver as cuda
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
@@ -46,6 +48,43 @@ FP8_QUANT_BLOCK = 128
 _A2A_DATA_FLAG_BASE = 144
 _A2A_READY_FLAG_BASE = 224
 _A2A_DONE_FLAG_BASE = 240
+
+
+def _create_high_priority_stream(device: torch.device) -> torch.cuda.ExternalStream:
+    """Create a dedicated non-pooled high-priority CUDA stream.
+
+    A pooled torch.cuda.Stream can alias a caller's later graph capture stream,
+    silently serializing DMA copies and flag kernels onto the capture stream.
+    Highest stream priority lets lightweight FlagLaunch/AddLaunch kernels
+    preempt concurrent multi-wave compute GEMMs instead of stalling the ring.
+    """
+    with torch.cuda.device(device):
+        # Ensure the primary CUDA context is active on this device before driver calls.
+        torch.cuda.current_stream(device)
+        pstatus, _least, greatest = cuda.cuCtxGetStreamPriorityRange()
+        if pstatus == cuda.CUresult.CUDA_SUCCESS and greatest < 0:
+            status, handle = cuda.cuStreamCreateWithPriority(
+                cuda.CUstream_flags.CU_STREAM_NON_BLOCKING, greatest
+            )
+        else:
+            status, handle = cuda.cuStreamCreate(
+                cuda.CUstream_flags.CU_STREAM_NON_BLOCKING
+            )
+        if status != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"creating high-priority DMA stream failed: {status}")
+        try:
+            stream = torch.cuda.ExternalStream(int(handle), device=device)
+        except BaseException:
+            cuda.cuStreamDestroy(handle)
+            raise
+
+    def release() -> None:
+        with torch.cuda.device(device):
+            cuda.cuStreamDestroy(handle)
+
+    stream._b12x_release = finalize(stream, release)
+    stream._b12x_release.atexit = False
+    return stream
 
 
 def _eager_replay_capacities(
@@ -236,35 +275,28 @@ class PCIeDmaAllReduce:
             FLAG_SLOTS, dtype=torch.int32, device=self.device
         )
         self._wait_done = torch.zeros(FLAG_SLOTS, dtype=torch.int32, device=self.device)
-        # Dedicated non-blocking streams outside PyTorch's 32-slot round-robin
-        # stream pool so a later capture stream can never alias a DMA helper
-        # stream and accidentally serialize concurrent pipelined all-reduces.
-        from cuda.bindings import driver as cuda
-
-        self._owned_stream_handles = []
+        # Dedicated high-priority non-blocking streams outside PyTorch's
+        # 32-slot round-robin stream pool so a later capture stream can never
+        # alias a DMA helper stream and lightweight flag/add kernels can
+        # preempt concurrent multi-wave compute GEMMs.
+        self._owned_streams: list[torch.cuda.ExternalStream] = []
         self._copy_stream = None
         self._flag_stream = None
         self._ag_copy_stream = None
         self._ag_flag_stream = None
 
-        def _dedicated_stream():
-            with torch.cuda.device(self.device):
-                status, handle = cuda.cuStreamCreate(
-                    cuda.CUstream_flags.CU_STREAM_NON_BLOCKING
-                )
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                raise RuntimeError(f"cannot create PCIe DMA stream: {status}")
-            self._owned_stream_handles.append(handle)
-            return torch.cuda.ExternalStream(int(handle), device=self.device)
-
         try:
-            self._copy_stream = _dedicated_stream()
-            self._flag_stream = _dedicated_stream()
+            self._copy_stream = _create_high_priority_stream(self.device)
+            self._owned_streams.append(self._copy_stream)
+            self._flag_stream = _create_high_priority_stream(self.device)
+            self._owned_streams.append(self._flag_stream)
             # Separate CE/flag streams for the a2a broadcast phase so allgather
             # traffic overlaps reduce-scatter traffic instead of queueing
             # behind it.
-            self._ag_copy_stream = _dedicated_stream()
-            self._ag_flag_stream = _dedicated_stream()
+            self._ag_copy_stream = _create_high_priority_stream(self.device)
+            self._owned_streams.append(self._ag_copy_stream)
+            self._ag_flag_stream = _create_high_priority_stream(self.device)
+            self._owned_streams.append(self._ag_flag_stream)
             # Persistent cross-stream events: captured graphs keep references to
             # recorded events, so per-call temporaries must not be destroyed.
             self._piece_events = [torch.cuda.Event() for _ in range(MAX_PIECES)]
@@ -1560,27 +1592,17 @@ class PCIeDmaAllReduce:
         return out
 
     def _destroy_owned_streams(self) -> None:
-        handles = getattr(self, "_owned_stream_handles", None)
+        streams = getattr(self, "_owned_streams", None)
         self._copy_stream = None
         self._flag_stream = None
         self._ag_copy_stream = None
         self._ag_flag_stream = None
-        if not handles:
+        if not streams:
             return
-        self._owned_stream_handles = []
-        with suppress(Exception):
-            from cuda.bindings import driver as cuda
-
-            device = getattr(self, "device", None)
-            ctx = (
-                torch.cuda.device(device)
-                if device is not None and device.type == "cuda"
-                else nullcontext()
-            )
-            with ctx:
-                for handle in handles:
-                    with suppress(Exception):
-                        cuda.cuStreamDestroy(handle)
+        self._owned_streams = []
+        for stream in streams:
+            with suppress(Exception):
+                stream._b12x_release()
 
     def close(self) -> None:
         if self._closed:
