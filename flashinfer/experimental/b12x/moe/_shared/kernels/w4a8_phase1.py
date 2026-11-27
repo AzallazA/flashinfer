@@ -20,37 +20,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import Int32, Int64, Uint16, Uint32, dsl_user_op
-
-
-@dsl_user_op
-def _cp_async4_l2_evict_first(
-    smem_addr: Int32, global_addr: Int64, cache_policy: Int64, *, loc=None, ip=None
-):
-    """16-byte async global->shared copy (L2 hint omitted for SM120 ptxas safety).
-
-    Workaround for nvidia-cutlass-dsl 4.7.1 bundled ptxas on SM120: emitting
-    `cp.async.cg.shared.global.L2::cache_hint` alongside a uniform SMEM base
-    (UR0) can misallocate an odd uniform descriptor register (`desc[UR1]`) in
-    LDGSTS, trapping with CUDA_ERROR_ILLEGAL_INSTRUCTION (715).
-    """
-    _ = cache_policy
-    llvm.inline_asm(
-        None,
-        [
-            Int32(smem_addr).ir_value(loc=loc, ip=ip),
-            Int64(global_addr).ir_value(loc=loc, ip=ip),
-        ],
-        "cp.async.cg.shared.global [$0], [$1], 16;",
-        "r,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
+from cutlass.cutlass_dsl import Int32, Int64, Uint16, Uint32
 
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.conversion import (
@@ -62,6 +32,7 @@ from b12x._lib.intrinsics.math import fmax_f32, fabs_f32
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
     cp_async4_shared_global_zfill,
+    cp_async_bulk_g2s_mbar_l2hint,
     cp_async_u32_shared_global,
     cp_async_u32_shared_global_zfill,
     create_l2_evict_first_policy,
@@ -177,7 +148,7 @@ class W4A8MaterializedPhase1Kernel:
         self.epilogue_bytes = self.tile_m * self.tile_n * 2
         self.shared_bytes = max(self.pipeline_bytes, self.epilogue_bytes)
         self.use_tok_smem = self.fast_m128_src
-        self.use_l2_evict_b = self.fast_m128_src and self.n64_repacked
+        self.use_tma_b = self.fast_m128_src and self.n64_repacked
         self.tok_smem_offset = ((self.shared_bytes + 15) // 16) * 16
         total_shared_bytes = (
             self.tok_smem_offset + self.tile_m * 4
@@ -189,6 +160,9 @@ class W4A8MaterializedPhase1Kernel:
             # 512 B warp-private scratch (128 B/warp) for lock-free inline CSF
             # reconstruction when csf_inline attaches post-__init__.
             total_shared_bytes = self.csf_warp_scratch_offset + self.num_warps * 128
+        self.mbar_offset = ((total_shared_bytes + 7) // 8) * 8
+        if self.use_tma_b:
+            total_shared_bytes = self.mbar_offset + self.stages * 8
         self.shared_words = (total_shared_bytes + 3) // 4
         self.source_tile_m = int(source_tile_m)
         self.source_halves = self.source_tile_m // self.tile_m
@@ -346,6 +320,7 @@ class W4A8MaterializedPhase1Kernel:
         intermediate_tiles: Int32,
         total_k32: cutlass.Constexpr,
         tid: Int32,
+        mbar_u32=None,
         l2_policy=None,
     ):
         logical_n = intermediate_tiles * Int32(128)
@@ -361,28 +336,52 @@ class W4A8MaterializedPhase1Kernel:
                 if physical_tile == intermediate_tiles - Int32(1):
                     n_rows = Int32(64)
             tile_base = physical_tile * Int32(128 * total_k32 * 4)
-            # 2 K32 blocks * 2 N32 chunks * 32 lanes == 128 transfers == threads_per_cta.
-            lane = tid & Int32(31)
-            tmp = tid >> Int32(5)
-            n32 = tmp & Int32(1)
-            kb = tmp >> Int32(1)
-            dst_addr = dst_base + (tid << Int32(4))
-            n64_source_k32 = k64_slice * Int32(2) + kb
-            n64_source_word = (
-                Int64(expert_idx) * Int64(expert_words)
-                + Int64(projection) * Int64(projection_words)
-                + Int64(tile_base)
-                + Int64(n64_source_k32 * (n_rows // Int32(32)) * Int32(128))
-                + Int64((packed_half * Int32(2) + n32) * Int32(128))
-                + Int64(lane * Int32(4))
-            )
-            if cutlass.const_expr(l2_policy is not None):
-                _cp_async4_l2_evict_first(
-                    dst_addr,
-                    get_ptr_as_int64(weights, n64_source_word),
-                    l2_policy,
-                )
+            if cutlass.const_expr(self.use_tma_b):
+                # Each kb in {0, 1} spans 2 N32 chunks * 32 lanes * 16 B == 1024 B
+                # contiguously in both global and shared memory (16B-aligned).
+                # Using 1D TMA bulk copy restores .L2::evict_first on SM120 without
+                # triggering the per-thread LDGSTS odd-UR descriptor ptxas bug.
+                if tid == Int32(0):
+                    k32_stride = (n_rows // Int32(32)) * Int32(128)
+                    n64_source_word_k0 = (
+                        Int64(expert_idx) * Int64(expert_words)
+                        + Int64(projection) * Int64(projection_words)
+                        + Int64(tile_base)
+                        + Int64(k64_slice * Int32(2) * k32_stride)
+                        + Int64(packed_half * Int32(256))
+                    )
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst_base,
+                        get_ptr_as_int64(weights, n64_source_word_k0),
+                        Int32(1024),
+                        mbar_u32,
+                        l2_policy,
+                    )
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst_base + Int32(1024),
+                        get_ptr_as_int64(
+                            weights, n64_source_word_k0 + Int64(k32_stride)
+                        ),
+                        Int32(1024),
+                        mbar_u32,
+                        l2_policy,
+                    )
             else:
+                # 2 K32 blocks * 2 N32 chunks * 32 lanes == 128 transfers == threads_per_cta.
+                lane = tid & Int32(31)
+                tmp = tid >> Int32(5)
+                n32 = tmp & Int32(1)
+                kb = tmp >> Int32(1)
+                dst_addr = dst_base + (tid << Int32(4))
+                n64_source_k32 = k64_slice * Int32(2) + kb
+                n64_source_word = (
+                    Int64(expert_idx) * Int64(expert_words)
+                    + Int64(projection) * Int64(projection_words)
+                    + Int64(tile_base)
+                    + Int64(n64_source_k32 * (n_rows // Int32(32)) * Int32(128))
+                    + Int64((packed_half * Int32(2) + n32) * Int32(128))
+                    + Int64(lane * Int32(4))
+                )
                 cp_async4_shared_global(
                     dst_addr,
                     get_ptr_as_int64(weights, n64_source_word),
@@ -714,6 +713,13 @@ class W4A8MaterializedPhase1Kernel:
             )
         elif cutlass.const_expr(self.n64_repacked):
             total_k32 = input_k128_tiles * Int32(4)
+            mbar_u32 = None
+            if cutlass.const_expr(self.use_tma_b):
+                mbar_u32 = smem_base + Int32(self.mbar_offset) + stage * Int32(8)
+                if tid == Int32(0):
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        mbar_base + stage, Int32(4096)
+                    )
             self._stage_n64_b_k64(
                 w13_rp,
                 gate_b_base,
@@ -724,6 +730,7 @@ class W4A8MaterializedPhase1Kernel:
                 intermediate_tiles,
                 total_k32,
                 tid,
+                mbar_u32,
                 l2_policy,
             )
             self._stage_n64_b_k64(
@@ -736,6 +743,7 @@ class W4A8MaterializedPhase1Kernel:
                 intermediate_tiles,
                 total_k32,
                 tid,
+                mbar_u32,
                 l2_policy,
             )
             if (not self.csf_inline and not self.fast_m128_src) or k_half == Int32(0):
@@ -899,8 +907,19 @@ class W4A8MaterializedPhase1Kernel:
             )
         mbar_base = None
         l2_policy = None
-        if cutlass.const_expr(self.use_l2_evict_b):
+        if cutlass.const_expr(self.use_tma_b):
+            mbar_base = cute.make_ptr(
+                cutlass.Int64,
+                smem_base + Int32(self.mbar_offset),
+                cute.AddressSpace.smem,
+                assumed_align=8,
+            )
             l2_policy = create_l2_evict_first_policy()
+            if tid == Int32(0):
+                for s in cutlass.range_constexpr(self.stages):
+                    cute.arch.mbarrier_init(mbar_base + Int32(s), Int32(1))
+            if cutlass.const_expr(not self.use_tok_smem):
+                cute.arch.sync_threads()
         if cutlass.const_expr(self.use_tok_smem):
             tok_smem_base = smem_base + Int32(self.tok_smem_offset)
             physical_row_base_init = Int64(source_m_tile) * Int64(
@@ -1054,6 +1073,8 @@ class W4A8MaterializedPhase1Kernel:
                 )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(preload_slices)
+            if cutlass.const_expr(self.use_tma_b):
+                cute.arch.mbarrier_wait(mbar_base + stage, phase=stage_phase)
             cute.arch.sync_threads()
 
             if cutlass.const_expr(cache_sfb):
