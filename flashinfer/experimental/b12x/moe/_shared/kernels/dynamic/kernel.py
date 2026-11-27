@@ -4308,7 +4308,7 @@ class MoEDynamicKernelBackend:
             # Phase A stops after activation quantization.  Phase B below owns
             # the full-K FC2 contraction with a finer (M, N256) work domain.
             phase1_output_tile_cnt = Int32(0)
-        rows_capacity = Int32(packed_a_storage.shape[0]) // cols
+        rows_capacity = Int32(token_map.shape[0])
 
         prod_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.ab_stage

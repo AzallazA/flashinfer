@@ -1523,3 +1523,162 @@ def test_tp_moe_route_entrypoint_requires_inputs_or_binding() -> None:
 def test_tp_moe_sparse_fp4_entrypoint_requires_inputs_or_binding() -> None:
     with pytest.raises(TypeError):
         tp_moe_impl.b12x_sparse_moe_fp4()
+
+
+def test_w4a8_dynamic_packed_input_workspace_shrink(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("B12X_DYNAMIC_W4A8_MATERIALIZED", raising=False)
+    monkeypatch.delenv("B12X_DYNAMIC_W4A8_SHARE_INPUT", raising=False)
+
+    # 1. Compact N64 prequantized W4A8 M=3840 (tile_m=128): dead packed_input
+    #    and packed_input_scale collapse to 16B sentinels.
+    weight_plan = _weight_plan(
+        "w4a8_mx",
+        source_format="fp4_e8m0_k32",
+        experts=384,
+        k=5120,
+        n=704,
+    )
+    decode_m128 = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="triton",
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+    )
+    caps_prequant = tp_moe_impl.TPMoEScratchCaps(
+        max_tokens=3840,
+        num_topk=8,
+        device="cpu",
+        weight_plan=weight_plan,
+        quant_mode="w4a8_mx",
+        decode_config=decode_m128,
+        prequantized_input=True,
+        core_token_counts=(3840,),
+    )
+    scratch_prequant = tp_moe_impl.plan_tp_moe_scratch(
+        caps_prequant, prewarm_launches=False
+    )
+    prequant_specs = {
+        spec.name: spec for spec in scratch_prequant._core_workspace_plan.tensor_specs
+    }
+    assert prequant_specs["packed_input"].shape == (1, 1, 16)
+    assert prequant_specs["packed_input_scale"].shape == (1, 16)
+
+    # 2. Compact N64 non-prequantized W4A8 M=3840: token-indexed (M rows, K//32 scales).
+    caps_shared = tp_moe_impl.TPMoEScratchCaps(
+        max_tokens=3840,
+        num_topk=8,
+        device="cpu",
+        weight_plan=weight_plan,
+        quant_mode="w4a8_mx",
+        decode_config=decode_m128,
+        prequantized_input=False,
+        core_token_counts=(3840,),
+    )
+    scratch_shared = tp_moe_impl.plan_tp_moe_scratch(
+        caps_shared, prewarm_launches=False
+    )
+    shared_specs = {
+        spec.name: spec for spec in scratch_shared._core_workspace_plan.tensor_specs
+    }
+    assert shared_specs["packed_input"].shape == (1, 3840, 5120)
+    assert shared_specs["packed_input_scale"].shape == (3840, 160)
+
+    # 3. Non-materialized fallback (n%128==0, M=4, tile_m=16) must retain
+    #    dynamic_rows_padded rows with plain K//32 W4A8 scales.
+    weight_plan_n128 = _weight_plan(
+        "w4a8_mx",
+        source_format="fp4_e8m0_k32",
+        experts=256,
+        k=5120,
+        n=768,
+    )
+    decode_m16 = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=16,
+        dynamic_route_mode="grouped",
+    )
+    caps_fallback = tp_moe_impl.TPMoEScratchCaps(
+        max_tokens=4,
+        num_topk=8,
+        device="cpu",
+        weight_plan=weight_plan_n128,
+        quant_mode="w4a8_mx",
+        decode_config=decode_m16,
+        prequantized_input=False,
+        core_token_counts=(4,),
+    )
+    scratch_fallback = tp_moe_impl.plan_tp_moe_scratch(
+        caps_fallback, prewarm_launches=False
+    )
+    fallback_plan = scratch_fallback._core_workspace_plan
+    fallback_rows = fallback_plan.dynamic_physical_tiles * fallback_plan.dynamic_tile_m
+    fallback_specs = {spec.name: spec for spec in fallback_plan.tensor_specs}
+    assert fallback_specs["packed_input"].shape == (1, fallback_rows, 5120)
+    assert fallback_specs["packed_input_scale"].shape == (fallback_rows, 160)
+
+    # 4. NVFP4 keeps full dynamic_rows_padded and 128-row-aligned K//16 scales.
+    nvfp4_core = tp_moe_impl._plan_core_workspace(
+        "dynamic",
+        "nvfp4",
+        256,
+        256,
+        5120,
+        768,
+        8,
+        torch.device("cpu"),
+        torch.bfloat16,
+        routed_rows=32,
+        max_rows=32,
+        dynamic_tile_m=16,
+        dynamic_route_mode="grouped",
+    )
+    nvfp4_rows = nvfp4_core.dynamic_physical_tiles * nvfp4_core.dynamic_tile_m
+    nvfp4_specs = {spec.name: spec for spec in nvfp4_core.tensor_specs}
+    assert nvfp4_specs["packed_input"].shape == (1, nvfp4_rows, 2560)
+    assert nvfp4_specs["packed_input_scale"].shape == (
+        tp_moe_impl.align_up(nvfp4_rows, 128),
+        320,
+    )
+
+    # 5. _validate_workspace rejects a prequantized sentinel workspace when
+    #    validated for a non-prequantized launch plan.
+    prequant_ws = tp_moe_impl._alloc_workspace(
+        "dynamic",
+        "w4a8_mx",
+        384,
+        384,
+        5120,
+        704,
+        8,
+        torch.device("cpu"),
+        torch.bfloat16,
+        torch.ones(1, dtype=torch.float32),
+        torch.ones(1, dtype=torch.float32),
+        routed_rows=3840 * 8,
+        max_rows=3840 * 8,
+        input_scales_static=True,
+        dynamic_physical_tiles=scratch_prequant.launch_plan.dynamic_physical_tiles,
+        dynamic_task_capacity=scratch_prequant.launch_plan.dynamic_task_capacity,
+        dynamic_tile_m=128,
+        dynamic_tile_n=128,
+        dynamic_route_mode="grouped",
+        prequantized_input=True,
+        w4a8_repacked=True,
+        source_format="fp4_e8m0_k32",
+    )
+    tp_moe_impl._validate_workspace(
+        prequant_ws,
+        plan=scratch_prequant.launch_plan,
+        prequantized_input=True,
+    )
+    with pytest.raises(ValueError, match="packed-input capacity mismatch"):
+        tp_moe_impl._validate_workspace(
+            prequant_ws,
+            plan=scratch_shared.launch_plan,
+            prequantized_input=False,
+        )

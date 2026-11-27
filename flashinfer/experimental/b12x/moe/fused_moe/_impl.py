@@ -3590,6 +3590,112 @@ def _tensor_numel(shape: Tuple[int, ...]) -> int:
     return numel
 
 
+def _dynamic_packed_input_shapes(
+    *,
+    quant_mode: str,
+    source_format: str,
+    activation: str,
+    state_E: int,
+    k: int,
+    n: int,
+    num_topk: int,
+    routed_rows: int,
+    dynamic_rows_padded: int,
+    dynamic_tile_m: int,
+    deterministic_output: bool,
+    prequantized_input: bool = False,
+    w4a8_repacked: bool = False,
+) -> tuple[tuple[int, int, int], tuple[int, int]]:
+    """Return `(packed_input_shape, packed_input_scale_shape)` for dynamic MoE."""
+    is_w4a8 = _is_w4a8_quant_mode(quant_mode)
+    # w4a8 and w6a8/w8a8 stage one E4M3 byte per activation element; nvfp4
+    # packs two FP4 elements per byte.
+    packed_input_cols = (
+        k if (is_w4a8 or quant_mode in _MX_BYTE_CONTAINER_QUANT_MODES) else k // 2
+    )
+    if is_w4a8 and prequantized_input:
+        # Prequantized W4A8 consumes caller-supplied MXFP8 activations and
+        # scales directly without writing packed_a_storage or scale_storage
+        # (dynamic/kernel.py:3231). Retain 16-byte aligned minimal sentinels so
+        # binding views and any unused TMA descriptors hold valid addresses.
+        return (1, 1, 16), (1, 16)
+    if is_w4a8:
+        # W4A8 stores plain row-major UE8M0 K/32 activation scales (1 byte per
+        # 32 elements), not 128-row swizzled NVFP4 K/16 atoms.
+        w4a8_scale_cols = align_up(k // 32, 4)
+        w4a8_n64_repacked = bool(
+            w4a8_repacked
+            and quant_mode == "w4a8_mx"
+            and source_format == "fp4_e8m0_k32"
+            and int(n) % 128 == 64
+        )
+        token_capacity = max(
+            1,
+            (int(routed_rows) + max(1, int(num_topk)) - 1) // max(1, int(num_topk)),
+        )
+        w4a8_share_input = w4a8_n64_repacked
+        w4a8_materialized = w4a8_n64_repacked
+        if not w4a8_n64_repacked and w4a8_repacked and quant_mode == "w4a8_mx":
+            w4a8_dense = _w4a8_dynamic_dense_candidate(
+                quant_mode=quant_mode,
+                activation=activation,
+                routed_rows=routed_rows,
+                num_experts=state_E,
+                k=k,
+                n=n,
+                deterministic_output=deterministic_output,
+                planned_tile_m=dynamic_tile_m,
+            )
+            w4a8_decode = _w4a8_dynamic_decode_candidate(
+                quant_mode=quant_mode,
+                activation=activation,
+                routed_rows=routed_rows,
+                num_experts=state_E,
+                n=n,
+                deterministic_output=deterministic_output,
+                planned_tile_m=dynamic_tile_m,
+            )
+            w4a8_share_input = _env_flag(
+                _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+                default=(w4a8_dense or w4a8_decode),
+            )
+            w4a8_materialized = _w4a8_dynamic_materialized_enabled(
+                quant_mode=quant_mode,
+                activation=activation,
+                num_tokens=token_capacity,
+                routed_rows=routed_rows,
+                num_experts=state_E,
+                k=k,
+                n=n,
+                w4a8_repacked=True,
+                share_input_across_experts=w4a8_share_input,
+                deterministic_output=deterministic_output,
+                planned_tile_m=dynamic_tile_m,
+            )
+        # Materialized shared-input W4A8 writes one quantized row per input
+        # token (indexed by token_idx in [0, num_tokens)) and gathers through
+        # token_map in FC1, never indexing dynamic_rows_padded. Non-materialized
+        # or non-shared fallback paths fan out to physical routed rows.
+        w4a8_packed_rows = (
+            token_capacity
+            if (w4a8_share_input and w4a8_materialized)
+            else dynamic_rows_padded
+        )
+        return (1, w4a8_packed_rows, packed_input_cols), (
+            w4a8_packed_rows,
+            w4a8_scale_cols,
+        )
+    cols_pad_k = align_up(k // _NVFP4_BLOCK_SIZE, 4)
+    # NVFP4 scale addressing uses 128-row hardware SF atoms even when the
+    # compute tile is M16/M32/M64.  The final partial atom therefore needs
+    # physical storage through its full 128-row extent.
+    dynamic_scale_rows = align_up(dynamic_rows_padded, 128)
+    return (1, dynamic_rows_padded, packed_input_cols), (
+        dynamic_scale_rows,
+        cols_pad_k,
+    )
+
+
 def _plan_core_workspace(
     implementation: str,
     quant_mode: str,
@@ -3610,6 +3716,8 @@ def _plan_core_workspace(
     dynamic_tile_n: int | None = None,
     dynamic_route_mode: str | None = None,
     nvfp4_materialize_intermediate: bool = False,
+    prequantized_input: bool = False,
+    w4a8_repacked: bool = False,
     source_format: str = "modelopt_nvfp4",
     w13_layout: str = "w13",
     w4a16_weight_layout: str | None = None,
@@ -4289,22 +4397,21 @@ def _plan_core_workspace(
         dynamic_tiles = dynamic_physical_tiles
         dynamic_max_tasks = dynamic_task_capacity
     dynamic_rows_padded = dynamic_tiles * dynamic_tile_m
-    # NVFP4 scale addressing uses 128-row hardware SF atoms even when the
-    # compute tile is M16/M32/M64.  The final partial atom therefore needs
-    # physical storage through its full 128-row extent.  W4A8 uses a plain
-    # row-major scale plane, for which the extra tail is harmless.
-    dynamic_scale_rows = align_up(dynamic_rows_padded, 128)
-    # w4a8 and w6a8 both stage one E4M3 byte per activation element; nvfp4
-    # packs two FP4 elements per byte.
-    packed_input_cols = (
-        k
-        if (
-            _is_w4a8_quant_mode(quant_mode)
-            or quant_mode in _MX_BYTE_CONTAINER_QUANT_MODES
-        )
-        else k // 2
+    packed_input_shape, packed_input_scale_shape = _dynamic_packed_input_shapes(
+        quant_mode=quant_mode,
+        source_format=source_format,
+        activation=activation_spec.activation,
+        state_E=state_E,
+        k=k,
+        n=n,
+        num_topk=num_topk,
+        routed_rows=routed_rows,
+        dynamic_rows_padded=dynamic_rows_padded,
+        dynamic_tile_m=dynamic_tile_m,
+        deterministic_output=deterministic_output,
+        prequantized_input=prequantized_input,
+        w4a8_repacked=w4a8_repacked,
     )
-    packed_input_shape = (1, dynamic_rows_padded, packed_input_cols)
     packed_input_dtype = torch.uint8
     # Raw routes retain FP32 FC2 partials until fixed-order reduction and BF16 conversion.
     # Weighted token scatter uses the caller output directly; deterministic
@@ -4392,7 +4499,7 @@ def _plan_core_workspace(
             ),
             _TensorAllocSpec("packed_input", packed_input_shape, packed_input_dtype),
             _TensorAllocSpec(
-                "packed_input_scale", (dynamic_scale_rows, cols_pad_k), torch.uint8
+                "packed_input_scale", packed_input_scale_shape, torch.uint8
             ),
             _TensorAllocSpec(
                 "expert_write_rows", (state_E,), torch.int32, init="zeros"
@@ -4718,6 +4825,9 @@ def _alloc_workspace(
     dynamic_tile_n: int | None = None,
     dynamic_route_mode: str | None = None,
     nvfp4_materialize_intermediate: bool = False,
+    prequantized_input: bool = False,
+    w4a8_repacked: bool = False,
+    source_format: str = "modelopt_nvfp4",
     pool: TPMoEWorkspacePool | None = None,
     storage_key: tuple | None = None,
 ) -> TPMoEWorkspace | TPW4A16Workspace:
@@ -4745,6 +4855,9 @@ def _alloc_workspace(
         dynamic_tile_n=dynamic_tile_n,
         dynamic_route_mode=dynamic_route_mode,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
+        prequantized_input=prequantized_input,
+        w4a8_repacked=w4a8_repacked,
+        source_format=source_format,
     )
     if pool is not None:
         if storage_key is None:
@@ -8002,6 +8115,7 @@ def _validate_workspace(
     workspace: object,
     *,
     plan: TPMoEPlan,
+    prequantized_input: bool = False,
 ) -> None:
     def _canonical_device(device: torch.device) -> torch.device:
         device = torch.device(device)
@@ -8135,6 +8249,41 @@ def _validate_workspace(
             f"expected at least {plan.routed_rows * plan.k} elements, got "
             f"{workspace.route_output.numel()}"
         )
+    if (
+        isinstance(workspace, TPDynamicWorkspace)
+        and plan.dynamic_physical_tiles is not None
+        and plan.execution.tile_m is not None
+    ):
+        req_packed_shape, req_scale_shape = _dynamic_packed_input_shapes(
+            quant_mode=plan.quant_mode,
+            source_format=plan.spec.source_format,
+            activation=plan.activation,
+            state_E=plan.state_E,
+            k=plan.k,
+            n=plan.n,
+            num_topk=plan.num_topk,
+            routed_rows=plan.routed_rows,
+            dynamic_rows_padded=plan.dynamic_physical_tiles * plan.execution.tile_m,
+            dynamic_tile_m=plan.execution.tile_m,
+            deterministic_output=plan.deterministic_output,
+            prequantized_input=prequantized_input,
+            w4a8_repacked=plan.execution.weight_layout
+            is PreparedWeightLayout.QMMA_REPACKED,
+        )
+        req_packed_numel = _tensor_numel(req_packed_shape)
+        req_scale_numel = _tensor_numel(req_scale_shape)
+        if workspace.packed_input.numel() < req_packed_numel:
+            raise ValueError(
+                "workspace packed-input capacity mismatch: "
+                f"expected at least {req_packed_numel} elements, got "
+                f"{workspace.packed_input.numel()}"
+            )
+        if workspace.packed_input_scale.numel() < req_scale_numel:
+            raise ValueError(
+                "workspace packed-input-scale capacity mismatch: "
+                f"expected at least {req_scale_numel} elements, got "
+                f"{workspace.packed_input_scale.numel()}"
+            )
 
 
 def _workspace_pool_key(
@@ -8403,6 +8552,7 @@ def _resolve_workspace(
     a1_gscale: torch.Tensor,
     a2_gscale: torch.Tensor,
     input_scales_static: bool,
+    prequantized_input: bool = False,
     apply_router_weight_on_input: bool = False,
     swiglu_limit: float | None = None,
     swiglu_clamp_after_silu: bool = False,
@@ -8414,7 +8564,11 @@ def _resolve_workspace(
 ) -> object:
     scale_format = _normalize_w4a16_scale_format(scale_format)
     if isinstance(workspace, (TPMoEWorkspace, TPW4A16Workspace)):
-        _validate_workspace(workspace, plan=plan)
+        _validate_workspace(
+            workspace,
+            plan=plan,
+            prequantized_input=prequantized_input,
+        )
         if isinstance(workspace, TPDynamicWorkspace):
             _refresh_dynamic_workspace_scales(
                 workspace,
@@ -8429,6 +8583,7 @@ def _resolve_workspace(
             "workspace must be a TPMoEWorkspace, TPW4A16Workspace, or TPMoEWorkspacePool"
         )
 
+    w4a8_repacked = plan.execution.weight_layout is PreparedWeightLayout.QMMA_REPACKED
     key = _workspace_pool_key(
         plan.implementation,
         state_E=plan.state_E,
@@ -8486,11 +8641,39 @@ def _resolve_workspace(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            prequantized_input=prequantized_input,
+            w4a8_repacked=w4a8_repacked,
+            source_format=plan.spec.source_format,
             pool=workspace,
             storage_key=key,
         )
         workspace.workspaces[key] = resolved
         return resolved
+
+    req_packed_numel = 0
+    req_scale_numel = 0
+    if (
+        isinstance(resolved, TPDynamicWorkspace)
+        and plan.dynamic_physical_tiles is not None
+        and plan.execution.tile_m is not None
+    ):
+        req_packed_shape, req_scale_shape = _dynamic_packed_input_shapes(
+            quant_mode=plan.quant_mode,
+            source_format=plan.spec.source_format,
+            activation=plan.activation,
+            state_E=plan.state_E,
+            k=plan.k,
+            n=plan.n,
+            num_topk=plan.num_topk,
+            routed_rows=plan.routed_rows,
+            dynamic_rows_padded=plan.dynamic_physical_tiles * plan.execution.tile_m,
+            dynamic_tile_m=plan.execution.tile_m,
+            deterministic_output=plan.deterministic_output,
+            prequantized_input=prequantized_input,
+            w4a8_repacked=w4a8_repacked,
+        )
+        req_packed_numel = _tensor_numel(req_packed_shape)
+        req_scale_numel = _tensor_numel(req_scale_shape)
 
     needs_growth = (
         resolved.state_E < plan.state_E
@@ -8517,6 +8700,13 @@ def _resolve_workspace(
             isinstance(resolved, TPDynamicWorkspace)
             and plan.deterministic_output
             and resolved.route_output.numel() < plan.routed_rows * plan.k
+        )
+        or (
+            isinstance(resolved, TPDynamicWorkspace)
+            and (
+                resolved.packed_input.numel() < req_packed_numel
+                or resolved.packed_input_scale.numel() < req_scale_numel
+            )
         )
     )
     if needs_growth:
@@ -8561,6 +8751,9 @@ def _resolve_workspace(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            prequantized_input=prequantized_input,
+            w4a8_repacked=w4a8_repacked,
+            source_format=plan.spec.source_format,
             pool=workspace,
             storage_key=key,
         )
@@ -8611,6 +8804,7 @@ def plan_tp_moe_arena_layout(
     raw_routes: bool = False,
     w4a16_block_size_m: int | None = None,
     w4a16_prefill_fused_sum: bool | None = None,
+    prequantized_input: bool = False,
     decode_config: MoeDecodeConfig,
 ) -> TPMoEArenaLayout:
     """Compute the byte layout needed by one lane-owned MoE pool."""
@@ -8704,6 +8898,9 @@ def plan_tp_moe_arena_layout(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            prequantized_input=prequantized_input,
+            w4a8_repacked=plan.execution.weight_layout
+            is PreparedWeightLayout.QMMA_REPACKED,
             source_format=source_format,
             w13_layout=w13_layout,
             w4a16_weight_layout=w4a16_weight_layout,
@@ -9343,6 +9540,7 @@ def _plan_tp_moe_arena_layout_from_caps(
         raw_routes=caps.output_layout == "routes",
         w4a16_block_size_m=_resolve_trellis_route_block_size(caps),
         w4a16_prefill_fused_sum=caps.w4a16_prefill_fused_sum,
+        prequantized_input=caps.prequantized_input,
         decode_config=caps.decode_config,
     )
 
@@ -9397,6 +9595,9 @@ def plan_tp_moe_scratch(
         dynamic_tile_n=launch_plan.execution.tile_n,
         dynamic_route_mode=launch_plan.decode_config.dynamic_route_mode,
         nvfp4_materialize_intermediate=launch_plan.decode_config.nvfp4_materialize_intermediate,
+        prequantized_input=caps.prequantized_input,
+        w4a8_repacked=launch_plan.execution.weight_layout
+        is PreparedWeightLayout.QMMA_REPACKED,
         source_format=caps.source_format,
         w13_layout=caps.w13_layout,
         w4a16_weight_layout=caps.w4a16_weight_layout,
@@ -10025,6 +10226,9 @@ def materialize_tp_moe_arena_workspaces(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            prequantized_input=caps.prequantized_input,
+            w4a8_repacked=plan.execution.weight_layout
+            is PreparedWeightLayout.QMMA_REPACKED,
             source_format=source_format,
             w13_layout=w13_layout,
             w4a16_weight_layout=w4a16_weight_layout,
@@ -10074,7 +10278,11 @@ def materialize_tp_moe_arena_workspaces(
         existing = pool.workspaces.get(key)
         if existing is not None:
             with suppress(TypeError, ValueError):
-                _validate_workspace(existing, plan=plan)
+                _validate_workspace(
+                    existing,
+                    plan=plan,
+                    prequantized_input=caps.prequantized_input,
+                )
                 if isinstance(existing, TPW4A16Workspace) and (
                     not set(core_token_counts).issubset(existing.planned_token_counts)
                     or existing.intermediate_hadamard != core_plan.intermediate_hadamard
@@ -14362,6 +14570,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         a1_gscale=a1_gscale,
         a2_gscale=a2_gscale,
         input_scales_static=effective_input_scales_static,
+        prequantized_input=prequantized_input,
     )
 
     # CUDA graph capture may run on a non-default stream, so the launch stream
