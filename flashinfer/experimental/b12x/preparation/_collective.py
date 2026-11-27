@@ -553,6 +553,13 @@ def race(job, obligation, *, bucket=None):
     live = []
     measurements = {}
     policy = obligation.request.finalist_policy
+    raced_lazy_runtimes: list[object] = []
+
+    def record_lazy_runtime(trial) -> None:
+        runtime = getattr(trial.state, "runtime", None)
+        if runtime is not None and getattr(runtime, "_lazy", False):
+            if not any(existing is runtime for existing in raced_lazy_runtimes):
+                raced_lazy_runtimes.append(runtime)
 
     def family_of(trial):
         return FrozenMapping(
@@ -624,6 +631,7 @@ def race(job, obligation, *, bucket=None):
             trial = yield from _prepare_trial(
                 job, obligation, index, assignment, config, live, ledger=ledger
             )
+            record_lazy_runtime(trial)
             repetitions = trial.call.benchmark_repetitions
             job._candidates_prepared += 1
             job._batch_index += 1
@@ -702,6 +710,7 @@ def race(job, obligation, *, bucket=None):
                     trial = yield from _prepare_trial(
                         job, obligation, index, assignment, config, live, ledger=ledger
                     )
+                    record_lazy_runtime(trial)
                 trials.append(trial)
             job._batch_index += 1
             measurement = yield from job._measure(
@@ -732,6 +741,26 @@ def race(job, obligation, *, bucket=None):
             requirement, "selected", assignment=champion.assignment
         )
         _same(peers, "assignment")
+        champion_runtime = getattr(champion.state, "runtime", None)
+        # Release benchmark trials before potentially releasing lazy collective
+        # storage so no captured benchmark graph retains pointers into freed slabs.
+        job.session._synchronize()
+        for trial in reversed(live):
+            trial.close()
+        live.clear()
+        for runtime in raced_lazy_runtimes:
+            if runtime is champion_runtime or not getattr(runtime, "_allocated", False):
+                continue
+            if getattr(runtime, "_retained_states", None):
+                continue
+            if any(
+                plan.prepared is not None
+                and not plan.prepared.closed
+                and getattr(plan.prepared.state, "runtime", None) is runtime
+                for plan in getattr(job.session, "_plans", ())
+            ):
+                continue
+            runtime.release_storage()
         obligation.coverage["measured_count"] = len(measurements)
         if bucket is not None:
             ranked = sorted(

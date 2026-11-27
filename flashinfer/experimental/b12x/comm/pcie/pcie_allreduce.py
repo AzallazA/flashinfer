@@ -262,6 +262,7 @@ class PCIeAllReduce:
                     max_rows=(capacity + 15) // 16,
                     row_elems=8,
                     ipc=ipc,
+                    lazy=True,
                 )
         except BaseException:
             try:
