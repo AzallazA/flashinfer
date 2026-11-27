@@ -568,7 +568,7 @@ def test_allreduce_factory_forwards_oneshot_channel_capacity(
         device="cuda:0",
         eager_buffer_bytes=8388608,
         max_size=8388608,
-        rank_data_bytes=8388608,
+        rank_data_bytes=65536,
         ext_module=None,
         single_channel=False,
         max_concurrent_channels=3,

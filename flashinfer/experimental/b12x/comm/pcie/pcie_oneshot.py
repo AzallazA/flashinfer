@@ -25,7 +25,11 @@ logger = logging.getLogger(__name__)
 SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 10)
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 DEFAULT_MAX_SIZE = 8 * 1024 * 1024
-DEFAULT_RANK_DATA_BYTES = 8 * 1024 * 1024
+# CuTe oneshot stores 128-byte (16 x uint64) peer-pointer tables in rank_data:
+# one signal table, two double-buffered eager tables, plus one per registered
+# input buffer. 64 KiB holds 512 tables while fitting inside PyTorch's
+# small-block allocator pool instead of consuming 8 MiB (4 x 2 MiB VMM granules).
+DEFAULT_RANK_DATA_BYTES = 64 * 1024
 TP2_PLAIN_REMOTE_PUSH_MAX_ROWS = 512
 TP2_PLAIN_REMOTE_PUSH_AUTO_MAX_ROWS = 64
 _TP2_SIMPLE_THREADS = 128
