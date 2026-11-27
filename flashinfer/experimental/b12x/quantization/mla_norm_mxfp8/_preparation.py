@@ -17,6 +17,17 @@ def compile_norm(payload, pdl, ordinal):
     query = Query(**dict(payload))
     q_weight_dtype = getattr(torch, query.query_weight_dtype)
     kv_weight_dtype = getattr(torch, query.kv_weight_dtype)
+    rope_args = (
+        (
+            torch.float32,
+            torch.float32,
+            query.kv_rope_dim // 2,
+            query.kv_rope_dim // 2,
+            query.kv_rope_dim,
+        )
+        if query.kv_rope_dim > 0
+        else (None, None, 0, 0, 0)
+    )
     with torch.cuda.device(ordinal):
         return mla_norm_mxfp8_kernel.warmup(
             torch.bfloat16,
@@ -38,6 +49,7 @@ def compile_norm(payload, pdl, ordinal):
             query.split_angles,
             query.write_qbf,
             query.write_scale_rows,
+            *rope_args,
             grid=(query.rows, 2, 1),
             num_warps=8,
             enable_fp_fusion=False,
@@ -64,6 +76,8 @@ class State:
         scale_mma_base,
         *,
         angles=None,
+        cos=None,
+        sin=None,
     ):
         q = self.query
         from b12x.quantization import mxfp8
@@ -119,6 +133,44 @@ class State:
                     raise ValueError(
                         "MLA normalization requires disjoint projected input, affine weights and outputs"
                     )
+        if q.kv_rope_dim > 0:
+            if cos is None or sin is None:
+                raise ValueError(
+                    "MLA normalization with kv_rope_dim > 0 requires cos and sin tensors"
+                )
+            half_rope = q.kv_rope_dim // 2
+            for angle in (cos, sin):
+                if (
+                    angle.device != self.device
+                    or angle.dtype != torch.float32
+                    or tuple(angle.shape) != (q.rows, half_rope)
+                    or angle.stride(1) != 1
+                    or angle.data_ptr() % 16
+                    or (angle.stride(0) * angle.element_size()) % 16
+                ):
+                    raise ValueError(
+                        "MLA normalization KV RoPE cos/sin must be 16-byte aligned FP32 [rows, kv_rope_dim/2] tensors"
+                    )
+                angle_start = angle.data_ptr()
+                angle_span = (
+                    (q.rows - 1) * angle.stride(0) + half_rope
+                ) * angle.element_size()
+                for output_tensor, _, _ in facts[3:]:
+                    out_start = output_tensor.data_ptr()
+                    out_end = (
+                        out_start + output_tensor.numel() * output_tensor.element_size()
+                    )
+                    if angle_start < out_end and out_start < angle_start + angle_span:
+                        raise ValueError(
+                            "MLA normalization KV RoPE angles must not overlap outputs"
+                        )
+            cos_stride, sin_stride = int(cos.stride(0)), int(sin.stride(0))
+        else:
+            if cos is not None or sin is not None:
+                raise ValueError(
+                    "MLA normalization cos/sin requires kv_rope_dim > 0 in Query"
+                )
+            cos_stride = sin_stride = 0
         self.program[(q.rows, 2, 1)](
             projected,
             qw,
@@ -139,6 +191,11 @@ class State:
             q.split_angles,
             q.write_qbf,
             q.write_scale_rows,
+            cos,
+            sin,
+            cos_stride,
+            sin_stride,
+            q.kv_rope_dim,
         )
 
 
@@ -199,6 +256,8 @@ def _execute(
     scale_mma_base: torch.Tensor,
     handle: int,
     angles: torch.Tensor | None = None,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(
         plan_from_handle(handle), "quantization.mla_norm_mxfp8", projected.device
@@ -213,6 +272,8 @@ def _execute(
         scale_rows_base,
         scale_mma_base,
         angles=angles,
+        cos=cos,
+        sin=sin,
     )
 
 
@@ -228,6 +289,8 @@ def _fake(
     scale_mma_base,
     handle,
     angles=None,
+    cos=None,
+    sin=None,
 ):
     pass
 
@@ -246,6 +309,8 @@ def _execute_no_qbf(
     scale_mma_base: torch.Tensor,
     handle: int,
     angles: torch.Tensor | None = None,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(
         plan_from_handle(handle), "quantization.mla_norm_mxfp8", projected.device
@@ -260,6 +325,8 @@ def _execute_no_qbf(
         scale_rows_base,
         scale_mma_base,
         angles=angles,
+        cos=cos,
+        sin=sin,
     )
 
 
@@ -274,6 +341,8 @@ def _fake_no_qbf(
     scale_mma_base,
     handle,
     angles=None,
+    cos=None,
+    sin=None,
 ):
     pass
 
@@ -292,6 +361,8 @@ def _execute_no_scale_rows(
     scale_mma_base: torch.Tensor,
     handle: int,
     angles: torch.Tensor | None = None,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(
         plan_from_handle(handle), "quantization.mla_norm_mxfp8", projected.device
@@ -306,6 +377,8 @@ def _execute_no_scale_rows(
         None,
         scale_mma_base,
         angles=angles,
+        cos=cos,
+        sin=sin,
     )
 
 
@@ -320,6 +393,8 @@ def _fake_no_scale_rows(
     scale_mma_base,
     handle,
     angles=None,
+    cos=None,
+    sin=None,
 ):
     pass
 
@@ -337,6 +412,8 @@ def _execute_opt(
     scale_mma_base: torch.Tensor,
     handle: int,
     angles: torch.Tensor | None = None,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(
         plan_from_handle(handle), "quantization.mla_norm_mxfp8", projected.device
@@ -351,6 +428,8 @@ def _execute_opt(
         None,
         scale_mma_base,
         angles=angles,
+        cos=cos,
+        sin=sin,
     )
 
 
@@ -364,6 +443,8 @@ def _fake_opt(
     scale_mma_base,
     handle,
     angles=None,
+    cos=None,
+    sin=None,
 ):
     pass
 
@@ -380,6 +461,8 @@ def run(
     *,
     plan,
     angles=None,
+    cos=None,
+    sin=None,
 ):
     if query is None and scale_rows_base is None:
         _execute_opt(
@@ -391,6 +474,8 @@ def run(
             scale_mma_base,
             plan.handle,
             angles,
+            cos,
+            sin,
         )
         return
     if query is None:
@@ -404,6 +489,8 @@ def run(
             scale_mma_base,
             plan.handle,
             angles,
+            cos,
+            sin,
         )
         return
     if scale_rows_base is None:
@@ -417,6 +504,8 @@ def run(
             scale_mma_base,
             plan.handle,
             angles,
+            cos,
+            sin,
         )
         return
     _execute(
@@ -430,4 +519,6 @@ def run(
         scale_mma_base,
         plan.handle,
         angles,
+        cos,
+        sin,
     )

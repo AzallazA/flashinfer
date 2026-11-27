@@ -463,7 +463,7 @@ def knob_values(query):
         if fp4 and query.output_mode == "provided"
         else (None,),
         programmatic_serialization=(False, True) if ready_small_mxfp8 else (False,),
-        evict_first=(False, True) if ready_small_mxfp8 else (False,),
+        evict_first=(False,),
     )
 
 
@@ -784,7 +784,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=38,
+    candidate_contract_version=39,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

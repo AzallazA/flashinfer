@@ -22,6 +22,8 @@ class Query:
     split_angles: bool = False
     write_qbf: bool = True
     write_scale_rows: bool = True
+    # Optional trailing KV rotary dimension (0 disables KV RoPE; 64 fuses it via cos/sin).
+    kv_rope_dim: int = 0
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,10 @@ def validate_query(query, device):
         raise TypeError("write_scale_rows setting must be boolean")
     if query.split_angles and not query.fuse_kv_rope:
         raise ValueError("split rotary angles require fused KV RoPE")
+    if type(query.kv_rope_dim) is not int or query.kv_rope_dim not in (0, 64):
+        raise ValueError("kv_rope_dim must be 0 or 64")
+    if query.fuse_kv_rope and query.kv_rope_dim > 0:
+        raise ValueError("fuse_kv_rope and kv_rope_dim are mutually exclusive")
     if (
         type(query.rows) is not int
         or not 0 < query.rows <= 2**31 - 1
@@ -74,7 +80,7 @@ def validate_config(query, config, device):
 
 TUNING = TuningContract(
     component_id="quantization.mla_norm_mxfp8",
-    query_schema_version=3,
+    query_schema_version=4,
     config_schema_version=1,
     query_fields=frozenset(f.name for f in fields(Query)),
     config_fields=frozenset({"programmatic_serialization"}),

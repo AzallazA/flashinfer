@@ -305,7 +305,11 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     def memory(config, device):
         if config.backend == "a16_tc_gemv":
             from b12x._lib.scratch import scratch_buffer_spec
-            from ._tc_gemv import wo_a16_tc_gemv_scratch_bytes
+            from ._tc_gemv import (
+                _WOA_FLAGS_CACHE,
+                wo_a16_tc_gemv_flags_bytes,
+                wo_a16_tc_gemv_scratch_bytes,
+            )
 
             nbytes = wo_a16_tc_gemv_scratch_bytes(
                 caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
@@ -317,7 +321,26 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     device=torch.device("cuda", device.ordinal),
                 ),
             )
-            return MemoryRequirements(scratch=scratch, persistent=())
+            persistent = ()
+            if config.wo_a_split_k > 1:
+                fbytes = wo_a16_tc_gemv_flags_bytes(
+                    caps.groups, caps.rank, config.wo_a_split_k
+                )
+                fkey = (
+                    device.ordinal,
+                    caps.groups,
+                    caps.rank,
+                    caps.group_width,
+                    config.wo_a_split_k,
+                )
+                persistent = (
+                    PersistentMemory(
+                        ("wo_projection.a16_woa_flags", *fkey),
+                        fbytes,
+                        fbytes if fkey in _WOA_FLAGS_CACHE else 0,
+                    ),
+                )
+            return MemoryRequirements(scratch=scratch, persistent=persistent)
         scratch = _materialize_wo_projection_scratch(
             caps, config=config
         ).scratch_specs()
@@ -407,10 +430,24 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         config = selection.config
         if config.backend == "a16_tc_gemv":
             from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
-            from ._tc_gemv import compile_grouped_woa_tc_gemv
+            from ._tc_gemv import (
+                cached_wo_a16_tc_gemv_flags,
+                compile_grouped_woa_tc_gemv,
+            )
 
             a_fn = compile_grouped_woa_tc_gemv(device.ordinal, *_a16_woa_args(config))
             b_fn = compile_mxfp8_tc_gemv(device.ordinal, *_a16_wob_args(config))
+            woa_flags = (
+                cached_wo_a16_tc_gemv_flags(
+                    torch.device("cuda", device.ordinal),
+                    caps.groups,
+                    caps.rank,
+                    caps.group_width,
+                    config.wo_a_split_k,
+                )
+                if config.wo_a_split_k > 1
+                else None
+            )
             return _PreparedWO(
                 _A16WOScratchState(caps, config),
                 query,
@@ -420,7 +457,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 None,
                 a16_wo_a=a_fn,
                 a16_wo_b=b_fn,
-                a16_woa_flags=None,
+                a16_woa_flags=woa_flags,
                 a16_split_k=config.wo_a_split_k,
             )
         from b12x._lib.dense_gemm.preparation import (
@@ -516,14 +553,9 @@ class _A16WOScratchState:
             splitk_scratch = storage[tmp_bytes : tmp_bytes + splitk_bytes].view(
                 torch.float32
             )
-            n_blocks = self.caps.groups * ((self.caps.rank + 15) // 16)
-            flags_start = tmp_bytes + splitk_bytes
-            splitk_flags = storage[flags_start : flags_start + n_blocks * 4].view(
-                torch.uint32
-            )
         else:
             splitk_scratch = None
-            splitk_flags = None
+        splitk_flags = None
         if out is None:
             out = torch.empty(
                 (tokens, self.caps.hidden),
@@ -796,15 +828,7 @@ class _PreparedWO:
             from b12x._lib.utils.device import cuda_stream_to_int
 
             stream_int = cuda_stream_to_int(stream)
-            flags = binding.tmp_q if self.a16_split_k > 1 else None
-            if flags is not None:
-                if stream_int is not None:
-                    with torch.cuda.stream(
-                        torch.cuda.ExternalStream(stream_int, device=flags.device)
-                    ):
-                        flags.zero_()
-                else:
-                    flags.zero_()
+            flags = self.a16_woa_flags if self.a16_split_k > 1 else None
             self.a16_wo_a(
                 binding.source_tgd,
                 None,
@@ -903,15 +927,7 @@ class _PreparedWO:
             from b12x._lib.utils.device import cuda_stream_to_int
 
             stream_int = cuda_stream_to_int(stream)
-            flags = binding.tmp_q if self.a16_split_k > 1 else None
-            if flags is not None:
-                if stream_int is not None:
-                    with torch.cuda.stream(
-                        torch.cuda.ExternalStream(stream_int, device=flags.device)
-                    ):
-                        flags.zero_()
-                else:
-                    flags.zero_()
+            flags = self.a16_woa_flags if self.a16_split_k > 1 else None
             self.a16_wo_a(
                 binding.o,
                 binding.positions,
