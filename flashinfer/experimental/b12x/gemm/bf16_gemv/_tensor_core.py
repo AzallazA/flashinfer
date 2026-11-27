@@ -13,6 +13,8 @@ CTA before exit (CUDA-graph safe).
 
 from __future__ import annotations
 
+from threading import Lock
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -36,6 +38,15 @@ TC_SPLIT_K_VALUES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 28, 40, 56, 80)
 _LANES = 32
 
 _TC_SPLITK_MAX_STREAMS = 4
+# Fixed-capacity per-device pool tiers: 4 stream slots x 512 KiB = 2 MiB (one
+# VMM granule), covering every decode shape up to 1024 CTA-tiles without
+# moving any captured CUDA-graph pointer. Larger shapes fall back to a shared
+# power-of-two tier so pointers remain immutable once allocated.
+_TC_SPLITK_DEFAULT_SCRATCH_SLOT_BYTES = 512 * 1024
+_TC_SPLITK_DEFAULT_FLAGS_SLOT_ELEMS = 1024
+_TC_SPLITK_POOL_LOCK = Lock()
+_TC_SPLITK_SCRATCH_POOLS: dict[tuple[int, int], torch.Tensor] = {}
+_TC_SPLITK_FLAGS_POOLS: dict[tuple[int, int], torch.Tensor] = {}
 _TC_SPLITK_BUFFERS: dict[
     tuple[int, int, int, int, int],
     tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]],
@@ -99,30 +110,105 @@ def tc_splitk_flags_bytes(n: int, split_k: int) -> int:
     return ((int(n) + 15) // 16) * 4
 
 
+def _tc_splitk_scratch_tier_bytes(scratch_bytes: int) -> int:
+    required = int(scratch_bytes)
+    if required <= _TC_SPLITK_DEFAULT_SCRATCH_SLOT_BYTES:
+        return _TC_SPLITK_DEFAULT_SCRATCH_SLOT_BYTES
+    return 1 << (required - 1).bit_length()
+
+
+def _tc_splitk_flags_tier_elems(n_blocks: int) -> int:
+    required = int(n_blocks)
+    if required <= _TC_SPLITK_DEFAULT_FLAGS_SLOT_ELEMS:
+        return _TC_SPLITK_DEFAULT_FLAGS_SLOT_ELEMS
+    return 1 << (required - 1).bit_length()
+
+
+def tc_splitk_pool_memory(
+    device_ordinal: int, max_rows: int, n: int, split_k: int
+) -> tuple[tuple[tuple[object, ...], int, int], ...]:
+    """Return shared persistent pool accounting entries for split-K TC-GEMV."""
+    if split_k <= 1:
+        return ()
+    ordinal = int(device_ordinal)
+    n_blocks = (int(n) + 15) // 16
+    scratch_tier = _tc_splitk_scratch_tier_bytes(
+        tc_splitk_scratch_bytes(max_rows, n, split_k)
+    )
+    flags_tier = _tc_splitk_flags_tier_elems(n_blocks)
+    scratch_total = scratch_tier * _TC_SPLITK_MAX_STREAMS
+    flags_total = flags_tier * 4 * _TC_SPLITK_MAX_STREAMS
+    scratch_key = (ordinal, scratch_tier)
+    flags_key = (ordinal, flags_tier)
+    with _TC_SPLITK_POOL_LOCK:
+        scratch_resident = (
+            scratch_total if scratch_key in _TC_SPLITK_SCRATCH_POOLS else 0
+        )
+        flags_resident = flags_total if flags_key in _TC_SPLITK_FLAGS_POOLS else 0
+    return (
+        (
+            ("bf16_gemv.tc_splitk.scratch", ordinal, scratch_tier),
+            scratch_total,
+            scratch_resident,
+        ),
+        (
+            ("bf16_gemv.tc_splitk.flags", ordinal, flags_tier),
+            flags_total,
+            flags_resident,
+        ),
+    )
+
+
 def tc_splitk_buffers(
     device: torch.device, max_rows: int, n: int, k: int, split_k: int
 ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
-    """Return a stream-isolated pool of scratch and zero-initialized flags tensors."""
-    m_tiles = (int(max_rows) + 7) // 8
-    key = (int(device.index or 0), int(n), int(k), m_tiles, int(split_k))
-    cached = _TC_SPLITK_BUFFERS.get(key)
-    if cached is not None:
-        return cached
+    """Return stream-isolated views sliced from fixed-capacity per-device pools.
+
+    All shapes that fit within a pool tier share one contiguous backing tensor
+    per device (one 2 MiB granule for the default tier), avoiding per-shape VMM
+    fragmentation while keeping captured CUDA-graph pointers permanently stable.
+    """
+    ordinal = int(device.index or 0)
     n_blocks = (int(n) + 15) // 16
-    scratches = tuple(
-        torch.empty(
-            (n_blocks * int(split_k) * m_tiles * 128,),
-            dtype=torch.float32,
-            device=device,
+    m_tiles = (int(max_rows) + 7) // 8
+    scratch_elems = n_blocks * int(split_k) * m_tiles * 128
+    scratch_bytes = scratch_elems * 4
+    scratch_tier = _tc_splitk_scratch_tier_bytes(scratch_bytes)
+    flags_tier = _tc_splitk_flags_tier_elems(n_blocks)
+    key = (ordinal, int(n), int(k), m_tiles, int(split_k))
+    with _TC_SPLITK_POOL_LOCK:
+        cached = _TC_SPLITK_BUFFERS.get(key)
+        if cached is not None:
+            return cached
+        scratch_pool_key = (ordinal, scratch_tier)
+        scratch_pool = _TC_SPLITK_SCRATCH_POOLS.get(scratch_pool_key)
+        if scratch_pool is None:
+            with torch.inference_mode(False):
+                scratch_pool = torch.empty(
+                    (_TC_SPLITK_MAX_STREAMS, scratch_tier // 4),
+                    dtype=torch.float32,
+                    device=device,
+                )
+            _TC_SPLITK_SCRATCH_POOLS[scratch_pool_key] = scratch_pool
+        flags_pool_key = (ordinal, flags_tier)
+        flags_pool = _TC_SPLITK_FLAGS_POOLS.get(flags_pool_key)
+        if flags_pool is None:
+            with torch.inference_mode(False):
+                flags_pool = torch.zeros(
+                    (_TC_SPLITK_MAX_STREAMS, flags_tier),
+                    dtype=torch.uint32,
+                    device=device,
+                )
+            _TC_SPLITK_FLAGS_POOLS[flags_pool_key] = flags_pool
+        scratches = tuple(
+            scratch_pool[slot, :scratch_elems]
+            for slot in range(_TC_SPLITK_MAX_STREAMS)
         )
-        for _ in range(_TC_SPLITK_MAX_STREAMS)
-    )
-    flags = tuple(
-        torch.zeros((n_blocks,), dtype=torch.uint32, device=device)
-        for _ in range(_TC_SPLITK_MAX_STREAMS)
-    )
-    _TC_SPLITK_BUFFERS[key] = (scratches, flags)
-    return scratches, flags
+        flags = tuple(
+            flags_pool[slot, :n_blocks] for slot in range(_TC_SPLITK_MAX_STREAMS)
+        )
+        _TC_SPLITK_BUFFERS[key] = (scratches, flags)
+        return scratches, flags
 
 
 @dsl_user_op

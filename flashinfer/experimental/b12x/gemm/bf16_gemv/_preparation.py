@@ -211,32 +211,18 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
     def memory(config, device):
         TUNING.validate_config(query, config, device)
         if config.backend == "tc" and config.split_k > 1:
-            from ._tensor_core import (
-                _TC_SPLITK_BUFFERS,
-                _TC_SPLITK_MAX_STREAMS,
-                tc_splitk_flags_bytes,
-                tc_splitk_scratch_bytes,
-            )
+            from ._tensor_core import tc_splitk_pool_memory
 
-            m_tiles = (query.max_rows + 7) // 8
-            total = (
-                tc_splitk_scratch_bytes(
-                    query.max_rows, query.out_features, config.split_k
+            entries = tuple(
+                PersistentMemory(owner, required, resident)
+                for owner, required, resident in tc_splitk_pool_memory(
+                    device.ordinal,
+                    query.max_rows,
+                    query.out_features,
+                    config.split_k,
                 )
-                + tc_splitk_flags_bytes(query.out_features, config.split_k)
-            ) * _TC_SPLITK_MAX_STREAMS
-            key = (
-                device.ordinal,
-                query.out_features,
-                query.in_features,
-                m_tiles,
-                config.split_k,
             )
-            resident = total if key in _TC_SPLITK_BUFFERS else 0
-            return MemoryRequirements(
-                (),
-                (PersistentMemory(("bf16_gemv.tc_splitk", *key), total, resident),),
-            )
+            return MemoryRequirements((), entries)
         return MemoryRequirements()
 
     def materialize(selection, device):
