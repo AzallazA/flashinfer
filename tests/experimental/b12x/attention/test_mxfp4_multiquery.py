@@ -1511,6 +1511,7 @@ def test_multiquery_hierarchical_1m_capacity_parity_against_streaming():
             state.run(binding)
 
         base_pt = page_table.clone()
+        snapshots = []
         try:
             for aw in (32768, 131072, 262144, 300003, 0):
                 page_table.copy_(base_pt)
@@ -1542,41 +1543,52 @@ def test_multiquery_hierarchical_1m_capacity_parity_against_streaming():
                 graph.replay()
                 torch.cuda.synchronize()
                 assert int(binding.runtime.scratch["state"].count_nonzero().item()) == 0
-
-                ref_i, ref_v, ref_cand, ref_cand_n = (
-                    _run_streaming_hierarchical_reference(
-                        q_mxfp4=q_mxfp4,
-                        q_scales=q_scales,
-                        query_weights=query_weights,
-                        pool=pool,
-                        page_table=page_table,
-                        cache_lengths=cache_lengths,
-                        active_width=active_width,
-                        page_size=page_size,
-                        width=width,
-                        ctas=4,
+                snapshots.append(
+                    (
+                        aw,
+                        page_table.clone(),
+                        cache_lengths.clone(),
+                        out_i.clone(),
+                        out_v.clone(),
+                        cand_i.clone(),
+                        cand_n.clone(),
                     )
-                )
-                _assert_hierarchical_parity_vs_streaming(
-                    got_i=out_i,
-                    got_v=out_v,
-                    got_cand=cand_i,
-                    got_cand_n=cand_n,
-                    ref_i=ref_i,
-                    ref_v=ref_v,
-                    ref_cand=ref_cand,
-                    ref_cand_n=ref_cand_n,
-                    q_mxfp4=q_mxfp4,
-                    q_scales=q_scales,
-                    query_weights=query_weights,
-                    pool=pool,
-                    page_table=page_table,
-                    cache_lengths=cache_lengths,
-                    active_width=aw,
-                    page_size=page_size,
                 )
         finally:
             graph.reset()
+
+    for aw, snap_pt, snap_lens, got_i, got_v, got_cand, got_cand_n in snapshots:
+        active_width.fill_(aw)
+        ref_i, ref_v, ref_cand, ref_cand_n = _run_streaming_hierarchical_reference(
+            q_mxfp4=q_mxfp4,
+            q_scales=q_scales,
+            query_weights=query_weights,
+            pool=pool,
+            page_table=snap_pt,
+            cache_lengths=snap_lens,
+            active_width=active_width,
+            page_size=page_size,
+            width=width,
+            ctas=4,
+        )
+        _assert_hierarchical_parity_vs_streaming(
+            got_i=got_i,
+            got_v=got_v,
+            got_cand=got_cand,
+            got_cand_n=got_cand_n,
+            ref_i=ref_i,
+            ref_v=ref_v,
+            ref_cand=ref_cand,
+            ref_cand_n=ref_cand_n,
+            q_mxfp4=q_mxfp4,
+            q_scales=q_scales,
+            query_weights=query_weights,
+            pool=pool,
+            page_table=snap_pt,
+            cache_lengths=snap_lens,
+            active_width=aw,
+            page_size=page_size,
+        )
 
 
 @pytest.mark.parametrize("hierarchical", [False, True])
