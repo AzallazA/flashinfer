@@ -272,3 +272,193 @@ def test_mxfp4_plan_rejects_split_routes_and_preserves_fp8_routes(route):
         dsa_indexer.Caps(**capacities, cache_format="fp8", route=route).route == route
     )
     _validate_query(replace(query, cache_format="fp8", route=route), None)
+
+
+def test_multiquery_hierarchical_1m_capacity_spec_and_scratch_budget():
+    from types import SimpleNamespace
+    import torch
+    from b12x.attention import dsa_indexer
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_hierarchical_spec,
+        workspace_layout,
+    )
+    from b12x.attention.dsa_indexer._mxfp4_tuning import default_fused_config
+    from b12x.attention.dsa_indexer._tuning import DsaIndexerConfig
+    from b12x.preparation import DeviceIdentity
+
+    device = SimpleNamespace(
+        identity=DeviceIdentity("nvidia", (12, 0), 188, "Blackwell")
+    )
+    # DS41 1M context (page_size=128, max_page_table_width=8192 -> max_blocks=131072).
+    expected_block_mib = {
+        8: 2.0,
+        16: 4.0,
+        64: 16.0,
+        96: 24.0,
+        128: 32.0,
+        512: 128.0,
+    }
+    for rows, block_mib in expected_block_mib.items():
+        caps = dsa_indexer.Caps(
+            device="cpu",
+            num_q_heads=32,
+            max_q_rows=rows,
+            max_page_table_width=8192,
+            topk=512,
+            page_size=128,
+            cache_format="mxfp4",
+            candidate_topk_blocks=2048,
+        )
+        query = dsa_indexer.plan(caps).query
+        config = DsaIndexerConfig(
+            backend="native", mxfp4=default_fused_config(query, device.identity)
+        )
+        spec = _multiquery_hierarchical_spec(query, config, device)
+        assert spec is not None
+        q_tile, ctas, max_blocks = spec
+        assert q_tile == 4
+        assert max_blocks == 131072
+        assert ctas >= 1
+        layout = workspace_layout(caps, query, config, device)
+        block_view = next(v for v in layout.views if v[0] == "block_values_u16")
+        assert block_view[1] == (rows, 131072)
+        assert block_view[2] == torch.int16
+        assert block_view[4] == int(block_mib * 1024 * 1024)
+        # Total transient scratch stays strictly bounded inside DS41's arena.
+        assert layout.nbytes < (block_mib + 4.0) * 1024 * 1024
+
+    # P=1, >1M context, and >128 MiB uint16 block-max buffers fall back cleanly.
+    for rows, pt_width in ((1, 8192), (8, 8193), (1024, 8192)):
+        caps = dsa_indexer.Caps(
+            device="cpu",
+            num_q_heads=32,
+            max_q_rows=rows,
+            max_page_table_width=pt_width,
+            topk=512,
+            page_size=128,
+            cache_format="mxfp4",
+            candidate_topk_blocks=2048,
+        )
+        query = dsa_indexer.plan(caps).query
+        config = DsaIndexerConfig(
+            backend="native", mxfp4=default_fused_config(query, device.identity)
+        )
+        assert _multiquery_hierarchical_spec(query, config, device) is None
+
+
+def test_multiquery_dense_small_p_and_optional_request_operands():
+    import inspect
+    from types import SimpleNamespace
+    import torch
+    from b12x.attention import dsa_indexer
+    from b12x.attention.dsa_indexer._mxfp4_preparation import _multiquery_dense_spec
+    from b12x.attention.dsa_indexer._mxfp4_tuning import default_fused_config
+    from b12x.attention.dsa_indexer._tuning import DsaIndexerConfig
+    from b12x.preparation import DeviceIdentity
+
+    bind_params = inspect.signature(dsa_indexer.bind).parameters
+    assert "request_ids" in bind_params
+    assert "query_start_loc" in bind_params
+
+    device = SimpleNamespace(
+        identity=DeviceIdentity("nvidia", (12, 0), 188, "Blackwell")
+    )
+    pt_width = 16  # width = 2048 > 512
+
+    def _plan_spec(
+        rows,
+        page_table,
+        *,
+        request_ids=None,
+        query_start_loc=None,
+        mode="decode",
+        max_candidates=0,
+    ):
+        caps = dsa_indexer.Caps(
+            device="cpu",
+            num_q_heads=32,
+            max_q_rows=rows,
+            max_page_table_width=pt_width,
+            topk=512,
+            page_size=128,
+            cache_format="mxfp4",
+            mode=mode,
+            max_candidates=max_candidates,
+        )
+        tensors = dict(
+            q_mxfp4=torch.empty((rows, 32, 64), dtype=torch.uint8),
+            q_scales=torch.empty((rows, 32, 4), dtype=torch.uint8),
+            query_weights=torch.empty((rows, 32), dtype=torch.bfloat16),
+            index_k_cache=torch.empty((1, 128 * 68), dtype=torch.uint8),
+            page_table=page_table,
+            cache_lengths=torch.empty((rows,), dtype=torch.int32),
+            active_width=torch.empty((1,), dtype=torch.int32),
+            output_indices=torch.empty((rows, 512), dtype=torch.int32),
+        )
+        if request_ids is not None:
+            tensors["request_ids"] = request_ids
+        if query_start_loc is not None:
+            tensors["query_start_loc"] = query_start_loc
+        inv = dsa_indexer.invocation_from_tensors(caps, **tensors)
+        query = dsa_indexer.plan(caps, invocation=inv).query
+        config = DsaIndexerConfig(
+            backend="native", mxfp4=default_fused_config(query, device.identity)
+        )
+        return inv, _multiquery_dense_spec(query, config, device)
+
+    # Without request_ids / query_start_loc, operand keys stay unchanged (0 cache churn).
+    inv_plain, spec_plain = _plan_spec(8, torch.zeros((8, pt_width), dtype=torch.int32))
+    assert "request_ids" not in inv_plain["operands"]
+    assert "query_start_loc" not in inv_plain["operands"]
+    assert spec_plain is None  # ungrouped P=8 per-row table stays on fused kernel
+
+    # C1 verify (P=8, shared [1, W] or broadcast [8, W]) unlocks MultiQueryFusedMXFP4.
+    _, spec_c1_shared = _plan_spec(8, torch.zeros((1, pt_width), dtype=torch.int32))
+    assert spec_c1_shared is not None
+    _, spec_c1_bcast = _plan_spec(
+        8, torch.zeros((1, pt_width), dtype=torch.int32).expand(8, -1)
+    )
+    assert spec_c1_bcast is not None
+
+    # Explicit request_ids / query_start_loc unlock P<16 regardless of B vs P!
+    inv_req, spec_c1_req = _plan_spec(
+        8,
+        torch.zeros((1, pt_width), dtype=torch.int32),
+        request_ids=torch.zeros((8,), dtype=torch.int32),
+    )
+    assert inv_req["operands"]["request_ids"]["shape"] == (8,)
+    assert "query_start_loc" not in inv_req["operands"]
+    assert spec_c1_req is not None
+
+    inv_qsl, spec_c4_qsl = _plan_spec(
+        4,
+        torch.zeros((4, pt_width), dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32),
+    )
+    assert inv_qsl["operands"]["query_start_loc"]["shape"] == (5,)
+    assert "request_ids" not in inv_qsl["operands"]
+    assert spec_c4_qsl is not None
+
+    # Compact [B, W] page table at P=8, B=4 (C4 verify) unlocks even if request_ids
+    # is only supplied at bind time.
+    _, spec_c4_verify = _plan_spec(8, torch.zeros((4, pt_width), dtype=torch.int32))
+    assert spec_c4_verify is not None
+
+    # P=1 decode and candidate reindex never activate multi-query dense.
+    _, spec_p1 = _plan_spec(
+        1,
+        torch.zeros((1, pt_width), dtype=torch.int32),
+        request_ids=torch.zeros((1,), dtype=torch.int32),
+    )
+    assert spec_p1 is None
+    _, spec_cand = _plan_spec(
+        8,
+        torch.zeros((1, pt_width), dtype=torch.int32),
+        max_candidates=1024,
+    )
+    assert spec_cand is None
+    # Prefill mode with shared page table works cleanly too.
+    _, spec_prefill = _plan_spec(
+        8, torch.zeros((1, pt_width), dtype=torch.int32), mode="prefill"
+    )
+    assert spec_prefill is not None

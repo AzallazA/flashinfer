@@ -128,12 +128,24 @@ def _kernel(query, config, device):
     return DSAFusedIndexerKernel(**resolve_fused_mxfp4_kwargs(query, config, device))
 
 
+_MAX_MQ_HIER_BLOCKS = 131072
+_MAX_MQ_HIER_BLOCK_ELEMENTS = 67108864  # <= 128 MiB uint16 block-max buffer
+
+
 def _explicit_request_page_table(query) -> bool:
+    if (
+        query.operands.get("request_ids") is not None
+        or query.operands.get("query_start_loc") is not None
+    ):
+        return True
     pt = query.operands.get("page_table")
     if pt is None:
         return False
     pt_rows = int(pt["shape"][0])
-    return pt_rows not in (1, query.max_q_rows)
+    pt_row_stride = int(pt["strides"][0])
+    if pt_rows == 1 or pt_row_stride == 0:
+        return True
+    return pt_rows != query.max_q_rows
 
 
 def _multiquery_dense_spec(query, config, device):
@@ -181,9 +193,12 @@ def _multiquery_hierarchical_spec(query, config, device):
         return None
     width = query.max_page_table_width * query.page_size
     max_blocks = max(1, (width + 7) // 8)
-    # Keep direct uint16 block-max buffer bounded (<= 256K context / 32768 blocks);
-    # larger capacities use the bounded streaming HierarchicalFusedMXFP4 fallback.
-    if max_blocks > 32768:
+    # Keep direct uint16 block-max buffer bounded (<= 1M context / 131072 blocks
+    # and <= 128 MiB total uint16 scratch); larger capacities fall back to the
+    # bounded streaming HierarchicalFusedMXFP4 path.
+    if max_blocks > _MAX_MQ_HIER_BLOCKS or (
+        query.max_q_rows * max_blocks > _MAX_MQ_HIER_BLOCK_ELEMENTS
+    ):
         return None
     from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
 
@@ -589,7 +604,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 4, spec_key
+            "attention.indexer.mxfp4_multiquery_local", 5, spec_key
         ),
     )
     merge = None
@@ -645,7 +660,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 4, spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 5, spec_key
         ),
     )
     merge_expand = b12x_compile(

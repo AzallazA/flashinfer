@@ -1239,11 +1239,15 @@ class MultiQueryHierarchicalMXFP4:
                 if (base_col < ext_q) & (base_col < end):
                     prow_idx = Int32(q_page_rows[ql])
                     if (last_prow < Int32(0)) | (
-                        (prow_idx != last_prow) & (page_row_stride != Int64(0))
+                        (prow_idx != last_prow)
+                        & ((page_row_stride != Int64(0)) | (request_mode == Int32(1)))
                     ):
+                        prow_valid = (request_mode != Int32(1)) | (
+                            (prow_idx >= Int32(0)) & (prow_idx < num_requests)
+                        )
                         prow = Int64(prow_idx) * page_row_stride
                         p0 = Int32(-1)
-                        if pcol0 < page_width:
+                        if prow_valid & (pcol0 < page_width):
                             raw_p0 = Int32(pages[prow + Int64(pcol0)])
                             if (raw_p0 >= Int32(0)) & (Int64(raw_p0) < pool_pages):
                                 p0 = raw_p0
@@ -1251,7 +1255,7 @@ class MultiQueryHierarchicalMXFP4:
                             p1 = p0
                             if cutlass.const_expr(self.page_size == 8):
                                 p1 = Int32(-1)
-                                if pcol1 < page_width:
+                                if prow_valid & (pcol1 < page_width):
                                     raw_p1 = Int32(pages[prow + Int64(pcol1)])
                                     if (raw_p1 >= Int32(0)) & (
                                         Int64(raw_p1) < pool_pages
@@ -1259,7 +1263,7 @@ class MultiQueryHierarchicalMXFP4:
                                         p1 = raw_p1
                             elif pcol1 != pcol0:
                                 p1 = Int32(-1)
-                                if pcol1 < page_width:
+                                if prow_valid & (pcol1 < page_width):
                                     raw_p1 = Int32(pages[prow + Int64(pcol1)])
                                     if (raw_p1 >= Int32(0)) & (
                                         Int64(raw_p1) < pool_pages
