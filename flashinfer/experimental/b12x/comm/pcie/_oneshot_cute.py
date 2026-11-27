@@ -47,6 +47,7 @@ from ._cute_intrinsics import (
     ld_relaxed_gpu_u32,
     ld_acquire_sys_global_v4_u32,
     ld_relaxed_sys_global_v4_u32,
+    nanosleep_u32,
     pack_f32x2_to_bf16x2,
     pack_f32x2_to_f16x2,
     pcie_arrive_and_wait,
@@ -82,6 +83,28 @@ _RMS_PARTIAL_OFFSET = 150_272
 _REG_PACKS = 3
 
 _DTYPE_PACK_ELEMS = {"float32": 4, "float16": 8, "bfloat16": 8}
+_DEFAULT_WAIT_NANOSLEEP_NS = 64
+_MAX_WAIT_NANOSLEEP_NS = 1_000_000
+
+
+def _validate_wait_nanosleep_ns(value: int) -> int:
+    ns = int(value)
+    if not 0 <= ns <= _MAX_WAIT_NANOSLEEP_NS:
+        raise ValueError(
+            "B12X_PCIE_ONESHOT_NANOSLEEP_NS must be in "
+            f"[0, {_MAX_WAIT_NANOSLEEP_NS}], got {ns}"
+        )
+    return ns
+
+
+def _oneshot_nanosleep_ns_from_env() -> int:
+    raw = os.getenv(
+        "B12X_PCIE_ONESHOT_NANOSLEEP_NS", str(_DEFAULT_WAIT_NANOSLEEP_NS)
+    ).strip()
+    if not raw:
+        return _DEFAULT_WAIT_NANOSLEEP_NS
+    return _validate_wait_nanosleep_ns(int(raw))
+
 
 # CUDA graph capture must never be the first call that compiles or loads a
 # specialization.  These process-local keys record successful launcher
@@ -91,11 +114,16 @@ _PREPARED_FUSED_ONESHOT_LAUNCHERS: set[tuple[object, ...]] = set()
 
 
 class _PackedMath:
-    def __init__(self, dtype_name: str) -> None:
+    def __init__(
+        self,
+        dtype_name: str,
+        wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
+    ) -> None:
         if dtype_name not in _DTYPE_PACK_ELEMS:
             raise ValueError(f"unsupported oneshot dtype {dtype_name!r}")
         self._dtype_name = dtype_name
         self._pack_elems = _DTYPE_PACK_ELEMS[dtype_name]
+        self._wait_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
 
     @cute.jit
     def _publish_bf16_words(self, address: Int64, words) -> None:
@@ -133,6 +161,9 @@ class _PackedMath:
                         | ((words[word] & Uint32(0xFFFF)) == Uint32(0))
                         | ((words[word] & Uint32(0xFFFF0000)) == Uint32(0))
                     )
+            if cutlass.const_expr(self._wait_nanosleep_ns > 0):
+                if waiting:
+                    nanosleep_u32(Uint32(self._wait_nanosleep_ns))
         for source_rank in cutlass.range_constexpr(self._world_size):
             self._accumulate_words(
                 accumulator,
@@ -172,6 +203,9 @@ class _PackedMath:
                         | ((words[word] & Uint32(0xFFFF)) == Uint32(0))
                         | ((words[word] & Uint32(0xFFFF0000)) == Uint32(0))
                     )
+            if cutlass.const_expr(self._wait_nanosleep_ns > 0):
+                if waiting:
+                    nanosleep_u32(Uint32(self._wait_nanosleep_ns))
         encoded_self = cute.make_rmem_tensor((4,), Uint32)
         for word in cutlass.range_constexpr(4):
             value = self_words[word]
@@ -327,8 +361,14 @@ class _OneshotLaunch(_PackedMath):
         transport: str,
         threads: int,
         has_addend: bool = False,
+        wait_nanosleep_ns: int | None = None,
     ) -> None:
-        super().__init__(dtype_name)
+        resolved_nanosleep_ns = (
+            _oneshot_nanosleep_ns_from_env()
+            if wait_nanosleep_ns is None
+            else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+        )
+        super().__init__(dtype_name, wait_nanosleep_ns=resolved_nanosleep_ns)
         if transport not in (
             "pull",
             "tp2_remote_push",
@@ -494,6 +534,7 @@ class _OneshotLaunch(_PackedMath):
                 peer_slot0,
                 wait_slot0,
                 Int64(_PEER_SLOT_BYTES),
+                nanosleep_ns=self._wait_nanosleep_ns,
             )
         cute.arch.sync_threads()
 
@@ -792,6 +833,9 @@ class _OneshotLaunch(_PackedMath):
                                     | ((words[word] & Uint32(0xFFFF)) == Uint32(0))
                                     | ((words[word] & Uint32(0xFFFF0000)) == Uint32(0))
                                 )
+                            if cutlass.const_expr(self._wait_nanosleep_ns > 0):
+                                if waiting:
+                                    nanosleep_u32(Uint32(self._wait_nanosleep_ns))
                         st_global_v4_u32(
                             output_base + slot_pack * Int64(16),
                             gathered[0],
@@ -883,6 +927,8 @@ class _OneshotLaunch(_PackedMath):
                                 | (flag[3] ^ expected)
                             )
                             while waiting != Uint32(0):
+                                if cutlass.const_expr(self._wait_nanosleep_ns > 0):
+                                    nanosleep_u32(Uint32(self._wait_nanosleep_ns))
                                 flag = ld_relaxed_sys_global_v4_u32(address)
                                 waiting = (
                                     (flag[0] ^ expected)
@@ -934,6 +980,8 @@ class _OneshotLaunch(_PackedMath):
                                 line = ld_relaxed_sys_global_v4_u32(line_address)
                                 waiting = (line[1] ^ expected) | (line[3] ^ expected)
                                 while waiting != Uint32(0):
+                                    if cutlass.const_expr(self._wait_nanosleep_ns > 0):
+                                        nanosleep_u32(Uint32(self._wait_nanosleep_ns))
                                     line = ld_relaxed_sys_global_v4_u32(line_address)
                                     waiting = (line[1] ^ expected) | (
                                         line[3] ^ expected
@@ -1083,6 +1131,8 @@ class _OneshotLaunch(_PackedMath):
                         | (flag[3] ^ expected_generation)
                     )
                     while waiting != Uint32(0):
+                        if cutlass.const_expr(self._wait_nanosleep_ns > 0):
+                            nanosleep_u32(Uint32(self._wait_nanosleep_ns))
                         flag = ld_relaxed_sys_global_v4_u32(
                             local_poll_base + flag_offset
                         )
@@ -1171,6 +1221,8 @@ class _OneshotLaunch(_PackedMath):
                         line[3] ^ expected_generation
                     )
                     while waiting != Uint32(0):
+                        if cutlass.const_expr(self._wait_nanosleep_ns > 0):
+                            nanosleep_u32(Uint32(self._wait_nanosleep_ns))
                         line = ld_relaxed_sys_global_v4_u32(line_address)
                         waiting = (line[1] ^ expected_generation) | (
                             line[3] ^ expected_generation
@@ -1222,6 +1274,8 @@ class _OneshotLaunch(_PackedMath):
                         | (line1[3] ^ expected_generation)
                     )
                     while waiting != Uint32(0):
+                        if cutlass.const_expr(self._wait_nanosleep_ns > 0):
+                            nanosleep_u32(Uint32(self._wait_nanosleep_ns))
                         line0 = ld_relaxed_sys_global_v4_u32(line_address)
                         line1 = ld_relaxed_sys_global_v4_u32(line_address + Int64(16))
                         waiting = (
@@ -1282,8 +1336,14 @@ class _FusedOneshotLaunch(_PackedMath):
         group_id_limit: int = 0,
         group_ids_dtype: str = "int32",
         normalize: bool = True,
+        wait_nanosleep_ns: int | None = None,
     ) -> None:
-        super().__init__(dtype_name)
+        resolved_nanosleep_ns = (
+            _oneshot_nanosleep_ns_from_env()
+            if wait_nanosleep_ns is None
+            else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+        )
+        super().__init__(dtype_name, wait_nanosleep_ns=resolved_nanosleep_ns)
         self._residual_dtype = residual_dtype or dtype_name
         self._weight_dtype = weight_dtype or dtype_name
         self._output_dtype = output_dtype or dtype_name
@@ -1500,6 +1560,7 @@ class _FusedOneshotLaunch(_PackedMath):
             peer_slot0,
             wait_slot0,
             Int64(_PEER_SLOT_BYTES),
+            nanosleep_ns=self._wait_nanosleep_ns,
         )
 
     @cute.jit
@@ -2395,7 +2456,13 @@ def _oneshot_process_key(
     threads: int,
     device_index: int,
     has_addend: bool = False,
+    wait_nanosleep_ns: int | None = None,
 ) -> tuple[object, ...]:
+    resolved_nanosleep_ns = (
+        _oneshot_nanosleep_ns_from_env()
+        if wait_nanosleep_ns is None
+        else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+    )
     return (
         str(dtype_name),
         int(world_size),
@@ -2407,6 +2474,7 @@ def _oneshot_process_key(
         int(threads),
         int(device_index),
         bool(has_addend),
+        resolved_nanosleep_ns,
     )
 
 
@@ -2421,6 +2489,7 @@ def is_oneshot_launcher_prepared(
     threads: int,
     device_index: int,
     has_addend: bool = False,
+    wait_nanosleep_ns: int | None = None,
 ) -> bool:
     """Return whether this exact process-local launcher is already loaded."""
 
@@ -2436,6 +2505,7 @@ def is_oneshot_launcher_prepared(
             threads,
             device_index,
             has_addend=has_addend,
+            wait_nanosleep_ns=wait_nanosleep_ns,
         )
         in _PREPARED_ONESHOT_LAUNCHERS
     )
@@ -2453,8 +2523,14 @@ def get_oneshot_launcher(
     threads: int,
     device_index: int,
     has_addend: bool = False,
+    wait_nanosleep_ns: int | None = None,
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
+    resolved_nanosleep_ns = (
+        _oneshot_nanosleep_ns_from_env()
+        if wait_nanosleep_ns is None
+        else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+    )
     process_key = _oneshot_process_key(
         dtype_name,
         world_size,
@@ -2466,6 +2542,7 @@ def get_oneshot_launcher(
         threads,
         device_index,
         has_addend=has_addend,
+        wait_nanosleep_ns=resolved_nanosleep_ns,
     )
     del device_index  # Retained in the launcher and preparation keys.
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -2479,6 +2556,7 @@ def get_oneshot_launcher(
         transport,
         threads,
         has_addend=has_addend,
+        wait_nanosleep_ns=resolved_nanosleep_ns,
     )
     cache_key = (
         dtype_name,
@@ -2491,6 +2569,7 @@ def get_oneshot_launcher(
         int(threads),
         ("pdl", bool(launch._pdl)),
         ("has_addend", has_addend),
+        ("nanosleep_ns", resolved_nanosleep_ns),
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
@@ -2614,7 +2693,13 @@ def _fused_oneshot_process_key(
     group_id_limit: int = 0,
     group_ids_dtype: str = "int32",
     normalize: bool = True,
+    wait_nanosleep_ns: int | None = None,
 ) -> tuple[object, ...]:
+    resolved_nanosleep_ns = (
+        _oneshot_nanosleep_ns_from_env()
+        if wait_nanosleep_ns is None
+        else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+    )
     return (
         str(dtype_name),
         int(world_size),
@@ -2636,6 +2721,7 @@ def _fused_oneshot_process_key(
         int(group_id_limit),
         group_ids_dtype,
         bool(normalize),
+        resolved_nanosleep_ns,
     )
 
 
@@ -2660,6 +2746,7 @@ def is_fused_oneshot_launcher_prepared(
     group_id_limit: int = 0,
     group_ids_dtype: str = "int32",
     normalize: bool = True,
+    wait_nanosleep_ns: int | None = None,
 ) -> bool:
     """Return whether this exact fused graph launcher is already loaded."""
 
@@ -2685,6 +2772,7 @@ def is_fused_oneshot_launcher_prepared(
             group_id_limit,
             group_ids_dtype,
             bool(normalize),
+            wait_nanosleep_ns=wait_nanosleep_ns,
         )
         in _PREPARED_FUSED_ONESHOT_LAUNCHERS
     )
@@ -2712,7 +2800,13 @@ def get_fused_oneshot_launcher(
     group_id_limit: int = 0,
     group_ids_dtype: str = "int32",
     normalize: bool = True,
+    wait_nanosleep_ns: int | None = None,
 ) -> Callable[..., None]:
+    resolved_nanosleep_ns = (
+        _oneshot_nanosleep_ns_from_env()
+        if wait_nanosleep_ns is None
+        else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+    )
     process_key = _fused_oneshot_process_key(
         dtype_name,
         world_size,
@@ -2734,6 +2828,7 @@ def get_fused_oneshot_launcher(
         int(group_id_limit),
         group_ids_dtype,
         bool(normalize),
+        wait_nanosleep_ns=resolved_nanosleep_ns,
     )
     del device_index
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -2757,6 +2852,7 @@ def get_fused_oneshot_launcher(
         int(group_id_limit),
         group_ids_dtype,
         bool(normalize),
+        wait_nanosleep_ns=resolved_nanosleep_ns,
     )
     cache_key = (
         dtype_name,
@@ -2778,6 +2874,7 @@ def get_fused_oneshot_launcher(
         int(group_id_limit),
         group_ids_dtype,
         bool(normalize),
+        ("nanosleep_ns", resolved_nanosleep_ns),
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
