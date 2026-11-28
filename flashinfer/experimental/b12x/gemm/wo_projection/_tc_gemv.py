@@ -10,6 +10,8 @@ contiguous ``[tokens, groups * rank]`` BF16 intermediate activations directly fo
 
 from __future__ import annotations
 
+from threading import Lock
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -38,7 +40,24 @@ from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
 )
 
 _LANES = 32
+_WOA_FLAGS_LOCK = Lock()
 _WOA_FLAGS_CACHE: dict[tuple[int, int, int, int, int], torch.Tensor] = {}
+
+
+def _resolve_woa_flags(ordinal: int, flags, stream):
+    if flags is None:
+        return None
+    if isinstance(flags, tuple) or (isinstance(flags, torch.Tensor) and flags.ndim == 2):
+        from b12x.gemm.bf16_gemv._tensor_core import select_tc_splitk_stream_slot
+
+        if hasattr(stream, "cuda_stream"):
+            stream_ptr = int(stream.cuda_stream)
+        elif stream is not None:
+            stream_ptr = int(stream)
+        else:
+            stream_ptr = int(torch.cuda.current_stream(ordinal).cuda_stream)
+        return flags[select_tc_splitk_stream_slot(ordinal, stream_ptr)]
+    return flags
 
 
 def _align_up(value: int, alignment: int = 256) -> int:
@@ -62,7 +81,9 @@ def wo_a16_tc_gemv_splitk_bytes(
 def wo_a16_tc_gemv_flags_bytes(groups: int, rank: int, split_k: int) -> int:
     if int(split_k) <= 1:
         return 0
-    return int(groups) * ((int(rank) + 15) // 16) * 4
+    from b12x.gemm.bf16_gemv._tensor_core import _TC_SPLITK_MAX_STREAMS
+
+    return _TC_SPLITK_MAX_STREAMS * int(groups) * ((int(rank) + 15) // 16) * 4
 
 
 def wo_a16_tc_gemv_scratch_bytes(
@@ -82,25 +103,33 @@ def cached_wo_a16_tc_gemv_flags(
     split CTA before exit, so persistent zero-initialized flags require no
     per-launch memset and remain CUDA-graph safe.
 
-    Like ``_mxfp8_tc_gemv`` and ``_nvfp4_tc_gemv``, this cache assumes
-    single-stream serialized execution per ``(device, groups, rank,
-    group_width, split_k)``; concurrent multi-stream launches with identical
-    shape keys on the same device are unsupported.
+    Like ``_mxfp8_tc_gemv`` and ``_nvfp4_tc_gemv``, allocates 4 stream-isolated
+    flag slots ``(4, n_blocks)`` indexed via ``select_tc_splitk_stream_slot``
+    so concurrent streams sharing a prepared plan never race on flags.
     """
+    from b12x.gemm.bf16_gemv._tensor_core import (
+        _TC_SPLITK_MAX_STREAMS,
+        _tc_splitk_device_ordinal,
+    )
+
     key = (
-        int(device.index or 0),
+        _tc_splitk_device_ordinal(device),
         int(groups),
         int(rank),
         int(group_width),
         int(split_k),
     )
-    cached = _WOA_FLAGS_CACHE.get(key)
-    if cached is not None:
-        return cached
-    n_blocks = int(groups) * ((int(rank) + 15) // 16)
-    flags = torch.zeros((n_blocks,), dtype=torch.uint32, device=device)
-    _WOA_FLAGS_CACHE[key] = flags
-    return flags
+    with _WOA_FLAGS_LOCK:
+        cached = _WOA_FLAGS_CACHE.get(key)
+        if cached is not None:
+            return cached
+        n_blocks = int(groups) * ((int(rank) + 15) // 16)
+        with torch.inference_mode(False):
+            flags = torch.zeros(
+                (_TC_SPLITK_MAX_STREAMS, n_blocks), dtype=torch.uint32, device=device
+            )
+        _WOA_FLAGS_CACHE[key] = flags
+        return flags
 
 
 @dsl_user_op
@@ -580,6 +609,9 @@ def compile_grouped_woa_tc_gemv(
         flags,
         stream,
     ):
+        if split_k > 1 and (scratch is None or flags is None):
+            raise ValueError("split_k > 1 requires scratch and flags buffers")
+        flags = _resolve_woa_flags(ordinal, flags, stream)
         pos_ptr = (
             make_ptr(
                 pos_ct,

@@ -421,6 +421,10 @@ class PCIeTwoShotBF16:
         all GPU work and captured graphs referencing this channel have been
         synchronized and destroyed.
         """
+        if getattr(self, "_capture_context_depth", 0) > 0:
+            raise RuntimeError(
+                "cannot release PCIe twoshot-bf16 storage during capture"
+            )
         if self._closed or not getattr(self, "_allocated", False):
             return
         with torch.inference_mode(False):

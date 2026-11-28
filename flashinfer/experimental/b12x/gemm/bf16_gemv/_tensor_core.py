@@ -13,6 +13,7 @@ CTA before exit (CUDA-graph safe).
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from threading import Lock
 
 import cuda.bindings.driver as cuda
@@ -51,8 +52,18 @@ _TC_SPLITK_BUFFERS: dict[
     tuple[int, int, int, int, int],
     tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]],
 ] = {}
-_TC_CAPTURE_STREAMS: dict[int, tuple[int, dict[int, int]]] = {}
+_TC_CAPTURE_STREAMS_MAX_ENTRIES = 64
+_TC_CAPTURE_STREAMS: OrderedDict[tuple[int, int], dict[int, int]] = OrderedDict()
 _TC_EAGER_STREAMS: dict[int, dict[int, int]] = {}
+
+
+def _tc_splitk_device_ordinal(device: torch.device) -> int:
+    """Resolve a torch.device ordinal without collapsing unset indices to 0."""
+    if device.index is not None:
+        return int(device.index)
+    if device.type == "cuda":
+        return int(torch.cuda.current_device())
+    return 0
 
 
 def select_tc_splitk_stream_slot(device_ordinal: int, stream_ptr: int) -> int:
@@ -62,6 +73,7 @@ def select_tc_splitk_stream_slot(device_ordinal: int, stream_ptr: int) -> int:
     shape (e.g. ``compressor.project_gates`` on a side stream beside ``compressor.project_values``
     on the main stream) from racing on a shared process-global scratch/flags buffer.
     """
+    ordinal = int(device_ordinal)
     stream_ptr = int(stream_ptr)
     res = cuda.cuStreamGetCaptureInfo(cuda.CUstream(stream_ptr))
     if (
@@ -69,26 +81,32 @@ def select_tc_splitk_stream_slot(device_ordinal: int, stream_ptr: int) -> int:
         and res[1] == cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
     ):
         cap_id = int(res[2])
-        cur = _TC_CAPTURE_STREAMS.get(device_ordinal)
-        if cur is None or cur[0] != cap_id:
-            _TC_CAPTURE_STREAMS[device_ordinal] = (cap_id, {stream_ptr: 0})
-            return 0
-        mapping = cur[1]
+        cap_key = (ordinal, cap_id)
+        with _TC_SPLITK_POOL_LOCK:
+            mapping = _TC_CAPTURE_STREAMS.get(cap_key)
+            if mapping is None:
+                mapping = {stream_ptr: 0}
+                _TC_CAPTURE_STREAMS[cap_key] = mapping
+                while len(_TC_CAPTURE_STREAMS) > _TC_CAPTURE_STREAMS_MAX_ENTRIES:
+                    _TC_CAPTURE_STREAMS.popitem(last=False)
+                return 0
+            _TC_CAPTURE_STREAMS.move_to_end(cap_key)
+            slot = mapping.get(stream_ptr)
+            if slot is None:
+                slot = len(mapping)
+                if slot >= _TC_SPLITK_MAX_STREAMS:
+                    raise RuntimeError(
+                        f"split-K stream pool exhausted ({_TC_SPLITK_MAX_STREAMS} concurrent streams in capture)"
+                    )
+                mapping[stream_ptr] = slot
+            return slot
+    with _TC_SPLITK_POOL_LOCK:
+        mapping = _TC_EAGER_STREAMS.setdefault(ordinal, {})
         slot = mapping.get(stream_ptr)
         if slot is None:
-            slot = len(mapping)
-            if slot >= _TC_SPLITK_MAX_STREAMS:
-                raise RuntimeError(
-                    f"split-K stream pool exhausted ({_TC_SPLITK_MAX_STREAMS} concurrent streams in capture)"
-                )
+            slot = len(mapping) % _TC_SPLITK_MAX_STREAMS
             mapping[stream_ptr] = slot
         return slot
-    mapping = _TC_EAGER_STREAMS.setdefault(device_ordinal, {})
-    slot = mapping.get(stream_ptr)
-    if slot is None:
-        slot = len(mapping) % _TC_SPLITK_MAX_STREAMS
-        mapping[stream_ptr] = slot
-    return slot
 
 
 def tc_chunk_k(k: int) -> int:
@@ -168,7 +186,7 @@ def tc_splitk_buffers(
     per device (one 2 MiB granule for the default tier), avoiding per-shape VMM
     fragmentation while keeping captured CUDA-graph pointers permanently stable.
     """
-    ordinal = int(device.index or 0)
+    ordinal = _tc_splitk_device_ordinal(device)
     n_blocks = (int(n) + 15) // 16
     m_tiles = (int(max_rows) + 7) // 8
     scratch_elems = n_blocks * int(split_k) * m_tiles * 128

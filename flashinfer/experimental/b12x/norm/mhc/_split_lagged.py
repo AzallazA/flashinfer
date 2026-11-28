@@ -63,9 +63,9 @@ from b12x.comm.pcie._cute_intrinsics import (
     unpack_bf16x2,
 )
 from b12x.comm.pcie._oneshot_cute import (
+    _LAMPORT_GRAPH_ARRIVED_OFFSET,
+    _LAMPORT_GRAPH_EPOCH_OFFSET,
     _MAX_RANKS,
-    _PLAIN_GRAPH_ARRIVED_OFFSET,
-    _PLAIN_GRAPH_EPOCH_OFFSET,
 )
 
 from ._fused_tf32 import _pack_bf16_pair
@@ -1378,30 +1378,182 @@ def compile_readonly_fn_sinkhorn(
     return attach_programs(run, *programs)
 
 
+def _cluster_allreduce_threads(hidden_size: int, cluster_size: int) -> int | None:
+    """Return CTA thread count for ``ClusterMhcAllReducePostYNorm``, or None if invalid."""
+    cs = int(cluster_size)
+    if cs <= 0:
+        return None
+    packs = int(hidden_size) // 8
+    if packs % cs != 0:
+        return None
+    packs_per_cta = packs // cs
+    if packs_per_cta % 4 != 0:
+        return None
+    threads = ((packs_per_cta + 31) // 32) * 32
+    if threads > 1024 or (threads // 32) > 32:
+        return None
+    return threads
+
+
+def _cluster_allreduce_required_regimes(
+    max_tokens: int,
+    cluster_size: int | None = None,
+) -> tuple[tuple[int, int], ...]:
+    """Return worst-case ``(cluster_size, rows)`` grid regimes for ``1..max_tokens``."""
+    max_tokens_i = int(max_tokens)
+    if cluster_size is not None:
+        return ((int(cluster_size), max_tokens_i),)
+    regimes: list[tuple[int, int]] = [(8, min(max_tokens_i, 16))]
+    if max_tokens_i >= 17:
+        regimes.append((4, min(max_tokens_i, 48)))
+    if max_tokens_i >= 49:
+        regimes.append((1, max_tokens_i))
+    return tuple(regimes)
+
+
+def _query_cluster_allreduce_max_resident_rows(
+    raw,
+    *,
+    threads: int,
+    cluster_size: int,
+    sm_count: int,
+) -> int | None:
+    """Query actual co-resident row capacity for one compiled ``ClusterMhcAllReducePostYNorm``.
+
+    Returns ``None`` when ``raw`` is a compile-only deferred placeholder without a
+    loaded CUDA executable, or ``0`` when the compiled kernel cannot satisfy the
+    requested cluster/block geometry on the active GPU.
+    """
+    from b12x._lib.compile_plan import DeferredCuTeKernel
+
+    if isinstance(raw, DeferredCuTeKernel):
+        return None
+    executable = getattr(raw, "_executable", None)
+    if executable is None or not getattr(executable, "kernel_info", None):
+        return None
+    library = cuda.CUlibrary(int(executable.library))
+    cs = int(cluster_size)
+    threads_i = int(threads)
+    capacity: int | None = None
+    for name in executable.kernel_info:
+        status, compiled_kernel = cuda.cuLibraryGetKernel(library, name.encode())
+        if status != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError("cannot resolve ClusterMhcAllReducePostYNorm kernel")
+        status, function = cuda.cuKernelGetFunction(compiled_kernel)
+        if status != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError("cannot query ClusterMhcAllReducePostYNorm kernel")
+        if cs > 1:
+            attribute = cuda.CUlaunchAttribute()
+            attribute.id = cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+            attribute.value.clusterDim.x = cs
+            attribute.value.clusterDim.y = attribute.value.clusterDim.z = 1
+            config = cuda.CUlaunchConfig()
+            config.gridDimX, config.gridDimY, config.gridDimZ = cs, 1, 1
+            config.blockDimX, config.blockDimY, config.blockDimZ = threads_i, 1, 1
+            config.sharedMemBytes = 0
+            config.attrs, config.numAttrs = [attribute], 1
+            status, potential = cuda.cuOccupancyMaxPotentialClusterSize(function, config)
+            if status != cuda.CUresult.CUDA_SUCCESS or int(potential) < cs:
+                return 0
+            status, active_clusters = cuda.cuOccupancyMaxActiveClusters(function, config)
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                return 0
+            resident_rows = int(active_clusters)
+        else:
+            status, blocks_per_sm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                function, threads_i, 0
+            )
+            if status != cuda.CUresult.CUDA_SUCCESS or int(blocks_per_sm) < 1:
+                return 0
+            resident_rows = int(blocks_per_sm) * int(sm_count)
+        capacity = resident_rows if capacity is None else min(capacity, resident_rows)
+    return 0 if capacity is None else capacity
+
+
 def supports_cluster_allreduce_post_y_norm(
     device: torch.device,
     max_tokens: int,
     hidden_size: int,
     norm_dtype: torch.dtype,
     world_size: int,
+    *,
+    cluster_size: int | None = None,
+    compiled_kernel=None,
 ) -> bool:
     """Return True when fused Lamport-sentinel AllReduce + ClusterMhcPostYNorm is supported.
 
-    Verifies SM120+ architecture, geometry, world size, and full-grid SM residency
-    so peer-waiting Lamport CTAs can never deadlock from partial grid scheduling.
+    Verifies SM120+ architecture, geometry, world size, and full-grid cooperative/cluster
+    residency so peer-waiting Lamport CTAs can never deadlock from partial grid
+    scheduling. When ``compiled_kernel`` is supplied (a runner returned by
+    ``compile_cluster_allreduce_post_y_norm`` or a compiled program), actual CUDA
+    cluster/block occupancy is queried via ``cuOccupancyMaxActiveClusters`` /
+    ``cuOccupancyMaxActiveBlocksPerMultiprocessor``; without a compiled kernel,
+    a conservative 1-CTA/SM static bound (``cs * rows <= sm_count``) is enforced.
     """
     max_tokens_i = int(max_tokens)
+    hidden_i = int(hidden_size)
+    world_i = int(world_size)
     if not (
-        supports_split_lagged(device, max_tokens_i, hidden_size, norm_dtype)
+        supports_split_lagged(device, max_tokens_i, hidden_i, norm_dtype)
         and max_tokens_i <= CLUSTER_AR_MHC_MAX_TOKENS
-        and int(world_size) in CLUSTER_AR_MHC_WORLD_SIZES
+        and world_i in CLUSTER_AR_MHC_WORLD_SIZES
     ):
         return False
+    regimes = _cluster_allreduce_required_regimes(max_tokens_i, cluster_size)
+    threads_by_cs: dict[int, int] = {}
+    for cs, _ in regimes:
+        threads = _cluster_allreduce_threads(hidden_i, cs)
+        if threads is None:
+            return False
+        threads_by_cs[cs] = threads
     sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
-    # ClusterMhcAllReducePostYNorm launches 1 CTA/row (cs=1, M>48, 1 CTA/SM),
-    # 4 CTAs/row (cs=4, 17<=M<=48, >=4 CTAs/SM), or 8 CTAs/row (cs=8, M<=16, >=8 CTAs/SM).
-    # Requiring sm_count >= max(36, max_tokens) guarantees full grid residency.
-    return sm_count >= max(36, max_tokens_i)
+    if sm_count < 36:
+        return False
+    if compiled_kernel is not None:
+        cached_rows = getattr(compiled_kernel, "_b12x_max_resident_rows", None)
+        compiled_by_spec = getattr(compiled_kernel, "_b12x_compiled_by_spec", None)
+        for cs, rows in regimes:
+            resident_rows: int | None = None
+            if cached_rows is not None or compiled_by_spec is not None:
+                matching_specs = [
+                    spec
+                    for spec in (compiled_by_spec or cached_rows)
+                    if spec[0] == cs
+                ]
+                if not matching_specs:
+                    return False
+                for spec in matching_specs:
+                    cap = None if cached_rows is None else cached_rows.get(spec)
+                    if cap is None and compiled_by_spec is not None:
+                        cap = _query_cluster_allreduce_max_resident_rows(
+                            compiled_by_spec[spec],
+                            threads=threads_by_cs[cs],
+                            cluster_size=cs,
+                            sm_count=sm_count,
+                        )
+                    if cap is None:
+                        if cs * rows > sm_count:
+                            return False
+                    else:
+                        resident_rows = (
+                            cap if resident_rows is None else min(resident_rows, cap)
+                        )
+            else:
+                resident_rows = _query_cluster_allreduce_max_resident_rows(
+                    compiled_kernel,
+                    threads=threads_by_cs[cs],
+                    cluster_size=cs,
+                    sm_count=sm_count,
+                )
+                if resident_rows is None:
+                    if cs * rows > sm_count:
+                        return False
+            if resident_rows is not None and resident_rows < rows:
+                return False
+        return True
+    # Without a compiled kernel proving >1 CTA/SM occupancy, only 1 CTA/SM
+    # (cs * rows <= sm_count) is conservatively guaranteed across all launch regimes.
+    return all(cs * rows <= sm_count for cs, rows in regimes)
 
 
 def oneshot_channel_sentinel_params(
@@ -1620,7 +1772,7 @@ class ClusterMhcAllReducePostYNorm:
         if const_expr(self.device_slot_selection):
             self_signal = Int64(signal_ptrs[self.rank])
             generation = ld_relaxed_gpu_u32(
-                self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET)
+                self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET)
             )
             slot = (generation + Uint32(self.slot_bias)) % Uint32(2)
             slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
@@ -1628,8 +1780,8 @@ class ClusterMhcAllReducePostYNorm:
             cute.arch.sync_threads()
             if tid == Int32(0):
                 plain_graph_epoch_arrive(
-                    self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
-                    self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
+                    self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET),
+                    self_signal + Int64(_LAMPORT_GRAPH_ARRIVED_OFFSET),
                     Uint32(gdim_x) * Uint32(gdim_y),
                 )
 
@@ -2135,6 +2287,8 @@ def compile_cluster_allreduce_post_y_norm(
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
     )
     compiled_by_spec: dict[tuple[int, str], object] = {}
+    max_resident_rows_by_spec: dict[tuple[int, str], int | None] = {}
+    sm_count: int | None = None
     with torch.cuda.device(ordinal):
         for cs, resolved_t in specs:
             kernel = ClusterMhcAllReducePostYNorm(
@@ -2165,7 +2319,7 @@ def compile_cluster_allreduce_post_y_norm(
                 release_dependents,
                 resolved_t,
             )
-            compiled_by_spec[(cs, resolved_t)] = b12x_compile(
+            compiled = b12x_compile(
                 kernel,
                 *fake,
                 Int64(1),
@@ -2176,7 +2330,26 @@ def compile_cluster_allreduce_post_y_norm(
                     "norm.mhc.cluster_allreduce_post_y_norm", 2, key
                 ),
             )
-    fixed_raw = compiled_by_spec[specs[0]] if len(specs) == 1 else None
+            compiled_by_spec[(cs, resolved_t)] = compiled
+            if getattr(compiled, "_executable", None) is not None:
+                if sm_count is None:
+                    sm_count = int(
+                        torch.cuda.get_device_properties(
+                            torch.device("cuda", ordinal)
+                        ).multi_processor_count
+                    )
+                max_resident_rows_by_spec[(cs, resolved_t)] = (
+                    _query_cluster_allreduce_max_resident_rows(
+                        compiled,
+                        threads=kernel.threads,
+                        cluster_size=cs,
+                        sm_count=sm_count,
+                    )
+                )
+            else:
+                max_resident_rows_by_spec[(cs, resolved_t)] = None
+    fixed_spec = specs[0] if len(specs) == 1 else None
+    fixed_raw = compiled_by_spec[fixed_spec] if fixed_spec is not None else None
 
     def run(
         peer_table_address: int,
@@ -2220,6 +2393,7 @@ def compile_cluster_allreduce_post_y_norm(
             )
         if fixed_raw is not None:
             raw = fixed_raw
+            active_spec = fixed_spec
         else:
             cs = (
                 int(cluster_size)
@@ -2231,7 +2405,16 @@ def compile_cluster_allreduce_post_y_norm(
                 if transport == "auto"
                 else transport
             )
-            raw = compiled_by_spec[(cs, resolved_t)]
+            active_spec = (cs, resolved_t)
+            raw = compiled_by_spec[active_spec]
+        max_resident = max_resident_rows_by_spec[active_spec]
+        if max_resident is not None and tokens > max_resident:
+            from b12x.preparation.types import CandidateResourceIneligibleError
+
+            raise CandidateResourceIneligibleError(
+                f"ClusterMhcAllReducePostYNorm grid ({active_spec[0]}x{tokens}) "
+                f"exceeds resident cluster capacity ({max_resident} rows)"
+            )
         add_t = input_addend if has_addend else x
         av_t = a_values if (emit_mxfp8 and a_values is not None) else y
         as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
@@ -2311,6 +2494,8 @@ def compile_cluster_allreduce_post_y_norm(
             ),
         )
 
+    run._b12x_compiled_by_spec = compiled_by_spec
+    run._b12x_max_resident_rows = max_resident_rows_by_spec
     return attach_programs(run, *compiled_by_spec.values())
 
 

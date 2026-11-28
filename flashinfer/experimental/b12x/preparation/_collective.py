@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import time
 from collections.abc import Mapping
@@ -742,31 +743,56 @@ def race(job, obligation, *, bucket=None):
         )
         _same(peers, "assignment")
         champion_runtime = getattr(champion.state, "runtime", None)
+        champion_index = champion.index
+        champion_config = champion.config
+        champion_assignment = champion.assignment
         # Release benchmark trials before potentially releasing lazy collective
         # storage so no captured benchmark graph retains pointers into freed slabs.
         job.session._synchronize()
         for trial in reversed(live):
             trial.close()
         live.clear()
+        # Drop local references to closed trials (including finalists and loop
+        # variables) so WeakValueDictionary entries in runtime._retained_states
+        # clear before checking releasability.
+        trials = None
+        trial = None
+        item = None
+        champion = None
+        if raced_lazy_runtimes:
+            gc.collect()
+        lazy_release_index = 0
         for runtime in raced_lazy_runtimes:
-            if runtime is champion_runtime or not getattr(runtime, "_allocated", False):
+            if runtime is champion_runtime:
                 continue
-            if getattr(runtime, "_retained_states", None):
-                continue
-            if any(
-                plan.prepared is not None
-                and not plan.prepared.closed
-                and getattr(plan.prepared.state, "runtime", None) is runtime
-                for plan in getattr(job.session, "_plans", ())
-            ):
-                continue
-            runtime.release_storage()
+            local_releasable = (
+                bool(getattr(runtime, "_allocated", False))
+                and not getattr(runtime, "_retained_states", None)
+                and getattr(runtime, "_capture_context_depth", 0) == 0
+                and not any(
+                    plan.prepared is not None
+                    and not plan.prepared.closed
+                    and getattr(plan.prepared.state, "runtime", None) is runtime
+                    for plan in getattr(job.session, "_plans", ())
+                )
+            )
+            step = (
+                "release_lazy"
+                if lazy_release_index == 0
+                else f"release_lazy/{lazy_release_index}"
+            )
+            lazy_release_index += 1
+            peers = yield from exchange(
+                requirement, step, releasable=local_releasable
+            )
+            if all(peer["releasable"] for peer in peers):
+                runtime.release_storage()
         obligation.coverage["measured_count"] = len(measurements)
         if bucket is not None:
             ranked = sorted(
                 measurements,
                 key=lambda index: (
-                    index != champion.index,
+                    index != champion_index,
                     measurements[index],
                     digest(obligation.candidates[index][0]),
                 ),
@@ -780,10 +806,12 @@ def race(job, obligation, *, bucket=None):
             ledger.commit(
                 job.session._race_progress_cache,
                 measurements=measurements,
-                champion_index=champion.index,
+                champion_index=champion_index,
                 rejected_count=0,
             )
-        return job._selection(obligation, champion.config, "tuned", champion.assignment)
+        return job._selection(
+            obligation, champion_config, "tuned", champion_assignment
+        )
     finally:
         job.session._synchronize()
         for trial in reversed(live):

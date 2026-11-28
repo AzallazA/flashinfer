@@ -683,7 +683,11 @@ def plan(
                 validate_cluster_residency(
                     launcher, PAIRWISE_BLOCKS, PAIRWISE_THREADS, PAIRWISE_BLOCKS
                 )
-        return _TwoShotExecutionState(query, runtime, MappingProxyType(launchers))
+        state = _TwoShotExecutionState(query, runtime, MappingProxyType(launchers))
+        retained_states = getattr(runtime, "_retained_states", None)
+        if retained_states is not None:
+            retained_states[id(state)] = state
+        return state
 
     return Plan(
         contract=TUNING,

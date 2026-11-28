@@ -369,6 +369,10 @@ def test_collective_race_releases_losing_lazy_twoshot(
     gen = collective.race(job, obligation)
     req = next(gen)
     assert req.step == "selected"
+    if winner_index == 0:
+        req = gen.send((SimpleNamespace(payload=req.payload),))
+        assert req.step == "release_lazy"
+        assert req.payload["releasable"] == expect_release
     with pytest.raises(StopIteration) as stop:
         gen.send((SimpleNamespace(payload=req.payload),))
     assert stop.value.value.config == (

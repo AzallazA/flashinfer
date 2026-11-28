@@ -104,11 +104,14 @@ def cached_nvfp4_tc_gemv_flags(
     split_k: int,
     n_per_cta: int = 16,
 ) -> tuple[torch.Tensor, ...]:
-    from b12x.gemm.bf16_gemv._tensor_core import _TC_SPLITK_MAX_STREAMS
+    from b12x.gemm.bf16_gemv._tensor_core import (
+        _TC_SPLITK_MAX_STREAMS,
+        _tc_splitk_device_ordinal,
+    )
 
     n_per_cta = int(n_per_cta)
     key = (
-        int(device.index or 0),
+        _tc_splitk_device_ordinal(device),
         int(out_features),
         int(padded_k),
         int(split_k),

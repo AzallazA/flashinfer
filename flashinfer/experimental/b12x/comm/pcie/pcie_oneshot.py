@@ -1536,9 +1536,9 @@ class _CuTeOneshotBackend:
     ) -> int:
         if len(pointers) != state.world_size:
             raise ValueError("pointer table must match world size")
-        if offset is None:
+        advance = offset is None
+        if advance:
             offset = _align_up(state.next_table_offset, _POINTER_TABLE_BYTES)
-            state.next_table_offset = offset + _POINTER_TABLE_BYTES
         end = offset + _POINTER_TABLE_BYTES
         if end > state.rank_data.numel():
             raise RuntimeError("rank data buffer overflow")
@@ -1547,6 +1547,8 @@ class _CuTeOneshotBackend:
         destination = state.rank_data[offset:end].view(torch.int64)
         source = torch.tensor(values, dtype=torch.int64, device=state.rank_data.device)
         destination.copy_(source)
+        if advance:
+            state.next_table_offset = end
         return int(state.rank_data.data_ptr()) + offset
 
     def init_custom_ar(
@@ -1562,7 +1564,7 @@ class _CuTeOneshotBackend:
             raise ValueError(f"invalid rank {rank} for world size {world_size}")
         if rank_data.device.type != "cuda" or rank_data.dtype != torch.uint8:
             raise ValueError("rank_data must be a CUDA uint8 tensor")
-        if rank_data.numel() < 2 * _POINTER_TABLE_BYTES:
+        if rank_data.numel() < 3 * _POINTER_TABLE_BYTES:
             raise ValueError("rank_data is too small for CuTe pointer tables")
 
         state = _CuTeOneshotState(

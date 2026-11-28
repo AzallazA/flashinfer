@@ -44,7 +44,7 @@ def test_wo_a16_splitk_flags_live_in_persistent_memory_and_skip_memset():
         wo_a16_tc_gemv_tmp_bytes(8, 2, 1024)
         + wo_a16_tc_gemv_splitk_bytes(8, 2, 1024, 2)
     )
-    assert wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=2) == 128 * 4
+    assert wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=2) == 4 * 128 * 4
     assert wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=1) == 0
 
     declaration = wo_plan(
@@ -76,7 +76,7 @@ def test_wo_a16_splitk_flags_live_in_persistent_memory_and_skip_memset():
         4096,
         2,
     )
-    assert mem_sk2.persistent[0].required_nbytes == 512
+    assert mem_sk2.persistent[0].required_nbytes == 2048
     assert mem_sk2.persistent[0].resident_nbytes == 0
 
     cfg_sk1 = replace(cfg_sk2, wo_a_split_k=1)

@@ -69,13 +69,20 @@ _FLAG_STRIDE = 32
 _SELF_COUNTER_BYTES = _MAX_BLOCKS * _MAX_RANKS * 4
 _PEER_SLOT_BYTES = _MAX_BLOCKS * _MAX_RANKS * _FLAG_STRIDE * 4
 _PEER_COUNTER_BYTES = 2 * _PEER_SLOT_BYTES
-# Words one through four of the first padded peer-flag record are unused by
-# the barrier layout. Graph slot counters live there without changing signal
-# allocation; plain peer-push has a separate lifetime from pull and fused ops.
+# Words one through six of the first padded peer-flag record (stride = 32 words)
+# are unused by the barrier layout. Graph slot counters live there without
+# changing signal allocation:
+# - pull and non-sentinel fused ops use _GRAPH_* (+4, +8)
+# - tagged peer-push (ll/simple) ops use _PLAIN_GRAPH_* (+12, +16)
+# - Lamport sentinel ops use _LAMPORT_GRAPH_* (+20, +24) so they never roll
+#   over _PLAIN_GRAPH_EPOCH_OFFSET without clearing tagged ll/simple slots.
 _GRAPH_EPOCH_OFFSET = _SELF_COUNTER_BYTES + 4
 _GRAPH_ARRIVED_OFFSET = _SELF_COUNTER_BYTES + 8
 _PLAIN_GRAPH_EPOCH_OFFSET = _SELF_COUNTER_BYTES + 12
 _PLAIN_GRAPH_ARRIVED_OFFSET = _SELF_COUNTER_BYTES + 16
+_LAMPORT_GRAPH_EPOCH_OFFSET = _SELF_COUNTER_BYTES + 20
+_LAMPORT_GRAPH_ARRIVED_OFFSET = _SELF_COUNTER_BYTES + 24
+_LAMPORT_TRANSPORTS = ("remote_push_full", "remote_push_rsag")
 _PLAIN_GRAPH_LAST_EPOCH = 0xFFFFFFFD
 _RMS_ARRIVE_OFFSET = _SELF_COUNTER_BYTES + _PEER_COUNTER_BYTES
 _RMS_GEN_OFFSET = 150_016
@@ -625,6 +632,11 @@ class _OneshotLaunch(_PackedMath):
                 generation = ld_relaxed_gpu_u32(
                     Int64(signal_ptrs[self._rank]) + Int64(_GRAPH_EPOCH_OFFSET)
                 )
+            elif cutlass.const_expr(self._transport in _LAMPORT_TRANSPORTS):
+                generation = ld_relaxed_gpu_u32(
+                    Int64(signal_ptrs[self._rank])
+                    + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET)
+                )
             else:
                 generation = ld_relaxed_gpu_u32(
                     Int64(signal_ptrs[self._rank]) + Int64(_PLAIN_GRAPH_EPOCH_OFFSET)
@@ -637,11 +649,18 @@ class _OneshotLaunch(_PackedMath):
                 cute.arch.sync_threads()
                 if Int32(tidx) == Int32(0):
                     self_signal = Int64(signal_ptrs[self._rank])
-                    plain_graph_epoch_arrive(
-                        self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
-                        self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
-                        Uint32(gdim),
-                    )
+                    if cutlass.const_expr(self._transport in _LAMPORT_TRANSPORTS):
+                        plain_graph_epoch_arrive(
+                            self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET),
+                            self_signal + Int64(_LAMPORT_GRAPH_ARRIVED_OFFSET),
+                            Uint32(gdim),
+                        )
+                    else:
+                        plain_graph_epoch_arrive(
+                            self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
+                            self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
+                            Uint32(gdim),
+                        )
 
         index = Int32(bidx) * Int32(self._threads) + Int32(tidx)
         stride = Int32(gdim) * Int32(self._threads)
@@ -2072,7 +2091,7 @@ class _FusedOneshotLaunch(_PackedMath):
         if cutlass.const_expr(self._device_slot_selection):
             if cutlass.const_expr(self._mode == "stage_bf16_sentinel"):
                 generation = ld_relaxed_gpu_u32(
-                    self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET)
+                    self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET)
                 )
             else:
                 generation = ld_relaxed_gpu_u32(
@@ -2084,8 +2103,8 @@ class _FusedOneshotLaunch(_PackedMath):
                 cute.arch.sync_threads()
                 if Int32(tidx) == Int32(0):
                     plain_graph_epoch_arrive(
-                        self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
-                        self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
+                        self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET),
+                        self_signal + Int64(_LAMPORT_GRAPH_ARRIVED_OFFSET),
                         Uint32(gdim),
                     )
 
@@ -2512,7 +2531,7 @@ def is_oneshot_launcher_prepared(
 
 
 @program_cache
-def get_oneshot_launcher(
+def _get_oneshot_launcher_cached(
     dtype_name: str,
     world_size: int,
     rank: int,
@@ -2522,15 +2541,11 @@ def get_oneshot_launcher(
     transport: str,
     threads: int,
     device_index: int,
-    has_addend: bool = False,
-    wait_nanosleep_ns: int | None = None,
+    has_addend: bool,
+    wait_nanosleep_ns: int,
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
-    resolved_nanosleep_ns = (
-        _oneshot_nanosleep_ns_from_env()
-        if wait_nanosleep_ns is None
-        else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    )
+    resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     process_key = _oneshot_process_key(
         dtype_name,
         world_size,
@@ -2672,6 +2687,43 @@ def get_oneshot_launcher(
     return attach_programs(run, raw)
 
 
+def get_oneshot_launcher(
+    dtype_name: str,
+    world_size: int,
+    rank: int,
+    stage_input: bool,
+    device_slot_selection: bool,
+    slot_bias: int,
+    transport: str,
+    threads: int,
+    device_index: int,
+    has_addend: bool = False,
+    wait_nanosleep_ns: int | None = None,
+) -> Callable[..., None]:
+    resolved_nanosleep_ns = (
+        _oneshot_nanosleep_ns_from_env()
+        if wait_nanosleep_ns is None
+        else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+    )
+    return _get_oneshot_launcher_cached(
+        dtype_name,
+        world_size,
+        rank,
+        stage_input,
+        device_slot_selection,
+        slot_bias,
+        transport,
+        threads,
+        device_index,
+        bool(has_addend),
+        resolved_nanosleep_ns,
+    )
+
+
+get_oneshot_launcher.cache_clear = _get_oneshot_launcher_cached.cache_clear
+get_oneshot_launcher.cache_info = _get_oneshot_launcher_cached.cache_info
+
+
 def _fused_oneshot_process_key(
     dtype_name: str,
     world_size: int,
@@ -2779,7 +2831,7 @@ def is_fused_oneshot_launcher_prepared(
 
 
 @program_cache
-def get_fused_oneshot_launcher(
+def _get_fused_oneshot_launcher_cached(
     dtype_name: str,
     world_size: int,
     rank: int,
@@ -2790,23 +2842,19 @@ def get_fused_oneshot_launcher(
     slot_bias: int,
     threads: int,
     device_index: int,
-    residual_dtype: str | None = None,
-    weight_dtype: str | None = None,
-    output_dtype: str | None = None,
-    zero_centered: bool = False,
-    reduction_dtype: str | None = None,
-    input_addend: bool = False,
-    group_size: int = 0,
-    group_id_limit: int = 0,
-    group_ids_dtype: str = "int32",
-    normalize: bool = True,
-    wait_nanosleep_ns: int | None = None,
+    residual_dtype: str | None,
+    weight_dtype: str | None,
+    output_dtype: str | None,
+    zero_centered: bool,
+    reduction_dtype: str | None,
+    input_addend: bool,
+    group_size: int,
+    group_id_limit: int,
+    group_ids_dtype: str,
+    normalize: bool,
+    wait_nanosleep_ns: int,
 ) -> Callable[..., None]:
-    resolved_nanosleep_ns = (
-        _oneshot_nanosleep_ns_from_env()
-        if wait_nanosleep_ns is None
-        else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    )
+    resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     process_key = _fused_oneshot_process_key(
         dtype_name,
         world_size,
@@ -2988,6 +3036,63 @@ def get_fused_oneshot_launcher(
 
     _PREPARED_FUSED_ONESHOT_LAUNCHERS.add(process_key)
     return attach_programs(run, raw)
+
+
+def get_fused_oneshot_launcher(
+    dtype_name: str,
+    world_size: int,
+    rank: int,
+    mode: str,
+    single_cta: bool,
+    register_normalize: bool,
+    device_slot_selection: bool,
+    slot_bias: int,
+    threads: int,
+    device_index: int,
+    residual_dtype: str | None = None,
+    weight_dtype: str | None = None,
+    output_dtype: str | None = None,
+    zero_centered: bool = False,
+    reduction_dtype: str | None = None,
+    input_addend: bool = False,
+    group_size: int = 0,
+    group_id_limit: int = 0,
+    group_ids_dtype: str = "int32",
+    normalize: bool = True,
+    wait_nanosleep_ns: int | None = None,
+) -> Callable[..., None]:
+    resolved_nanosleep_ns = (
+        _oneshot_nanosleep_ns_from_env()
+        if wait_nanosleep_ns is None
+        else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+    )
+    return _get_fused_oneshot_launcher_cached(
+        dtype_name,
+        world_size,
+        rank,
+        mode,
+        single_cta,
+        register_normalize,
+        device_slot_selection,
+        slot_bias,
+        threads,
+        device_index,
+        residual_dtype,
+        weight_dtype,
+        output_dtype,
+        bool(zero_centered),
+        reduction_dtype,
+        bool(input_addend),
+        int(group_size),
+        int(group_id_limit),
+        group_ids_dtype,
+        bool(normalize),
+        resolved_nanosleep_ns,
+    )
+
+
+get_fused_oneshot_launcher.cache_clear = _get_fused_oneshot_launcher_cached.cache_clear
+get_fused_oneshot_launcher.cache_info = _get_fused_oneshot_launcher_cached.cache_info
 
 
 __all__ = [

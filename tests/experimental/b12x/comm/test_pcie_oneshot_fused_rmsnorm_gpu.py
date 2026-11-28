@@ -22,7 +22,7 @@ from b12x.comm.pcie.pcie_oneshot import (
     PCIeOneshotAllReducePool,
     _CuTeOneshotBackend,
 )
-from b12x.comm.pcie._oneshot_cute import _PLAIN_GRAPH_EPOCH_OFFSET
+from b12x.comm.pcie._oneshot_cute import _LAMPORT_GRAPH_EPOCH_OFFSET
 
 
 pytestmark = pytest.mark.skipif(
@@ -106,7 +106,7 @@ def _payload_epoch(channel, stream):
     value = ctypes.c_uint32()
     channel._ipc.cudaMemcpyAsync(
         ctypes.addressof(value),
-        channel.signal_ptrs[channel.rank] + _PLAIN_GRAPH_EPOCH_OFFSET,
+        channel.signal_ptrs[channel.rank] + _LAMPORT_GRAPH_EPOCH_OFFSET,
         ctypes.sizeof(value),
         int(stream.cuda_stream),
     )

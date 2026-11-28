@@ -677,14 +677,14 @@ def plain_graph_epoch_arrive(
             .reg .pred not_last, rollover;
             .reg .b32 prior, last, generation, next_generation;
             sub.u32 last, $2, 1;
-            atom.relaxed.gpu.global.inc.u32 prior, [$1], last;
+            atom.acq_rel.gpu.global.inc.u32 prior, [$1], last;
             setp.ne.u32 not_last, prior, last;
             @not_last bra plain_epoch_arrive_done;
             ld.relaxed.gpu.global.u32 generation, [$0];
             setp.eq.u32 rollover, generation, 0xfffffffd;
             add.u32 next_generation, generation, 1;
             selp.u32 next_generation, 0, next_generation, rollover;
-            st.global.u32 [$0], next_generation;
+            st.release.gpu.global.u32 [$0], next_generation;
         plain_epoch_arrive_done:
         }
         """,

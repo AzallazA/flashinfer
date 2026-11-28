@@ -566,7 +566,7 @@ def _check_payload_ready(session, manager, rank):
 
 def _check_payload_protocol_transitions(session, manager, rank):
     from b12x.comm.pcie import _oneshot_preparation as oneshot
-    from b12x.comm.pcie._oneshot_cute import _PLAIN_GRAPH_EPOCH_OFFSET
+    from b12x.comm.pcie._oneshot_cute import _LAMPORT_GRAPH_EPOCH_OFFSET
 
     channel = manager._runtime._prepared_channel_for_stream(None, None)
     cases = []
@@ -631,7 +631,7 @@ def _check_payload_protocol_transitions(session, manager, rank):
     epoch = ctypes.c_uint32(0xFFFFFFFC)
     stream = torch.cuda.current_stream(manager.device)
     channel._ipc.cudaMemcpyAsync(
-        channel.signal_ptrs[rank] + _PLAIN_GRAPH_EPOCH_OFFSET,
+        channel.signal_ptrs[rank] + _LAMPORT_GRAPH_EPOCH_OFFSET,
         ctypes.addressof(epoch),
         ctypes.sizeof(epoch),
         int(stream.cuda_stream),

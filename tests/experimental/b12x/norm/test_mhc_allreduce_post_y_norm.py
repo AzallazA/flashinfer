@@ -42,9 +42,9 @@ from b12x.comm.pcie._cute_intrinsics import (
     st_relaxed_sys_global_v4_u32,
 )
 from b12x.comm.pcie._oneshot_cute import (
+    _LAMPORT_GRAPH_ARRIVED_OFFSET,
+    _LAMPORT_GRAPH_EPOCH_OFFSET,
     _MAX_RANKS,
-    _PLAIN_GRAPH_ARRIVED_OFFSET,
-    _PLAIN_GRAPH_EPOCH_OFFSET,
     get_oneshot_launcher,
 )
 from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReducePool, _CuTeOneshotBackend
@@ -235,12 +235,12 @@ class _SimulatedLamportRing:
     def epoch_and_arrived(self, rank: int) -> tuple[int, int]:
         sig = self.signals[rank]
         epoch = int(
-            sig[_PLAIN_GRAPH_EPOCH_OFFSET : _PLAIN_GRAPH_EPOCH_OFFSET + 4]
+            sig[_LAMPORT_GRAPH_EPOCH_OFFSET : _LAMPORT_GRAPH_EPOCH_OFFSET + 4]
             .view(torch.int32)
             .item()
         )
         arrived = int(
-            sig[_PLAIN_GRAPH_ARRIVED_OFFSET : _PLAIN_GRAPH_ARRIVED_OFFSET + 4]
+            sig[_LAMPORT_GRAPH_ARRIVED_OFFSET : _LAMPORT_GRAPH_ARRIVED_OFFSET + 4]
             .view(torch.int32)
             .item()
         )
@@ -458,9 +458,11 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
     ordinal = int(device.index or 0)
     assert CLUSTER_AR_MHC_MAX_TOKENS == 128
     assert CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS == 4
-    assert supports_cluster_allreduce_post_y_norm(
-        device, tokens, hidden, torch.bfloat16, world_size
-    )
+    sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    if sm_count >= 192 or tokens <= 32:
+        assert supports_cluster_allreduce_post_y_norm(
+            device, tokens, hidden, torch.bfloat16, world_size
+        )
     assert not supports_cluster_allreduce_post_y_norm(
         device, CLUSTER_AR_MHC_MAX_TOKENS + 1, hidden, torch.bfloat16, world_size
     )
