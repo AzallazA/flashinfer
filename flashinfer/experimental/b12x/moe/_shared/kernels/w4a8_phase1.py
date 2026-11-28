@@ -40,6 +40,7 @@ from b12x._lib.intrinsics.memory import (
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
+    u32_as_f32,
 )
 from b12x._lib.intrinsics.mma import (
     e2m1x8_to_qmma_e2m1x8,
@@ -48,6 +49,7 @@ from b12x._lib.intrinsics.mma import (
     mxfp8_mma_m16n8k32_f32_e4m3,
 )
 from b12x._lib.intrinsics.atomics import (
+    atomic_add_global_i32,
     ld_shared_bf16_to_f32,
     ld_shared_u32,
     st_shared_u32,
@@ -163,6 +165,9 @@ class W4A8MaterializedPhase1Kernel:
         self.mbar_offset = ((total_shared_bytes + 7) // 8) * 8
         if self.use_tma_b:
             total_shared_bytes = self.mbar_offset + self.stages * 8
+        self.slot_smem_offset = ((total_shared_bytes + 15) // 16) * 16
+        if self.fast_m128_src:
+            total_shared_bytes = self.slot_smem_offset + 16
         self.shared_words = (total_shared_bytes + 3) // 4
         self.source_tile_m = int(source_tile_m)
         self.source_halves = self.source_tile_m // self.tile_m
@@ -213,6 +218,8 @@ class W4A8MaterializedPhase1Kernel:
         packed_w13_tiles: cutlass.Int32,
         max_active_clusters: cutlass.Int32,
         stream: cuda.CUstream,
+        task_head: cute.Tensor | None = None,
+        p2_task_head: cute.Tensor | None = None,
     ):
         if cutlass.const_expr(self.cta_budget == 3):
             assert (
@@ -240,6 +247,8 @@ class W4A8MaterializedPhase1Kernel:
             input_k128_tiles,
             intermediate_tiles,
             packed_w13_tiles,
+            task_head,
+            p2_task_head,
         ).launch(
             grid=(1, 1, max_active_clusters * Int32(self.launch_cta_budget)),
             block=[self.threads_per_cta, 1, 1],
@@ -1866,10 +1875,11 @@ class W4A8MaterializedPhase1Kernel:
         if cutlass.const_expr(is_m128_n64):
             subgroup_lane = tid & Int32(3)
             rows_per_iter = self.threads_per_cta // 4
+            row_iters = (compute_m + rows_per_iter - 1) // rows_per_iter
             intermediate_u16 = cute.recast_tensor(intermediate_u32, Uint16)
             physical_tile = output_tile >> Int32(1)
             packed_half = output_tile & Int32(1)
-            for row_iter in cutlass.range_constexpr(compute_m // rows_per_iter):
+            for row_iter in cutlass.range_constexpr(row_iters):
                 row = (tid >> Int32(2)) + Int32(row_iter * rows_per_iter)
                 warp_first_row = warp_idx * Int32(8) + Int32(row_iter * rows_per_iter)
                 if warp_first_row < valid_rows:
@@ -1877,20 +1887,29 @@ class W4A8MaterializedPhase1Kernel:
                     for block in cutlass.range_constexpr(2):
                         values = cute.make_rmem_tensor((8,), cutlass.Float32)
                         block_max = cutlass.Float32(0.0)
-                        for elem in cutlass.range_constexpr(8):
-                            value = cutlass.Float32(0.0)
-                            if row < valid_rows:
-                                value = ld_shared_bf16_to_f32(
-                                    epilogue_base
-                                    + (
-                                        row * Int32(64)
-                                        + Int32(block * 32 + elem)
-                                        + subgroup_lane * Int32(8)
-                                    )
-                                    * Int32(2)
+                        if row < valid_rows:
+                            w0, w1, w2, w3 = ld_shared_v4_u32(
+                                epilogue_base
+                                + (
+                                    row * Int32(64)
+                                    + Int32(block * 32)
+                                    + subgroup_lane * Int32(8)
                                 )
-                            values[elem] = value
-                            block_max = fmax_f32(block_max, fabs_f32(value))
+                                * Int32(2)
+                            )
+                            values[0] = u32_as_f32(w0 << Uint32(16))
+                            values[1] = u32_as_f32(w0 & Uint32(0xFFFF0000))
+                            values[2] = u32_as_f32(w1 << Uint32(16))
+                            values[3] = u32_as_f32(w1 & Uint32(0xFFFF0000))
+                            values[4] = u32_as_f32(w2 << Uint32(16))
+                            values[5] = u32_as_f32(w2 & Uint32(0xFFFF0000))
+                            values[6] = u32_as_f32(w3 << Uint32(16))
+                            values[7] = u32_as_f32(w3 & Uint32(0xFFFF0000))
+                            for elem in cutlass.range_constexpr(8):
+                                block_max = fmax_f32(block_max, fabs_f32(values[elem]))
+                        else:
+                            for elem in cutlass.range_constexpr(8):
+                                values[elem] = cutlass.Float32(0.0)
                         for shift in cutlass.range_constexpr(2):
                             block_max = fmax_f32(
                                 block_max,
@@ -2066,12 +2085,17 @@ class W4A8MaterializedPhase1Kernel:
         input_k128_tiles: cutlass.Int32,
         intermediate_tiles: cutlass.Int32,
         packed_w13_tiles: cutlass.Int32,
+        task_head: cute.Tensor | None = None,
+        p2_task_head: cute.Tensor | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         _, _, bidz = cute.arch.block_idx()
         _, _, gdimz = cute.arch.grid_dim()
         tid = Int32(tidx)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        if cutlass.const_expr(p2_task_head is not None):
+            if Int32(bidz) == Int32(0) and tid == Int32(0):
+                p2_task_head[Int32(0)] = Int32(0)
 
         smem = cutlass.utils.SmemAllocator()
 
@@ -2106,11 +2130,47 @@ class W4A8MaterializedPhase1Kernel:
             output_tiles = intermediate_tiles
         num_experts = Int32(expert_tile_base.shape[0] - 1)
         source_m_tiles = expert_tile_base[num_experts].to(Int32)
-        task_tail = source_m_tiles * Int32(self.source_halves) * output_tiles
+        total_source_halves = source_m_tiles * Int32(self.source_halves)
+        task_tail = total_source_halves * output_tiles
+        use_dyn = self.fast_m128_src and task_head is not None
+        slot_smem = smem_base + Int32(self.slot_smem_offset)
         task_slot = Int32(bidz)
+        if cutlass.const_expr(use_dyn):
+            if tid == Int32(0):
+                st_shared_u32(
+                    slot_smem,
+                    Uint32(
+                        atomic_add_global_i32(
+                            get_ptr_as_int64(task_head, Int32(0)), Int32(1)
+                        )
+                    ),
+                )
+            cute.arch.sync_threads()
+            task_slot = ld_shared_u32(slot_smem).to(Int32)
         while task_slot < task_tail:
-            output_tile = task_slot % output_tiles
-            source_half = task_slot // output_tiles
+            output_tile = Int32(0)
+            source_half = Int32(0)
+            if cutlass.const_expr(self.fast_m128_src):
+                # Strip N64 output tiles in groups of 3 so concurrent CTAs share
+                # hot-expert w13 weights and A rows across L2 while dynamic
+                # work-stealing eliminates Zipf M-tile tail imbalance.
+                group_n = Int32(3)
+                full_strips = output_tiles // group_n
+                strip_tasks = total_source_halves * group_n
+                full_strip_tasks = full_strips * strip_tasks
+                if task_slot < full_strip_tasks:
+                    strip_idx = task_slot // strip_tasks
+                    rem = task_slot % strip_tasks
+                    output_tile = strip_idx * group_n + (rem % group_n)
+                    source_half = rem // group_n
+                else:
+                    rem_n = cutlass.max(output_tiles - full_strips * group_n, Int32(1))
+                    rem = task_slot - full_strip_tasks
+                    output_tile = full_strips * group_n + (rem % rem_n)
+                    source_half = rem // rem_n
+            else:
+                output_tile = task_slot % output_tiles
+                source_half = task_slot // output_tiles
             m_half = source_half % Int32(self.source_halves)
             source_m_tile = source_half // Int32(self.source_halves)
             phase1_meta = source_m_tile * intermediate_tiles
@@ -2156,10 +2216,16 @@ class W4A8MaterializedPhase1Kernel:
                     else:
                         self._run_task(*task_args, 16)
                 elif cutlass.const_expr(self.tile_m == 128):
-                    if valid_rows <= Int32(32):
+                    if valid_rows <= Int32(16):
+                        self._run_task(*task_args, 16)
+                    elif valid_rows <= Int32(32):
                         self._run_task(*task_args, 32)
+                    elif valid_rows <= Int32(48):
+                        self._run_task(*task_args, 48)
                     elif valid_rows <= Int32(64):
                         self._run_task(*task_args, 64)
+                    elif valid_rows <= Int32(96):
+                        self._run_task(*task_args, 96)
                     else:
                         self._run_task(*task_args, 128)
                 elif cutlass.const_expr(self.fast_m128_src and self.tile_m == 64):
@@ -2176,7 +2242,21 @@ class W4A8MaterializedPhase1Kernel:
                         self._run_task(*task_args, self.tile_m)
                 else:
                     self._run_task(*task_args, self.tile_m)
-            task_slot += Int32(gdimz)
+            if cutlass.const_expr(use_dyn):
+                cute.arch.sync_threads()
+                if tid == Int32(0):
+                    st_shared_u32(
+                        slot_smem,
+                        Uint32(
+                            atomic_add_global_i32(
+                                get_ptr_as_int64(task_head, Int32(0)), Int32(1)
+                            )
+                        ),
+                    )
+                cute.arch.sync_threads()
+                task_slot = ld_shared_u32(slot_smem).to(Int32)
+            else:
+                task_slot += Int32(gdimz)
 
 
 __all__ = ["W4A8MaterializedPhase1Kernel"]

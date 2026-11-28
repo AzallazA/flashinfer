@@ -1957,6 +1957,8 @@ def compile_dynamic_route_plan(payload, ordinal):
                     MockTensor(torch.int32, (num_experts,)),
                     MockTensor(torch.int32, (1,)),
                     MockTensor(torch.int32, (1,)),
+                    MockTensor(torch.int32, (1,)),
+                    MockTensor(torch.int32, (1,)),
                     NUM_EXPERTS=num_experts,
                     BLOCK_E=block_e,
                     RESET_BARRIER=not full_route_plan,

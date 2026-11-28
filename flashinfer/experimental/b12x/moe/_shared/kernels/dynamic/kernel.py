@@ -2504,6 +2504,8 @@ class MoEDynamicKernelBackend:
                     Int32(b_w13.shape[0]) // Int32(256),
                     frontend_clusters,
                     stream,
+                    task_head=task_head,
+                    p2_task_head=producers_done_count,
                 )
         if cutlass.const_expr(self.external_materialized_fc2):
             if cutlass.const_expr(self.nvfp4_split_materialized):
@@ -2542,6 +2544,7 @@ class MoEDynamicKernelBackend:
                     frontend_clusters,
                     Int32(0),
                     stream,
+                    task_head=producers_done_count,
                 )
 
     @cute.kernel

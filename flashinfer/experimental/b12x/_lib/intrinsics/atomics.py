@@ -211,6 +211,40 @@ def red_add_global_bf16x2(addr: Int64, packed: Uint32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def red_add_global_v4_bf16x2(
+    addr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """No-return global 128-bit atomic add of four packed bf16x2 values (8 contiguous bf16).
+
+    Requires SM90+/SM120+ and a 16-byte-aligned global address.
+    """
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "red.relaxed.gpu.global.add.noftz.v4.bf16x2 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def red_max_global_f32_nonnegative(addr: Int64, val: Float32, *, loc=None, ip=None):
     """No-return global max reduction for a non-negative fp32 value.
 

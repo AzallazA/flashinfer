@@ -2200,6 +2200,8 @@ def _prequant_route_init_zero_kernel(
     expert_write_rows,
     barrier_count,
     barrier_epoch,
+    task_head,
+    p2_task_head,
     NUM_EXPERTS: tl.constexpr,
     BLOCK_E: tl.constexpr,
     RESET_BARRIER: tl.constexpr,
@@ -2209,6 +2211,8 @@ def _prequant_route_init_zero_kernel(
     mask = experts < NUM_EXPERTS
     tl.store(row_counts + experts, 0, mask=mask)
     tl.store(expert_write_rows + experts, 0, mask=mask)
+    tl.store(task_head, 0)
+    tl.store(p2_task_head, 0)
     if RESET_BARRIER:
         tl.store(barrier_count, 0)
         tl.store(barrier_epoch, 0)
@@ -12347,7 +12351,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            23,
+            24,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -12696,6 +12700,8 @@ def _launch_dynamic_flat(
                 expert_write_rows,
                 barrier_count,
                 barrier_epoch,
+                task_head,
+                producers_done_count,
                 NUM_EXPERTS=E,
                 BLOCK_E=block_e,
                 RESET_BARRIER=not full_route_plan,

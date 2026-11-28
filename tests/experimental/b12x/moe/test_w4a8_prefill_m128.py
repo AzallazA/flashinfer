@@ -820,3 +820,149 @@ def test_w4a8_m128_triton_cuda_graph_capture_and_live_route_mutation(csf_inline:
     graph.reset()
     gc.collect()
     torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("live_rows", [65, 96, 97])
+def test_w4a8_m128_atomic_epilogue_preserves_each_sector(live_rows):
+    device = require_b12x()
+    m, k, n = 128, 512, 576
+    experts, *_ = _build_experts(4, k, n, device, seed=430)
+    gen = torch.Generator(device=device).manual_seed(431)
+    x = torch.randn((m, k), generator=gen, dtype=torch.bfloat16, device=device)
+    a, scales = _quantize_mxfp8(x * 0.25)
+    # A single route per live row makes the atomic result order-independent.
+    routes = torch.full((m, 1), -1, dtype=torch.int64, device=device)
+    routes[:live_rows] = 0
+    weights = routes.ge(0).to(torch.float32)
+    kwargs = dict(
+        a_vals=a,
+        a_scales=scales,
+        topk_ids=routes,
+        topk_weights=weights,
+        route_planner="internal",
+        deterministic=False,
+    )
+    # M64 retains the barrier at two stages. M128 has three stages and
+    # switches dispatch buckets at 64 and 96 rows.
+    ref = _run_moe(experts, tile_m=64, **kwargs)
+    got = _run_moe(experts, tile_m=128, **kwargs)
+    assert torch.isfinite(ref).all()
+    sectors = ref[:live_rows].reshape(live_rows, -1, 8)
+    assert sectors.ne(0).any(dim=-1).all()
+    assert sectors[:, 1:].ne(sectors[:, :-1]).any(dim=-1).all()
+    torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+    dropped = got.clone()
+    dropped[live_rows - 1, -8:] = 0
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(dropped, ref, rtol=0, atol=0)
+    swapped = got.clone()
+    swapped[live_rows - 1, -8:] = got[live_rows - 1, -16:-8]
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(swapped, ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("max_active_clusters", [2, 64])
+def test_w4a8_m128_internal_replay_covers_short_strip_and_empty_routes(
+    max_active_clusters,
+):
+    device = require_b12x()
+    m, k, n, expert_count = 160, 512, 704, 4
+    experts, *_ = _build_experts(expert_count, k, n, device, seed=700)
+    gen = torch.Generator(device=device).manual_seed(701)
+    # Four expert tiles yield 44 up-projection tasks across N64 strips of
+    # three, with a two-tile final strip. The grid limits straddle 44.
+    counts = (16, 17, 48, 49)
+    nonempty = torch.repeat_interleave(
+        torch.arange(expert_count, device=device),
+        torch.tensor(counts, device=device),
+    )
+    assert (max_active_clusters > expert_count * (n // 64)) == (
+        max_active_clusters == 64
+    )
+    ids = torch.full((m, 1), -1, dtype=torch.int64, device=device)
+    ids[: nonempty.numel(), 0] = nonempty
+    weights = ids.ge(0).to(torch.float32)
+    a, scales = _quantize_mxfp8(
+        torch.randn((m, k), generator=gen, dtype=torch.bfloat16, device=device) * 0.25
+    )
+    out = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+
+    plan = fused_moe.plan_execution(
+        experts=experts,
+        capacity=fused_moe.ExecutionCapacity(
+            max_tokens=m, top_k=1, input_format="mxfp8"
+        ),
+        routing=fused_moe.RoutingSpec(deterministic_output=True),
+        override=MoeDecodeConfig(
+            backend="dynamic",
+            route_planner="internal",
+            max_active_clusters=max_active_clusters,
+            dynamic_tile_m=128,
+            dynamic_route_mode="grouped",
+        ),
+    )
+    session = PreparationSession(compile_workers=0, autotune=False)
+    prepared = {}
+
+    def prepare(state):
+        scratch = [
+            torch.zeros(spec.nbytes, dtype=spec.dtype, device=device)
+            for spec in state.scratch.scratch_specs()
+        ]
+        binding = state.bind(
+            a=a,
+            a_scales=scales,
+            topk_ids=ids,
+            topk_weights=weights,
+            output=out,
+            scratch=scratch,
+            input_scales_static=True,
+        )
+        call = PreparedCall(run=lambda: state.run(binding))
+        prepared["run"] = call.run
+        return call
+
+    session.prepare((plan.request(name="internal_m128", prepare_call=prepare),))
+    run = prepared["run"]
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with session.capture(), torch.cuda.graph(graph):
+        run()
+    try:
+        for step in range(5):
+            x = torch.randn((m, k), generator=gen, dtype=torch.bfloat16, device=device)
+            next_a, next_scales = _quantize_mxfp8(x * 0.25)
+            a.copy_(next_a)
+            scales.copy_(next_scales)
+            ids.fill_(-1)
+            if step % 2 == 0:
+                ids[: nonempty.numel(), 0] = (nonempty + step) % expert_count
+            weights.copy_(ids.ge(0))
+            out.fill_(float("nan"))
+            ref = _run_moe(
+                experts,
+                a_vals=a,
+                a_scales=scales,
+                topk_ids=ids,
+                topk_weights=weights,
+                tile_m=64,
+                route_planner="internal",
+                deterministic=True,
+            )
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            if step % 2:
+                assert torch.count_nonzero(ref).item() == 0
+            else:
+                last_rows = slice(nonempty.numel() - counts[-1], nonempty.numel())
+                assert ref[last_rows, -128:].ne(0).any()
+                dropped = out.clone()
+                dropped[last_rows, -128:] = 0
+                with pytest.raises(AssertionError):
+                    torch.testing.assert_close(dropped, ref, rtol=0, atol=0)
+    finally:
+        graph.reset()
+        session.close()
