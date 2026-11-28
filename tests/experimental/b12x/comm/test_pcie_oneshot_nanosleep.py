@@ -10,13 +10,13 @@ from b12x.comm.pcie import _oneshot_cute as oneshot_cute
 
 def test_oneshot_nanosleep_env_default_and_overrides(monkeypatch):
     monkeypatch.delenv("B12X_PCIE_ONESHOT_NANOSLEEP_NS", raising=False)
-    assert oneshot_cute._oneshot_nanosleep_ns_from_env() == 64
+    assert oneshot_cute._oneshot_nanosleep_ns_from_env() == 0
 
     monkeypatch.setenv("B12X_PCIE_ONESHOT_NANOSLEEP_NS", "")
-    assert oneshot_cute._oneshot_nanosleep_ns_from_env() == 64
-
-    monkeypatch.setenv("B12X_PCIE_ONESHOT_NANOSLEEP_NS", "0")
     assert oneshot_cute._oneshot_nanosleep_ns_from_env() == 0
+
+    monkeypatch.setenv("B12X_PCIE_ONESHOT_NANOSLEEP_NS", "64")
+    assert oneshot_cute._oneshot_nanosleep_ns_from_env() == 64
 
     monkeypatch.setenv("B12X_PCIE_ONESHOT_NANOSLEEP_NS", "128")
     assert oneshot_cute._oneshot_nanosleep_ns_from_env() == 128
