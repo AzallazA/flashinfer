@@ -163,13 +163,15 @@ def _dynamic_reserve_sms_env() -> int | None:
 
 
 def _resolve_dynamic_reserve_sms(explicit: int | None = None) -> int:
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < 0:
+            raise ValueError(
+                f"reserve_sms must be a nonnegative integer, got {explicit!r}"
+            )
+        return explicit
     env_value = _dynamic_reserve_sms_env()
     if env_value is not None:
         return env_value
-    if explicit is not None:
-        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < 0:
-            raise ValueError(f"reserve_sms must be a nonnegative integer, got {explicit!r}")
-        return explicit
     return _DYNAMIC_DEFAULT_RESERVE_SMS
 # Captured by plan construction as a constraint on NVFP4 materialization.
 _DYNAMIC_NVFP4_MATERIALIZED_ENV = "B12X_NVFP4_DYNAMIC_MATERIALIZED"

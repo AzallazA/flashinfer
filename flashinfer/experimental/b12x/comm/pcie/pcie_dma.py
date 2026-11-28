@@ -79,8 +79,21 @@ def _create_high_priority_stream(device: torch.device) -> torch.cuda.ExternalStr
             raise
 
     def release() -> None:
-        with torch.cuda.device(device):
-            cuda.cuStreamDestroy(handle)
+        try:
+            with torch.cuda.device(device):
+                status = cuda.cuStreamDestroy(handle)
+                code = status[0] if isinstance(status, tuple) else status
+                if code not in (
+                    cuda.CUresult.CUDA_SUCCESS,
+                    cuda.CUresult.CUDA_ERROR_DEINITIALIZED,
+                    cuda.CUresult.CUDA_ERROR_CONTEXT_IS_DESTROYED,
+                    cuda.CUresult.CUDA_ERROR_INVALID_CONTEXT,
+                ):
+                    logger.debug(
+                        "ignoring cuStreamDestroy error during stream release: %s", code
+                    )
+        except Exception as exc:
+            logger.debug("ignoring CUDA stream release error during GC: %s", exc)
 
     stream._b12x_release = finalize(stream, release)
     stream._b12x_release.atexit = False
@@ -1605,9 +1618,9 @@ class PCIeDmaAllReduce:
                 stream._b12x_release()
 
     def close(self) -> None:
-        if self._closed:
+        if getattr(self, "_closed", False):
             return
-        if self._capture_context_depth:
+        if getattr(self, "_capture_context_depth", 0) != 0:
             raise RuntimeError("cannot close PCIe DMA channel during capture")
         self._closed = True
         # Drain the main and four auxiliary streams before any rank unmaps a
@@ -1635,7 +1648,9 @@ class PCIeDmaAllReduce:
         # Distributed barriers are unsafe during asymmetric interpreter
         # teardown. Explicit/context-manager close owns coordinated IPC
         # release, while local unclosed raw CUDA stream handles can still be
-        # released safely here.
+        # released safely here (skipping while inside an active capture).
+        if getattr(self, "_capture_context_depth", 0) != 0:
+            return
         self._destroy_owned_streams()
 
 

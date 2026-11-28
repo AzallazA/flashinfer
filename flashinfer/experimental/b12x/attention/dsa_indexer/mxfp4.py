@@ -2063,6 +2063,30 @@ def multiquery_scratch_shapes(rows: int, ctas: int) -> dict:
     }
 
 
+_MULTIQUERY_MAX_SMEM_BYTES = 101_376
+
+
+def _multiquery_dense_smem_bytes(heads: int, q_tile: int) -> int:
+    def _align16(nbytes: int) -> int:
+        return ((int(nbytes) + 15) // 16) * 16
+
+    num_ht = (int(heads) + 7) // 8
+    weight_pairs_per_row = (int(heads) + 1) // 2
+    carry_cap = 1280
+    return (
+        _align16(int(q_tile) * num_ht * 128 * 4)
+        + _align16(int(q_tile) * num_ht * 8 * 4)
+        + _align16(int(q_tile) * weight_pairs_per_row * 4)
+        + _align16(int(q_tile) * carry_cap * 2)
+        + _align16(int(q_tile) * carry_cap * 4)
+        + _align16(1025 * 4)
+        + _align16(512 * 4)
+        + _align16((4 + 2 * int(q_tile)) * 4)
+        + _align16(int(q_tile) * 4)
+        + _align16(int(q_tile) * 4)
+    )
+
+
 class MultiQueryFusedMXFP4:
     """Request-grouped multi-query MXFP4 dense scorer and exact top-512 selector.
 
@@ -2086,6 +2110,12 @@ class MultiQueryFusedMXFP4:
             raise ValueError("invalid multiquery CTA count")
         if q_tile not in (2, 4, 8):
             raise ValueError("multiquery q_tile must be 2, 4, or 8")
+        smem_bytes = _multiquery_dense_smem_bytes(heads, q_tile)
+        if smem_bytes > _MULTIQUERY_MAX_SMEM_BYTES:
+            raise ValueError(
+                f"MultiQueryFusedMXFP4 SMEM ({smem_bytes} B) exceeds "
+                f"{_MULTIQUERY_MAX_SMEM_BYTES} B limit for heads={heads}, q_tile={q_tile}"
+            )
         self.heads = int(heads)
         self.page_size = int(page_size)
         self.ctas = int(ctas)

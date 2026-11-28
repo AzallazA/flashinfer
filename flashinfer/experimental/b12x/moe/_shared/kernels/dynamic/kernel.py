@@ -127,6 +127,38 @@ from b12x.moe._shared.kernels.dynamic.types import DynamicLaunchParams
 from b12x.moe._shared.kernels.routing_ids import local_expert_id
 
 
+def _dynamic_reserve_ctas_per_sm(
+    *,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool,
+    tile_m: int,
+) -> int:
+    """Return resident CTAs/SM for dynamic reserve_sms scaling."""
+    if w4a8_repacked and not (w4a8_n64_repacked and int(tile_m) == 16) and int(tile_m) <= 32:
+        return 2
+    return 1
+
+
+def _compute_dynamic_frontend_clusters(
+    max_active_clusters: int,
+    reserve_sms: int | None,
+    *,
+    w4a8_repacked: bool = False,
+    w4a8_n64_repacked: bool = False,
+    tile_m: int = 128,
+) -> int:
+    """Host-side mirror of ``MoEDynamicKernelBackend.__call__`` reserve clamping."""
+    ctas_per_sm = _dynamic_reserve_ctas_per_sm(
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        tile_m=tile_m,
+    )
+    scaled_reserve = (8 if reserve_sms is None else int(reserve_sms)) * ctas_per_sm
+    if scaled_reserve <= 0:
+        return int(max_active_clusters)
+    return max(1, int(max_active_clusters) - scaled_reserve)
+
+
 class MoEDynamicKernelBackend:
     """Fused route/pack + expert-compute kernel with a pluggable work source."""
 
@@ -2292,14 +2324,28 @@ class MoEDynamicKernelBackend:
         # wait_flag) so a full-device resident-grid cooperative launch and
         # external materialized phase1/phase2 launches cannot starve or
         # deadlock them, while preserving a positive grid for small explicit
-        # cluster caps (<= reserve_sms) and allowing non-DMA callers to pass
-        # reserve_sms=0 for full SM utilization.
+        # cluster caps (<= scaled_reserve) and allowing non-DMA callers to pass
+        # reserve_sms=0 for full SM utilization. Scale by ctas_per_sm (2 for
+        # 2-CTA/SM repacked W4A8 decode, else 1) so reserving N SMs actually
+        # frees N SMs instead of N // 2.
+        reserve_ctas_per_sm = _dynamic_reserve_ctas_per_sm(
+            w4a8_repacked=self.w4a8_repacked,
+            w4a8_n64_repacked=self.w4a8_n64_repacked,
+            tile_m=self.mma_tiler_mn[0],
+        )
         if cutlass.const_expr(reserve_sms is None):
-            if max_active_clusters > Int32(8):
-                frontend_clusters = max_active_clusters - Int32(8)
+            scaled_reserve = Int32(8 * reserve_ctas_per_sm)
         else:
-            if reserve_sms > Int32(0) and max_active_clusters > reserve_sms:
-                frontend_clusters = max_active_clusters - reserve_sms
+            scaled_reserve = (
+                reserve_sms * Int32(reserve_ctas_per_sm)
+                if cutlass.const_expr(reserve_ctas_per_sm > 1)
+                else reserve_sms
+            )
+        if scaled_reserve > Int32(0):
+            if max_active_clusters > scaled_reserve:
+                frontend_clusters = max_active_clusters - scaled_reserve
+            else:
+                frontend_clusters = Int32(1)
         if cutlass.const_expr(not self.external_full_route_plan):
             # Raw u32 views over the packed-FP4 weight bytes for the w4a8 direct
             # global-load path (the TMA-derived gB tensors are coordinate tensors

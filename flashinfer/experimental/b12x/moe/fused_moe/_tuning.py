@@ -411,15 +411,65 @@ def _nvfp4_query(query):
     )
 
 
+def _w4a8_control_enabled(
+    query: MoeDecodeQuery,
+    control_key: str,
+    env_name: str,
+    *,
+    default: bool,
+) -> bool:
+    value = query.controls.get(control_key)
+    if value is not None:
+        return bool(value)
+    from ._impl import _env_flag
+
+    return _env_flag(env_name, default=default)
+
+
 def _csf_inline_eligible(query, config):
     """Only prepared compact CSF payloads expose inline scale candidates."""
+    tile = query.controls.get("dynamic_tile_mn")
+    tile_n_ok = tile is None or tuple(tile)[1] == 128
     if config.backend == "dynamic" and config.dynamic_tile_m not in {16, 32}:
+        from ._impl import (
+            _DYNAMIC_W4A8_MATERIALIZED_ENV,
+            _DYNAMIC_W4A8_REPACKED_ENV,
+            _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+        )
+
+        repacked = "qmma_repacked" in query.weight_layouts and _w4a8_control_enabled(
+            query,
+            "dynamic_w4a8_repacked",
+            _DYNAMIC_W4A8_REPACKED_ENV,
+            default=True,
+        )
+        n64_repacked = repacked and _compact_w4a8_query(query)
+        share_input = _w4a8_control_enabled(
+            query,
+            "dynamic_w4a8_share_input",
+            _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+            default=True,
+        )
+        materialized = n64_repacked or (
+            repacked
+            and share_input
+            and _w4a8_control_enabled(
+                query,
+                "dynamic_w4a8_materialized",
+                _DYNAMIC_W4A8_MATERIALIZED_ENV,
+                default=True,
+            )
+        )
         if not (
             query.quant_mode == "w4a8_mx"
             and query.source_format == "fp4_e8m0_k32"
+            and query.hidden_size % 256 == 0
             and query.intermediate_size % 64 == 0
             and query.controls.get("dynamic_work_source") != "ready_queue"
             and config.dynamic_tile_m in {64, 128}
+            and tile_n_ok
+            and repacked
+            and materialized
         ):
             return False
     if (
@@ -438,6 +488,7 @@ def _csf_inline_eligible(query, config):
             and activation_ok
             and query.hidden_size % 256 == 0
             and query.intermediate_size % 64 == 0
+            and (config.backend != "dynamic" or tile_n_ok)
         )
     if query.csf_inline_scales and config.backend == "w4a16":
         return bool(
@@ -455,7 +506,6 @@ def _csf_inline_eligible(query, config):
                 )
             )
         )
-    tile = query.controls.get("dynamic_tile_mn")
     return bool(
         query.csf_inline_scales
         and _nvfp4_query(query)
@@ -464,7 +514,7 @@ def _csf_inline_eligible(query, config):
         and query.activation == "silu"
         and query.hidden_size % 128 == 0
         and query.intermediate_size % 64 == 0
-        and (tile is None or tuple(tile)[1] == 128)
+        and tile_n_ok
     )
 
 

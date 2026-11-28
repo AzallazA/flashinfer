@@ -24,6 +24,7 @@ from b12x.preparation.types import (
 )
 
 from ._impl import (
+    _DYNAMIC_DEFAULT_RESERVE_SMS,
     TPMoEScratchCaps,
     plan_b12x_fp4_moe_weights,
     plan_tp_moe_scratch,
@@ -146,6 +147,11 @@ def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
         a4_prefill_warps,
     )
 
+    def _optional_env_flag(name: str) -> bool | None:
+        if _impl.os.environ.get(name) is None:
+            return None
+        return _impl._env_flag(name, default=False)
+
     tile = _impl._dynamic_tile_mn_override()
     raw_materialized = _impl.os.environ.get(_impl._DYNAMIC_NVFP4_MATERIALIZED_ENV)
     a4_enabled = a4_prefill_enabled() if a4_prefill is None else a4_prefill
@@ -178,14 +184,14 @@ def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
             "dynamic_external_route_plan": _impl._env_flag(
                 _impl._DYNAMIC_EXTERNAL_ROUTE_PLAN_ENV, default=False
             ),
-            "dynamic_w4a8_repacked": _impl._env_flag(
-                _impl._DYNAMIC_W4A8_REPACKED_ENV, default=False
+            "dynamic_w4a8_repacked": _optional_env_flag(
+                _impl._DYNAMIC_W4A8_REPACKED_ENV
             ),
-            "dynamic_w4a8_share_input": _impl._env_flag(
-                _impl._DYNAMIC_W4A8_SHARE_INPUT_ENV, default=False
+            "dynamic_w4a8_share_input": _optional_env_flag(
+                _impl._DYNAMIC_W4A8_SHARE_INPUT_ENV
             ),
-            "dynamic_w4a8_materialized": _impl._env_flag(
-                _impl._DYNAMIC_W4A8_MATERIALIZED_ENV, default=False
+            "dynamic_w4a8_materialized": _optional_env_flag(
+                _impl._DYNAMIC_W4A8_MATERIALIZED_ENV
             ),
             "dynamic_reserve_sms": _impl._dynamic_reserve_sms_env(),
         }
@@ -398,7 +404,11 @@ def _lower_caps(
         reserve_sms=(
             query.reserve_sms
             if query.reserve_sms is not None
-            else query.controls.get("dynamic_reserve_sms")
+            else (
+                query.controls["dynamic_reserve_sms"]
+                if query.controls.get("dynamic_reserve_sms") is not None
+                else _DYNAMIC_DEFAULT_RESERVE_SMS
+            )
         ),
     )
 

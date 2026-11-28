@@ -105,12 +105,19 @@ def _route_topk_values(
             topk_weights /= tl.sum(topk_weights, axis=0) + 1e-20
     elif RENORMALIZE:
         # Unfilled slots carry a NaN logit; leave them out of the softmax so
-        # they cannot poison the filled slots' weights.
+        # they cannot poison the filled slots' weights. Guard non-finite
+        # max_val (e.g. all -inf or all unfilled) so (-inf) - (-inf) and 0/0
+        # cannot produce NaN weights.
         filled = topk_mask & ~unfilled
         masked_logits = tl.where(filled, topk_logits, neg_inf)
-        shifted = masked_logits - tl.max(masked_logits, axis=0)
-        exp_logits = tl.where(filled, tl.exp(shifted), 0.0)
-        topk_weights = exp_logits / tl.sum(exp_logits, axis=0)
+        max_val = tl.max(masked_logits, axis=0)
+        finite_max = (max_val - max_val) == 0.0
+        safe_max = tl.where(finite_max, max_val, 0.0)
+        shifted = masked_logits - safe_max
+        exp_logits = tl.where(filled & finite_max, tl.exp(shifted), 0.0)
+        denom = tl.sum(exp_logits, axis=0)
+        safe_denom = tl.where(denom > 0.0, denom, 1.0)
+        topk_weights = tl.where(denom > 0.0, exp_logits / safe_denom, 0.0)
     else:
         topk_weights = topk_logits
     topk_weights = tl.where(unfilled, 0.0, topk_weights)
