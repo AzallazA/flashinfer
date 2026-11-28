@@ -577,7 +577,7 @@ def prepared_call(
     addend_kwargs = {"addend": addend} if addend is not None else {}
     retained_states = getattr(state.runtime, "_retained_states", None)
     if retained_states is not None:
-        retained_states.add(state)
+        retained_states[id(state)] = state
     return PreparedCall(
         run=lambda: state.run(
             payload,

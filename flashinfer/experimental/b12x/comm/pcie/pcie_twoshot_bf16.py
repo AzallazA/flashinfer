@@ -20,7 +20,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Optional, Sequence
-from weakref import WeakSet
+from weakref import WeakValueDictionary
 
 import torch
 import torch.distributed as dist
@@ -166,7 +166,7 @@ class PCIeTwoShotBF16:
         self._slab_bytes = int(slab_bytes)
         self._lazy = bool(lazy)
         self._allocated = bool(allocated)
-        self._retained_states: WeakSet[object] = WeakSet()
+        self._retained_states: WeakValueDictionary[int, object] = WeakValueDictionary()
         if self._allocated:
             self._signal_ptrs = tuple(int(pointer) for pointer in signal_ptrs)
             self._staging_ptrs = tuple(
