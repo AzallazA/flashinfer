@@ -104,7 +104,14 @@ class CsfInlineReader:
         the reconstructing warp reads its rows, so a warp barrier publishes them and the
         staged slot is left unchanged.
         """
-        assert self.plane.destination == 3 and self.plane.storage.bits == 1
+        assert (
+            self.plane.destination in (2, 3)
+            and self.plane.storage.bits == 1
+            and (
+                self.plane.destination == 3
+                or self.plane.storage.columns % 4 == 0
+            )
+        )
         storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
         group = ld_shared_u32(slot + Int32(500)).to(Int32)
         source_group = group % Int32(self.plane.storage.groups)
@@ -218,9 +225,10 @@ class CsfInlineReader:
         Requires 1-bit row-major destination=3 CSF with columns divisible by 4.
         """
         assert (
-            self.plane.destination == 3
+            self.plane.destination in (2, 3)
             and self.plane.storage.bits == 1
             and self.plane.columns % 4 == 0
+            and self.plane.storage.columns % 4 == 0
         )
         storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
         proj = lane >> Int32(4)

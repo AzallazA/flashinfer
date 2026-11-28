@@ -59,6 +59,7 @@ class MoeDecodeQuery:
     a4_prefill: bool | None = None
     autotune_effort: str = "default"
     prequantized_input: bool = False
+    reserve_sms: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         d = {
@@ -99,6 +100,8 @@ class MoeDecodeQuery:
         }
         if self.prequantized_input:
             d["prequantized_input"] = True
+        if self.reserve_sms is not None:
+            d["reserve_sms"] = self.reserve_sms
         return d
 
 
@@ -392,6 +395,12 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         raise TypeError("shared_input_scales must be boolean")
     if type(query.csf_inline_scales) is not bool:
         raise TypeError("csf_inline_scales must be boolean")
+    if query.reserve_sms is not None and (
+        isinstance(query.reserve_sms, bool)
+        or not isinstance(query.reserve_sms, int)
+        or query.reserve_sms < 0
+    ):
+        raise ValueError("reserve_sms must be a nonnegative integer or None")
     if not query.weight_layouts:
         raise ValueError("MoE query requires declared weight layouts")
 
@@ -405,17 +414,28 @@ def _nvfp4_query(query):
 def _csf_inline_eligible(query, config):
     """Only prepared compact CSF payloads expose inline scale candidates."""
     if config.backend == "dynamic" and config.dynamic_tile_m not in {16, 32}:
-        if not (_compact_w4a8_query(query) and config.dynamic_tile_m in {64, 128}):
+        if not (
+            query.quant_mode == "w4a8_mx"
+            and query.source_format == "fp4_e8m0_k32"
+            and query.intermediate_size % 64 == 0
+            and query.controls.get("dynamic_work_source") != "ready_queue"
+            and config.dynamic_tile_m in {64, 128}
+        ):
             return False
     if (
         query.csf_inline_scales
         and config.backend in {"micro", "dynamic"}
         and query.quant_mode == "w4a8_mx"
     ):
+        activation_ok = query.activation == "silu" or (
+            config.backend == "dynamic"
+            and config.dynamic_tile_m in {64, 128}
+            and query.activation == "situ"
+        )
         return (
             (config.backend != "micro" or _compact_w4a8_query(query))
             and query.source_format == "fp4_e8m0_k32"
-            and query.activation == "silu"
+            and activation_ok
             and query.hidden_size % 256 == 0
             and query.intermediate_size % 64 == 0
         )
@@ -873,7 +893,15 @@ def _csf_default_config(query, config, device):
     # Expansion amortizes repeated decoding at high expert occupancy; tiny
     # launches and compact N64 kernels retain expansion as their default.
     min_tokens = 8 if query.quant_mode == "w4a8_mx" else 16
-    max_rows_per_expert = 32 if query.quant_mode == "w4a8_mx" else 16
+    max_rows_per_expert = (
+        config.dynamic_tile_m
+        if query.quant_mode == "w4a8_mx"
+        and config.backend == "dynamic"
+        and config.dynamic_tile_m is not None
+        else 32
+        if query.quant_mode == "w4a8_mx"
+        else 16
+    )
     return replace(
         config,
         csf_inline_scales=bool(

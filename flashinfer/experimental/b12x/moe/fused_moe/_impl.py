@@ -141,6 +141,36 @@ _W4A16_ROUTE_PACK_PREWARMED: set[tuple[object, ...]] = set()
 _DYNAMIC_W4A8_REPACKED_ENV = "B12X_DYNAMIC_W4A8_REPACKED"
 _DYNAMIC_W4A8_SHARE_INPUT_ENV = "B12X_DYNAMIC_W4A8_SHARE_INPUT"
 _DYNAMIC_W4A8_MATERIALIZED_ENV = "B12X_DYNAMIC_W4A8_MATERIALIZED"
+_DYNAMIC_RESERVE_SMS_ENV = "B12X_DYNAMIC_RESERVE_SMS"
+_DYNAMIC_DEFAULT_RESERVE_SMS = 8
+
+
+def _dynamic_reserve_sms_env() -> int | None:
+    raw = os.environ.get(_DYNAMIC_RESERVE_SMS_ENV)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{_DYNAMIC_RESERVE_SMS_ENV} must be a nonnegative integer, got {raw!r}"
+        ) from exc
+    if value < 0:
+        raise ValueError(
+            f"{_DYNAMIC_RESERVE_SMS_ENV} must be nonnegative, got {value}"
+        )
+    return value
+
+
+def _resolve_dynamic_reserve_sms(explicit: int | None = None) -> int:
+    env_value = _dynamic_reserve_sms_env()
+    if env_value is not None:
+        return env_value
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < 0:
+            raise ValueError(f"reserve_sms must be a nonnegative integer, got {explicit!r}")
+        return explicit
+    return _DYNAMIC_DEFAULT_RESERVE_SMS
 # Captured by plan construction as a constraint on NVFP4 materialization.
 _DYNAMIC_NVFP4_MATERIALIZED_ENV = "B12X_NVFP4_DYNAMIC_MATERIALIZED"
 _W4A8_CONVERT_SCRATCH_MB_ENV = "B12X_W4A8_CONVERT_SCRATCH_MB"
@@ -821,6 +851,7 @@ class TPMoEPlan:
     max_tokens_per_launch: int
     dynamic_physical_tiles: int | None = None
     dynamic_task_capacity: int | None = None
+    reserve_sms: int | None = None
 
     @property
     def deterministic_output(self) -> bool:
@@ -857,6 +888,7 @@ class TPMoEScratchCaps:
     w4a16_a4_prefill_terms: int = 1
     w4a16_a4_prefill_warps: int = 8
     prequantized_input: bool = False
+    reserve_sms: int | None = None
     frozen: bool = True
 
     def __post_init__(self) -> None:
@@ -926,6 +958,14 @@ class TPMoEScratchCaps:
             object.__setattr__(
                 self, "w4a16_prefill_fused_sum", prefill_fused_sum_enabled()
             )
+        if self.reserve_sms is not None:
+            if isinstance(self.reserve_sms, bool) or not isinstance(
+                self.reserve_sms, int
+            ):
+                raise TypeError("reserve_sms must be an integer or None")
+            if self.reserve_sms < 0:
+                raise ValueError("reserve_sms cannot be negative")
+            object.__setattr__(self, "reserve_sms", int(self.reserve_sms))
         object.__setattr__(self, "frozen", bool(self.frozen))
 
     @property
@@ -7902,6 +7942,7 @@ def plan_tp_moe_execution(
     apply_router_weight_on_input: bool = False,
     deterministic_output: bool | None = None,
     decode_config: MoeDecodeConfig,
+    reserve_sms: int | None = None,
 ) -> TPMoEPlan:
     """Lower one recipe from an authoritative weight-preparation plan.
 
@@ -8108,6 +8149,7 @@ def plan_tp_moe_execution(
         dynamic_physical_tiles=dynamic_physical_tiles,
         dynamic_task_capacity=dynamic_task_capacity,
         decode_config=decode_config,
+        reserve_sms=reserve_sms,
     )
 
 
@@ -9574,6 +9616,7 @@ def plan_tp_moe_scratch(
         apply_router_weight_on_input=caps.apply_router_weight_on_input,
         deterministic_output=deterministic_output,
         decode_config=caps.decode_config,
+        reserve_sms=caps.reserve_sms,
     )
     resolved_block_size_m = _resolve_trellis_route_block_size(caps)
     core_workspace_plan = _plan_core_workspace(
@@ -11258,6 +11301,7 @@ class _DynamicMoELaunch:
         max_tasks: cutlass.Int32,
         max_phys_tiles: cutlass.Int32,
         max_active_clusters: cutlass.Int32,
+        reserve_sms: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         """Assemble the kernel's tensor views from flat pointers and invoke it."""
@@ -11399,6 +11443,7 @@ class _DynamicMoELaunch:
             stream=stream,
             b_w13_gate=b_w13_gate,
             sfb_w13_gate_ptr=sfb_w13_gate_ptr,
+            reserve_sms=reserve_sms,
         )
 
 
@@ -11491,6 +11536,7 @@ class _DynamicMoEW4A8Launch:
         max_tasks: cutlass.Int32,
         max_phys_tiles: cutlass.Int32,
         max_active_clusters: cutlass.Int32,
+        reserve_sms: cutlass.Int32,
         stream: cuda.CUstream,
         trellis_lut_ptr: cute.Pointer | None = None,
         trellis_rot_ptr: cute.Pointer | None = None,
@@ -11745,6 +11791,7 @@ class _DynamicMoEW4A8Launch:
             w13_sfb_rp=w13_sfb_rp,
             down_rp=down_rp,
             down_sfb_rp=down_sfb_rp,
+            reserve_sms=reserve_sms,
             trellis_lut=(
                 cute.make_tensor(
                     trellis_lut_ptr,
@@ -12281,6 +12328,7 @@ def _get_dynamic_kernel(
         1,
         1,
         1,
+        _DYNAMIC_DEFAULT_RESERVE_SMS,
         current_cuda_stream(),
         *(
             (
@@ -12297,7 +12345,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            22,
+            23,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -12386,6 +12434,7 @@ def _launch_dynamic_flat(
     planned_tile_m: int,
     planned_direct_routing: bool,
     planned_num_tokens: int,
+    reserve_sms: int = -1,
 ) -> None:
     """Launch the compiled dynamic MoE kernel over bound workspace and weight views."""
     quant_mode = _normalize_quant_mode(quant_mode)
@@ -12811,6 +12860,7 @@ def _launch_dynamic_flat(
         task_capacity,
         physical_tiles_capacity,
         mac,
+        _resolve_dynamic_reserve_sms(None if reserve_sms < 0 else reserve_sms),
         current_cuda_stream(),
         *(
             (
@@ -12825,8 +12875,13 @@ def _launch_dynamic_flat(
 
 _DYNAMIC_TILE_M_POLICY_CODES = {16: 0, 32: 1, 64: 2, 128: 3}
 _DYNAMIC_POLICY_TILE_MS = tuple(_DYNAMIC_TILE_M_POLICY_CODES)
-# Bits 10..61 encode the cluster limit; bit 62 selects FC1 budget three.
-# The signed high bit selects unweighted route output storage.
+# Bits 10..44 encode the cluster limit (35 bits); bits 45..60 encode optional
+# reserve_sms (0 = unspecified, k+1 = reserve k SMs); bit 61 selects
+# prequantized input; bit 62 selects FC1 budget three; the signed high bit
+# selects unweighted route output storage.
+_DYNAMIC_RESERVE_SMS_SHIFT = 45
+_DYNAMIC_RESERVE_SMS_MASK = 0xFFFF
+_DYNAMIC_CLUSTER_FIELD_LIMIT = 1 << _DYNAMIC_RESERVE_SMS_SHIFT
 _DYNAMIC_PREQUANTIZED_INPUT_BIT = 1 << 61
 _DYNAMIC_FC1_BUDGET3_BIT = 1 << 62
 _DYNAMIC_RAW_ROUTES_BIT = 1 << 63
@@ -12846,6 +12901,7 @@ def _encode_dynamic_launch_policy(
     materialized_fc1_cta_budget: int = 2,
     swiglu_clamp_after_silu: bool = False,
     prequantized_input: bool = False,
+    reserve_sms: int | None = None,
 ) -> int:
     try:
         tile_code = _DYNAMIC_TILE_M_POLICY_CODES[int(planned_tile_m)]
@@ -12855,7 +12911,7 @@ def _encode_dynamic_launch_policy(
         ) from exc
     if policy_max_active_clusters < -1:
         raise ValueError("policy_max_active_clusters must be -1 or nonnegative")
-    if policy_max_active_clusters > (1 << 51) - 2:
+    if policy_max_active_clusters > (1 << (_DYNAMIC_RESERVE_SMS_SHIFT - 10)) - 2:
         raise ValueError("policy_max_active_clusters exceeds the launch policy field")
     if type(
         materialized_fc1_cta_budget
@@ -12863,6 +12919,12 @@ def _encode_dynamic_launch_policy(
         raise ValueError("materialized FC1 CTA budget must be two or three")
     if mma_warps not in (None, 4):
         raise ValueError("compute warps must be four or the tile default")
+    if reserve_sms is not None:
+        if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int):
+            raise TypeError("reserve_sms must be an integer or None")
+        if reserve_sms < 0 or reserve_sms >= _DYNAMIC_RESERVE_SMS_MASK:
+            raise ValueError("reserve_sms exceeds the launch policy field")
+    reserve_code = 0 if reserve_sms is None else int(reserve_sms) + 1
     return (
         int(bool(volatile_launch_state))
         | (int(bool(external_route_plan_requested)) << 1)
@@ -12874,6 +12936,7 @@ def _encode_dynamic_launch_policy(
         | (int(bool(swiglu_clamp_after_silu)) << 8)
         | (int(bool(csf_inline_scales)) << 9)
         | ((int(policy_max_active_clusters) + 1) << 10)
+        | (reserve_code << _DYNAMIC_RESERVE_SMS_SHIFT)
         | (_DYNAMIC_PREQUANTIZED_INPUT_BIT if prequantized_input else 0)
         | (_DYNAMIC_FC1_BUDGET3_BIT if materialized_fc1_cta_budget == 3 else 0)
     )
@@ -12891,8 +12954,13 @@ def _decode_dynamic_launch_policy(
         bool(value & 32),
         bool(value & 64),
         4 if value & 128 else None,
-        ((value & (_DYNAMIC_PREQUANTIZED_INPUT_BIT - 1)) >> 10) - 1,
+        ((value & (_DYNAMIC_CLUSTER_FIELD_LIMIT - 1)) >> 10) - 1,
     )
+
+
+def _decode_dynamic_reserve_sms(value: int) -> int | None:
+    raw = (int(value) >> _DYNAMIC_RESERVE_SMS_SHIFT) & _DYNAMIC_RESERVE_SMS_MASK
+    return None if raw == 0 else raw - 1
 
 
 @torch.library.custom_op(
@@ -13084,6 +13152,12 @@ def _tp_moe_dynamic_launch_op(
         planned_tile_m=planned_tile_m,
         planned_direct_routing=planned_direct_routing,
         planned_num_tokens=planned_num_tokens,
+        reserve_sms=(
+            -1
+            if (decoded_reserve_sms := _decode_dynamic_reserve_sms(launch_policy))
+            is None
+            else decoded_reserve_sms
+        ),
     )
 
 
@@ -13198,6 +13272,7 @@ def _launch_dynamic(
     planned_tile_m: int = 128,
     dynamic_route_mode: str = "grouped",
     planned_num_tokens: int | None = None,
+    reserve_sms: int | None = None,
 ) -> None:
     del stream
     if dynamic_route_mode not in {"direct", "grouped"}:
@@ -13215,6 +13290,7 @@ def _launch_dynamic(
         materialized_fc1_cta_budget=materialized_fc1_cta_budget,
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         prequantized_input=prequantized_input,
+        reserve_sms=reserve_sms,
     )
     if raw_routes:
         launch_policy -= _DYNAMIC_RAW_ROUTES_BIT
@@ -14850,6 +14926,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             planned_tile_m=planned_tile_m,
             planned_num_tokens=plan.routed_rows // plan.num_topk,
             dynamic_route_mode=decode_config.dynamic_route_mode or "",
+            reserve_sms=plan.reserve_sms,
             prequantized_input=prequantized_input,
             prequantized_scales=binding.a_scales,
             share_input_across_experts=(

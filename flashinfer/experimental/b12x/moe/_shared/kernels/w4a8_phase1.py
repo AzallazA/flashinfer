@@ -792,7 +792,38 @@ class W4A8MaterializedPhase1Kernel:
                 k_half,
                 tid,
             )
-            if not self.fast_m128_src or k_half == Int32(0):
+            if cutlass.const_expr(self.csf_inline):
+                if k_half == Int32(0):
+                    total_k32 = input_k128_tiles * Int32(4)
+                    self._stage_n64_sfb(
+                        w13_sfb_rp,
+                        gate_sfb_base,
+                        expert_idx,
+                        Int32(1),
+                        output_tile,
+                        k128_slice,
+                        intermediate_tiles,
+                        total_k32,
+                        tid,
+                        gate_bounds,
+                        csf_value_offset,
+                        gate_base_word,
+                    )
+                    self._stage_n64_sfb(
+                        w13_sfb_rp,
+                        up_sfb_base,
+                        expert_idx,
+                        Int32(0),
+                        output_tile,
+                        k128_slice,
+                        intermediate_tiles,
+                        total_k32,
+                        tid,
+                        up_bounds,
+                        csf_value_offset,
+                        up_base_word,
+                    )
+            elif not self.fast_m128_src or k_half == Int32(0):
                 self._stage_sfb_half(
                     w13_sfb_rp,
                     gate_sfb_base,
@@ -1082,9 +1113,10 @@ class W4A8MaterializedPhase1Kernel:
                     if cutlass.const_expr(
                         self.csf_inline
                         and is_m128_n64
-                        and self.csf_reader.plane.destination == 3
+                        and self.csf_reader.plane.destination in (2, 3)
                         and self.csf_reader.plane.storage.bits == 1
                         and self.csf_reader.plane.columns % 4 == 0
+                        and self.csf_reader.plane.storage.columns % 4 == 0
                     ):
                         warp_sfb_scratch = (
                             smem_base

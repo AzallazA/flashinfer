@@ -50,8 +50,11 @@ def test_wide_dynamic_tiles_reject_inline_override(mode, tile_m):
         dynamic_route_mode="grouped",
         csf_inline_scales=True,
     )
-    with pytest.raises(ValueError, match="prepared compressed planes"):
-        TUNING.configure(query, device=DEVICE, override=config)
+    if mode == "w4a8_mx":
+        assert TUNING.configure(query, device=DEVICE, override=config).pinned == config
+    else:
+        with pytest.raises(ValueError, match="prepared compressed planes"):
+            TUNING.configure(query, device=DEVICE, override=config)
 
 
 @pytest.mark.parametrize(
@@ -92,7 +95,8 @@ def test_inline_tuning_races_repeated_expert_tiles(tokens, mode):
         csf_inline_scales=True,
     )
     configs = [c for _, c in TUNING.eligible_plan(query, DEVICE).candidates]
-    assert {c.dynamic_tile_m for c in configs if c.csf_inline_scales} == {16, 32}
+    expected_tiles = {16, 32, 64, 128} if mode == "w4a8_mx" else {16, 32}
+    assert {c.dynamic_tile_m for c in configs if c.csf_inline_scales} == expected_tiles
     assert any(not c.csf_inline_scales for c in configs)
     override = MoeDecodeConfig(
         backend="dynamic",
@@ -160,6 +164,48 @@ def test_compact_n64_accepts_inline_override(tile_n):
         csf_inline_scales=True,
     )
     assert TUNING.configure(query, device=DEVICE, override=config).pinned == config
+
+
+@pytest.mark.parametrize("clusters", [-1, 0, 188])
+@pytest.mark.parametrize("reserve_sms", [None, 0, 2, 4, 8])
+@pytest.mark.parametrize("raw_routes", [False, True])
+def test_dynamic_launch_policy_preserves_reserve_sms(clusters, reserve_sms, raw_routes):
+    from b12x.moe.fused_moe._impl import (
+        _DYNAMIC_RAW_ROUTES_BIT,
+        _decode_dynamic_launch_policy,
+        _decode_dynamic_reserve_sms,
+        _encode_dynamic_launch_policy,
+    )
+
+    policy = _encode_dynamic_launch_policy(
+        volatile_launch_state=True,
+        external_route_plan_requested=True,
+        planned_tile_m=128,
+        planned_direct_routing=False,
+        w4a8_n64_repacked=False,
+        mma_warps=4,
+        swiglu_clamp_after_silu=True,
+        csf_inline_scales=True,
+        prequantized_input=True,
+        materialized_fc1_cta_budget=3,
+        policy_max_active_clusters=clusters,
+        reserve_sms=reserve_sms,
+    )
+    if raw_routes:
+        policy -= _DYNAMIC_RAW_ROUTES_BIT
+    assert -(1 << 63) <= policy < (1 << 63)
+    assert _decode_dynamic_launch_policy(policy) == (
+        True,
+        True,
+        128,
+        False,
+        False,
+        False,
+        4,
+        clusters,
+    )
+    assert _decode_dynamic_reserve_sms(policy) == reserve_sms
+    assert bool(policy & _DYNAMIC_RAW_ROUTES_BIT) == raw_routes
 
 
 @pytest.mark.parametrize("clusters", [-1, 0, 188])
@@ -256,7 +302,7 @@ def test_fp4_families_expose_inline_and_expansion_choices(source, mode, n, capac
         ("w4a8_mx", 1152, 512, "dynamic", 16, True, False),
         ("w4a8_mx", 1152, 1024, "dynamic", 32, True, False),
         ("w4a8_mx", 1152, 2048, "dynamic", 32, True, False),
-        ("w4a8_mx", 1152, 4096, "dynamic", 64, False, False),
+        ("w4a8_mx", 1152, 4096, "dynamic", 64, True, False),
         ("w4a8_mx", 576, 8, "micro", None, True, False),
         ("w4a8_mx", 576, 128, "dynamic", 16, True, False),
         ("w4a8_mx", 576, 512, "dynamic", 16, True, False),

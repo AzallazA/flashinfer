@@ -585,21 +585,33 @@ class W4A8MaterializedPhase2Kernel:
                             get_ptr_as_int64(down_rp, src_word),
                         )
 
-                # An N32 chunk has four N8 scale rows, each with eight K16 words.
-                sfb_word_base = Int64(b_tile) * Int64(256)
-                for i in cutlass.range_constexpr(
-                    (((self.tile_n // 8) * 8) // 4 + self.threads_per_cta - 1)
-                    // self.threads_per_cta
-                ):
-                    idx = tid + Int32(i * self.threads_per_cta)
-                    if idx < Int32(((self.tile_n // 8) * 8) // 4):
-                        src_word = sfb_word_base + Int64(
-                            packed_n32 * Int32(4 * 8) + idx * 4
-                        )
-                        cp_async4_shared_global(
-                            sfb_base + (idx << Int32(4)),
-                            get_ptr_as_int64(down_sfb_rp, src_word),
-                        )
+                if cutlass.const_expr(self.csf_inline):
+                    self._stage_n64_sfb(
+                        down_sfb_rp,
+                        sfb_base,
+                        expert_idx,
+                        output_tile,
+                        intermediate_slice,
+                        packed_output_tiles * Int32(2),
+                        intermediate_tiles * Int32(4),
+                        tid,
+                    )
+                else:
+                    # An N32 chunk has four N8 scale rows, each with eight K16 words.
+                    sfb_word_base = Int64(b_tile) * Int64(256)
+                    for i in cutlass.range_constexpr(
+                        (((self.tile_n // 8) * 8) // 4 + self.threads_per_cta - 1)
+                        // self.threads_per_cta
+                    ):
+                        idx = tid + Int32(i * self.threads_per_cta)
+                        if idx < Int32(((self.tile_n // 8) * 8) // 4):
+                            src_word = sfb_word_base + Int64(
+                                packed_n32 * Int32(4 * 8) + idx * 4
+                            )
+                            cp_async4_shared_global(
+                                sfb_base + (idx << Int32(4)),
+                                get_ptr_as_int64(down_sfb_rp, src_word),
+                            )
 
     @cute.jit
     def _run_task(
@@ -1212,15 +1224,30 @@ class W4A8MaterializedPhase2Kernel:
                         get_ptr_as_int64(down_rp, src_word),
                     )
             if k_half == Int32(0):
-                sfb_word_base = Int64(b_tile) * Int64(256)
-                if tid < Int32(((self.tile_n // 8) * 8) // 4):
-                    src_word = sfb_word_base + Int64(
-                        packed_n32 * Int32(4 * 8) + tid * 4
+                if cutlass.const_expr(self.csf_inline):
+                    self._stage_n64_sfb(
+                        down_sfb_rp,
+                        sfb_base,
+                        expert_idx,
+                        output_tile,
+                        k128_slice,
+                        packed_output_tiles * Int32(2),
+                        intermediate_tiles * Int32(4),
+                        tid,
+                        sfb_bounds,
+                        csf_value_offset,
+                        sfb_base_word,
                     )
-                    cp_async4_shared_global(
-                        sfb_base + (tid << Int32(4)),
-                        get_ptr_as_int64(down_sfb_rp, src_word),
-                    )
+                else:
+                    sfb_word_base = Int64(b_tile) * Int64(256)
+                    if tid < Int32(((self.tile_n // 8) * 8) // 4):
+                        src_word = sfb_word_base + Int64(
+                            packed_n32 * Int32(4 * 8) + tid * 4
+                        )
+                        cp_async4_shared_global(
+                            sfb_base + (tid << Int32(4)),
+                            get_ptr_as_int64(down_sfb_rp, src_word),
+                        )
 
     @cute.jit
     def _run_task_m128(
@@ -1275,7 +1302,7 @@ class W4A8MaterializedPhase2Kernel:
         sfb_bounds = None
         csf_value_offset = None
         sfb_base_word = None
-        if cutlass.const_expr(self.csf_inline and self.n64_repacked):
+        if cutlass.const_expr(self.csf_inline):
             csf_value_offset = self.csf_reader.plane.group_value_offset(
                 down_sfb_rp.iterator
             )

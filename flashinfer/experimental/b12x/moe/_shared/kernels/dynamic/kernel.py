@@ -214,7 +214,17 @@ class MoEDynamicKernelBackend:
         if (
             self.csf_inline_scales
             and mma_tiler_mn[0] not in {16, 32}
-            and not (w4a8_n64_repacked and mma_tiler_mn[0] in {64, 128})
+            and not (
+                (
+                    w4a8_n64_repacked
+                    or (
+                        w4a8_repacked
+                        and quant_recipe == "w4a8_mx"
+                        and materialize_intermediate
+                    )
+                )
+                and mma_tiler_mn[0] in {64, 128}
+            )
         ):
             raise ValueError("Inline FP4 scales require M16 or M32 operand staging")
         if self.nvfp4_csf_inline and (
@@ -2004,6 +2014,7 @@ class MoEDynamicKernelBackend:
         down_sfb_rp: cute.Tensor | None = None,  # flat repacked u32 SFB
         trellis_lut: cute.Tensor | None = None,  # 4 KiB lut_e4m3 value table (u8)
         trellis_rotations: cute.Tensor | None = None,  # [E*3I] fp16
+        reserve_sms: cutlass.Int32 | None = None,
     ):
         """Build TMA descriptors for the bound tensors and launch the persistent
         kernel.
@@ -2067,11 +2078,13 @@ class MoEDynamicKernelBackend:
             self.csf_down_reader = CsfInlineReader(
                 (h, n // 32, 1, 9, h, n // 32, e, 8, 1, destination, 1)
             )
-            if cutlass.const_expr(self.w4a8_n64_repacked):
-                self.materialized_phase1_kernel.csf_inline = True
-                self.materialized_phase1_kernel.csf_reader = self.csf_w13_reader
-                self.materialized_phase2_kernel.csf_inline = True
-                self.materialized_phase2_kernel.csf_reader = self.csf_down_reader
+            if cutlass.const_expr(self.w4a8_repacked and not self.w4a8_trellis):
+                if cutlass.const_expr(self.materialized_phase1_kernel is not None):
+                    self.materialized_phase1_kernel.csf_inline = True
+                    self.materialized_phase1_kernel.csf_reader = self.csf_w13_reader
+                if cutlass.const_expr(self.materialized_phase2_kernel is not None):
+                    self.materialized_phase2_kernel.csf_inline = True
+                    self.materialized_phase2_kernel.csf_reader = self.csf_down_reader
 
         if cutlass.const_expr(not self.external_full_route_plan):
             sfa_layout = blockscaled_utils.tile_atom_to_shape_SF(
@@ -2275,12 +2288,18 @@ class MoEDynamicKernelBackend:
                 and down_sfb_rp is not None
             ), "repacked w4a8_mx requires all four prepared weight tensors"
         frontend_clusters = max_active_clusters
-        # Reserve 8 SMs for concurrent streams (e.g., prefill DMA wait_flag)
-        # so a full-device resident-grid cooperative launch and external
-        # materialized phase1/phase2 launches cannot starve or deadlock them,
-        # while preserving a positive grid for small explicit cluster caps (<= 8).
-        if max_active_clusters > Int32(8):
-            frontend_clusters = max_active_clusters - Int32(8)
+        # Reserve SMs (default 8) for concurrent streams (e.g., prefill DMA
+        # wait_flag) so a full-device resident-grid cooperative launch and
+        # external materialized phase1/phase2 launches cannot starve or
+        # deadlock them, while preserving a positive grid for small explicit
+        # cluster caps (<= reserve_sms) and allowing non-DMA callers to pass
+        # reserve_sms=0 for full SM utilization.
+        if cutlass.const_expr(reserve_sms is None):
+            if max_active_clusters > Int32(8):
+                frontend_clusters = max_active_clusters - Int32(8)
+        else:
+            if reserve_sms > Int32(0) and max_active_clusters > reserve_sms:
+                frontend_clusters = max_active_clusters - reserve_sms
         if cutlass.const_expr(not self.external_full_route_plan):
             # Raw u32 views over the packed-FP4 weight bytes for the w4a8 direct
             # global-load path (the TMA-derived gB tensors are coordinate tensors

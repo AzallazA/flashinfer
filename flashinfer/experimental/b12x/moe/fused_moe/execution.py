@@ -27,6 +27,7 @@ class ExecutionCapacity:
     route_num_experts: int | None = None
     output_layout: str = "token"
     input_format: str = "bf16"
+    reserve_sms: int | None = None
 
     def __post_init__(self):
         if self.output_layout not in ("token", "routes"):
@@ -41,11 +42,20 @@ class ExecutionCapacity:
             raise ValueError("warmup token counts must be positive and within capacity")
         if self.route_num_experts is not None and int(self.route_num_experts) < 0:
             raise ValueError("route_num_experts cannot be negative")
+        if self.reserve_sms is not None:
+            if isinstance(self.reserve_sms, bool) or not isinstance(
+                self.reserve_sms, int
+            ):
+                raise TypeError("reserve_sms must be an integer or None")
+            if self.reserve_sms < 0:
+                raise ValueError("reserve_sms cannot be negative")
         object.__setattr__(self, "max_tokens", max_tokens)
         object.__setattr__(self, "top_k", top_k)
         object.__setattr__(self, "warmup_token_counts", counts)
         if self.route_num_experts is not None:
             object.__setattr__(self, "route_num_experts", int(self.route_num_experts))
+        if self.reserve_sms is not None:
+            object.__setattr__(self, "reserve_sms", int(self.reserve_sms))
 
 
 @dataclass(frozen=True, kw_only=True)

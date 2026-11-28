@@ -187,6 +187,7 @@ def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
             "dynamic_w4a8_materialized": _impl._env_flag(
                 _impl._DYNAMIC_W4A8_MATERIALIZED_ENV, default=False
             ),
+            "dynamic_reserve_sms": _impl._dynamic_reserve_sms_env(),
         }
     )
 
@@ -265,6 +266,7 @@ def _query(
         a4_prefill=invocation.get("a4_prefill"),
         autotune_effort=capture_autotune_effort().value,
         prequantized_input=capacity.input_format == "mxfp8",
+        reserve_sms=capacity.reserve_sms,
     )
 
 
@@ -393,6 +395,11 @@ def _lower_caps(
         ),
         swiglu_beta=_decode_scalar(query.swiglu_beta),
         prequantized_input=query.prequantized_input,
+        reserve_sms=(
+            query.reserve_sms
+            if query.reserve_sms is not None
+            else query.controls.get("dynamic_reserve_sms")
+        ),
     )
 
 
