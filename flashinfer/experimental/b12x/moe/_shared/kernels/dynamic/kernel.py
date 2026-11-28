@@ -2331,7 +2331,7 @@ class MoEDynamicKernelBackend:
         reserve_ctas_per_sm = _dynamic_reserve_ctas_per_sm(
             w4a8_repacked=self.w4a8_repacked,
             w4a8_n64_repacked=self.w4a8_n64_repacked,
-            tile_m=self.mma_tiler_mn[0],
+            tile_m=self.tile_shape_mnk[0],
         )
         if cutlass.const_expr(reserve_sms is None):
             scaled_reserve = Int32(8 * reserve_ctas_per_sm)
