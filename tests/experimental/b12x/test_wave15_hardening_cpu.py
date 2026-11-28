@@ -405,20 +405,30 @@ def test_supports_cluster_allreduce_post_y_norm_static_and_compiled_residency(mo
             dev, 128, 5120, torch.bfloat16, 4, cluster_size=8
         )
 
-    # Small GPU (48 SMs): M=4 (cs=8, grid=32) admitted; M=8 (cs=8, grid=64) rejected.
+    # Small GPU (48 SMs): default 4/1 sizing admits M=4 (cs=4, 16 CTAs) and M=48 (cs=1, 48 CTAs),
+    # while rejecting M=8 cs=8 (64 CTAs > 48) and M=49 default (49 CTAs > 48).
     set_sms(48)
     assert sl.supports_cluster_allreduce_post_y_norm(dev, 4, 5120, torch.bfloat16, 4)
-    assert not sl.supports_cluster_allreduce_post_y_norm(dev, 8, 5120, torch.bfloat16, 4)
+    assert sl.supports_cluster_allreduce_post_y_norm(dev, 8, 5120, torch.bfloat16, 4)
+    assert sl.supports_cluster_allreduce_post_y_norm(dev, 48, 5120, torch.bfloat16, 4)
+    assert not sl.supports_cluster_allreduce_post_y_norm(
+        dev, 8, 5120, torch.bfloat16, 4, cluster_size=8
+    )
+    assert not sl.supports_cluster_allreduce_post_y_norm(dev, 49, 5120, torch.bfloat16, 4)
 
-    # 170 SMs: M=16 (cs=8, 128 CTAs) and M=32 (cs=4, 128 CTAs) admitted statically,
-    # while M=48 (cs=4, 192 CTAs > 170) is rejected statically without proven occupancy.
+    # 170 SMs: default 4/1 sizing admits M=16, M=32, M=48, M=128 (cs=1, <=128 CTAs),
+    # while explicit M=48 cs=4 (192 CTAs > 170) is rejected statically without proven occupancy.
     set_sms(170)
     assert sl.supports_cluster_allreduce_post_y_norm(dev, 16, 5120, torch.bfloat16, 4)
     assert sl.supports_cluster_allreduce_post_y_norm(dev, 32, 5120, torch.bfloat16, 4)
-    assert not sl.supports_cluster_allreduce_post_y_norm(dev, 48, 5120, torch.bfloat16, 4)
+    assert sl.supports_cluster_allreduce_post_y_norm(dev, 48, 5120, torch.bfloat16, 4)
+    assert sl.supports_cluster_allreduce_post_y_norm(dev, 128, 5120, torch.bfloat16, 4)
+    assert not sl.supports_cluster_allreduce_post_y_norm(
+        dev, 48, 5120, torch.bfloat16, 4, cluster_size=4
+    )
 
-    # With a compiled kernel proving occupancy via CUDA driver queries, M=48 & M=128 pass
-    # iff proven active_clusters / blocks_per_sm cover every required regime.
+    # With a compiled kernel proving occupancy via CUDA driver queries, explicit cs=4 at M=48
+    # (and default M=48 / M=128) pass iff proven active_clusters / blocks_per_sm cover every regime.
     fake_exec = SimpleNamespace(library=1234, kernel_info=("k0",))
     fake_raw = SimpleNamespace(_executable=fake_exec)
     monkeypatch.setattr(sl.cuda, "CUlibrary", lambda ptr: ptr)
@@ -447,6 +457,9 @@ def test_supports_cluster_allreduce_post_y_norm_static_and_compiled_residency(mo
         lambda _fn, _threads, _smem: (cuda.CUresult.CUDA_SUCCESS, 1),
     )
 
+    assert sl.supports_cluster_allreduce_post_y_norm(
+        dev, 48, 5120, torch.bfloat16, 4, cluster_size=4, compiled_kernel=fake_raw
+    )
     assert sl.supports_cluster_allreduce_post_y_norm(
         dev, 48, 5120, torch.bfloat16, 4, compiled_kernel=fake_raw
     )
