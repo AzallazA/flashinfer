@@ -1021,6 +1021,7 @@ class PCIeDmaAllReduce:
         main = torch.cuda.current_stream(self.device)
         copy_stream = self._copy_stream
         flag_stream = self._flag_stream
+        local_stream = self._ag_copy_stream
         add_done = self._piece_events
         copied = self._copied_events
 
@@ -1039,14 +1040,15 @@ class PCIeDmaAllReduce:
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
-        # Copy local shard into output[rank] on main while hop 0 P2P runs on CE.
-        kernels.dma_copy(base + rank * shard_bytes, in_base, shard_bytes)
+        local_stream.wait_event(self._input_ready)
+        # Copy local shard into output[rank] on local_stream while hop 0 P2P runs on CE.
+        with torch.cuda.stream(local_stream):
+            kernels.dma_copy(base + rank * shard_bytes, in_base, shard_bytes)
 
         for k in range(steps):
-            send_chunk = (rank - k) % world
             recv_chunk = (rank - k - 1) % world
             for p in range(pieces):
-                send_src = in_piece_ptr(p) if k == 0 else piece_ptr(send_chunk, p)
+                send_src = in_piece_ptr(p) if k == 0 else scratch_piece(rank, k - 1, p)
                 send_dst = scratch_piece(nxt, k, p)
                 with torch.cuda.stream(copy_stream):
                     if k > 0:
@@ -1063,15 +1065,20 @@ class PCIeDmaAllReduce:
                     self._flag_ptr(rank, slot(k, p)),
                     self._counter_ptr(self._wait_counters, slot(k, p)),
                 )
-                kernels.dma_copy(
-                    piece_ptr(recv_chunk, p),
-                    scratch_piece(rank, k, p),
-                    piece_bytes,
-                )
+                # Forwarding reads the received scratch piece verbatim, so hop k + 1
+                # depends only on the receive flag, not on local D2D output placement.
                 add_done[p].record(main)
+                with torch.cuda.stream(local_stream):
+                    local_stream.wait_event(add_done[p])
+                    kernels.dma_copy(
+                        piece_ptr(recv_chunk, p),
+                        scratch_piece(rank, k, p),
+                        piece_bytes,
+                    )
 
         main.wait_stream(copy_stream)
         main.wait_stream(flag_stream)
+        main.wait_stream(local_stream)
         done = FLAG_SLOTS - 2
         kernels.dma_set_flag(
             self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
