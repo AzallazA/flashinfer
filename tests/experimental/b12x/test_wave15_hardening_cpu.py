@@ -637,12 +637,22 @@ def test_csf_inline_eligible_enforces_w4a8_m64_m128_prerequisites(monkeypatch):
 def test_plain_graph_epoch_ptx_ordering_and_lamport_isolation():
     from b12x.comm.pcie import _cute_intrinsics as ci
     from b12x.comm.pcie import _oneshot_cute as oc
+    from b12x.norm.mhc import _split_lagged as sl
+
+    sync_src = inspect.getsource(ci.sync_threads_after_u32)
+    assert "bar.red.and.pred" in sync_src
 
     src = inspect.getsource(ci.plain_graph_epoch_arrive)
-    assert "atom.acq_rel.gpu.global.inc.u32" in src
-    assert "st.release.gpu.global.u32" in src
+    assert src.count("atom.release.gpu.global.inc.u32") == 1
+    assert "fence.acquire.gpu;" in src
+    assert "st.relaxed.gpu.global.u32 [$0]," in src
     assert "atom.relaxed.gpu.global.inc.u32" not in src
     assert "st.global.u32" not in src
+    assert (
+        src.index("@not_last bra")
+        < src.index("fence.acquire.gpu;")
+        < src.index("st.relaxed.gpu.global.u32")
+    )
 
     # Disjoint epoch/arrived slots all within the first 128B padded peer-flag record.
     offsets = {
@@ -657,6 +667,17 @@ def test_plain_graph_epoch_ptx_ordering_and_lamport_isolation():
     record_start = oc._SELF_COUNTER_BYTES
     record_end = record_start + oc._FLAG_STRIDE * 4
     assert all(record_start + 4 <= off <= record_end - 4 for off in offsets)
+
+    # Lamport kernels retain dedicated _LAMPORT_GRAPH_* counters alongside PR #154 ordering.
+    for kernel_fn in (
+        oc._OneshotLaunch.kernel,
+        oc._FusedOneshotLaunch.kernel,
+        sl.ClusterMhcAllReducePostYNorm.kernel,
+    ):
+        ksrc = inspect.getsource(kernel_fn)
+        assert "_LAMPORT_GRAPH_EPOCH_OFFSET" in ksrc
+        assert "_LAMPORT_GRAPH_ARRIVED_OFFSET" in ksrc
+        assert "sync_threads_after_u32(generation)" in ksrc
 
 
 # ---------------------------------------------------------------------------
