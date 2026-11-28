@@ -20,7 +20,6 @@ _KV_BUF_COUNT = 2
 _W_FP8_BUF_COUNT = 2
 _MATH_WARPS = 8
 _W_FP8_PAD = 16
-_MBAR_BYTES = _KV_BUF_COUNT * 8
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -140,15 +139,18 @@ def make_smem_layout_mg(
     # ldmatrix fragments live (and spilled) across the full kernel.
     alias_qrope = bf16_qk or is_glm
     dsv41_fp8_pv = traits.model_type == ModelType.DSV41 and traits.fp8_internal
-    # DSV4.1 BF16 at mg_n_hg==2 uses a hybrid KV stage: two 64x304B buffers
-    # (38,912B total) double-buffer indexed NVFP4 tiles (304B bank-conflict-free
-    # stride) and single-buffer 64x544B SWA MXFP8 tiles (34,816B <= 38,912B),
-    # fitting 32 heads/CTA within the 101,376B SM120 carveout (80,512B total).
+    # DSV4.1 BF16 at mg_n_hg==2 uses a hybrid KV stage: three 64x304B buffers
+    # (58,368B total) triple-buffer indexed NVFP4 tiles (304B bank-conflict-free
+    # stride) and single-buffer 64x544B SWA MXFP8 tiles in slots 0..1 (34,816B
+    # <= 38,912B) while slot 2 prefetches the first indexed tile, fitting 32
+    # heads/CTA within the 101,376B SM120 carveout (100,112B total).
     dsv41_hybrid_kv = (
         traits.model_type == ModelType.DSV41
         and not traits.fp8_internal
         and mg_n_hg == 2
     )
+    if dsv41_hybrid_kv:
+        bufs = 3
     # Keep the model-native padded KV row in both compute modes.  DSV4's 464-B
     # stride (448-B payload + 16-B pad) is part of the shared-memory bank layout,
     # not merely copy padding; FlashInfer retains it for BF16 QK as well.  The
@@ -254,7 +256,7 @@ def make_smem_layout_mg(
 
     off = _align_up(off, 16)
     mbar_off = off
-    mbar_bytes = _MBAR_BYTES
+    mbar_bytes = _align_up(bufs * 8, 16)
     off = mbar_off + mbar_bytes
 
     reduce_off = off
