@@ -286,6 +286,10 @@ def _fake_operands(query_payload, ordinal, fused=False):
     return _MhcCompileOperands(mode, values)
 
 
+def _lagged_prefill_y_fused(query, native):
+    return query.lagged_mix and native.route in ("tf32", "lagged_tf32")
+
+
 @program_cache(scope="preparation")
 def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
     """Compile exactly the chosen branch using shape-faithful CUDA FakeTensors."""
@@ -361,7 +365,18 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 out=out,
             )
             if native.route in ("tf32", "bf16_tma", "bf16_mma"):
-                programs["gram"] = kernels._run_mhc_post_pre_prefill_gram_launch(**args)
+                gram_args = dict(args)
+                if _lagged_prefill_y_fused(query, native):
+                    gram_args.update(
+                        pre_mix=operands["mix"],
+                        y=operands["y"],
+                        norm_weight=norm,
+                        norm_eps=query.norm_eps,
+                        fuse_norm=query.has_norm_weight,
+                    )
+                programs["gram"] = kernels._run_mhc_post_pre_prefill_gram_launch(
+                    **gram_args
+                )
                 if native.route == "tf32":
                     programs["project"] = kernels._run_mhc_prefill_tf32_project_launch(
                         out=out,
@@ -417,7 +432,15 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
             if native.route == "lagged_tf32":
                 from ._pre_prefill import prepare_lagged_prefill
 
-                programs["prepare"] = prepare_lagged_prefill(residual, out, partials)
+                programs["prepare"] = prepare_lagged_prefill(
+                    residual,
+                    out,
+                    partials,
+                    pre_mix=mix,
+                    y=y,
+                    norm_weight=norm if query.has_norm_weight else None,
+                    norm_eps=query.norm_eps,
+                )
                 programs["project"] = kernels._run_mhc_prefill_tf32_project_launch(
                     out=out,
                     fn=fn,
@@ -534,6 +557,7 @@ def _lagged_finalize_options(query, config, native):
         else 1,
         active_source_splits=native.source_splits if native.route == "decode" else 0,
         lagged_prepared=config.lagged_prepare,
+        lagged_y_ready=_lagged_prefill_y_fused(query, native),
     )
 
 
@@ -541,8 +565,12 @@ def _post_pre_primary(query, config, native, programs):
     from . import _kernels as kernels
 
     if native.route in ("tf32", "bf16_tma", "bf16_mma"):
+        gram_fused = _lagged_prefill_y_fused(query, native)
         gram = partial(
-            kernels._run_mhc_post_pre_prefill_gram_launch, _prepared=programs["gram"]
+            kernels._run_mhc_post_pre_prefill_gram_launch,
+            norm_eps=query.norm_eps if gram_fused else 0.0,
+            fuse_norm=query.has_norm_weight if gram_fused else False,
+            _prepared=programs["gram"],
         )
         if native.route == "tf32":
             project = partial(
@@ -645,16 +673,24 @@ def _launchers(query, config, native, programs):
                 **_projection_options(config),
             )
 
-            def primary(*, residual, fn, partials, out, pre_mix, y):
-                prepare(residual, out, partials)
+            def primary(*, residual, fn, partials, out, pre_mix, y, norm_weight=None):
+                prepare(
+                    residual,
+                    out,
+                    partials,
+                    pre_mix=pre_mix,
+                    y=y,
+                    norm_weight=norm_weight if query.has_norm_weight else None,
+                    norm_eps=query.norm_eps,
+                )
                 project(out=out, fn=fn, partials=partials)
         elif query.operation == "post_pre":
             entry = _post_pre_primary(query, config, native, programs)
-            if config.lagged_prepare:
+            if config.lagged_prepare or _lagged_prefill_y_fused(query, native):
                 primary = entry
             else:
 
-                def primary(*, pre_mix, y, **args):
+                def primary(*, pre_mix, y, norm_weight=None, **args):
                     entry(**args)
         else:
             entry = partial(

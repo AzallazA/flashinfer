@@ -933,12 +933,15 @@ def _b12x_mhc_pre_impl(
 
     if _state.query.lagged_mix:
         assert pre_mix is not None and pre_out is not None
-        if _state.config.lagged_prepare or _state.config.backend == "tf32_fused":
+        if _state.config.lagged_prepare or _state.config.backend in (
+            "tf32_fused",
+            "tf32_tma",
+        ):
             _validate_lagged_y_output(
                 y_out,
                 (residual, fn, hc_scale, hc_base, norm_weight, residual_out, partials),
             )
-        _state.launchers["partial"](
+        partial_kwargs = dict(
             residual=residual,
             fn=fn,
             partials=partials,
@@ -946,6 +949,9 @@ def _b12x_mhc_pre_impl(
             pre_mix=pre_mix,
             y=y_out,
         )
+        if _state.config.backend == "tf32_tma":
+            partial_kwargs["norm_weight"] = norm_weight
+        _state.launchers["partial"](**partial_kwargs)
         _state.launchers["finalize"](
             residual=residual_out,
             partials=partials,
@@ -1256,7 +1262,10 @@ def _b12x_mhc_post_pre_impl(
 
     if _state.query.lagged_mix:
         assert pre_mix is not None and pre_out is not None
-        if _state.config.lagged_prepare or _state.config.backend == "tf32_fused":
+        if _state.config.lagged_prepare or _state.config.backend in (
+            "tf32_fused",
+            "tf32_tma",
+        ):
             _validate_lagged_y_output(
                 y_out,
                 (
@@ -1272,7 +1281,7 @@ def _b12x_mhc_post_pre_impl(
                     partials,
                 ),
             )
-        _state.launchers["partial"](
+        partial_kwargs = dict(
             x=x,
             residual=residual,
             prev_post=prev_post,
@@ -1284,6 +1293,9 @@ def _b12x_mhc_post_pre_impl(
             pre_mix=pre_mix,
             y=y_out,
         )
+        if _state.config.backend == "tf32_tma":
+            partial_kwargs["norm_weight"] = norm_weight
+        _state.launchers["partial"](**partial_kwargs)
         _state.launchers["finalize"](
             residual=residual_out,
             partials=partials,

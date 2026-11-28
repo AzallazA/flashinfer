@@ -613,3 +613,123 @@ def test_lagged_post_pre_tf32_small_projection_tile(
             )
     finally:
         graph.reset()
+
+
+@pytest.mark.parametrize("operation", ["pre", "post_pre"])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32, None])
+def test_lagged_tf32_tma_prepared_storage_offsets(operation, weight_dtype, mhc_session):
+    device = require_sm120()
+    capacity, live, hidden = 1024, 9, 5120
+    residual, x, fn, scale, bias = _make_inputs(
+        tokens=capacity, hidden_size=hidden, seed=9153, device=device
+    )
+    prev_post = torch.rand((capacity, 4), device=device)
+    prev_comb = torch.rand((capacity, 4, 4), device=device)
+    incoming = torch.rand((capacity, 4), device=device)
+    weight = (
+        None
+        if weight_dtype is None
+        else torch.linspace(0.5, 1.5, hidden, device=device, dtype=weight_dtype)
+    )
+    options = dict(
+        pre_mix=incoming,
+        norm_weight=weight,
+        norm_eps=0.0 if weight is None else 1e-20,
+        rms_eps=1e-20,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+    )
+    args = (
+        (residual, fn, scale, bias)
+        if operation == "pre"
+        else (x, residual, prev_post, prev_comb, fn, scale, bias)
+    )
+    # Unweighted lagged calls use the native prepared route by contract.
+    backend = "native" if weight is None else "tf32_tma"
+    plan = prepare(
+        mhc_session,
+        operation,
+        args,
+        options,
+        backend=backend,
+        lagged_prepare=weight is None,
+    )
+    assert plan.prepared.selection.config.backend == backend
+
+    def clone_offset(tensor):
+        offset = 4 // tensor.element_size()
+        storage = tensor.new_empty(tensor.numel() + offset)
+        view = storage[offset:].view_as(tensor)
+        view.copy_(tensor)
+        assert view.is_contiguous() and view.data_ptr() % 16 == 4
+        return view
+
+    def make_binding(offset, y_alias=None):
+        out = torch.empty_like(residual)
+        y = torch.empty_like(x)
+        (spec,) = plan.scratch_specs()
+        return mhc.bind(
+            plan,
+            tokens=capacity,
+            scratch=torch.empty(spec.shape, dtype=spec.dtype, device=device),
+            out=clone_offset(out) if offset else out,
+            y=y_alias if y_alias is not None else clone_offset(y) if offset else y,
+            post=torch.empty_like(prev_post),
+            comb=torch.empty_like(prev_comb),
+            pre_out=torch.empty_like(incoming),
+        )
+
+    with_offsets = weight is not None
+    narrow = make_binding(with_offsets)
+    aligned = make_binding(False)
+    offset_residual = clone_offset(residual) if with_offsets else residual
+    offset_x = clone_offset(x) if with_offsets else x
+    offset_weight = clone_offset(weight) if with_offsets else None
+
+    def run(rows, binding, residual, x, norm):
+        kwargs = {
+            **options,
+            "binding": binding,
+            "norm_weight": norm,
+            "pre_mix": incoming[:rows],
+        }
+        if operation == "pre":
+            return mhc.run_pre(residual[:rows], fn, scale, bias, **kwargs)
+        return mhc.run_post_pre(
+            x[:rows],
+            residual[:rows],
+            prev_post[:rows],
+            prev_comb[:rows],
+            fn,
+            scale,
+            bias,
+            **kwargs,
+        )
+
+    def outputs(binding):
+        return (
+            binding.out,
+            binding.post_buffer,
+            binding.comb_buffer,
+            binding.y,
+            binding.pre_out,
+        )
+
+    # Zero rows return without touching backing buffers. Nine live rows
+    # exercise a partially filled eight-row finalizer group.
+    for tensor in outputs(narrow):
+        tensor.fill_(float("nan"))
+    empty = run(0, narrow, offset_residual, offset_x, offset_weight)
+    assert all(tensor.shape[0] == 0 for tensor in empty)
+    assert all(torch.isnan(tensor).all() for tensor in outputs(narrow))
+
+    run(live, aligned, residual, x, weight)
+    run(live, narrow, offset_residual, offset_x, offset_weight)
+    for got, expected in zip(outputs(narrow), outputs(aligned), strict=True):
+        torch.testing.assert_close(got[:live], expected[:live], rtol=0, atol=0)
+        assert torch.isnan(got[live:]).all()
+
+    # Supply the alias through the same prepared API as the valid offset case.
+    y_alias = offset_residual.view(-1)[: capacity * hidden].view_as(x)
+    with pytest.raises(ValueError, match="y output must not alias"):
+        run(live, make_binding(True, y_alias), offset_residual, offset_x, offset_weight)
