@@ -196,6 +196,43 @@ def test_prepared_compressor_replays_dynamic_counts_against_streaming_oracle(rat
         session.close()
 
 
+def test_ratio2_vector_and_scalar_paths_match_bitwise():
+    session, result, plan, owned = _prepared()
+    try:
+        aligned = op.bind(plan, **owned)
+        scalar_owned = {**owned, "pending_position": owned["pending_position"].clone()}
+        for name in ("values", "gates", "pending_values", "pending_gates", "out"):
+            tensor = owned[name]
+            storage = torch.empty(
+                tensor.numel() + 1, device=tensor.device, dtype=tensor.dtype
+            )
+            scalar_owned[name] = storage[1:].view_as(tensor)
+            assert tensor.data_ptr() % 16 == 0
+            assert scalar_owned[name].data_ptr() % 16 != 0
+        # The emission arrays are independent so the comparison detects omissions.
+        scalar_owned["emitted"] = torch.empty_like(owned["emitted"])
+        scalar_owned["emitted_slots"] = torch.empty_like(owned["emitted_slots"])
+        scalar = op.bind(plan, **scalar_owned)
+
+        for binding in (aligned, scalar):
+            kwargs = _prepare(binding, [3, 1], [0, 0], [0, 1], 37)
+            expected = streaming_reference(**kwargs, state={})
+            binding.out.fill_(float("nan"))
+            binding.emitted.fill_(True)
+            binding.emitted_slots.fill_(42)
+            op.run(binding)
+            _assert_result(binding, expected)
+        assert aligned.emitted.any() and not aligned.emitted.all()
+        assert torch.equal(
+            aligned.out.view(torch.uint16), scalar.out.view(torch.uint16)
+        )
+        assert torch.equal(aligned.emitted, scalar.emitted)
+        assert torch.equal(aligned.emitted_slots, scalar.emitted_slots)
+    finally:
+        result.close()
+        session.close()
+
+
 @pytest.mark.parametrize("ratio", [1, 2])
 def test_prepared_compressor_compiles_through_prepared_plan(ratio):
     session, result, plan, owned = _prepared(ratio)

@@ -14,11 +14,18 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils
 import torch
-from cutlass import BFloat16, Boolean, Float32, Int32, Int64
+from cutlass import BFloat16, Boolean, Float32, Int32, Int64, Uint32, Uint64
 
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute
 from b12x._lib.compiler import run_compiled
+from b12x._lib.intrinsics.memory import (
+    ld_global_nc_v4_u32,
+    st_global_u64,
+    st_global_v4_u32,
+    u32_as_f32,
+)
 from b12x._lib.intrinsics.reduction import block_reduce, warp_reduce
+from b12x.comm.pcie._cute_intrinsics import pack_f32x2_to_bf16x2
 from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -144,54 +151,162 @@ class _Compress:
                 use_pending = Boolean(True)
                 valid = Int64(pending_position[state_id]) == position - Int64(1)
 
+        allocator = cutlass.utils.SmemAllocator()
+        reduction = allocator.allocate_tensor(
+            Float32, cute.make_layout((1, 4)), byte_alignment=16
+        )
+        sq_buf = allocator.allocate_tensor(
+            Float32, cute.make_layout((512,)), byte_alignment=16
+        )
         if not valid:
-            for item in cutlass.range_constexpr(4):
-                col = Int64(tid + item * 128)
-                out[Int64(token) * Int64(512) + col] = BFloat16(0.0)
+            out_addr = Int64(out.toint())
+            if (out_addr & Int64(15)) == Int64(0):
+                if tid < Int32(64):
+                    st_global_v4_u32(
+                        out_addr + Int64(token) * Int64(1024) + Int64(tid) * Int64(16),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+            else:
+                for item in cutlass.range_constexpr(4):
+                    out[Int64(token) * Int64(512) + Int64(tid + item * 128)] = BFloat16(
+                        0.0
+                    )
             if tid == 0:
                 emitted[token] = Boolean(False)
                 emitted_slots[token] = Int64(-1)
         else:
             rounded = cute.make_rmem_tensor((4,), Float32)
             square_sum = Float32(0.0)
-            for item in cutlass.range_constexpr(4):
-                col = Int64(tid + item * 128)
-                offset = Int64(token) * Int64(512) + col
-                value = Float32(values[offset])
-                if cutlass.const_expr(self.ratio == 2):
-                    gate1 = Float32(gates[offset])
-                    value0 = Float32(0.0)
-                    gate0 = Float32(0.0)
-                    if use_pending:
-                        old_offset = state_id * Int64(512) + col
-                        value0 = Float32(pending_values[old_offset])
-                        gate0 = Float32(pending_gates[old_offset])
+            val_addr = Int64(values.toint())
+            gate_addr = Int64(gates.toint())
+            pv_addr = Int64(pending_values.toint())
+            pg_addr = Int64(pending_gates.toint())
+            w_addr = Int64(weight.toint())
+            out_addr = Int64(out.toint())
+            vec_ok = cutlass.const_expr(self.ratio == 2) and (
+                (val_addr | gate_addr | pv_addr | pg_addr | w_addr | out_addr)
+                & Int64(15)
+            ) == Int64(0)
+            if vec_ok:
+                row_off_b = Int64(token) * Int64(2048) + Int64(tid) * Int64(16)
+                v1_0, v1_1, v1_2, v1_3 = ld_global_nc_v4_u32(val_addr + row_off_b)
+                g1_0, g1_1, g1_2, g1_3 = ld_global_nc_v4_u32(gate_addr + row_off_b)
+                v0_0 = Uint32(0)
+                v0_1 = Uint32(0)
+                v0_2 = Uint32(0)
+                v0_3 = Uint32(0)
+                g0_0 = Uint32(0)
+                g0_1 = Uint32(0)
+                g0_2 = Uint32(0)
+                g0_3 = Uint32(0)
+                if use_pending:
+                    old_off_b = state_id * Int64(2048) + Int64(tid) * Int64(16)
+                    v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(pv_addr + old_off_b)
+                    g0_0, g0_1, g0_2, g0_3 = ld_global_nc_v4_u32(pg_addr + old_off_b)
+                else:
+                    v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(
+                        val_addr + row_off_b - Int64(2048)
+                    )
+                    g0_0, g0_1, g0_2, g0_3 = ld_global_nc_v4_u32(
+                        gate_addr + row_off_b - Int64(2048)
+                    )
+                for item in cutlass.range_constexpr(4):
+                    if cutlass.const_expr(item == 0):
+                        val1, gt1, val0, gt0 = (
+                            u32_as_f32(v1_0),
+                            u32_as_f32(g1_0),
+                            u32_as_f32(v0_0),
+                            u32_as_f32(g0_0),
+                        )
+                    elif cutlass.const_expr(item == 1):
+                        val1, gt1, val0, gt0 = (
+                            u32_as_f32(v1_1),
+                            u32_as_f32(g1_1),
+                            u32_as_f32(v0_1),
+                            u32_as_f32(g0_1),
+                        )
+                    elif cutlass.const_expr(item == 2):
+                        val1, gt1, val0, gt0 = (
+                            u32_as_f32(v1_2),
+                            u32_as_f32(g1_2),
+                            u32_as_f32(v0_2),
+                            u32_as_f32(g0_2),
+                        )
                     else:
-                        value0 = Float32(values[offset - Int64(512)])
-                        gate0 = Float32(gates[offset - Int64(512)])
-                    maximum = fmax_f32(gate0, gate1)
-                    e0 = cute.math.exp(gate0 - maximum, fastmath=True)
-                    e1 = cute.math.exp(gate1 - maximum, fastmath=True)
-                    inv_d = Float32(1.0) / (e0 + e1)
-                    value = value0 * (e0 * inv_d) + value * (e1 * inv_d)
-                # The reference rounds the pooled vector BEFORE computing RMS.
-                value = Float32(BFloat16(value))
-                rounded[item] = value
-                square_sum += value * value
-            allocator = cutlass.utils.SmemAllocator()
-            reduction = allocator.allocate_tensor(
-                Float32, cute.make_layout((1, 4)), byte_alignment=16
-            )
-            total = block_reduce(
-                warp_reduce(square_sum, _add), _add, reduction, Float32(0.0)
-            )
-            inverse = cute.math.rsqrt(
-                total / Float32(512.0) + Float32(1e-20), fastmath=True
-            )
-            for item in cutlass.range_constexpr(4):
-                col = Int64(tid + item * 128)
-                normalized = rounded[item] * inverse * Float32(weight[col])
-                out[Int64(token) * Int64(512) + col] = BFloat16(normalized)
+                        val1, gt1, val0, gt0 = (
+                            u32_as_f32(v1_3),
+                            u32_as_f32(g1_3),
+                            u32_as_f32(v0_3),
+                            u32_as_f32(g0_3),
+                        )
+                    maximum = fmax_f32(gt0, gt1)
+                    e0 = cute.math.exp(gt0 - maximum, fastmath=True)
+                    e1 = cute.math.exp(gt1 - maximum, fastmath=True)
+                    denominator = e0 + e1
+                    val = Float32(
+                        BFloat16(val0 * (e0 / denominator) + val1 * (e1 / denominator))
+                    )
+                    rounded[item] = val
+                    sq_buf[Int32(tid * 4 + item)] = val * val
+                cute.arch.sync_threads()
+                for item in cutlass.range_constexpr(4):
+                    square_sum += Float32(sq_buf[Int32(tid + item * 128)])
+                total = block_reduce(
+                    warp_reduce(square_sum, _add), _add, reduction, Float32(0.0)
+                )
+                inverse = cute.math.rsqrt(
+                    total / Float32(512.0) + Float32(1e-20), fastmath=True
+                )
+                w0, w1, w2, w3 = ld_global_nc_v4_u32(w_addr + Int64(tid) * Int64(16))
+                n0 = rounded[0] * inverse * u32_as_f32(w0)
+                n1 = rounded[1] * inverse * u32_as_f32(w1)
+                n2 = rounded[2] * inverse * u32_as_f32(w2)
+                n3 = rounded[3] * inverse * u32_as_f32(w3)
+                p01 = pack_f32x2_to_bf16x2(n0, n1)
+                p23 = pack_f32x2_to_bf16x2(n2, n3)
+                packed64 = Uint64(p01) | (Uint64(p23) << Uint64(32))
+                st_global_u64(
+                    out_addr + Int64(token) * Int64(1024) + Int64(tid) * Int64(8),
+                    packed64,
+                )
+            else:
+                for item in cutlass.range_constexpr(4):
+                    col = Int64(tid + item * 128)
+                    offset = Int64(token) * Int64(512) + col
+                    value = Float32(values[offset])
+                    if cutlass.const_expr(self.ratio == 2):
+                        gate1 = Float32(gates[offset])
+                        value0 = Float32(0.0)
+                        gate0 = Float32(0.0)
+                        if use_pending:
+                            old_offset = state_id * Int64(512) + col
+                            value0 = Float32(pending_values[old_offset])
+                            gate0 = Float32(pending_gates[old_offset])
+                        else:
+                            value0 = Float32(values[offset - Int64(512)])
+                            gate0 = Float32(gates[offset - Int64(512)])
+                        maximum = fmax_f32(gate0, gate1)
+                        e0 = cute.math.exp(gate0 - maximum, fastmath=True)
+                        e1 = cute.math.exp(gate1 - maximum, fastmath=True)
+                        denominator = e0 + e1
+                        value = value0 * (e0 / denominator) + value * (e1 / denominator)
+                    # The reference rounds the pooled vector BEFORE computing RMS.
+                    value = Float32(BFloat16(value))
+                    rounded[item] = value
+                    square_sum += value * value
+                total = block_reduce(
+                    warp_reduce(square_sum, _add), _add, reduction, Float32(0.0)
+                )
+                inverse = cute.math.rsqrt(
+                    total / Float32(512.0) + Float32(1e-20), fastmath=True
+                )
+                for item in cutlass.range_constexpr(4):
+                    col = Int64(tid + item * 128)
+                    normalized = rounded[item] * inverse * Float32(weight[col])
+                    out[Int64(token) * Int64(512) + col] = BFloat16(normalized)
             if tid == 0:
                 emitted[token] = Boolean(True)
                 emitted_slots[token] = Int64(slots[token])
@@ -296,7 +411,7 @@ def compile_compress(ratio, max_tokens, max_requests, max_states, device_index):
             *fake,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.mla_compress.cute", 1, key
+                "attention.mla_compress.cute", 2, key
             ),
         )
 
