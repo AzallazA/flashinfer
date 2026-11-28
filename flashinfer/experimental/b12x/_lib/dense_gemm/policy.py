@@ -267,6 +267,9 @@ def _use_high_sm_mxfp8_bk64_prefill(
         (n >= 4096 and k <= 1536)
         or (n == 4096 and 4096 <= k <= 6144)
         or (n >= 8192 and k <= 6144)
+        or (n == 5120 and k == 8192)
+        or (n == 2048 and k == 5120)
+        or (expected_m >= 4096 and n == 1792 and k == 5120)
     )
 
 
@@ -472,6 +475,7 @@ def _select_default_dense_gemm_plan(
         and expected_m >= 2048
         and k >= 8192
         and (n + 127) // 128 < sm_count
+        and not _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count)
     ):
         # Deep-K prefill reloads the full weight matrix once per M tile. A
         # 128-row tile halves those reloads while the large M dimension still

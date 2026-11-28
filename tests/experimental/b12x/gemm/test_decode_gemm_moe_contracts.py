@@ -15,6 +15,40 @@ RTX = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
 GB10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
 
 
+@pytest.mark.parametrize(
+    "rows,out_features,source_contiguous,use_tc_gemv",
+    [
+        (28, 5128, True, True),
+        (29, 5120, True, True),
+        (29, 5128, True, False),
+        (48, 5120, True, True),
+        (49, 5120, True, False),
+        (32, 5128, False, True),
+        (33, 5128, False, False),
+        (33, 5120, False, False),
+        (64, 5128, False, False),
+    ],
+)
+@pytest.mark.parametrize("device", [RTX, GB10])
+def test_mxfp8_tc_gemv_default_limits_decode_width_and_strided_rows(
+    rows, out_features, source_contiguous, use_tc_gemv, device
+):
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+
+    query = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=rows,
+        out_features=out_features,
+        in_features=5120,
+        padded_in_features=5120,
+        source_contiguous=source_contiguous,
+    )
+    config = TUNING.default_config(query, device)
+    assert config.mode == ("a16" if use_tc_gemv else "quantized")
+    assert (config.a16_backend == "tc_gemv") is use_tc_gemv
+    TUNING.validate_config(query, config, device)
+
+
 # ---------------------------------------------------------------------------
 # 1. wo_projection persistent split-K flags & zero-memset execution
 # ---------------------------------------------------------------------------

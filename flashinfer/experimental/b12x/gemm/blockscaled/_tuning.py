@@ -273,14 +273,25 @@ def _automatic_a16(query, device):
 def _tc_gemv_default_config(query):
     from ._mxfp8_tc_gemv import mxfp8_tc_gemv_active_k
 
-    sk = mxfp8_a16_tc_gemv_splits(query)[0]
     active_k = mxfp8_tc_gemv_active_k(query.in_features, query.padded_in_features)
+    n_per_cta = (
+        32
+        if (query.num_tokens >= 17 and active_k >= 2048 and query.out_features <= 2560)
+        else 16
+    )
+    splits = mxfp8_a16_tc_gemv_splits(query, n_per_cta)
+    if n_per_cta == 32 and 4 in splits:
+        sk = 4
+    elif n_per_cta == 32 and 2 in splits:
+        sk = 2
+    else:
+        sk = splits[0]
     chunks_per_split = (active_k // 64) // sk
     warps = 2 if chunks_per_split <= 4 else 4
     return BlockscaledConfig(
         mode="a16",
         tile_m=16,
-        tile_n=16,
+        tile_n=n_per_cta,
         tile_k=64,
         split_k=sk,
         mma_warps=warps,
@@ -335,7 +346,9 @@ def _default_config(query, device):
     if query.activation_mode == "quantized" or query.recipe == "mxfp4":
         return BlockscaledConfig(mode="quantized")
     if mxfp8_a16_tc_gemv_eligible(query, device) and (
-        not query.source_contiguous or query.num_tokens <= 28
+        not query.source_contiguous
+        or query.num_tokens <= 28
+        or (query.num_tokens <= 48 and query.out_features <= 5120)
     ):
         return _tc_gemv_default_config(query)
     if _automatic_a16(query, device) or (
@@ -477,6 +490,8 @@ def mxfp8_a16_tc_gemv_eligible(query, device):
         and device.compute_capability in ((12, 0), (12, 1))
         and query.recipe == "mxfp8"
         and query.num_tokens <= MXFP8_TC_GEMV_MAX_ROWS
+        # The extended row capacity is qualified for contiguous activations.
+        and (query.source_contiguous or query.num_tokens <= 32)
         and query.in_features % 16 == 0
         and query.padded_in_features % 64 == 0
         and query.out_features % 8 == 0
@@ -1075,7 +1090,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=64,
+    candidate_contract_version=65,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

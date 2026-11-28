@@ -30,7 +30,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import cuda_stream_from_int_or_current, current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
-MXFP8_TC_GEMV_MAX_ROWS = 32
+MXFP8_TC_GEMV_MAX_ROWS = 64
 _LANES = 32
 
 _FLAGS_CACHE: dict[tuple[int, int, int, int, int], tuple[torch.Tensor, ...]] = {}
