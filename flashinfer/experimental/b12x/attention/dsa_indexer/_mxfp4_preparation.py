@@ -142,9 +142,9 @@ def _explicit_request_page_table(query) -> bool:
     if pt is None:
         return False
     pt_rows = int(pt["shape"][0])
-    pt_row_stride = int(pt["strides"][0])
-    if pt_rows == 1 or pt_row_stride == 0:
-        return True
+    pt_strides = pt.get("strides")
+    if pt_rows == 1 or (pt_strides is not None and int(pt_strides[0]) == 0):
+        return False
     return pt_rows != query.max_q_rows
 
 
@@ -604,7 +604,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 6, spec_key
+            "attention.indexer.mxfp4_multiquery_local", 7, spec_key
         ),
     )
     merge = None
@@ -660,7 +660,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 6, spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 7, spec_key
         ),
     )
     merge_expand = b12x_compile(

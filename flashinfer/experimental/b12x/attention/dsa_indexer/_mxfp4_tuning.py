@@ -203,8 +203,14 @@ def multiquery_q_tile(
     rows: int, heads: int, *, width: int = 0, hierarchical: bool = False
 ) -> int:
     """Choose grouped-query tile width balancing K reuse and SM utilization."""
-    if hierarchical and rows < 16 and width < 131072:
-        return 2
+    if hierarchical:
+        if rows < 16 and width < 131072:
+            return 2
+        if rows >= 16:
+            return 8
+        return 4
+    if rows >= 64:
+        return 8
     return 4
 
 
@@ -222,12 +228,21 @@ def multiquery_ctas(
     wave = max(1, sms // max(1, groups))
     if hierarchical:
         if groups <= 4:
-            cap = 48 if width >= 131072 else 32
-            return max(1, min(tiles512, min(wave, cap)))
+            cap = (
+                min(wave, 96 if width >= 98304 else 64)
+                if sms >= 64
+                else (48 if width >= 131072 else 32)
+            )
+            return max(1, min(tiles512, cap))
         return max(1, min(tiles512, wave))
     if groups * 2 >= sms and width <= 2048:
         return 1
-    cap = 32 if groups <= 4 else wave
+    if groups > sms and groups < sms * 2 and tiles512 >= 2:
+        return 2
+    if groups <= 4:
+        cap = min(wave, 96 if width >= 98304 else 64) if sms >= 64 else 32
+    else:
+        cap = wave
     return max(1, min(tiles512, min(wave, cap)))
 
 

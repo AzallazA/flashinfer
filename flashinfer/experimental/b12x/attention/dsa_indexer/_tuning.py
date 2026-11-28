@@ -159,8 +159,12 @@ def _requires_multiquery_dense(query: DsaIndexerQuery) -> bool:
     pt = query.operands.get("page_table")
     if pt is not None:
         pt_rows = int(pt["shape"][0])
-        pt_row_stride = int(pt["strides"][0])
-        if pt_rows != 1 and pt_row_stride != 0 and pt_rows != query.max_q_rows:
+        pt_strides = pt.get("strides")
+        if (
+            pt_rows != 1
+            and (pt_strides is None or int(pt_strides[0]) != 0)
+            and pt_rows != query.max_q_rows
+        ):
             return True
     return False
 
@@ -342,9 +346,19 @@ def _equivalence(query, device, config):
 def _parameters(query, device):
     choices = (None,)
     if query.cache_format == "mxfp4":
-        configs = []
+        from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
+
+        width = query.max_page_table_width * query.page_size
         requires_mq_dense = _requires_multiquery_dense(query)
-        for ctas in configuration_values(query, device):
+        cta_values = configuration_values(query, device)
+        if requires_mq_dense:
+            mq_qt = multiquery_q_tile(query.max_q_rows, query.num_q_heads, width=width)
+            mq_cap = multiquery_ctas(query.max_q_rows, width, device.sm_count, mq_qt)
+            def_c = default_ctas(query.max_q_rows, width, device.sm_count)
+            max_c = max(mq_cap, 4) if query.max_q_rows >= 512 else mq_cap
+            cta_values = tuple(c for c in cta_values if c == def_c or c <= max_c)
+        configs = []
+        for ctas in cta_values:
             base = default_fused_config(query, device, ctas_per_row=ctas)
             if query.candidate_topk_blocks or requires_mq_dense:
                 configs.append(FrozenMapping(base.to_dict()))
@@ -501,7 +515,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=8,
+    candidate_contract_version=10,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

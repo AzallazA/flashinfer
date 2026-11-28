@@ -1,12 +1,47 @@
 """Typed constructor choices and their explicit compilation facts."""
 
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import torch
 
 from b12x.attention.dsa_indexer._mxfp4_tuning import FusedMXFP4Config, default_ctas
 from b12x.attention.dsa_indexer.fused_indexer import DSAFusedIndexerKernel
 from b12x.preparation import FrozenMapping
+
+
+@pytest.mark.parametrize("keyword", ["request_ids", "query_start_loc"])
+@pytest.mark.parametrize("cache_format", ["fp8", "mxfp4"])
+def test_public_bind_request_metadata(keyword, cache_format, monkeypatch):
+    from b12x.attention.dsa_indexer import api
+
+    tensor = torch.zeros(1, dtype=torch.int32)
+    metadata = torch.tensor([0, 1], dtype=torch.int32)
+    plan = Mock(spec=api.Plan)
+    state = Mock(spec=api.MXFP4PreparedState) if cache_format == "mxfp4" else Mock()
+    monkeypatch.setattr(api, "require_prepared", Mock(return_value=state))
+
+    args = dict(
+        scratch=tensor,
+        query_weights=tensor,
+        index_k_cache=tensor,
+        page_table=tensor,
+        cache_lengths=tensor,
+        active_width=tensor,
+        output_indices=tensor,
+    )
+    if cache_format == "fp8":
+        with pytest.raises(ValueError, match="request grouping metadata requires"):
+            api.bind(plan, q_fp8=tensor, **args, **{keyword: metadata})
+        state.bind.assert_not_called()
+    else:
+        binding = api.bind(
+            plan, q_mxfp4=tensor, q_scales=tensor, **args, **{keyword: metadata}
+        )
+        assert state.bind.call_args.kwargs[keyword] is metadata
+        assert binding.runtime is state.bind.return_value
 
 
 def test_config_codec_preserves_each_concrete_choice():
@@ -85,6 +120,72 @@ def test_wave_backup_preserves_four_and_eight_tile_partitions():
     assert default_ctas(64, 32768, 188) == 8
     assert default_ctas(128, 32768, 188) == 16
     assert default_ctas(128, 16384, 188) == 4
+
+
+@pytest.mark.parametrize("pt_rows,uses_multiquery", [(1, False), (2, True), (8, False)])
+def test_speculative_decode_multiquery_requires_compact_request_rows(
+    pt_rows, uses_multiquery
+):
+    from b12x.attention.dsa_indexer._mxfp4_preparation import _multiquery_dense_spec
+    from b12x.attention.dsa_indexer._tuning import TUNING
+
+    device = SimpleNamespace(sm_count=188)
+    query = SimpleNamespace(
+        max_q_rows=8,
+        max_page_table_width=512,
+        page_size=128,
+        num_q_heads=64,
+        cache_format="mxfp4",
+        candidate_topk_blocks=0,
+        max_candidates=0,
+        operands=FrozenMapping({"page_table": {"shape": (pt_rows, 512)}}),
+    )
+    config = TUNING.default_config(query, device)
+    spec = _multiquery_dense_spec(query, config, SimpleNamespace(identity=device))
+    assert (spec is not None) is uses_multiquery
+
+
+@pytest.mark.parametrize("page_columns", [448, 896])
+def test_dense_multiquery_splits_2048_rows_across_two_ctas(page_columns):
+    from b12x.attention.dsa_indexer._mxfp4_preparation import _multiquery_dense_spec
+    from b12x.attention.dsa_indexer._tuning import TUNING
+
+    device = SimpleNamespace(sm_count=188)
+    query = SimpleNamespace(
+        max_q_rows=2048,
+        max_page_table_width=page_columns,
+        page_size=128,
+        num_q_heads=32,
+        cache_format="mxfp4",
+        candidate_topk_blocks=0,
+        max_candidates=0,
+        operands=FrozenMapping({"page_table": {"shape": (4, page_columns)}}),
+    )
+    config = TUNING.default_config(query, device)
+    assert _multiquery_dense_spec(query, config, SimpleNamespace(identity=device)) == (
+        8,
+        2,
+    )
+
+
+def test_dense_multiquery_search_retains_four_ctas_at_512_rows():
+    from b12x.attention.dsa_indexer._tuning import TUNING
+
+    device = SimpleNamespace(sm_count=188)
+    query = SimpleNamespace(
+        max_q_rows=512,
+        max_page_table_width=128,
+        page_size=128,
+        num_q_heads=32,
+        cache_format="mxfp4",
+        candidate_topk_blocks=0,
+        max_candidates=0,
+        operands=FrozenMapping({"page_table": {"shape": (4, 128)}}),
+        autotune_effort="default",
+    )
+    space = TUNING.parameters(query, device)
+    fused = next(knob for knob in space.knobs if knob.name == "mxfp4")
+    assert {choice["ctas_per_row"] for choice in fused.values} == {1, 4}
 
 
 def test_pinned_cta_backup_resolves_state_for_the_same_geometry():
@@ -316,7 +417,7 @@ def test_multiquery_hierarchical_1m_capacity_spec_and_scratch_budget():
         spec = _multiquery_hierarchical_spec(query, config, device)
         assert spec is not None
         q_tile, ctas, max_blocks = spec
-        assert q_tile == 4
+        assert q_tile == (8 if rows >= 16 else 4)
         assert max_blocks == 131072
         assert ctas >= 1
         layout = workspace_layout(caps, query, config, device)
@@ -325,7 +426,7 @@ def test_multiquery_hierarchical_1m_capacity_spec_and_scratch_budget():
         assert block_view[2] == torch.int16
         assert block_view[4] == int(block_mib * 1024 * 1024)
         # Total transient scratch stays strictly bounded inside DS41's arena.
-        assert layout.nbytes < (block_mib + 4.0) * 1024 * 1024
+        assert layout.nbytes < (block_mib + 5.0) * 1024 * 1024
 
     # P=1, >1M context, and >128 MiB uint16 block-max buffers fall back cleanly.
     for rows, pt_width in ((1, 8192), (8, 8193), (1024, 8192)):
@@ -412,13 +513,14 @@ def test_multiquery_dense_small_p_and_optional_request_operands():
     assert "query_start_loc" not in inv_plain["operands"]
     assert spec_plain is None  # ungrouped P=8 per-row table stays on fused kernel
 
-    # C1 verify (P=8, shared [1, W] or broadcast [8, W]) unlocks MultiQueryFusedMXFP4.
+    # Single-request C1 verify (P=8, shared [1, W] or broadcast [8, W]) without
+    # explicit request metadata stays on the single-query fused indexer (faster at C1).
     _, spec_c1_shared = _plan_spec(8, torch.zeros((1, pt_width), dtype=torch.int32))
-    assert spec_c1_shared is not None
+    assert spec_c1_shared is None
     _, spec_c1_bcast = _plan_spec(
         8, torch.zeros((1, pt_width), dtype=torch.int32).expand(8, -1)
     )
-    assert spec_c1_bcast is not None
+    assert spec_c1_bcast is None
 
     # Explicit request_ids / query_start_loc unlock P<16 regardless of B vs P!
     inv_req, spec_c1_req = _plan_spec(
@@ -457,9 +559,12 @@ def test_multiquery_dense_small_p_and_optional_request_operands():
         max_candidates=1024,
     )
     assert spec_cand is None
-    # Prefill mode with shared page table works cleanly too.
+    # Prefill mode with explicit query_start_loc works cleanly too.
     _, spec_prefill = _plan_spec(
-        8, torch.zeros((1, pt_width), dtype=torch.int32), mode="prefill"
+        8,
+        torch.zeros((1, pt_width), dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
+        mode="prefill",
     )
     assert spec_prefill is not None
 

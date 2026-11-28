@@ -904,7 +904,7 @@ def _multiquery_hierarchical_smem_bytes(heads: int, q_tile: int) -> int:
 
     num_ht = (int(heads) + 7) // 8
     weight_pairs_per_row = (int(heads) + 1) // 2
-    carry_cap = 1280
+    carry_cap = 1152 if (int(q_tile) == 8 and int(heads) > 32) else 1280
     return (
         _align16(int(q_tile) * num_ht * 128 * 4)
         + _align16(int(q_tile) * num_ht * 8 * 4)
@@ -1098,7 +1098,7 @@ class MultiQueryHierarchicalMXFP4:
         smem = cutlass.utils.SmemAllocator()
         num_ht = (self.heads + 7) // 8
         weight_pairs_per_row = (self.heads + 1) // 2
-        carry_cap = 1280
+        carry_cap = 1152 if (self.q_tile == 8 and self.heads > 32) else 1280
         # Vectorized 128-bit Q layout: [q_tile, num_ht, 32_lanes, 4_kchunks].
         q_smem = smem.allocate_tensor(
             Uint32, cute.make_layout((self.q_tile * num_ht * 128,)), byte_alignment=16

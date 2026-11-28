@@ -282,6 +282,7 @@ def _prepare_and_run(
     query_start_loc: torch.Tensor | None = None,
     poison_scratch: bool = True,
     override=None,
+    public_bind: bool = False,
 ):
     device = caps.device
     inv_args = dict(arguments)
@@ -318,7 +319,18 @@ def _prepare_and_run(
         session.prepare((plan.request(name="mq_test", prepare_call=prepare),))
         state, binding, scratch = retained[0]
         session.freeze()
-        state.run(binding)
+        if public_bind:
+            public_binding = api.bind(
+                plan,
+                scratch=scratch,
+                request_ids=request_ids,
+                query_start_loc=query_start_loc,
+                **arguments,
+            )
+            api.run(public_binding)
+            binding = public_binding.runtime
+        else:
+            state.run(binding)
         torch.cuda.synchronize()
         return state, binding, scratch
 
@@ -421,16 +433,20 @@ def test_multiquery_dense_bit_exact_page_sizes_and_heads(page_size: int, heads: 
 
 @pytest.mark.parametrize("hierarchical", [False, True])
 @pytest.mark.parametrize("mode", ["request_ids", "query_start_loc"])
-def test_multiquery_explicit_request_mapping(hierarchical: bool, mode: str):
-    """Explicit [B, W] page_table with request_ids or query_start_loc (variable q_len)."""
+def test_multiquery_explicit_request_mapping_qtile8(hierarchical: bool, mode: str):
+    """Use the public bind with 64 heads, a partial tile and long KV partitions."""
+    from b12x.attention.dsa_indexer._mxfp4_tuning import default_fused_config
+    from b12x.attention.dsa_indexer._preparation import _query
+    from b12x.attention.dsa_indexer._tuning import DsaIndexerConfig
+    from b12x.preparation.device import detect_device
+
     device = torch.device("cuda:0")
-    # Variable q_len per request including 1, 2, 0 (empty req), 4, 7, 8 -> total 22 rows.
-    q_lens = [1, 2, 0, 4, 7, 8]
+    q_lens = [1, 2, 0, 4, 27, 31]  # 65 rows, including an empty request.
     rows = sum(q_lens)
     batch = len(q_lens)
-    heads = 32
+    heads = 64
     page_size = 64
-    page_width = 40  # width = 2560
+    page_width = 272  # 2176 blocks, above the hierarchical selection limit.
     width = page_width * page_size
     pool_pages = batch * page_width
     q_mxfp4, q_scales, query_weights, pool = _make_mxfp4_inputs(
@@ -505,13 +521,23 @@ def test_multiquery_explicit_request_mapping(hierarchical: bool, mode: str):
         output_scores=out_v,
         **extra,
     )
-    state, _, _ = _prepare_and_run(
-        caps, args, request_ids=request_ids, query_start_loc=query_start_loc
+    query = _query(caps, api.invocation_from_tensors(caps, **args))
+    override = DsaIndexerConfig(
+        backend="native",
+        mxfp4=default_fused_config(
+            query, detect_device(device).identity, ctas_per_row=4
+        ),
     )
-    if hierarchical:
-        assert state.multiquery_hierarchical is not None
-    else:
-        assert state.multiquery_dense is not None
+    state, _, _ = _prepare_and_run(
+        caps,
+        args,
+        request_ids=request_ids,
+        query_start_loc=query_start_loc,
+        override=override,
+        public_bind=True,
+    )
+    spec = state.multiquery_hierarchical if hierarchical else state.multiquery_dense
+    assert spec is not None and spec[:2] == (8, 4)
 
     ref = _reference_scores(
         q_mxfp4,
