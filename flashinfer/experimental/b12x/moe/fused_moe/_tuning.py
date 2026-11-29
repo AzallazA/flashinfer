@@ -1213,8 +1213,8 @@ def _tuning_parameters(query, device):
     # a token-count guess here hid the winning inline choice on GB10 between 8
     # and 2048 tokens.
     #
-    # The compact micro kernel has no token ceiling; the <=16 preference is a
-    # no-tune heuristic in `_w4a8_mx_micro_preferred`, not a capability bound.
+    # The compact micro kernel has no token ceiling; the SM120/SM121 token cap
+    # is a no-tune heuristic in `_w4a8_mx_micro_preferred`, not a capability bound.
     # Other micro families keep their own capability checks.
     from ._impl import _policy_micro_supported
 

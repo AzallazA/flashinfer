@@ -60,6 +60,65 @@ _FP4_LUT = torch.tensor(
 )
 
 
+def test_coalesced_route_key_reserves_sentinel():
+    from b12x.moe._shared.kernels.w4a8_compact_projection import (
+        W4A8CompactCoalesceRoutesKernel,
+    )
+
+    assert W4A8CompactCoalesceRoutesKernel(1024, (1 << 22) - 1).threads == 1024
+    with pytest.raises(ValueError, match="num_experts"):
+        W4A8CompactCoalesceRoutesKernel(1024, 1 << 22)
+
+
+@pytest.mark.parametrize("num_pairs", [777, 1024])
+def test_coalesced_route_metadata_across_1024_pair_capacity(num_pairs):
+    from cutlass import Int32
+    from cutlass.cute.runtime import from_dlpack
+
+    from b12x._lib.compiler import compile as compile_kernel
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x.moe._shared.kernels.w4a8_compact_projection import (
+        W4A8CompactCoalesceRoutesKernel,
+    )
+
+    device = require_b12x()
+    capacity = 1024
+    experts = (1 << 22) - 1
+    # Expert 0 crosses several sort warps. Pad the inactive tail with valid IDs
+    # so an overread is visible. The final live pair exercises both key fields.
+    routes = [0 if i < 97 else (i % 257) + 1 for i in range(capacity)]
+    routes[19:num_pairs:19] = [-1] * len(routes[19:num_pairs:19])
+    routes[30] = experts
+    routes[num_pairs - 1] = experts - 1
+    ids = torch.tensor(routes, dtype=torch.int32, device=device)
+    meta = torch.full((1 + 10 * capacity,), -1, dtype=torch.int32, device=device)
+    kernel = W4A8CompactCoalesceRoutesKernel(capacity, experts)
+    args = (
+        from_dlpack(ids, assumed_align=4),
+        from_dlpack(meta, assumed_align=4),
+        Int32(num_pairs),
+        current_cuda_stream(),
+    )
+    compile_kernel(kernel, *args)(*args)
+
+    by_expert = {}
+    for pair, expert in enumerate(routes[:num_pairs]):
+        if 0 <= expert < experts:
+            by_expert.setdefault(expert, []).append(pair)
+    expected = [
+        (expert, pairs[offset : offset + 8])
+        for expert, pairs in sorted(by_expert.items())
+        for offset in range(0, len(pairs), 8)
+    ]
+    actual = meta.tolist()
+    assert actual[0] == len(expected)
+    for group, (expert, pairs) in enumerate(expected):
+        assert actual[1 + group] == expert
+        assert actual[1 + capacity + group] == len(pairs)
+        start = 1 + 2 * capacity + 8 * group
+        assert actual[start : start + len(pairs)] == pairs
+
+
 def _dequant_mxfp4_e8m0(
     packed_u8: torch.Tensor, scales_u8: torch.Tensor
 ) -> torch.Tensor:
@@ -259,7 +318,9 @@ def deepseek_experts_by_csf():
     torch.cuda.empty_cache()
 
 
-@pytest.mark.parametrize("num_tokens", [1, 2, 4, 7, 8, 12, 14, 16])
+@pytest.mark.parametrize(
+    "num_tokens", [1, 2, 4, 7, 8, 12, 14, 16, 19, 24, 32, 42, 47, 64]
+)
 @pytest.mark.parametrize("csf_inline", [False, True])
 @pytest.mark.parametrize("prequant", [False, True])
 def test_w4a8_compact_coalesced_0ulp_parity_deepseek_shape(
@@ -530,7 +591,7 @@ def test_w4a8_compact_coalesced_cuda_graph_live_route_mutation(fuse_input_quant:
 
 
 def test_coupled_prequant_m_le_128_tuning_policy():
-    """Heuristic and validator select coalesced micro for M<=16 and Dynamic M16 for 17<=M<=128."""
+    """Heuristic and validator select coalesced micro for M<=64 and Dynamic M16 for 65<=M<=128."""
     base = dict(
         quant_mode="w4a8_mx",
         quant_modes=("w4a8_mx",),
@@ -559,7 +620,7 @@ def test_coupled_prequant_m_le_128_tuning_policy():
         controls=FrozenMapping({}),
         prequantized_input=True,
     )
-    for t in (1, 8, 12, 16):
+    for t in (1, 8, 12, 16, 19, 24, 32, 42, 47, 64):
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
         cfg = _heuristic_moe_decode_config(q, None)
         assert cfg.backend == "micro"
@@ -578,7 +639,7 @@ def test_coupled_prequant_m_le_128_tuning_policy():
                 None,
             )
 
-    for t in (17, 32, 64, 128):
+    for t in (65, 96, 128):
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
         cfg = _heuristic_moe_decode_config(q, None)
         assert cfg.backend == "dynamic"
@@ -676,8 +737,13 @@ def test_coupled_prequant_m_le_128_gpu_parity(num_tokens: int):
         )
     )
 
+    compact_max = (
+        _COMPACT_W4A8_MAX_TOKENS_SM121
+        if torch.cuda.get_device_capability(device) == (12, 1)
+        else _COMPACT_W4A8_MAX_TOKENS
+    )
     assert supports_prequant_mxfp8(plan_mx, num_tokens)
-    if num_tokens <= 16:
+    if num_tokens <= compact_max:
         assert supports_prequant_mxfp8(plan_bf16, num_tokens)
         assert plan_mx._prepared.state.config.backend == "micro"
     else:
@@ -767,7 +833,7 @@ def test_coupled_prequant_m_le_128_gpu_parity(num_tokens: int):
 
     assert torch.all(out_mx[live:] == 0)
     assert torch.all(out_pq[live:] == 0)
-    if num_tokens <= 16:
+    if num_tokens <= compact_max:
         # Compact micro is deterministic -> strict 0-ULP bit-exact!
         assert torch.equal(out_mx.view(torch.uint16), bf16_runs[0].view(torch.uint16))
         assert torch.equal(out_pq.view(torch.uint16), bf16_runs[0].view(torch.uint16))
@@ -801,8 +867,8 @@ def test_coupled_prequant_m_le_128_gpu_parity(num_tokens: int):
 
 
 def test_compact_w4a8_max_tokens_sm121_vs_sm120():
-    """Verify compact W4A8 micro stays capped at 4 tokens on SM121 vs 16 on SM120."""
-    assert _COMPACT_W4A8_MAX_TOKENS == 16
+    """Verify compact W4A8 micro stays capped at 4 tokens on SM121 vs 64 on SM120."""
+    assert _COMPACT_W4A8_MAX_TOKENS == 64
     assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 4
     sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
     sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
@@ -834,19 +900,30 @@ def test_compact_w4a8_max_tokens_sm121_vs_sm120():
         controls=FrozenMapping({}),
         prequantized_input=False,
     )
-    for t in (1, 4, 8, 12, 16):
+    for t in (1, 4, 8, 12, 16, 19, 24, 32, 47, 64):
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
         assert _w4a8_mx_micro_preferred(q, sm120) is True
         assert _heuristic_moe_decode_config(q, sm120).backend == "micro"
-    q17 = MoeDecodeQuery(**base, num_tokens=17, routed_rows=17 * 6)
-    assert _w4a8_mx_micro_preferred(q17, sm120) is False
-    assert _heuristic_moe_decode_config(q17, sm120).backend == "dynamic"
+    q65 = MoeDecodeQuery(**base, num_tokens=65, routed_rows=65 * 6)
+    assert _w4a8_mx_micro_preferred(q65, sm120) is False
+    assert _heuristic_moe_decode_config(q65, sm120).backend == "dynamic"
 
     for t in (1, 4):
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
         assert _w4a8_mx_micro_preferred(q, sm121) is True
         assert _heuristic_moe_decode_config(q, sm121).backend == "micro"
-    for t in (5, 8, 12, 16):
+    for t in (5, 8, 12, 16, 64):
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
         assert _w4a8_mx_micro_preferred(q, sm121) is False
         assert _heuristic_moe_decode_config(q, sm121).backend == "dynamic"
+
+    # Coalesced pair cap (1024): M=64 with top_k=16 (1024 pairs) stays on micro,
+    # while M=64 with top_k=20 (1280 pairs) falls back to dynamic instead of
+    # uncoalesced micro.
+    q_k16 = MoeDecodeQuery(**{**base, "top_k": 16}, num_tokens=64, routed_rows=64 * 16)
+    assert _w4a8_mx_micro_preferred(q_k16, sm120) is True
+    assert _heuristic_moe_decode_config(q_k16, sm120).backend == "micro"
+
+    q_k20 = MoeDecodeQuery(**{**base, "top_k": 20}, num_tokens=64, routed_rows=64 * 20)
+    assert _w4a8_mx_micro_preferred(q_k20, sm120) is False
+    assert _heuristic_moe_decode_config(q_k20, sm120).backend == "dynamic"

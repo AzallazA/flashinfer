@@ -1017,12 +1017,15 @@ class W4A8CompactCoalesceRoutesKernel:
     """
 
     def __init__(self, max_pairs: int, num_experts: int, *, use_pdl: bool = False):
-        if max_pairs <= 0 or max_pairs > 256:
+        if max_pairs <= 0 or max_pairs > 1024:
             raise ValueError(
-                f"coalesced compact routing requires 1 <= max_pairs <= 256, got {max_pairs}"
+                f"coalesced compact routing requires 1 <= max_pairs <= 1024, got {max_pairs}"
             )
-        if num_experts <= 0:
-            raise ValueError("num_experts must be positive")
+        # Reserve the all-ones expert field so no pair can pack to the sentinel.
+        if not 1 <= num_experts < 1 << 22:
+            raise ValueError(
+                "coalesced compact routing requires 1 <= num_experts < 2**22"
+            )
         self.max_pairs = int(max_pairs)
         self.num_experts = int(num_experts)
         self.use_pdl = bool(use_pdl)
@@ -1033,7 +1036,7 @@ class W4A8CompactCoalesceRoutesKernel:
         self.num_warps = self.threads // 32
         self.keys_offset = 0
         self.warp_sums_offset = self.n_sort * 4
-        self.shared_words = (self.warp_sums_offset + 16 * 4 + 3) // 4
+        self.shared_words = (self.warp_sums_offset + 32 * 4 + 3) // 4
 
     @cute.jit
     def __call__(
@@ -1081,7 +1084,7 @@ class W4A8CompactCoalesceRoutesKernel:
         if tid < num_pairs:
             expert = local_expert_id(topk_ids[Int64(tid)], Int32(self.num_experts))
             if expert >= Int32(0):
-                key = (expert.to(Uint32) << Uint32(9)) | tid.to(Uint32)
+                key = (expert.to(Uint32) << Uint32(10)) | tid.to(Uint32)
 
         # In-register warp bitonic sort for stages within 32 lanes (0 barriers!),
         # followed by SMEM merge stages for N > 32.
@@ -1158,13 +1161,13 @@ class W4A8CompactCoalesceRoutesKernel:
         is_head = Int32(0)
         exp = Int32(-1)
         if key != Uint32(0xFFFFFFFF):
-            exp = (key >> Uint32(9)).to(Int32)
+            exp = (key >> Uint32(10)).to(Int32)
             pos = Int32(0)
             probe = tid - Int32(1)
             keep_going = Int32(1)
             while probe >= Int32(0) and keep_going != Int32(0):
                 prev_k = ld_shared_u32(keys_base + (probe << Int32(2)))
-                if (prev_k >> Uint32(9)).to(Int32) == exp:
+                if (prev_k >> Uint32(10)).to(Int32) == exp:
                     pos += Int32(1)
                     probe -= Int32(1)
                 else:
@@ -1188,7 +1191,7 @@ class W4A8CompactCoalesceRoutesKernel:
                 if lane < Int32(self.num_warps):
                     w_val = ld_shared_u32(warp_sums_base + (lane << Int32(2))).to(Int32)
                 w_tot = w_val
-                for shift in cutlass.range_constexpr(4):
+                for shift in cutlass.range_constexpr(5):
                     delta = 1 << shift
                     pv = cute.arch.shuffle_sync_up(w_tot, offset=delta)
                     if lane >= Int32(delta):
@@ -1209,7 +1212,7 @@ class W4A8CompactCoalesceRoutesKernel:
             group_id = w_scan - is_head
 
         if is_head != Int32(0):
-            first_pair = (key & Uint32(0x1FF)).to(Int32)
+            first_pair = (key & Uint32(0x3FF)).to(Int32)
             cnt = Int32(0)
             still_match = Int32(1)
             for c_off in cutlass.range_constexpr(8):
@@ -1217,8 +1220,8 @@ class W4A8CompactCoalesceRoutesKernel:
                 p_out = first_pair
                 if still_match != Int32(0) and idx < num_pairs:
                     ck = ld_shared_u32(keys_base + (idx << Int32(2)))
-                    if ck != Uint32(0xFFFFFFFF) and (ck >> Uint32(9)).to(Int32) == exp:
-                        p_out = (ck & Uint32(0x1FF)).to(Int32)
+                    if ck != Uint32(0xFFFFFFFF) and (ck >> Uint32(10)).to(Int32) == exp:
+                        p_out = (ck & Uint32(0x3FF)).to(Int32)
                         cnt += Int32(1)
                     else:
                         still_match = Int32(0)

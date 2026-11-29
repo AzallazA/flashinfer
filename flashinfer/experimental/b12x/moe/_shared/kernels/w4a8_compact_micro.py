@@ -31,8 +31,8 @@ from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
 
 
 _ALIGN = 256
-_COALESCED_MAX_TOKENS = 16
-_COALESCED_MAX_PAIRS = 256
+_COALESCED_MAX_TOKENS = 170
+_COALESCED_MAX_PAIRS = 1024
 
 
 def _ceil_div(x: int, y: int) -> int:
@@ -526,7 +526,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            40,
+            41,
             (
                 max_tokens,
                 num_topk,
