@@ -14,6 +14,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from b12x.moe._shared.kernels.routing_ids import local_expert_id
+from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_n256_tma_enabled
 
 from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
 
@@ -85,6 +86,7 @@ class W4A8MaterializedPhase2Kernel:
         trellis_direct_lut: bool = False,
         n64_repacked: bool = False,
         n64_tail: bool = False,
+        n256_tma_b: bool | None = None,
         direct_routes: bool = False,
         fused_topk: int = 0,
     ):
@@ -142,9 +144,12 @@ class W4A8MaterializedPhase2Kernel:
         self.b_storage_offset = ((self.a_storage_bytes + 1023) // 1024) * 1024
         self.b_stage_bytes = self.tile_n * self.tile_k // 2
         self.b_storage_bytes = self.stages * self.b_stage_bytes
+        self.n256_tma_b = (
+            w4a8_n256_tma_enabled() if n256_tma_b is None else bool(n256_tma_b)
+        )
         self.use_tma_b = (
             self.tile_m == 128
-            and self.n64_repacked
+            and (self.n64_repacked or self.n256_tma_b)
             and trellis_bits is None
             and not self.direct_routes
         )
@@ -1214,26 +1219,57 @@ class W4A8MaterializedPhase2Kernel:
                 expert_idx * packed_output_tiles + packed_tile
             ) * intermediate_tiles + k128_slice
             b_word_base = Int64(b_tile) * Int64(4096)
-            for i in cutlass.range_constexpr(
-                (2 * n32_chunks * 32 + self.threads_per_cta - 1) // self.threads_per_cta
-            ):
-                idx = tid + Int32(i * self.threads_per_cta)
-                if idx < Int32(2 * n32_chunks * 32):
-                    lane = idx & Int32(31)
-                    kc = idx >> Int32(5)
-                    chunk = kc % Int32(n32_chunks)
-                    kb = kc // Int32(n32_chunks)
-                    source_kb = k_half * Int32(2) + kb
-                    src_word = (
+            if cutlass.const_expr(self.use_tma_b):
+                # tile_n == 128 (4 adjacent N32 chunks): each kb in {0, 1} spans
+                # 4 * 32 * 16 B == 2048 B contiguously in both gmem and smem,
+                # with a 1024-word (4096 B) stride between kb=0 and kb=1.
+                assert self.tile_n == 128
+                if tid == Int32(0):
+                    src_word_k0 = (
                         b_word_base
-                        + Int64(source_kb * 8 * 32 * 4)
-                        + Int64((packed_n32 + chunk) * Int32(32 * 4))
-                        + Int64(lane * Int32(4))
+                        + Int64(k_half * Int32(2048))
+                        + Int64(packed_n32 * Int32(128))
                     )
-                    cp_async4_shared_global(
-                        b_base + (idx << Int32(4)),
-                        get_ptr_as_int64(down_rp, src_word),
+                    mbar_u32 = smem_base + Int32(self.mbar_offset) + stage * Int32(8)
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        mbar_base + stage, Int32(4096)
                     )
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        b_base,
+                        get_ptr_as_int64(down_rp, src_word_k0),
+                        Int32(2048),
+                        mbar_u32,
+                        l2_policy,
+                    )
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        b_base + Int32(2048),
+                        get_ptr_as_int64(down_rp, src_word_k0 + Int64(1024)),
+                        Int32(2048),
+                        mbar_u32,
+                        l2_policy,
+                    )
+            else:
+                for i in cutlass.range_constexpr(
+                    (2 * n32_chunks * 32 + self.threads_per_cta - 1)
+                    // self.threads_per_cta
+                ):
+                    idx = tid + Int32(i * self.threads_per_cta)
+                    if idx < Int32(2 * n32_chunks * 32):
+                        lane = idx & Int32(31)
+                        kc = idx >> Int32(5)
+                        chunk = kc % Int32(n32_chunks)
+                        kb = kc // Int32(n32_chunks)
+                        source_kb = k_half * Int32(2) + kb
+                        src_word = (
+                            b_word_base
+                            + Int64(source_kb * 8 * 32 * 4)
+                            + Int64((packed_n32 + chunk) * Int32(32 * 4))
+                            + Int64(lane * Int32(4))
+                        )
+                        cp_async4_shared_global(
+                            b_base + (idx << Int32(4)),
+                            get_ptr_as_int64(down_rp, src_word),
+                        )
             if k_half == Int32(0):
                 if cutlass.const_expr(self.csf_inline):
                     self._stage_n64_sfb(

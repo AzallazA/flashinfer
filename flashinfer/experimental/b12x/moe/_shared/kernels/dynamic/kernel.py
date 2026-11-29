@@ -17,7 +17,10 @@ from typing import Tuple
 from cutlass.cutlass_dsl import Uint32
 from cutlass.cutlass_dsl import Uint64
 from cutlass.cutlass_dsl import Uint8
-from b12x.moe._shared.kernels.w4a8_phase1 import W4A8MaterializedPhase1Kernel
+from b12x.moe._shared.kernels.w4a8_phase1 import (
+    W4A8MaterializedPhase1Kernel,
+    w4a8_n256_tma_enabled,
+)
 from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
 from b12x._lib.dense_gemm.config import _expand_packed_b_stage_smem
 from b12x._lib.dense_gemm.config import _reshape_acc_to_mn
@@ -184,6 +187,7 @@ class MoEDynamicKernelBackend:
         w4a8_repacked: bool = False,
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
+        w4a8_n256_tma: bool | None = None,
         materialized_fc1_cta_budget: int = 2,
         direct_routing: bool = False,
         external_route_plan: bool = False,
@@ -399,6 +403,9 @@ class MoEDynamicKernelBackend:
         self.w4a8_repacked = bool(w4a8_repacked)
         self.w4a8_n64_repacked = bool(w4a8_n64_repacked)
         self.w4a8_n64_tail = bool(w4a8_n64_tail)
+        self.w4a8_n256_tma = (
+            w4a8_n256_tma_enabled() if w4a8_n256_tma is None else bool(w4a8_n256_tma)
+        )
         if self.w4a8_n64_repacked and not self.w4a8_repacked:
             raise ValueError("w4a8_n64_repacked requires w4a8_repacked")
         if self.w4a8_n64_tail and not self.w4a8_n64_repacked:
@@ -509,6 +516,7 @@ class MoEDynamicKernelBackend:
                 num_topk=self.num_topk,
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
+                n256_tma_b=self.w4a8_n256_tma,
                 trellis_bits=(
                     trellis_bits
                     if self.w4a8_trellis and self.w4a8_split_materialized
@@ -534,6 +542,7 @@ class MoEDynamicKernelBackend:
                 deterministic_output=bool(deterministic_output),
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
+                n256_tma_b=self.w4a8_n256_tma,
                 trellis_bits=(
                     trellis_bits
                     if self.w4a8_trellis and self.w4a8_split_materialized

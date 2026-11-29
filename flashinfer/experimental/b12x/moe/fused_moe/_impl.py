@@ -11967,6 +11967,18 @@ def _get_dynamic_kernel(
     if separate_w13_halves:
         swap_ab = False
     dynamic_down_n = align_up(n, 32) if quant_mode == "nvfp4" and n % 32 == 16 else n
+    from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_n256_tma_enabled
+
+    w4a8_n256_tma = bool(
+        is_w4a8
+        and w4a8_repacked
+        and not w4a8_n64_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) == 128
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_n256_tma_enabled()
+    )
 
     # The key is also the program's compile spec, so every element is spelled
     # canonically: values that compare equal must serialize identically.
@@ -12005,6 +12017,7 @@ def _get_dynamic_kernel(
         bool(trellis_intermediate_hadamard),
         *(("csf_inline_scales",) if csf_inline_scales else ()),
         *(("prequantized_input",) if prequantized_input else ()),
+        *(("w4a8_n256_tma",) if w4a8_n256_tma else ()),
     )
     reuse_compiled = _first_env(
         "B12X_DYNAMIC_REUSE_COMPILED",
@@ -12075,6 +12088,8 @@ def _get_dynamic_kernel(
         kernel_kwargs["w4a8_repacked"] = bool(w4a8_repacked)
         kernel_kwargs["w4a8_n64_repacked"] = w4a8_n64_repacked
         kernel_kwargs["w4a8_n64_tail"] = bool(w4a8_n64_repacked and n % 128)
+        if activation_spec.activation in ("silu", SITU):
+            kernel_kwargs["w4a8_n256_tma"] = w4a8_n256_tma
     elif is_w6a8 or is_w8a8:
         # w6a8_mx keeps the ctor defaults ("e4m3" MXFP8 activations against
         # "e2m3" FP6 weights); w8a8_mx keeps mxfp6_fmt_a/b unset so the kernel
@@ -12355,7 +12370,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            25,
+            26,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
