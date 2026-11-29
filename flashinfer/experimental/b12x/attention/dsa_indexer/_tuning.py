@@ -350,6 +350,7 @@ def _partial_bytes_per_cta(query) -> int:
     from ._mxfp4_preparation import (
         _MAX_MQ_HIER_BLOCKS,
         _MAX_MQ_HIER_BLOCK_ELEMENTS,
+        _explicit_request_page_table,
         _single_row_page_table,
     )
 
@@ -361,7 +362,11 @@ def _partial_bytes_per_cta(query) -> int:
             max_blocks <= _MAX_MQ_HIER_BLOCKS
             and rows * max_blocks <= _MAX_MQ_HIER_BLOCK_ELEMENTS
             and rows >= 2
-            and not (rows < 16 and _single_row_page_table(query))
+            and not (
+                rows < 16
+                and _single_row_page_table(query)
+                and not _explicit_request_page_table(query)
+            )
         ):
             return rows * (512 * 6 + 4)
         return rows * (2560 * 8 + 8)
@@ -560,7 +565,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=12,
+    candidate_contract_version=13,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

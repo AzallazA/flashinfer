@@ -773,3 +773,98 @@ def test_m2048_prefill_tuning_bounds_scratch_at_256k_and_1m_context(
         assert max_scratch <= 185 * 1024 * 1024
     else:
         assert max_scratch <= 120 * 1024 * 1024
+
+
+@pytest.mark.parametrize("width_k", [32, 128])
+@pytest.mark.parametrize("hierarchical", [False, True])
+def test_wave16_3_d1_c1_m6_and_c16_m64_multiquery_candidates(
+    width_k: int, hierarchical: bool
+):
+    """Verify D1: B=1,M=6 uses MultiQuery* with 188-SM cap; B=16,M=64 aligns q_tile=4."""
+    import torch
+    from b12x.attention import dsa_indexer
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_spec,
+        _multiquery_hierarchical_spec,
+        workspace_layout,
+    )
+    from b12x.attention.dsa_indexer._tuning import TUNING
+    from b12x.preparation import DeviceIdentity
+
+    pages = (width_k * 1024) // 128
+    device_id = DeviceIdentity("nvidia", (12, 0), 188, "Blackwell")
+    device = SimpleNamespace(identity=device_id)
+
+    # 1. C1 speculative verify: B=1, M=6 with single-row page_table + query_start_loc.
+    caps_c1 = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=32,
+        max_q_rows=6,
+        max_page_table_width=pages,
+        topk=512,
+        page_size=128,
+        cache_format="mxfp4",
+        mode="decode",
+        candidate_topk_blocks=2048 if hierarchical else 0,
+    )
+    inv_c1 = dsa_indexer.invocation_from_tensors(
+        caps_c1,
+        q_mxfp4=torch.empty((6, 32, 64), dtype=torch.uint8),
+        q_scales=torch.empty((6, 32, 4), dtype=torch.uint8),
+        query_weights=torch.empty((6, 32), dtype=torch.bfloat16),
+        index_k_cache=torch.empty((1, 128 * 68), dtype=torch.uint8),
+        page_table=torch.empty((1, pages), dtype=torch.int32),
+        cache_lengths=torch.empty((6,), dtype=torch.int32),
+        active_width=torch.empty((1,), dtype=torch.int32),
+        output_indices=torch.empty((6, 512), dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 6], dtype=torch.int32),
+    )
+    query_c1 = dsa_indexer.plan(caps_c1, invocation=inv_c1).query
+    cfg_c1 = TUNING.default_config(query_c1, device_id)
+    expected_ctas_c1 = 64 if width_k == 32 else 188
+    if hierarchical:
+        spec_c1 = _multiquery_hierarchical_spec(query_c1, cfg_c1, device)
+        assert spec_c1 is not None
+        assert spec_c1[:2] == (6, expected_ctas_c1)
+    else:
+        spec_c1 = _multiquery_dense_spec(query_c1, cfg_c1, device)
+        assert spec_c1 == (6, expected_ctas_c1)
+    # Scratch remains tiny even at 188 CTAs (~3.5 MiB partial + block_values_u16).
+    assert workspace_layout(caps_c1, query_c1, cfg_c1, device).nbytes <= 8 * 1024 * 1024
+
+    # 2. C16 speculative verify: B=16, M=64 (4 rows/req) aligns 1 req/group (q_tile=4, 16x11=176 CTAs).
+    caps_c16 = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=32,
+        max_q_rows=64,
+        max_page_table_width=pages,
+        topk=512,
+        page_size=128,
+        cache_format="mxfp4",
+        mode="decode",
+        candidate_topk_blocks=2048 if hierarchical else 0,
+    )
+    inv_c16 = dsa_indexer.invocation_from_tensors(
+        caps_c16,
+        q_mxfp4=torch.empty((64, 32, 64), dtype=torch.uint8),
+        q_scales=torch.empty((64, 32, 4), dtype=torch.uint8),
+        query_weights=torch.empty((64, 32), dtype=torch.bfloat16),
+        index_k_cache=torch.empty((1, 128 * 68), dtype=torch.uint8),
+        page_table=torch.empty((16, pages), dtype=torch.int32),
+        cache_lengths=torch.empty((64,), dtype=torch.int32),
+        active_width=torch.empty((1,), dtype=torch.int32),
+        output_indices=torch.empty((64, 512), dtype=torch.int32),
+        query_start_loc=torch.arange(0, 65, 4, dtype=torch.int32),
+    )
+    query_c16 = dsa_indexer.plan(caps_c16, invocation=inv_c16).query
+    cfg_c16 = TUNING.default_config(query_c16, device_id)
+    if hierarchical:
+        spec_c16 = _multiquery_hierarchical_spec(query_c16, cfg_c16, device)
+        assert spec_c16 is not None
+        assert spec_c16[:2] == (4, 11)
+    else:
+        spec_c16 = _multiquery_dense_spec(query_c16, cfg_c16, device)
+        assert spec_c16 == (4, 11)
+    # Candidate generation produces valid configs on the multiquery path.
+    candidates = [cfg for _, cfg in TUNING.eligible_plan(query_c16, device_id).candidates]
+    assert len(candidates) >= 1

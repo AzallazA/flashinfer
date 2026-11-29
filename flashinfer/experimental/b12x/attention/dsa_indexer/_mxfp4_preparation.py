@@ -222,7 +222,11 @@ def _multiquery_hierarchical_spec(query, config, device):
     """Return ``(q_tile, ctas, max_blocks)`` for direct multi-query Layer-20 path."""
     if not query.candidate_topk_blocks or query.max_q_rows < 2:
         return None
-    if query.max_q_rows < 16 and _single_row_page_table(query):
+    if (
+        query.max_q_rows < 16
+        and _single_row_page_table(query)
+        and not _explicit_request_page_table(query)
+    ):
         return None
     width = query.max_page_table_width * query.page_size
     max_blocks = max(1, (width + 7) // 8)
