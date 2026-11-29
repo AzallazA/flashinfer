@@ -152,16 +152,25 @@ def default_ctas(rows: int, width: int, sms: int) -> int:
 def configuration_values(query, device):
     width = query.max_candidates or query.max_page_table_width * query.page_size
     sms = device.sm_count
-    tiles = (width + 511) // 512
+    rows = max(int(query.max_q_rows), 1)
+    tiles = max(1, (width + 511) // 512)
+    carry4 = max(1, (tiles + 3) // 4)
+    carry8 = max(1, (tiles + 7) // 8)
+    if rows >= 64:
+        # Cap carry-split CTAs at large row counts so prefill shapes (e.g. M=768)
+        # never explore 128/256/512 CTAs/row and blow up partial scratch VRAM.
+        max_ctas = min(8, max(4 if rows <= 512 else 2, (2 * sms) // rows))
+        carry4 = min(carry4, max_ctas)
+        carry8 = min(carry8, max_ctas)
     return tuple(
         sorted(
             {
                 1,
-                max(1, min(tiles, sms // query.max_q_rows)),
-                max(1, min(tiles, 2 * sms // query.max_q_rows)),
-                (tiles + 3) // 4,
-                (tiles + 7) // 8,
-                default_ctas(query.max_q_rows, width, sms),
+                max(1, min(tiles, sms // rows)),
+                max(1, min(tiles, (2 * sms) // rows)),
+                carry4,
+                carry8,
+                default_ctas(rows, width, sms),
             }
         )
     )
@@ -199,18 +208,41 @@ def default_fused_config(query, device, *, ctas_per_row=None):
     )
 
 
+def _single_wave_prefill_q_tile(rows: int, sms: int) -> int:
+    """Pick the smallest q_tile in (5, 6, 7, 8) that fits in one SM wave."""
+    if sms > 0 and 4 * sms < rows <= 8 * sms:
+        for candidate in (5, 6, 7, 8):
+            if (rows + candidate - 1) // candidate <= sms:
+                return candidate
+    return 8
+
+
 def multiquery_q_tile(
-    rows: int, heads: int, *, width: int = 0, hierarchical: bool = False
+    rows: int,
+    heads: int,
+    *,
+    width: int = 0,
+    hierarchical: bool = False,
+    sms: int = 0,
+    num_requests: int = 0,
 ) -> int:
     """Choose grouped-query tile width balancing K reuse and SM utilization."""
     if hierarchical:
-        if rows < 16 and width < 131072:
-            return 2
-        if rows >= 16:
-            return 8
-        return 4
+        if num_requests == 1 and rows <= 8:
+            if rows <= 2:
+                return 2
+            if rows <= 4:
+                return 4
+            return rows
+        if rows < 16:
+            return 2 if rows <= 2 else 4
+        # Gate q_tile=8 on hierarchical multi-request packed verify (M=16..47
+        # with <6 queries/request) so C4..C12 stays on q_tile=4.
+        if rows < 48 and (num_requests <= 0 or rows // max(num_requests, 1) < 6):
+            return 4
+        return _single_wave_prefill_q_tile(rows, sms)
     if rows >= 64:
-        return 8
+        return _single_wave_prefill_q_tile(rows, sms)
     return 4
 
 
@@ -237,7 +269,7 @@ def multiquery_ctas(
         return max(1, min(tiles512, wave))
     if groups * 2 >= sms and width <= 2048:
         return 1
-    if groups > sms and groups < sms * 2 and tiles512 >= 2:
+    if groups > sms // 2 and groups < sms * 2 and tiles512 >= 2:
         return 2
     if groups <= 4:
         cap = min(wave, 96 if width >= 98304 else 64) if sms >= 64 else 32

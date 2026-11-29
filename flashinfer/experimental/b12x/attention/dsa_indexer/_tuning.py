@@ -352,7 +352,15 @@ def _parameters(query, device):
         requires_mq_dense = _requires_multiquery_dense(query)
         cta_values = configuration_values(query, device)
         if requires_mq_dense:
-            mq_qt = multiquery_q_tile(query.max_q_rows, query.num_q_heads, width=width)
+            from ._mxfp4_preparation import _query_num_requests
+
+            mq_qt = multiquery_q_tile(
+                query.max_q_rows,
+                query.num_q_heads,
+                width=width,
+                sms=device.sm_count,
+                num_requests=_query_num_requests(query),
+            )
             mq_cap = multiquery_ctas(query.max_q_rows, width, device.sm_count, mq_qt)
             def_c = default_ctas(query.max_q_rows, width, device.sm_count)
             max_c = max(mq_cap, 4) if query.max_q_rows >= 512 else mq_cap
@@ -515,7 +523,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=10,
+    candidate_contract_version=11,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

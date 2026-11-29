@@ -18,6 +18,7 @@ from cutlass._mlir.dialects import llvm
 
 from ..._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from ..._lib.program_cache import program_cache
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.intrinsics.conversion import (
     cvt_e2m1x8_f32,
     cvt_fp32x2_to_e2m1x2,
@@ -76,9 +77,10 @@ def _flat(ptr: cute.Pointer):
 
 
 class _Quantize:
-    def __init__(self, paged: bool, page_size: int):
+    def __init__(self, paged: bool, page_size: int, use_pdl: bool = False):
         self.paged = paged
         self.page_size = page_size
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def __call__(
@@ -100,7 +102,12 @@ class _Quantize:
             rows,
             pool_pages,
             page_stride,
-        ).launch(grid=((rows + 15) // 16, 1, 1), block=(256, 1, 1), stream=stream)
+        ).launch(
+            grid=((rows + 15) // 16, 1, 1),
+            block=(256, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
 
     @cute.kernel
     def kernel(
@@ -123,6 +130,9 @@ class _Quantize:
         sublane = Int32(tx) % Int32(4)
         lane = Int32(tx) % Int32(32)
         in_bounds = row < rows
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         v0 = Float32(0.0)
         v1 = Float32(0.0)
@@ -211,6 +221,10 @@ class _Quantize:
                         | ((sf3 & Uint32(0xFF)) << Uint32(24))
                     )
                     st_global_u32(get_ptr_as_int64(scales, scale_base), sf_word)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 @dsl_user_op
@@ -893,7 +907,7 @@ def _compile(kind: str, recipe: tuple, device_index: int):
         *pointers,
         *scalars,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("attention.indexer.mxfp4", 10, key),
+        compile_spec=KernelCompileSpec.from_key("attention.indexer.mxfp4", 11, key),
     )
     return _CompiledLauncher(raw, dtypes)
 
@@ -1340,9 +1354,14 @@ def _quantize_q_mxfp4(
     _check(q_scales, "q_scales", (*query.shape[:-1], 4), torch.uint8, query.device)
     rows = query.numel() // 128
     if rows:
+        use_pdl = (
+            sm120_consumer_pdl_enabled(query.device, env_var="B12X_DSA_INDEXER_PDL")
+            if launcher is None
+            else False
+        )
         _launch(
             "quantize",
-            (False, 64),
+            (False, 64, use_pdl),
             (query, q_mxfp4, q_scales, query),
             (rows, 0, 0),
             launcher=launcher,
@@ -1366,9 +1385,14 @@ def _quantize_write_index_k_mxfp4(
     _check(slot_mapping, "slot_mapping", (keys.shape[0],), torch.int64, keys.device)
     _check_pool(index_k_cache, page_bytes, keys.device)
     if keys.shape[0]:
+        use_pdl = (
+            sm120_consumer_pdl_enabled(keys.device, env_var="B12X_DSA_INDEXER_PDL")
+            if launcher is None
+            else False
+        )
         _launch(
             "quantize",
-            (True, page_size),
+            (True, page_size, use_pdl),
             (keys, index_k_cache, index_k_cache, slot_mapping),
             (keys.shape[0], index_k_cache.shape[0], index_k_cache.stride(0)),
             launcher=launcher,
@@ -2101,6 +2125,7 @@ class MultiQueryFusedMXFP4:
         page_size: int,
         ctas: int = 1,
         q_tile: int = 8,
+        use_pdl: bool = False,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -2108,8 +2133,8 @@ class MultiQueryFusedMXFP4:
             raise ValueError("MXFP4 page_size must be a positive multiple of eight")
         if not 1 <= ctas < 2**31:
             raise ValueError("invalid multiquery CTA count")
-        if q_tile not in (2, 4, 8):
-            raise ValueError("multiquery q_tile must be 2, 4, or 8")
+        if q_tile not in (2, 4, 5, 6, 7, 8):
+            raise ValueError("multiquery q_tile must be in (2, 4, 5, 6, 7, 8)")
         smem_bytes = _multiquery_dense_smem_bytes(heads, q_tile)
         if smem_bytes > _MULTIQUERY_MAX_SMEM_BYTES:
             raise ValueError(
@@ -2120,6 +2145,7 @@ class MultiQueryFusedMXFP4:
         self.page_size = int(page_size)
         self.ctas = int(ctas)
         self.q_tile = int(q_tile)
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def local(
@@ -2176,6 +2202,7 @@ class MultiQueryFusedMXFP4:
             grid=(num_groups * Int64(self.ctas), 1, 1),
             block=(1024, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -2200,6 +2227,7 @@ class MultiQueryFusedMXFP4:
             grid=(Int64(rows), 1, 1),
             block=(512, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -2237,6 +2265,9 @@ class MultiQueryFusedMXFP4:
         group = block // Int32(self.ctas)
         partition = block % Int32(self.ctas)
         row_base = group * Int32(self.q_tile)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         if (block == Int32(0)) & (tx < Int32(2)):
             merge_state[tx] = Int32(0)
@@ -2629,9 +2660,11 @@ class MultiQueryFusedMXFP4:
                             carry_idx[cbase + slot] = col1
 
             cute.arch.sync_threads()
+            any_trimmed = Int32(0)
             for ql in cutlass.range(self.q_tile, unroll=1):
                 cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
                 if cnt > Int32(carry_cap - 512):
+                    any_trimmed = Int32(1)
                     new_cnt, new_cut = _trim_smem_u16_512(
                         carry_val,
                         carry_idx,
@@ -2648,8 +2681,8 @@ class MultiQueryFusedMXFP4:
                         _smem_st_i32(
                             scalars_addr, Int32(4 + self.q_tile) + ql, Int32(new_cut)
                         )
-                    cute.arch.sync_threads()
-            cute.arch.sync_threads()
+            if (any_trimmed != Int32(0)) | (tile + Int32(512) < end):
+                cute.arch.sync_threads()
             tile += Int32(512)
 
         for ql in cutlass.range(self.q_tile, unroll=1):
@@ -2696,6 +2729,10 @@ class MultiQueryFusedMXFP4:
                     )
                     cute.arch.sync_threads()
 
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
+
     @cute.kernel
     def merge_kernel(
         self,
@@ -2730,28 +2767,30 @@ class MultiQueryFusedMXFP4:
         if tx == Int32(0):
             _smem_st_i32(scalars_addr, Int32(4), Int32(0))
         cute.arch.sync_threads()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         cutoff = Uint32(0x007F)
 
         for part in cutlass.range(self.ctas):
             pbase = (Int64(row) * Int64(self.ctas) + Int64(part)) * Int64(512)
             cnt = Int32(partial_counts[Int64(row) * Int64(self.ctas) + Int64(part)])
-            on = _smem_ld_i32(scalars_addr, Int32(4))
-            if on + cnt > Int32(2048):
-                on, cutoff = _trim_smem_u16_512(
-                    carry_val,
-                    carry_idx,
-                    Int32(0),
-                    on,
-                    tx,
-                    hist,
-                    out_slots,
-                    scalars,
-                    threads=512,
-                )
-                if tx == Int32(0):
-                    _smem_st_i32(scalars_addr, Int32(4), on)
-            cute.arch.sync_threads()
             if cnt > Int32(0):
+                on = _smem_ld_i32(scalars_addr, Int32(4))
+                if on + cnt > Int32(2048):
+                    on, cutoff = _trim_smem_u16_512(
+                        carry_val,
+                        carry_idx,
+                        Int32(0),
+                        on,
+                        tx,
+                        hist,
+                        out_slots,
+                        scalars,
+                        threads=512,
+                    )
+                    if tx == Int32(0):
+                        _smem_st_i32(scalars_addr, Int32(4), on)
+                    cute.arch.sync_threads()
                 u = Uint32(0xFF80)
                 idx_v = Int32(-1)
                 acc = False
@@ -2787,3 +2826,6 @@ class MultiQueryFusedMXFP4:
         _bitonic_sort_512_u16_to_out(
             out_indices, out_values, row, carry_idx, carry_val, Int32(0), on, tx
         )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()

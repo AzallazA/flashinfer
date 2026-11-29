@@ -20,6 +20,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
 from b12x._lib.scratch_layout import align_up
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping
 
@@ -148,6 +149,22 @@ def _explicit_request_page_table(query) -> bool:
     return pt_rows != query.max_q_rows
 
 
+def _query_num_requests(query) -> int:
+    operands = getattr(query, "operands", None) or {}
+    qsl = operands.get("query_start_loc")
+    if qsl is not None:
+        return max(0, int(qsl["shape"][0]) - 1)
+    pt = operands.get("page_table")
+    if pt is not None:
+        pt_rows = int(pt["shape"][0])
+        pt_strides = pt.get("strides")
+        if pt_rows == 1 or (pt_strides is not None and int(pt_strides[0]) == 0):
+            return 1
+        if pt_rows != query.max_q_rows:
+            return pt_rows
+    return 0
+
+
 def _multiquery_dense_spec(query, config, device):
     """Return ``(q_tile, ctas)`` when request-grouped dense multi-query applies."""
     if query.candidate_topk_blocks or query.max_candidates:
@@ -175,7 +192,13 @@ def _multiquery_dense_spec(query, config, device):
     )
     if fused != default_cfg:
         return None
-    q_tile = multiquery_q_tile(query.max_q_rows, query.num_q_heads, width=width)
+    q_tile = multiquery_q_tile(
+        query.max_q_rows,
+        query.num_q_heads,
+        width=width,
+        sms=device.identity.sm_count,
+        num_requests=_query_num_requests(query),
+    )
     if fused.ctas_per_row == default_ctas(
         query.max_q_rows, width, device.identity.sm_count
     ):
@@ -203,7 +226,12 @@ def _multiquery_hierarchical_spec(query, config, device):
     from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
 
     q_tile = multiquery_q_tile(
-        query.max_q_rows, query.num_q_heads, width=width, hierarchical=True
+        query.max_q_rows,
+        query.num_q_heads,
+        width=width,
+        hierarchical=True,
+        sms=device.identity.sm_count,
+        num_requests=_query_num_requests(query),
     )
     fused = config.mxfp4
     if fused.ctas_per_row == default_ctas(
@@ -567,10 +595,12 @@ def _multiquery_hierarchical_arguments(values, views, width, ctas):
     return local, merge_expand
 
 
-def _compile_multiquery_dense(query, q_tile, ctas, facts):
+def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = False):
     from .mxfp4 import MultiQueryFusedMXFP4
 
-    obj = MultiQueryFusedMXFP4(query.num_q_heads, query.page_size, ctas, q_tile)
+    obj = MultiQueryFusedMXFP4(
+        query.num_q_heads, query.page_size, ctas, q_tile, use_pdl=use_pdl
+    )
     dtypes = (
         Uint8,
         Uint8,
@@ -590,7 +620,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
     pointers = tuple(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
-    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile)
+    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -604,7 +634,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 7, spec_key
+            "attention.indexer.mxfp4_multiquery_local", 8, spec_key
         ),
     )
     merge = None
@@ -615,16 +645,20 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_multiquery_merge", 5, spec_key
+                "attention.indexer.mxfp4_multiquery_merge", 6, spec_key
             ),
         )
     return local, merge
 
 
-def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
+def _compile_multiquery_hierarchical(
+    query, q_tile, ctas, facts, *, use_pdl: bool = False
+):
     from .hierarchical_fused import MultiQueryHierarchicalMXFP4
 
-    obj = MultiQueryHierarchicalMXFP4(query.num_q_heads, query.page_size, ctas, q_tile)
+    obj = MultiQueryHierarchicalMXFP4(
+        query.num_q_heads, query.page_size, ctas, q_tile, use_pdl=use_pdl
+    )
     dtypes = (
         Uint8,
         Uint8,
@@ -645,7 +679,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
     pointers = tuple(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
-    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile)
+    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -660,7 +694,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 7, spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 8, spec_key
         ),
     )
     merge_expand = b12x_compile(
@@ -673,7 +707,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
         Int64(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_merge_expand", 5, spec_key
+            "attention.indexer.mxfp4_mq_hier_merge_expand", 6, spec_key
         ),
     )
     return local, merge_expand
@@ -759,6 +793,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     kwargs = resolve_fused_mxfp4_kwargs(query, config, detected)
     mq_dense = _multiquery_dense_spec(query, config, detected)
     mq_hier = _multiquery_hierarchical_spec(query, config, detected)
+    use_pdl = sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL")
     facts = FrozenMapping(
         {
             "constructor": FrozenMapping(kwargs),
@@ -766,6 +801,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             "hierarchical": bool(query.candidate_topk_blocks),
             "multiquery_dense": mq_dense,
             "multiquery_hierarchical": mq_hier,
+            "use_pdl": use_pdl,
         }
     )
     fused = reset = local = merge = sort = None
@@ -774,14 +810,16 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             if mq_hier is not None:
                 q_tile, ctas, _ = mq_hier
                 local, merge = _compile_multiquery_hierarchical(
-                    query, q_tile, ctas, facts
+                    query, q_tile, ctas, facts, use_pdl=use_pdl
                 )
             else:
                 local, merge = _compile_hierarchical(query, config, facts)
                 sort = _compile("sort", (2048, True), ordinal)
         elif mq_dense is not None:
             q_tile, ctas = mq_dense
-            local, merge = _compile_multiquery_dense(query, q_tile, ctas, facts)
+            local, merge = _compile_multiquery_dense(
+                query, q_tile, ctas, facts, use_pdl=use_pdl
+            )
         else:
             from .kernel import _to_kernel_tensor
 
@@ -851,8 +889,8 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 )
             if not config.mxfp4.ordered_output:
                 sort = _compile("sort", (512, False), ordinal)
-        quantize = _compile("quantize", (False, 64), ordinal)
-        write = _compile("quantize", (True, query.page_size), ordinal)
+        quantize = _compile("quantize", (False, 64, use_pdl), ordinal)
+        write = _compile("quantize", (True, query.page_size, use_pdl), ordinal)
     return FusedMXFP4Programs(fused, reset, local, merge, sort, quantize, write, facts)
 
 

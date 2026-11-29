@@ -417,7 +417,7 @@ def test_multiquery_hierarchical_1m_capacity_spec_and_scratch_budget():
         spec = _multiquery_hierarchical_spec(query, config, device)
         assert spec is not None
         q_tile, ctas, max_blocks = spec
-        assert q_tile == (8 if rows >= 16 else 4)
+        assert q_tile == (8 if rows >= 48 else 4)
         assert max_blocks == 131072
         assert ctas >= 1
         layout = workspace_layout(caps, query, config, device)
@@ -614,3 +614,49 @@ def test_multiquery_dense_tuning_space_stays_on_multiquery_path():
     bad_mxfp4 = replace(cfg_space.default.mxfp4, ctas_per_row=3, tile_schedule="cyclic", mxfp4_serial_state_words=2)
     with pytest.raises(ValueError, match="canonical multi-query CTA"):
         TUNING.validate_config(query, DsaIndexerConfig(backend="native", mxfp4=bad_mxfp4), device_id)
+
+
+def test_wave16_1_v6_d4a_p5_mxfp4_tuning_and_non_pow2_q_tiles():
+    from b12x.attention.dsa_indexer._mxfp4_tuning import (
+        configuration_values,
+        multiquery_ctas,
+        multiquery_q_tile,
+    )
+    from b12x.attention.dsa_indexer.hierarchical_fused import (
+        MultiQueryHierarchicalMXFP4,
+    )
+    from b12x.attention.dsa_indexer.mxfp4 import MultiQueryFusedMXFP4
+
+    device = SimpleNamespace(sm_count=188)
+    # V6: rows=768 at 1M static capacity must never explore 128/256/512 CTAs/row.
+    q768 = SimpleNamespace(
+        max_candidates=0,
+        max_page_table_width=8192,
+        page_size=128,
+        max_q_rows=768,
+    )
+    cta_vals = configuration_values(q768, device)
+    assert max(cta_vals) <= 8
+    assert cta_vals == (1, 2)
+
+    # D4a: multi-request packed verify (C4..C12, M=16..32) keeps hierarchical q_tile=4;
+    # single-request C1 verify (rows=5..8) gets 1 balanced group; prefill4608 gets ctas=2.
+    assert multiquery_q_tile(16, 32, width=1_048_576, hierarchical=True, sms=188, num_requests=4) == 4
+    assert multiquery_q_tile(32, 32, width=1_048_576, hierarchical=True, sms=188, num_requests=8) == 4
+    assert multiquery_q_tile(16, 32, width=1_048_576, hierarchical=True, sms=188, num_requests=1) == 8
+    for r in (5, 6, 7, 8):
+        assert multiquery_q_tile(r, 32, width=1_048_576, hierarchical=True, sms=188, num_requests=1) == r
+    assert multiquery_ctas(768, 1_048_576, 188, 8) == 2
+
+    # P5: single-wave non-power-of-2 q_tile for prefill on 188 SMs.
+    assert multiquery_q_tile(768, 32, width=1_048_576, sms=188) == 5
+    assert multiquery_q_tile(1024, 32, width=1_048_576, sms=188) == 6
+    assert multiquery_q_tile(1280, 32, width=1_048_576, sms=188) == 7
+    assert multiquery_q_tile(2048, 32, width=1_048_576, sms=188) == 8
+
+    # Non-power-of-2 q_tile in (2, 4, 5, 6, 7, 8) + use_pdl=True construct cleanly.
+    for qt in (2, 4, 5, 6, 7, 8):
+        dense = MultiQueryFusedMXFP4(heads=32, page_size=128, ctas=2, q_tile=qt, use_pdl=True)
+        hier = MultiQueryHierarchicalMXFP4(heads=32, page_size=128, ctas=2, q_tile=qt, use_pdl=True)
+        assert dense.q_tile == qt and dense.use_pdl is True
+        assert hier.q_tile == qt and hier.use_pdl is True

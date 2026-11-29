@@ -935,6 +935,7 @@ class MultiQueryHierarchicalMXFP4:
         page_size: int,
         ctas: int = 1,
         q_tile: int = 8,
+        use_pdl: bool = False,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -942,8 +943,8 @@ class MultiQueryHierarchicalMXFP4:
             raise ValueError("MXFP4 page_size must be a positive multiple of eight")
         if not 1 <= ctas < 2**31:
             raise ValueError("invalid multiquery hierarchical CTA count")
-        if q_tile not in (2, 4, 8):
-            raise ValueError("multiquery q_tile must be 2, 4, or 8")
+        if q_tile not in (2, 4, 5, 6, 7, 8):
+            raise ValueError("multiquery q_tile must be in (2, 4, 5, 6, 7, 8)")
         smem_bytes = _multiquery_hierarchical_smem_bytes(heads, q_tile)
         if smem_bytes > _MULTIQUERY_MAX_SMEM_BYTES:
             raise ValueError(
@@ -954,6 +955,7 @@ class MultiQueryHierarchicalMXFP4:
         self.page_size = int(page_size)
         self.ctas = int(ctas)
         self.q_tile = int(q_tile)
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def local(
@@ -1014,6 +1016,7 @@ class MultiQueryHierarchicalMXFP4:
             grid=(num_groups * Int64(self.ctas), 1, 1),
             block=(1024, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -1052,6 +1055,7 @@ class MultiQueryHierarchicalMXFP4:
             grid=(Int64(rows), 1, 1),
             block=(1024, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -1091,6 +1095,9 @@ class MultiQueryHierarchicalMXFP4:
         group = block // Int32(self.ctas)
         partition = block % Int32(self.ctas)
         row_base = group * Int32(self.q_tile)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         if (block == Int32(0)) & (tx < Int32(2)):
             state[tx] = Int32(0)
@@ -1526,9 +1533,11 @@ class MultiQueryHierarchicalMXFP4:
                     block_values_u16[Int64(r_b) * block_row_stride + Int64(blk_id)] = (
                         Uint16(blk_smem[tx])
                     )
+            any_trimmed = Int32(0)
             for ql in cutlass.range(self.q_tile, unroll=1):
                 cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
                 if cnt > Int32(carry_cap - 512):
+                    any_trimmed = Int32(1)
                     new_cnt, new_cut = _trim_smem_u16_512(
                         carry_val,
                         carry_idx,
@@ -1545,8 +1554,8 @@ class MultiQueryHierarchicalMXFP4:
                         _smem_st_i32(
                             scalars_addr, Int32(4 + self.q_tile) + ql, Int32(new_cut)
                         )
-                    cute.arch.sync_threads()
-            cute.arch.sync_threads()
+            if (any_trimmed != Int32(0)) | (tile + Int32(512) < end):
+                cute.arch.sync_threads()
             tile += Int32(512)
 
         for ql in cutlass.range(self.q_tile, unroll=1):
@@ -1593,6 +1602,10 @@ class MultiQueryHierarchicalMXFP4:
                     )
                     cute.arch.sync_threads()
 
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
+
     @cute.kernel
     def merge_expand_kernel(
         self,
@@ -1634,6 +1647,15 @@ class MultiQueryHierarchicalMXFP4:
         scalars = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
         scalars_addr = shared_ptr_to_u32(scalars.iterator)
 
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        visible = cutlass.min(
+            cutlass.max(Int32(lengths[row]), Int32(0)),
+            cutlass.max(Int32(active[0]), Int32(0)),
+        )
+        extent = cutlass.min(visible, width)
+
         # Phase 1: merge cross-CTA token top-512 partials (if ctas > 1),
         # processing two partitions per step across all 1024 threads.
         if cutlass.const_expr(self.ctas > 1):
@@ -1643,58 +1665,59 @@ class MultiQueryHierarchicalMXFP4:
             cutoff = Uint32(0x007F)
             half = tx >> Int32(9)
             t512 = tx & Int32(511)
-            for pair in cutlass.range((self.ctas + 1) // 2):
-                part0 = pair * Int32(2)
-                part1 = part0 + Int32(1)
-                cnt0 = Int32(
-                    partial_counts[Int64(row) * Int64(self.ctas) + Int64(part0)]
-                )
-                cnt1 = Int32(0)
-                if part1 < Int32(self.ctas):
-                    cnt1 = Int32(
-                        partial_counts[Int64(row) * Int64(self.ctas) + Int64(part1)]
+            if extent > Int32(0):
+                for pair in cutlass.range((self.ctas + 1) // 2):
+                    part0 = pair * Int32(2)
+                    part1 = part0 + Int32(1)
+                    cnt0 = Int32(
+                        partial_counts[Int64(row) * Int64(self.ctas) + Int64(part0)]
                     )
-                on = _smem_ld_i32(scalars_addr, Int32(4))
-                if on + cnt0 + cnt1 > Int32(2048):
-                    on, cutoff = _trim_smem_u16_512(
-                        carry_val,
-                        carry_idx,
-                        Int32(0),
-                        on,
-                        tx,
-                        hist,
-                        out_slots,
-                        scalars,
-                        threads=1024,
-                    )
-                    if tx == Int32(0):
-                        _smem_st_i32(scalars_addr, Int32(4), on)
-                cute.arch.sync_threads()
-                if cnt0 + cnt1 > Int32(0):
-                    my_part = part0 + half
-                    my_cnt = cnt0 if half == Int32(0) else cnt1
-                    u = Uint32(0xFF80)
-                    idx_v = Int32(-1)
-                    acc = False
-                    if t512 < my_cnt:
-                        pbase = (
-                            Int64(row) * Int64(self.ctas) + Int64(my_part)
-                        ) * Int64(512)
-                        u = Uint32(partial_values[pbase + Int64(t512)])
-                        idx_v = Int32(partial_indices[pbase + Int64(t512)])
-                        acc = _bf16_bits_to_ordered(u) > cutoff
-                    mask = cute.arch.vote_ballot_sync(acc)
-                    wn = Int32(cute.arch.popc(mask))
-                    if wn > Int32(0):
-                        wbase = Int32(0)
-                        if lane == Int32(0):
-                            wbase = _smem_xadd_i32(scalars_addr, Int32(4), wn)
-                        wbase = cute.arch.shuffle_sync(wbase, Int32(0))
-                        if acc:
-                            slot = wbase + Int32(cute.arch.popc(mask & lt_mask))
-                            carry_val[slot] = Uint16(u)
-                            carry_idx[slot] = idx_v
-                    cute.arch.sync_threads()
+                    cnt1 = Int32(0)
+                    if part1 < Int32(self.ctas):
+                        cnt1 = Int32(
+                            partial_counts[Int64(row) * Int64(self.ctas) + Int64(part1)]
+                        )
+                    if cnt0 + cnt1 > Int32(0):
+                        on = _smem_ld_i32(scalars_addr, Int32(4))
+                        if on + cnt0 + cnt1 > Int32(2048):
+                            on, cutoff = _trim_smem_u16_512(
+                                carry_val,
+                                carry_idx,
+                                Int32(0),
+                                on,
+                                tx,
+                                hist,
+                                out_slots,
+                                scalars,
+                                threads=1024,
+                            )
+                            if tx == Int32(0):
+                                _smem_st_i32(scalars_addr, Int32(4), on)
+                            cute.arch.sync_threads()
+                        my_part = part0 + half
+                        my_cnt = cnt0 if half == Int32(0) else cnt1
+                        u = Uint32(0xFF80)
+                        idx_v = Int32(-1)
+                        acc = False
+                        if t512 < my_cnt:
+                            pbase = (
+                                Int64(row) * Int64(self.ctas) + Int64(my_part)
+                            ) * Int64(512)
+                            u = Uint32(partial_values[pbase + Int64(t512)])
+                            idx_v = Int32(partial_indices[pbase + Int64(t512)])
+                            acc = _bf16_bits_to_ordered(u) > cutoff
+                        mask = cute.arch.vote_ballot_sync(acc)
+                        wn = Int32(cute.arch.popc(mask))
+                        if wn > Int32(0):
+                            wbase = Int32(0)
+                            if lane == Int32(0):
+                                wbase = _smem_xadd_i32(scalars_addr, Int32(4), wn)
+                            wbase = cute.arch.shuffle_sync(wbase, Int32(0))
+                            if acc:
+                                slot = wbase + Int32(cute.arch.popc(mask & lt_mask))
+                                carry_val[slot] = Uint16(u)
+                                carry_idx[slot] = idx_v
+                        cute.arch.sync_threads()
 
             on = _smem_ld_i32(scalars_addr, Int32(4))
             if on > Int32(512):
@@ -1715,11 +1738,6 @@ class MultiQueryHierarchicalMXFP4:
             cute.arch.sync_threads()
 
         # Phase 2: select top-2048 valid blocks, bitonic sort, and expand 8x coalesced.
-        visible = cutlass.min(
-            cutlass.max(Int32(lengths[row]), Int32(0)),
-            cutlass.max(Int32(active[0]), Int32(0)),
-        )
-        extent = cutlass.min(visible, width)
         num_blocks = (extent + Int32(7)) // Int32(8)
         newest = (visible - Int32(1)) // Int32(8) if visible > Int32(0) else Int32(-1)
         if num_blocks <= Int32(0):
@@ -1848,3 +1866,7 @@ class MultiQueryHierarchicalMXFP4:
                 hist,
                 tx,
             )
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
