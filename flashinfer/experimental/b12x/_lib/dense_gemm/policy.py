@@ -288,11 +288,12 @@ def _use_high_sm_mxfp8_bk64_prefill(
     if expected_m < 2048 or is_wo_a:
         if sm_count < 128:
             return False
-        # Grouped wo_a (l=4, M=1280 -> 320 CTAs) and wo_b (4096x4096, M=1280 -> 320 CTAs)
-        # sit at ~1.7x SMs on 188-SM parts; general shapes require >= 2x SMs.
+        # Grouped wo_a (l=4, M=1280 -> 320 CTAs) and wo_b (4096x4096, M=1280 -> 320 CTAs;
+        # DS41 5120x8192, M=1024 -> 320 CTAs) sit at ~1.7x SMs on 188-SM parts;
+        # general shapes require >= 2x SMs.
         min_ctas = (
             (3 * sm_count) // 2
-            if is_wo_a or (n == 4096 and k == 4096)
+            if is_wo_a or (n == 4096 and k == 4096) or (n == 5120 and k == 8192)
             else 2 * sm_count
         )
         return cta_count >= min_ctas

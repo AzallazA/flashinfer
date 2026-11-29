@@ -1541,6 +1541,13 @@ def test_wave16_1_bk64_prefill_wo_a_and_wo_b_at_m1280():
         assert plan.mma_tiler_mn == (128, 128)
         assert _select_mxfp8_tile_k(1280, 5120, k, 1280, HIGH_SM, batch=1) == 64
 
+    # Wave 16.2 P9: wo_b (5120x8192) at M=1024 (320 CTAs >= 282 = 1.5*188) gets 128x128/BK64.
+    plan_wob_1024 = _select_default_dense_gemm_plan(
+        1024, 5120, 8192, HIGH_SM, is_mxfp8=True, expected_m=1024, batch=1
+    )
+    assert plan_wob_1024.mma_tiler_mn == (128, 128)
+    assert _select_mxfp8_tile_k(1024, 5120, 8192, 1024, HIGH_SM, batch=1) == 64
+
     # wo_a (n=1024, k=4096) accounts for batch count l:
     # l=4 at M=1280 -> 320 CTAs -> 128x128/BK64; l=1 or l=2 -> stays 64x128/BK128.
     plan_woa_l4 = _select_default_dense_gemm_plan(
