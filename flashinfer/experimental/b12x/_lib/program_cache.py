@@ -44,7 +44,7 @@ class PreparationProgramCache:
     def call(self, factory, args, kwargs):
         memo = self._caches.get(factory)
         if memo is None:
-            memo = program_cache(factory._function)
+            memo = program_cache(factory._function, context_key=factory._context_key)
             memo._metadata = True
             self._caches[factory] = memo
         before = memo._misses
@@ -81,13 +81,14 @@ _CacheInfo = namedtuple("CacheInfo", "hits misses maxsize currsize")
 
 
 class program_cache:
-    def __init__(self, function=None, *, scope="process"):
+    def __init__(self, function=None, *, scope="process", context_key=None):
         if scope not in ("process", "preparation"):
             raise ValueError("program cache scope must be process or preparation")
         if function is not None:
             functools.update_wrapper(self, function)
         self._function = function
         self._scope = scope
+        self._context_key = context_key
         self._metadata = False
         self._values = {}
         self._lock = RLock()
@@ -96,7 +97,7 @@ class program_cache:
 
     def __call__(self, *args, **kwargs):
         if self._function is None:
-            return type(self)(args[0], scope=self._scope)
+            return type(self)(args[0], scope=self._scope, context_key=self._context_key)
         if self._scope == "preparation":
             scope = _PREPARATION_CACHE.get()
             if scope is None:
@@ -104,11 +105,19 @@ class program_cache:
             return scope.call(self, args, kwargs)
         # Metadata arguments pickle to bytes that preserve value types; equal
         # bytes are equal arguments, and differently shared equal trees only miss.
-        key = (
-            pickle.dumps((args, kwargs), protocol=5)
-            if self._metadata
-            else functools._make_key(args, kwargs, typed=False)
-        )
+        if self._context_key is not None:
+            extra = self._context_key(*args, **kwargs)
+            key = (
+                pickle.dumps((args, kwargs, extra), protocol=5)
+                if self._metadata
+                else functools._make_key((*args, extra), kwargs, typed=False)
+            )
+        else:
+            key = (
+                pickle.dumps((args, kwargs), protocol=5)
+                if self._metadata
+                else functools._make_key(args, kwargs, typed=False)
+            )
         with self._lock:
             if key in self._values:
                 self._hits += 1

@@ -19,7 +19,11 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_v4_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_nc_v4_u32,
+    ld_global_v4_u32,
+)
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
@@ -186,24 +190,34 @@ class DualBf16TCGemvKernel:
                 acc[mt, e] = Float32(0.0)
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         for step in cutlass.range_constexpr(self.chunks_per_warp):
             chunk = split_chunk_base + warp * self.chunks_per_warp + step
             offset = Int64(chunk * 128 + quad * 32)
             pa = w_base + Int64(row_a) * w_stride * 2 + offset
             pb = w_base + Int64(row_b) * w_stride * 2 + offset
-            wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-            wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-            wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-            wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
+            if cutlass.const_expr(self.use_pdl):
+                wa0, wa1, wa2, wa3 = ld_global_v4_u32(pa)
+                wa4, wa5, wa6, wa7 = ld_global_v4_u32(pa + Int64(16))
+                wb0, wb1, wb2, wb3 = ld_global_v4_u32(pb)
+                wb4, wb5, wb6, wb7 = ld_global_v4_u32(pb + Int64(16))
+            else:
+                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
+                wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
+                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
+                wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
             wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
             wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
-            if cutlass.const_expr(self.use_pdl and step == 0):
-                cute.arch.griddepcontrol_wait()
             for mt in cutlass.range_constexpr(self.max_m_tiles):
                 token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                 px = x_base + Int64(token) * x_stride * 2 + offset
-                x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                if cutlass.const_expr(self.use_pdl):
+                    x0, x1, x2, x3 = ld_global_v4_u32(px)
+                    x4, x5, x6, x7 = ld_global_v4_u32(px + Int64(16))
+                else:
+                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                    x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
                 xs = (x0, x1, x2, x3, x4, x5, x6, x7)
                 a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
                 for s in cutlass.range_constexpr(4):
@@ -440,7 +454,7 @@ def _compile_dual_tc_projection_cached(
             Int64(n_b),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.dual_tc_multirow", 2, key
+                "gemm.bf16_projection.dual_tc_multirow", 3, key
             ),
         )
 

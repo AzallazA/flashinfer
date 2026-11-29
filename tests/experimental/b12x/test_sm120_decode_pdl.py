@@ -14,6 +14,7 @@ import pytest
 import torch
 
 
+from b12x._lib.program_cache import PreparationProgramCache
 from b12x._lib.utils.pdl import parse_pdl_env, sm120_consumer_pdl_enabled
 
 from b12x.attention._shared.mla import kernel as mla_kernel
@@ -194,6 +195,155 @@ def test_pdl_helper_gating_and_env_precedence(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setenv("B12X_TEST_OP_PDL", "1")
     assert sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL") is True
+
+
+def test_preparation_program_cache_isolates_pdl_env_toggles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Toggling PDL env vars produces distinct outer @program_cache(scope='preparation') entries."""
+    from b12x.attention.compressed_sparse_mla._preparation import (
+        compile_compressed_sparse_mla,
+    )
+    from b12x.attention.sparse_mla._preparation import compile_sparse_mla
+    from b12x.gemm.bf16_gemv._preparation import compile_gemv
+    from b12x.gemm.blockscaled._preparation import compile_packed
+    from b12x.gemm.hyperconnection_gate._preparation import compile_gate
+    from b12x.moe.fused_moe._preparation import compile_fused_moe
+
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    for var in (
+        "B12X_SM120_CONSUMER_PDL",
+        "B12X_MXFP8_TC_GEMV_PDL",
+        "B12X_NVFP4_TC_GEMV_PDL",
+        "B12X_BF16_GEMV_PDL",
+        "B12X_MLA_DECODE_PDL",
+        "B12X_MLA_MERGE_PDL",
+        "B12X_W4A8_COMPACT_PDL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cases = [
+        (
+            "blockscaled_mxfp8",
+            compile_packed,
+            ({"q": 1}, {"c": 1}, None, None, 0, 188, (12, 0)),
+            "B12X_MXFP8_TC_GEMV_PDL",
+            True,
+        ),
+        (
+            "blockscaled_nvfp4",
+            compile_packed,
+            ({"q": 2}, {"c": 2}, None, None, 0, 188, (12, 0)),
+            "B12X_NVFP4_TC_GEMV_PDL",
+            True,
+        ),
+        (
+            "bf16_gemv",
+            compile_gemv,
+            ({"q": 1}, {"c": 1}, 0),
+            "B12X_BF16_GEMV_PDL",
+            False,
+        ),
+        (
+            "hyperconnection_gate",
+            compile_gate,
+            ({"q": 1}, {"c": 1}, 0),
+            "B12X_BF16_GEMV_PDL",
+            False,
+        ),
+        (
+            "compressed_sparse_mla_decode",
+            compile_compressed_sparse_mla,
+            ({"q": 1}, {"c": 1}, 0),
+            "B12X_MLA_DECODE_PDL",
+            True,
+        ),
+        (
+            "compressed_sparse_mla_merge",
+            compile_compressed_sparse_mla,
+            ({"q": 2}, {"c": 2}, 0),
+            "B12X_MLA_MERGE_PDL",
+            True,
+        ),
+        (
+            "sparse_mla_decode",
+            compile_sparse_mla,
+            ("fake_caps", 0, True),
+            "B12X_MLA_DECODE_PDL",
+            True,
+        ),
+        (
+            "sparse_mla_merge",
+            compile_sparse_mla,
+            ("fake_caps_2", 0, True),
+            "B12X_MLA_MERGE_PDL",
+            True,
+        ),
+        (
+            "fused_moe",
+            compile_fused_moe,
+            ({"q": 1}, {"c": 1}, {"w": 1}, (1, 1), 0),
+            "B12X_W4A8_COMPACT_PDL",
+            False,
+        ),
+    ]
+
+    for label, factory, args, env_var, multi_key in cases:
+        calls: list[object] = []
+
+        def _stub(*_args, _calls=calls):
+            token = object()
+            _calls.append(token)
+            return token
+
+        with monkeypatch.context() as mp:
+            mp.setattr(factory, "_function", _stub)
+            with PreparationProgramCache().activate():
+                mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+                mp.setenv(env_var, "0")
+                entry_off = factory(*args)
+                assert factory(*args) is entry_off, (
+                    f"{label}: expected cache hit for PDL=0"
+                )
+                assert len(calls) == 1
+
+                mp.setenv(env_var, "1")
+                entry_on = factory(*args)
+                assert entry_on is not entry_off, (
+                    f"{label}: toggling {env_var} served stale cached preparation"
+                )
+                assert factory(*args) is entry_on, (
+                    f"{label}: expected cache hit for PDL=1"
+                )
+                assert len(calls) == 2
+
+                mp.setenv(env_var, "0")
+                assert factory(*args) is entry_off, (
+                    f"{label}: toggling back to PDL=0 should reuse original entry"
+                )
+                assert len(calls) == 2
+
+                # Verify global B12X_SM120_CONSUMER_PDL toggle also isolates entries.
+                mp.delenv(env_var, raising=False)
+                mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+                entry_global_off = factory(*args)
+                assert entry_global_off is entry_off, (
+                    f"{label}: global B12X_SM120_CONSUMER_PDL=0 should match all-off entry"
+                )
+                mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+                entry_global_on = factory(*args)
+                assert entry_global_on is not entry_off, (
+                    f"{label}: global B12X_SM120_CONSUMER_PDL=1 served stale PDL=0 entry"
+                )
+                assert factory(*args) is entry_global_on
+                if multi_key:
+                    assert entry_global_on is not entry_on, (
+                        f"{label}: global PDL=1 should be distinct from single-op PDL=1"
+                    )
+                    assert len(calls) == 3
+                else:
+                    assert entry_global_on is entry_on
+                    assert len(calls) == 2
 
 
 def test_pdl_ast_contract_all_decode_kernels() -> None:

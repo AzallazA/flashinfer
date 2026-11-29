@@ -1231,6 +1231,7 @@ class W4A8CompactCoalesceRoutesKernel:
             coalesce_meta[Int64(1) + Int64(group_id)] = exp
             coalesce_meta[Int64(1 + self.max_pairs) + Int64(group_id)] = cnt
         if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
 
@@ -1752,6 +1753,7 @@ class W4A8CompactCoalescedFC1Kernel:
             )
             task += Int32(gdimx)
         if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
@@ -2544,6 +2546,7 @@ class W4A8CompactCoalescedFC2Kernel:
             )
             task += Int32(gdimx)
         if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit

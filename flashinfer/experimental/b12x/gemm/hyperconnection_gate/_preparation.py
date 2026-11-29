@@ -7,11 +7,17 @@ import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._tuning import Config, Query, TUNING, projection_query, projection_config
 
 
-@program_cache(scope="preparation")
+def _gate_pdl_key(query_payload, config_payload, ordinal):
+    del query_payload, config_payload
+    return sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
+
+
+@program_cache(scope="preparation", context_key=_gate_pdl_key)
 def compile_gate(query_payload, config_payload, ordinal):
     import triton
     from ._kernel import projection_gate

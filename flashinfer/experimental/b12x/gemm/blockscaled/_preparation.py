@@ -20,6 +20,7 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import current_cuda_stream, cuda_stream_to_int
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import _CompositePlan
@@ -104,7 +105,30 @@ def _pad_activation_scale_rows(query, lowering):
     )
 
 
-@program_cache(scope="preparation")
+def _packed_pdl_key(
+    query_payload,
+    config_payload,
+    dense_payload,
+    short_dense_payload,
+    ordinal,
+    sm_count,
+    capability,
+):
+    del (
+        query_payload,
+        config_payload,
+        dense_payload,
+        short_dense_payload,
+        sm_count,
+        capability,
+    )
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL"),
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL"),
+    )
+
+
+@program_cache(scope="preparation", context_key=_packed_pdl_key)
 def compile_packed(
     query_payload,
     config_payload,

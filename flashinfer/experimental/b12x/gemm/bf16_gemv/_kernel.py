@@ -514,23 +514,10 @@ class Bf16GemmKernel:
         copy_b = cute.make_tiled_copy_B(copy_atom, tiled_mma).get_slice(thread)
         source_a, source_b = copy_a.partition_S(shared_a), copy_b.partition_S(shared_b)
         target_a, target_b = copy_a.retile(register_a), copy_b.retile(register_b)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         for k_tile in cutlass.range((self.k + self.tile_k - 1) // self.tile_k):
             k_base = Int32(k_tile * self.tile_k)
-            self.load_tile(
-                weight,
-                shared_b,
-                Int32(n_tile * self.tile_n),
-                Int32(self.n),
-                k_base,
-                weight_stride,
-                weight_column_stride,
-                Int32(thread),
-                vector_loads,
-                self.tile_n,
-            )
-            if cutlass.const_expr(self.use_pdl):
-                if k_tile == Int32(0):
-                    cute.arch.griddepcontrol_wait()
             self.load_tile(
                 source,
                 shared_a,
@@ -542,6 +529,18 @@ class Bf16GemmKernel:
                 Int32(thread),
                 vector_loads,
                 self.tile_m,
+            )
+            self.load_tile(
+                weight,
+                shared_b,
+                Int32(n_tile * self.tile_n),
+                Int32(self.n),
+                k_base,
+                weight_stride,
+                weight_column_stride,
+                Int32(thread),
+                vector_loads,
+                self.tile_n,
             )
             cute.arch.barrier()
             cute.copy(copy_a, source_a[None, None, 0], target_a[None, None, 0])
@@ -739,7 +738,7 @@ def _compile_projection_cached(
             Float32(1.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.selected", 5, key
+                "gemm.bf16_projection.selected", 6, key
             ),
         )
 

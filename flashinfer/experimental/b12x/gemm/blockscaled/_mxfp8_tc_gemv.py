@@ -24,7 +24,11 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_v4_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_nc_v4_u32,
+    ld_global_v4_u32,
+)
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import cuda_stream_from_int_or_current, current_cuda_stream
@@ -195,6 +199,37 @@ def _ld_global_nc_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
             ip=ip,
         )
     )
+
+
+@dsl_user_op
+def _ld_global_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u8 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _load_v4_u32(addr: Int64, coherent: cutlass.Constexpr[bool]):
+    if cutlass.const_expr(coherent):
+        return ld_global_v4_u32(addr)
+    return ld_global_nc_v4_u32(addr)
+
+
+@cute.jit
+def _load_u8(addr: Int64, coherent: cutlass.Constexpr[bool]) -> Uint32:
+    if cutlass.const_expr(coherent):
+        return _ld_global_u8(addr)
+    return _ld_global_nc_u8(addr)
 
 
 @dsl_user_op
@@ -492,6 +527,8 @@ class MXFP8MultiRowTCGemvKernel:
                     acc[nt, mt, e] = Float32(0.0)
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.n_tiles == 1):
             row_a = cutlass.min(first_n + group, Int32(self.n - 1))
             row_b = cutlass.min(first_n + group + 8, Int32(self.n - 1))
@@ -501,20 +538,22 @@ class MXFP8MultiRowTCGemvKernel:
                 g = chunk * Int32(2) + (quad >> Int32(1))
                 w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_a) * Int64(self.k) + w_off
+                pa0, pa1, pa2, pa3 = _load_v4_u32(
+                    w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pb0, pb1, pb2, pb3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_b) * Int64(self.k) + w_off
+                pb0, pb1, pb2, pb3 = _load_v4_u32(
+                    w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
                 )
                 sa = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_a, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_a, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 sb = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_b, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_b, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 for half in cutlass.range_constexpr(2):
@@ -530,8 +569,6 @@ class MXFP8MultiRowTCGemvKernel:
                     wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
                         pb1 if cutlass.const_expr(half == 0) else pb3, sb
                     )
-                    if cutlass.const_expr(self.use_pdl and step == 0 and half == 0):
-                        cute.arch.griddepcontrol_wait()
                     h_off = x_off + Int64(half * 16)
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
                         token = cutlass.min(Int32(mt * 8) + group, rows - 1)
@@ -543,7 +580,7 @@ class MXFP8MultiRowTCGemvKernel:
                         if cutlass.const_expr(
                             self.in_features == self.active_k
                         ) or k_col < Int32(self.in_features):
-                            x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                            x0, x1, x2, x3 = _load_v4_u32(px, self.use_pdl)
                         a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
                             acc[0, mt, 0],
                             acc[0, mt, 1],
@@ -586,41 +623,43 @@ class MXFP8MultiRowTCGemvKernel:
                 g = chunk * Int32(2) + (quad >> Int32(1))
                 w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_a0) * Int64(self.k) + w_off
+                pa0, pa1, pa2, pa3 = _load_v4_u32(
+                    w_base + Int64(row_a0) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pb0, pb1, pb2, pb3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_b0) * Int64(self.k) + w_off
+                pb0, pb1, pb2, pb3 = _load_v4_u32(
+                    w_base + Int64(row_b0) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pc0, pc1, pc2, pc3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_a1) * Int64(self.k) + w_off
+                pc0, pc1, pc2, pc3 = _load_v4_u32(
+                    w_base + Int64(row_a1) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pd0, pd1, pd2, pd3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_b1) * Int64(self.k) + w_off
+                pd0, pd1, pd2, pd3 = _load_v4_u32(
+                    w_base + Int64(row_b1) * Int64(self.k) + w_off, self.use_pdl
                 )
                 sa0 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_a0, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_a0, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 sb0 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_b0, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_b0, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 sa1 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_a1, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_a1, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 sb1 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_b1, g, self.k_blocks4)
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_b1, g, self.k_blocks4),
+                        self.use_pdl,
                     )
                 )
                 for half in cutlass.range_constexpr(2):
-                    if cutlass.const_expr(self.use_pdl and step == 0 and half == 0):
-                        cute.arch.griddepcontrol_wait()
                     h_off = x_off + Int64(half * 16)
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
                         token = cutlass.min(Int32(mt * 8) + group, rows - 1)
@@ -632,7 +671,7 @@ class MXFP8MultiRowTCGemvKernel:
                         if cutlass.const_expr(
                             self.in_features == self.active_k
                         ) or k_col < Int32(self.in_features):
-                            x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                            x0, x1, x2, x3 = _load_v4_u32(px, self.use_pdl)
                         x_buf[mt, 0], x_buf[mt, 1], x_buf[mt, 2], x_buf[mt, 3] = (
                             x0,
                             x1,
@@ -941,7 +980,7 @@ def _compile_mxfp8_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv", 7, key
+                "gemm.blockscaled.mxfp8_tc_gemv", 8, key
             ),
         )
 
@@ -1094,7 +1133,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv_rope", 3, key
+                "gemm.blockscaled.mxfp8_tc_gemv_rope", 4, key
             ),
         )
 

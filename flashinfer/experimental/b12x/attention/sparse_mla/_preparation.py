@@ -9,6 +9,7 @@ import torch
 
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation.types import (
     FrozenMapping,
     MemoryRequirements,
@@ -29,7 +30,15 @@ def _dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).removeprefix("torch.")
 
 
-@program_cache(scope="preparation")
+def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True):
+    del caps, prefill_mg_enabled
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
+    )
+
+
+@program_cache(scope="preparation", context_key=_sparse_mla_pdl_key)
 def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True):
     """Extract real decode or prefill native programs from FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode

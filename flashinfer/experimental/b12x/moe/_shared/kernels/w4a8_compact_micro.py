@@ -163,7 +163,10 @@ class _DirectW4A8CompactLaunch:
                 "fused input quantization requires paired compact projections"
             )
         self.fuse_input_quantization = bool(fuse_input_quantization)
-        self.use_pdl = bool(use_pdl)
+        # Consumer PDL is wired for the coalesced four-kernel decode chain
+        # (coalesce -> FC1 -> FC2 -> topk_sum). The non-coalesced path dispatches
+        # materialized phase-2 kernels that keep standard launch ordering.
+        self.use_pdl = bool(use_pdl) and self.coalesced
         if self.coalesced:
             max_pairs = self.capacity * self.topk
             self.coalesce = W4A8CompactCoalesceRoutesKernel(
@@ -523,7 +526,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            38,
+            40,
             (
                 max_tokens,
                 num_topk,
@@ -541,7 +544,7 @@ def _compiled_direct_w4a8_compact_cached(
                 bool(fuse_input_quantization),
                 fc1_pipeline_stages,
                 bool(launch.coalesced),
-                use_pdl,
+                bool(launch.use_pdl),
             ),
         ),
     )

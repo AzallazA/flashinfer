@@ -15,6 +15,7 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation._efficiency import capture_autotune_effort
 from b12x.preparation.types import (
     FrozenMapping,
@@ -1226,7 +1227,14 @@ def compile_csf_packed_routes(first, second, geometry, ordinal):
         )
 
 
-@program_cache(scope="preparation")
+def _fused_moe_pdl_key(
+    query_payload, config_payload, weight_payload, scale_counts, ordinal
+):
+    del query_payload, config_payload, weight_payload, scale_counts
+    return sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL")
+
+
+@program_cache(scope="preparation", context_key=_fused_moe_pdl_key)
 def compile_fused_moe(
     query_payload, config_payload, weight_payload, scale_counts, ordinal
 ):

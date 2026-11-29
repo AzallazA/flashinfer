@@ -49,8 +49,10 @@ from cutlass import Boolean, Int32, Int64, Uint32
 from b12x._lib.intrinsics.memory import (
     cp_async_bulk_g2s_mbar,
     get_ptr_as_int64,
-    ld_global_nc_v4_u32,
     ld_global_nc_v2_u32,
+    ld_global_nc_v4_u32,
+    ld_global_v2_u32,
+    ld_global_v4_u32,
     shared_ptr_to_u32,
 )
 from b12x._lib.intrinsics.conversion import (
@@ -105,6 +107,7 @@ def stage_dsv41_fp8_scales(
     valid: Boolean,
     *,
     swa: cutlass.Constexpr,
+    coherent_loads: cutlass.Constexpr = False,
 ) -> None:
     """Stage DSV4.1's canonical FP8 metadata before publishing a KV stage.
 
@@ -117,9 +120,14 @@ def stage_dsv41_fp8_scales(
         if cutlass.const_expr(swa):
             # The 16 source bytes are two UE8M0 scales per 64-dimensional group.
             # A single aligned vector load avoids scalar metadata traffic.
-            m0, m1, m2, m3 = ld_global_nc_v4_u32(
-                get_ptr_as_int64(source, record_offset + Int64(512))
-            )
+            if cutlass.const_expr(coherent_loads):
+                m0, m1, m2, m3 = ld_global_v4_u32(
+                    get_ptr_as_int64(source, record_offset + Int64(512))
+                )
+            else:
+                m0, m1, m2, m3 = ld_global_nc_v4_u32(
+                    get_ptr_as_int64(source, record_offset + Int64(512))
+                )
             metadata = [m0, m1, m2, m3]
             scale_word_lo = Uint32(0)
             scale_word_hi = Uint32(0)
@@ -152,12 +160,20 @@ def stage_dsv41_fp8_scales(
         else:
             # Indexed records have 32 E4M3 scales at byte 256: four native
             # 16-wide scales per output 64-wide group.
-            m0, m1, m2, m3 = ld_global_nc_v4_u32(
-                get_ptr_as_int64(source, record_offset + Int64(256))
-            )
-            m4, m5, m6, m7 = ld_global_nc_v4_u32(
-                get_ptr_as_int64(source, record_offset + Int64(272))
-            )
+            if cutlass.const_expr(coherent_loads):
+                m0, m1, m2, m3 = ld_global_v4_u32(
+                    get_ptr_as_int64(source, record_offset + Int64(256))
+                )
+                m4, m5, m6, m7 = ld_global_v4_u32(
+                    get_ptr_as_int64(source, record_offset + Int64(272))
+                )
+            else:
+                m0, m1, m2, m3 = ld_global_nc_v4_u32(
+                    get_ptr_as_int64(source, record_offset + Int64(256))
+                )
+                m4, m5, m6, m7 = ld_global_nc_v4_u32(
+                    get_ptr_as_int64(source, record_offset + Int64(272))
+                )
             metadata = [m0, m1, m2, m3, m4, m5, m6, m7]
             scale_word_lo = Uint32(0)
             scale_word_hi = Uint32(0)
@@ -243,6 +259,7 @@ def io_issue_gather(
     mapping_table_offset: Int64 = 0,
     mapping_num_pages: Int64 = 0,
     mapping_page_size: cutlass.Constexpr = 1,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Producer body for ONE chunk into buffer ``buf`` (caller selects the dst
     addrs + full_mbar_ptr for ``buf``). Mirrors FlashInfer ``issue_gather``:
@@ -439,9 +456,14 @@ def io_issue_gather(
                 + Int64(_section_pbs) * _IOS
                 + Int64(overlap_local_idx) * Int64(_FOOT)
             )
-            overlap_f0, overlap_f1 = ld_global_nc_v2_u32(
-                get_ptr_as_int64(_section_kv, overlap_scale_base_off)
-            )
+            if cutlass.const_expr(coherent_loads):
+                overlap_f0, overlap_f1 = ld_global_v2_u32(
+                    get_ptr_as_int64(_section_kv, overlap_scale_base_off)
+                )
+            else:
+                overlap_f0, overlap_f1 = ld_global_nc_v2_u32(
+                    get_ptr_as_int64(_section_kv, overlap_scale_base_off)
+                )
 
         _issue_payload_entry(overlap_entry, overlap_idx_raw)
         overlap_s_byte = overlap_entry * _FOOT
@@ -531,6 +553,7 @@ def io_issue_gather(
                     kv_sc_dst_addr + entry * Int32(8),
                     idx_raw >= Int32(0),
                     swa=dsv41_swa,
+                    coherent_loads=coherent_loads,
                 )
             elif cutlass.const_expr(scale_format == 0):
                 # DSV4 grouped UE8M0 footer -> contiguous smem kv_sc. GLM has no
@@ -545,9 +568,14 @@ def io_issue_gather(
                         + Int64(_section_pbs) * _IOS
                         + Int64(local_idx) * Int64(_FOOT)
                     )
-                    f0, f1 = ld_global_nc_v2_u32(
-                        get_ptr_as_int64(_section_kv, scale_base_off)
-                    )
+                    if cutlass.const_expr(coherent_loads):
+                        f0, f1 = ld_global_v2_u32(
+                            get_ptr_as_int64(_section_kv, scale_base_off)
+                        )
+                    else:
+                        f0, f1 = ld_global_nc_v2_u32(
+                            get_ptr_as_int64(_section_kv, scale_base_off)
+                        )
                 s_byte = entry * _FOOT
                 st_shared_u32(kv_sc_dst_addr + s_byte, f0)
                 st_shared_u32(kv_sc_dst_addr + s_byte + Int32(4), f1)
@@ -555,7 +583,7 @@ def io_issue_gather(
                 # NVFP4 two-level record: the per-token fp32 latent scale sits
                 # at [292, 296).  292 is not 8B-aligned, so load the 8-aligned
                 # pair at [288, 296) (rope scale, latent scale) and keep the
-                # second word -- same nc.v2 pattern as the DSV4 footer.
+                # second word.
                 f1 = Uint32(0)
                 if idx_raw >= Int32(0):
                     block_idx = idx_raw // _section_pbs
@@ -565,9 +593,14 @@ def io_issue_gather(
                         + Int64(local_idx) * _IOS
                         + Int64(_NVFP4_FP8_ROPE_TAIL_SRC)
                     )
-                    _, f1 = ld_global_nc_v2_u32(
-                        get_ptr_as_int64(_section_kv, scale_base_off)
-                    )
+                    if cutlass.const_expr(coherent_loads):
+                        _, f1 = ld_global_v2_u32(
+                            get_ptr_as_int64(_section_kv, scale_base_off)
+                        )
+                    else:
+                        _, f1 = ld_global_nc_v2_u32(
+                            get_ptr_as_int64(_section_kv, scale_base_off)
+                        )
                 st_shared_u32(kv_sc_dst_addr + entry * Int32(4), f1)
         eo += Int32(io_threads)
 
@@ -684,6 +717,7 @@ def io_issue_gather_packed(
     index_capacity: cutlass.Constexpr,  # entries in topk_indices
     dsv4_footer: cutlass.Constexpr,  # gather the 8-byte UE8M0 footer per token
     scale_bytes_per_token: cutlass.Constexpr = 8,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Producer body for one chunk of contiguous-record decode paths.
 
@@ -755,23 +789,27 @@ def io_issue_gather_packed(
         f11 = Uint32(0)
         footer_base = Int64(page_block_size) * Int64(record_bytes)
         if idx0 >= Int32(0):
-            f00, f01 = ld_global_nc_v2_u32(
-                get_ptr_as_int64(
-                    kv_cache_u8,
-                    Int64(blk0) * stride_kv_block
-                    + footer_base
-                    + Int64(loc0) * Int64(scale_bytes_per_token),
-                )
+            addr0 = get_ptr_as_int64(
+                kv_cache_u8,
+                Int64(blk0) * stride_kv_block
+                + footer_base
+                + Int64(loc0) * Int64(scale_bytes_per_token),
             )
+            if cutlass.const_expr(coherent_loads):
+                f00, f01 = ld_global_v2_u32(addr0)
+            else:
+                f00, f01 = ld_global_nc_v2_u32(addr0)
         if idx1 >= Int32(0):
-            f10, f11 = ld_global_nc_v2_u32(
-                get_ptr_as_int64(
-                    kv_cache_u8,
-                    Int64(blk1) * stride_kv_block
-                    + footer_base
-                    + Int64(loc1) * Int64(scale_bytes_per_token),
-                )
+            addr1 = get_ptr_as_int64(
+                kv_cache_u8,
+                Int64(blk1) * stride_kv_block
+                + footer_base
+                + Int64(loc1) * Int64(scale_bytes_per_token),
             )
+            if cutlass.const_expr(coherent_loads):
+                f10, f11 = ld_global_v2_u32(addr1)
+            else:
+                f10, f11 = ld_global_nc_v2_u32(addr1)
         s0 = entry0 * Int32(scale_bytes_per_token)
         s1 = entry1 * Int32(scale_bytes_per_token)
         st_shared_u32(kv_sc_dst_addr + s0, f00)

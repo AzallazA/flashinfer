@@ -16,6 +16,7 @@ from b12x._lib.compile_plan import (
 from b12x._lib.compiler import observe_launchers
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import require_prepared
 
@@ -559,7 +560,15 @@ class _CompressedSparseMlaPrograms:
         )
 
 
-@program_cache(scope="preparation")
+def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
+    del query_payload, config_payload
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
+    )
+
+
+@program_cache(scope="preparation", context_key=_compressed_sparse_mla_pdl_key)
 def compile_compressed_sparse_mla(query_payload, config_payload, ordinal):
     """Compile and retain the selected native decode or MG prefill launchers."""
     query = SparseMlaQuery(**dict(query_payload))

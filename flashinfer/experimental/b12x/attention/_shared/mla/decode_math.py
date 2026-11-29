@@ -84,6 +84,8 @@ from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
+    ld_global_v2_u32,
+    ld_global_v4_u32,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     ld_shared_u16_offset,
@@ -328,6 +330,7 @@ def s0_quantize_q_to_smem(
     subgroup_amax: cutlass.Constexpr = False,
     vectorized_rope_copy: cutlass.Constexpr = False,
     packed_q_scale_words: cutlass.Constexpr = False,
+    coherent_q_loads: cutlass.Constexpr = False,
 ):
     """S0: cooperative BF16->E4M3 Q quant with per-tile pow2 UE8M0 scale.
 
@@ -365,7 +368,10 @@ def s0_quantize_q_to_smem(
                     q_off = cute.crd2idx(
                         (head_base + h, Int32(d_nope) + d), q_token.layout
                     )
-                    q0, q1 = ld_global_nc_v2_u32(get_ptr_as_int64(q_token, q_off))
+                    if cutlass.const_expr(coherent_q_loads):
+                        q0, q1 = ld_global_v2_u32(get_ptr_as_int64(q_token, q_off))
+                    else:
+                        q0, q1 = ld_global_nc_v2_u32(get_ptr_as_int64(q_token, q_off))
                 s_addr = q_rope_base_addr + (h * Int32(q_rope_stride) + d) * Int32(2)
                 st_shared_u32(s_addr, q0)
                 st_shared_u32(s_addr + Int32(4), q1)
@@ -580,13 +586,16 @@ def s0_load_q_bf16_vec(
     q_rope_stride: cutlass.Constexpr,  # D_ROPE plus optional bank-layout pad
     num_threads: cutlass.Constexpr,  # 256
     barrier_id: cutlass.Constexpr,
+    coherent_q_loads: cutlass.Constexpr = False,
 ):
     """S0 (NVFP4/DSV4.1 BF16): vectorized 16-byte BF16 Q staging (0-ULP exact).
 
-    Replaces 8,192 scalar BF16->FP32->BF16 element ops/CTA with 4x `ld.global.nc.v4.u32`
-    + 4x `st.shared.v4.u32` per math thread (16 heads x 512 BF16 = 1,024 16B vectors).
-    Issues all global loads before shared stores to hide DRAM/L2 latency in the
-    length-independent prologue; zero-fills invalid tail heads (h >= valid_hpb).
+    Replaces 8,192 scalar BF16->FP32->BF16 element ops/CTA with 4x 16-byte global
+    loads + 4x `st.shared.v4.u32` per math thread (16 heads x 512 BF16 = 1,024
+    16B vectors). Issues all global loads before shared stores to hide DRAM/L2
+    latency in the length-independent prologue; zero-fills invalid tail heads
+    (h >= valid_hpb). Uses coherent `ld.global.v4.u32` when `coherent_q_loads`
+    is set (consumer PDL) and `ld.global.nc.v4.u32` otherwise.
     Requires 16-byte-aligned unit-stride Q rows (verified by the launcher).
     """
     nope_vecs = d_nope // 8
@@ -603,7 +612,10 @@ def s0_load_q_bf16_vec(
         w3 = Uint32(0)
         if idx < Int32(total_nope_vecs) and h < valid_hpb:
             q_off = cute.crd2idx((head_base + h, vec * Int32(8)), q_token.layout)
-            w0, w1, w2, w3 = ld_global_nc_v4_u32(get_ptr_as_int64(q_token, q_off))
+            if cutlass.const_expr(coherent_q_loads):
+                w0, w1, w2, w3 = ld_global_v4_u32(get_ptr_as_int64(q_token, q_off))
+            else:
+                w0, w1, w2, w3 = ld_global_nc_v4_u32(get_ptr_as_int64(q_token, q_off))
         q_words.append((w0, w1, w2, w3))
 
     rope_vecs = d_rope // 8
@@ -623,7 +635,12 @@ def s0_load_q_bf16_vec(
                 q_off = cute.crd2idx(
                     (head_base + rh, Int32(d_nope) + rvec * Int32(8)), q_token.layout
                 )
-                r0, r1, r2, r3 = ld_global_nc_v4_u32(get_ptr_as_int64(q_token, q_off))
+                if cutlass.const_expr(coherent_q_loads):
+                    r0, r1, r2, r3 = ld_global_v4_u32(get_ptr_as_int64(q_token, q_off))
+                else:
+                    r0, r1, r2, r3 = ld_global_nc_v4_u32(
+                        get_ptr_as_int64(q_token, q_off)
+                    )
             r_words.append((r0, r1, r2, r3))
 
     for it in cutlass.range_constexpr(nope_iters):
@@ -679,6 +696,7 @@ def s0_quantize_q_vec(
     num_threads: cutlass.Constexpr,  # 128 or 256 math threads
     barrier_id: cutlass.Constexpr,
     hpb_local: cutlass.Constexpr = 8,  # heads staged by this CTA (8 or 16)
+    coherent_q_loads: cutlass.Constexpr = False,
 ):
     """S0 with 16-byte global loads for the 8- and 16-head decode paths.
 
@@ -717,7 +735,12 @@ def s0_quantize_q_vec(
             w3 = Uint32(0)
             if slot < Int32(slots) and h < valid_hpb:
                 q_off = cute.crd2idx((head_base + h, d), q_token.layout)
-                w0, w1, w2, w3 = ld_global_nc_v4_u32(get_ptr_as_int64(q_token, q_off))
+                if cutlass.const_expr(coherent_q_loads):
+                    w0, w1, w2, w3 = ld_global_v4_u32(get_ptr_as_int64(q_token, q_off))
+                else:
+                    w0, w1, w2, w3 = ld_global_nc_v4_u32(
+                        get_ptr_as_int64(q_token, q_off)
+                    )
             q_words.append((w0, w1, w2, w3))
 
     rope_groups = d_rope // 8
@@ -734,7 +757,12 @@ def s0_quantize_q_vec(
                 q_off = cute.crd2idx(
                     (head_base + rh, Int32(d_nope) + rg * Int32(8)), q_token.layout
                 )
-                r0, r1, r2, r3 = ld_global_nc_v4_u32(get_ptr_as_int64(q_token, q_off))
+                if cutlass.const_expr(coherent_q_loads):
+                    r0, r1, r2, r3 = ld_global_v4_u32(get_ptr_as_int64(q_token, q_off))
+                else:
+                    r0, r1, r2, r3 = ld_global_nc_v4_u32(
+                        get_ptr_as_int64(q_token, q_off)
+                    )
 
     # ── Phase B: Q-RoPE row copy (bf16 pass-through; zero-filled invalid heads). ──
     if cutlass.const_expr(d_rope > 0):
