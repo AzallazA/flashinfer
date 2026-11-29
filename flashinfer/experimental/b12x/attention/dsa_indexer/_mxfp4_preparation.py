@@ -645,7 +645,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_multiquery_merge", 6, spec_key
+                "attention.indexer.mxfp4_multiquery_merge", 7, spec_key
             ),
         )
     return local, merge
@@ -707,7 +707,7 @@ def _compile_multiquery_hierarchical(
         Int64(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_merge_expand", 6, spec_key
+            "attention.indexer.mxfp4_mq_hier_merge_expand", 7, spec_key
         ),
     )
     return local, merge_expand

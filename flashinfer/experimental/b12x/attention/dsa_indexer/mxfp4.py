@@ -2789,7 +2789,7 @@ class MultiQueryFusedMXFP4:
                     )
                     if tx == Int32(0):
                         _smem_st_i32(scalars_addr, Int32(4), on)
-                    cute.arch.sync_threads()
+                cute.arch.sync_threads()
                 u = Uint32(0xFF80)
                 idx_v = Int32(-1)
                 acc = False
