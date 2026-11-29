@@ -15,6 +15,7 @@ from filelock import FileLock
 class RaceCheckpoint:
     measurements: dict[int, float]
     champion: int
+    survivors: frozenset[int] | None = None
 
 
 class RaceCache:
@@ -59,14 +60,22 @@ class RaceCache:
         if row is None:
             return None
         payload = json.loads(row[0])
-        return RaceCheckpoint(dict(payload["measurements"]), payload["champion"])
+        survivors = payload.get("survivors")
+        return RaceCheckpoint(
+            dict(payload["measurements"]),
+            payload["champion"],
+            None if survivors is None else frozenset(survivors),
+        )
 
     def save(self, key: str, checkpoint: RaceCheckpoint):
+        record = {
+            "measurements": sorted(checkpoint.measurements.items()),
+            "champion": checkpoint.champion,
+        }
+        if checkpoint.survivors is not None:
+            record["survivors"] = sorted(checkpoint.survivors)
         payload = json.dumps(
-            {
-                "measurements": sorted(checkpoint.measurements.items()),
-                "champion": checkpoint.champion,
-            },
+            record,
             separators=(",", ":"),
             allow_nan=False,
         )

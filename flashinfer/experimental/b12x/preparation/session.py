@@ -20,6 +20,7 @@ import pickle
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
@@ -1554,6 +1555,7 @@ class PreparationJob:
         if preference is None:
             return obligation.race_key
         identity["scratch_preference"] = dict(preference.identity)
+        identity["scratch_preference_version"] = 2
         return digest(identity)
 
     def _selection(self, obligation, config, source, assignment=None):
@@ -2540,6 +2542,7 @@ class PreparationJob:
         adaptive_repeats=True,
         adaptive_collective_pair=False,
         repetitions=1,
+        confirmation_margin=1.0,
     ):
         from ._measurement import _l2_flush_fn, prepare_race_steps, measure_race_steps
 
@@ -2590,6 +2593,7 @@ class PreparationJob:
                 sample_exchange=sample_exchange,
                 launch_exchange=launch_exchange,
                 sample_observer=sample_observer,
+                confirmation_margin=confirmation_margin,
             )
             response = None
             while sample_exchange is not None or not self.session._stop.is_set():
@@ -2617,6 +2621,20 @@ class PreparationJob:
         if obligation.request.finalist_policy is not None:
             return None
         return getattr(self.session, "_scratch_preference", None)
+
+    def _confirmation_margin(self, obligation) -> float:
+        preference = self._scratch_policy(obligation)
+        if preference is None:
+            return 1.0
+        for key in ("tolerance", "relative_tolerance", "latency_tolerance", "margin"):
+            value = getattr(preference, key, None)
+            if value is None and isinstance(preference.identity, Mapping):
+                value = preference.identity.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                value = float(value)
+                if math.isfinite(value) and value >= 0.0:
+                    return value if key == "margin" and value >= 1.0 else 1.0 + value
+        return 1.0
 
     def _scratch_of(self, obligation, index):
         return self.session._candidate_scratch_nbytes(
@@ -2727,6 +2745,14 @@ class PreparationJob:
         self._candidates_prepared = len(measurements)
         remaining = [item for item in local_candidates if item[0] not in measurements]
         best_index = None if checkpoint is None else checkpoint.champion
+        if checkpoint is None:
+            survivors: set[int] = set()
+        elif checkpoint.survivors is not None:
+            survivors = set(checkpoint.survivors)
+        else:
+            # Legacy checkpoints did not record which candidates survived full
+            # screening rounds; only the carried champion is guaranteed equal-round.
+            survivors = {best_index} if best_index is not None else set()
         ledger = RaceLedger(
             job=self,
             obligation=obligation,
@@ -2866,6 +2892,7 @@ class PreparationJob:
                     trials,
                     champion=champion is not None,
                     sample_observer=ledger.observer(trials),
+                    confirmation_margin=self._confirmation_margin(obligation),
                 )
                 if measurement is None:
                     return None
@@ -2885,6 +2912,17 @@ class PreparationJob:
                         trials, measurement.latencies_us, strict=True
                     )
                 )
+                if measurement.scored_rounds:
+                    most_rounds = max(measurement.scored_rounds)
+                    for trial, rounds_done in zip(
+                        trials, measurement.scored_rounds, strict=True
+                    ):
+                        if rounds_done >= most_rounds:
+                            survivors.add(trial.index)
+                        else:
+                            survivors.discard(trial.index)
+                else:
+                    survivors.update(trial.index for trial in trials)
                 ledger.batch(
                     self._batch_index,
                     trials,
@@ -2896,7 +2934,10 @@ class PreparationJob:
                 if cache is not None:
                     with self._timing.span("race_checkpoint"):
                         cache.save(
-                            checkpoint_key, RaceCheckpoint(measurements, best_index)
+                            checkpoint_key,
+                            RaceCheckpoint(
+                                measurements, best_index, frozenset(survivors)
+                            ),
                         )
                 self._benchmarked += len(batch)
                 self._overlaps += measurement.overlapped_samples
@@ -2919,14 +2960,22 @@ class PreparationJob:
                     winner=champion.index,
                 )
                 yield from self._pump_pipeline(obligation)
+            eligible_measurements = {
+                index: latency
+                for index, latency in measurements.items()
+                if index in survivors
+            }
+            if best_index is not None and best_index in measurements:
+                eligible_measurements.setdefault(best_index, measurements[best_index])
             if (
                 best_index is not None
-                and measurements
+                and eligible_measurements
                 and self._scratch_policy(obligation) is not None
             ):
                 # The tournament and its checkpoint keep the fastest champion;
-                # the policy then picks among every recorded measurement.
-                timed = sorted(measurements.items())
+                # the policy then picks only among full-round survivors so an
+                # early-eliminated cold-clock score can never defeat a warm survivor.
+                timed = sorted(eligible_measurements.items())
                 best_index = timed[
                     self._prefer_scratch(
                         obligation,
@@ -2970,7 +3019,11 @@ class PreparationJob:
                 scratch = self._scratch_of(obligation, best_index)
                 scratch_fields = {
                     "scratch_nbytes": None if math.isinf(scratch) else scratch,
-                    "fastest_latency_us": float(min(measurements.values())),
+                    "fastest_latency_us": float(
+                        min(eligible_measurements.values())
+                        if eligible_measurements
+                        else min(measurements.values())
+                    ),
                 }
             if rank_count > 1:
                 return TuningRequirement(

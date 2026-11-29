@@ -36,6 +36,9 @@ class _Timer:
         index = min(self.replays - 1, len(self.latencies_us) - 1)
         return (self.latencies_us[index],)
 
+    def close(self):
+        pass
+
 
 @pytest.fixture
 def host_timing(monkeypatch):
@@ -514,3 +517,104 @@ def test_raw_timer_does_not_normalize_requested_capture_repetitions(monkeypatch)
     )
     assert timer.repetitions == 1
     assert timer.samples() == (250.0,)
+
+
+def test_confirmation_margin_reraces_eliminated_candidate_within_tolerance(host_timing):
+    # Candidate 0 (e.g. tm=32) runs cold in Round 0 at 102us (> 1.10 * 90 = 99us)
+    # and is eliminated, while Candidate 1 (e.g. tm=128) warms up from 90us to 99us.
+    # Under warm clocks, Candidate 0 is 115us. With confirmation_margin=1.05,
+    # 102 <= 1.05 * 99 triggers fresh equal-round confirmation so stale cold scores
+    # are discarded.
+    cold_loser = _Timer(102.0, 115.0)
+    warm_winner = _Timer(90.0, 99.0, 99.0, 99.0)
+    prepared = _race((cold_loser, warm_winner))
+
+    measurement = _measure(prepared, rounds=7, confirmation_margin=1.05)
+
+    assert measurement.scoring_start_round == 3
+    assert measurement.scored_rounds == (3, 3)
+    assert measurement.latencies_us == (115.0, 99.0)
+    assert [_rounds(cold_loser), _rounds(warm_winner)] == [4, 6]
+
+
+def test_default_confirmation_margin_records_eliminated_scored_rounds(host_timing):
+    cold_loser = _Timer(102.0, 115.0)
+    warm_winner = _Timer(90.0, 99.0, 99.0, 99.0)
+    prepared = _race((cold_loser, warm_winner))
+
+    measurement = _measure(prepared, rounds=7)
+
+    assert measurement.scoring_start_round == 0
+    assert measurement.scored_rounds == (1, 3)
+    assert measurement.latencies_us == (102.0, 99.0)
+
+
+@pytest.mark.parametrize("expose_tolerance", (False, True))
+def test_scratch_preference_never_chooses_eliminated_round0_cold_clock_candidate(
+    tmp_path, monkeypatch, host_timing, expose_tolerance
+):
+    from .test_defaults import Config, contract
+    from .test_scratch_limit import _request
+    from .test_session import session
+
+    seen_entries = []
+
+    class Preference:
+        def __init__(self):
+            self.identity = (
+                {"kind": "test", "tolerance": 0.05}
+                if expose_tolerance
+                else {"kind": "test"}
+            )
+
+        def choose(self, entries, reference):
+            seen_entries.append(list(entries))
+            fastest = min(latency for latency, _, _ in entries)
+            if reference is not None:
+                fastest = min(fastest, reference)
+            within = [
+                (scratch, latency, idx, pos)
+                for pos, (latency, idx, scratch) in enumerate(entries)
+                if latency <= fastest * 1.05
+            ]
+            return min(within)[3]
+
+    # Candidate width=1 has smallest scratch (256B), eliminated in Round 0 at 102us
+    # (cold clock), warm clock 115us.
+    # Candidate width=2 has medium scratch (512B), survives all 3 rounds at 101us
+    # (within 5% of winner -> eligible!).
+    # Candidate width=4 has largest scratch (1024B), survives all 3 rounds at 99us
+    # (90us in Round 0 so width=1 is > 1.10 * 90 = 99us and eliminated after Round 0).
+    series_by_output = {
+        3: (102.0, 115.0),
+        6: (98.0, 101.0, 101.0, 101.0),
+        12: (90.0, 99.0, 99.0, 99.0),
+    }
+
+    def prepare(calls, **_kwargs):
+        yield
+        timers = tuple(_Timer(*series_by_output[call.run()]) for call in calls)
+        return PreparedRace(timers, None, 1)
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+
+    item = _request(tuning=contract(values=(1, 2, 4)))
+    with session(tmp_path) as engine:
+        engine.configure_scratch_preference(Preference())
+        result = engine.prepare((item,))
+        # width=1 (eliminated Round-0 cold-clock 102us, lowest scratch) MUST NOT win;
+        # width=2 (full-round survivor at 101us <= 1.05 * 99us, lower scratch than 4)
+        # SHOULD win over width=4 (99us, larger scratch).
+        assert result.selections["scratch"].config == Config(2)
+        if not expose_tolerance:
+            # Eliminated Round-0 candidate (index 0) was excluded from ScratchPreference.
+            assert seen_entries and all(
+                index != 0 for _, index, _ in seen_entries[-1]
+            )
+        else:
+            # Confirmation re-raced width=1 at warm clock (115us), far above 1.05 * 99us.
+            assert seen_entries
+            by_index = {index: latency for latency, index, _ in seen_entries[-1]}
+            assert by_index[0] == 115.0
+            assert by_index[1] == 101.0
+            assert by_index[2] == 99.0
