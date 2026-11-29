@@ -3396,3 +3396,48 @@ def test_payload_ready_launch_rejects_float16(transport):
             transport=transport,
             threads=128,
         )
+
+
+def test_oneshot_pdl_resolved_outside_program_cache(monkeypatch):
+    import b12x.comm.pcie._oneshot_cute as _oneshot_cute_mod
+
+    seen_pdl: list[bool] = []
+
+    def fake_cached(
+        dtype_name,
+        world_size,
+        rank,
+        stage_input,
+        device_slot_selection,
+        slot_bias,
+        transport,
+        threads,
+        device_index,
+        has_addend,
+        wait_nanosleep_ns,
+        use_pdl,
+    ):
+        seen_pdl.append(use_pdl)
+        return (transport, use_pdl)
+
+    monkeypatch.setattr(_oneshot_cute_mod, "_get_oneshot_launcher_cached", fake_cached)
+    monkeypatch.setenv("B12X_PCIE_ONESHOT_PDL", "0")
+    assert _oneshot_cute_mod.get_oneshot_launcher(
+        "bfloat16", 4, 0, True, True, 0, "pull", 128, 0
+    ) == ("pull", False)
+    key_off = _oneshot_cute_mod._oneshot_process_key(
+        "bfloat16", 4, 0, True, True, 0, "pull", 128, 0
+    )
+
+    monkeypatch.setenv("B12X_PCIE_ONESHOT_PDL", "1")
+    assert _oneshot_cute_mod.get_oneshot_launcher(
+        "bfloat16", 4, 0, True, True, 0, "pull", 128, 0
+    ) == ("pull", True)
+    assert _oneshot_cute_mod.get_oneshot_launcher(
+        "bfloat16", 4, 0, True, True, 0, "remote_push_rsag", 128, 0
+    ) == ("remote_push_rsag", False)
+    key_on = _oneshot_cute_mod._oneshot_process_key(
+        "bfloat16", 4, 0, True, True, 0, "pull", 128, 0
+    )
+    assert key_off != key_on
+    assert seen_pdl == [False, True, False]

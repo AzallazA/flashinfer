@@ -370,6 +370,7 @@ class _OneshotLaunch(_PackedMath):
         threads: int,
         has_addend: bool = False,
         wait_nanosleep_ns: int | None = None,
+        use_pdl: bool | None = None,
     ) -> None:
         resolved_nanosleep_ns = (
             _oneshot_nanosleep_ns_from_env()
@@ -429,7 +430,8 @@ class _OneshotLaunch(_PackedMath):
         self._transport = transport
         self._threads = int(threads)
         self._has_addend = bool(has_addend)
-        self._pdl = _ONESHOT_PDL and transport == "pull"
+        pdl_requested = _oneshot_pdl_enabled() if use_pdl is None else bool(use_pdl)
+        self._pdl = pdl_requested and transport == "pull"
 
     @cute.jit
     def _load_pack(self, input_base: Int64, addend_base: Int64, offset: Int64):
@@ -2460,7 +2462,8 @@ class _FusedOneshotLaunch(_PackedMath):
 # peer has arrived. The dependent kernel (the mHC partial) waits in-kernel for
 # this grid to complete before reading its output, so the release only hides
 # the dependent's launch latency and can never expose a partial result.
-_ONESHOT_PDL = os.getenv("B12X_PCIE_ONESHOT_PDL", "0") != "0"
+def _oneshot_pdl_enabled() -> bool:
+    return os.getenv("B12X_PCIE_ONESHOT_PDL", "0") != "0"
 
 
 def _dummy(dtype, alignment: int):
@@ -2479,12 +2482,16 @@ def _oneshot_process_key(
     device_index: int,
     has_addend: bool = False,
     wait_nanosleep_ns: int | None = None,
+    use_pdl: bool | None = None,
 ) -> tuple[object, ...]:
     resolved_nanosleep_ns = (
         _oneshot_nanosleep_ns_from_env()
         if wait_nanosleep_ns is None
         else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     )
+    resolved_pdl = (
+        _oneshot_pdl_enabled() if use_pdl is None else bool(use_pdl)
+    ) and transport == "pull"
     return (
         str(dtype_name),
         int(world_size),
@@ -2497,6 +2504,7 @@ def _oneshot_process_key(
         int(device_index),
         bool(has_addend),
         resolved_nanosleep_ns,
+        bool(resolved_pdl),
     )
 
 
@@ -2512,6 +2520,7 @@ def is_oneshot_launcher_prepared(
     device_index: int,
     has_addend: bool = False,
     wait_nanosleep_ns: int | None = None,
+    use_pdl: bool | None = None,
 ) -> bool:
     """Return whether this exact process-local launcher is already loaded."""
 
@@ -2528,6 +2537,7 @@ def is_oneshot_launcher_prepared(
             device_index,
             has_addend=has_addend,
             wait_nanosleep_ns=wait_nanosleep_ns,
+            use_pdl=use_pdl,
         )
         in _PREPARED_ONESHOT_LAUNCHERS
     )
@@ -2546,9 +2556,11 @@ def _get_oneshot_launcher_cached(
     device_index: int,
     has_addend: bool,
     wait_nanosleep_ns: int,
+    use_pdl: bool,
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+    use_pdl = bool(use_pdl)
     process_key = _oneshot_process_key(
         dtype_name,
         world_size,
@@ -2561,6 +2573,7 @@ def _get_oneshot_launcher_cached(
         device_index,
         has_addend=has_addend,
         wait_nanosleep_ns=resolved_nanosleep_ns,
+        use_pdl=use_pdl,
     )
     del device_index  # Retained in the launcher and preparation keys.
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -2575,6 +2588,7 @@ def _get_oneshot_launcher_cached(
         threads,
         has_addend=has_addend,
         wait_nanosleep_ns=resolved_nanosleep_ns,
+        use_pdl=use_pdl,
     )
     cache_key = (
         dtype_name,
@@ -2708,6 +2722,7 @@ def get_oneshot_launcher(
         if wait_nanosleep_ns is None
         else _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     )
+    use_pdl = _oneshot_pdl_enabled() and transport == "pull"
     return _get_oneshot_launcher_cached(
         dtype_name,
         world_size,
@@ -2720,6 +2735,7 @@ def get_oneshot_launcher(
         device_index,
         bool(has_addend),
         resolved_nanosleep_ns,
+        use_pdl,
     )
 
 
