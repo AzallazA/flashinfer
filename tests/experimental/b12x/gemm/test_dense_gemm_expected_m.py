@@ -1517,13 +1517,70 @@ def test_short_k_1024_and_2048_hints_have_stable_distinct_keys():
         return tile, tile_k, policy
 
     # Persistent live shapes share one specialization for a fixed hint.
+    hint_512 = {specialization(m, 512) for m in (16, 512, 2048, 8192)}
     hint_1024 = {specialization(m, 1024) for m in (16, 1024, 2048, 8192)}
     hint_2048 = {specialization(m, 2048) for m in (16, 1024, 2048, 8192)}
+    assert len(hint_512) == 1
     assert len(hint_1024) == 1
     assert len(hint_2048) == 1
-    assert next(iter(hint_1024))[:2] == ((64, 128), 128)
+    assert next(iter(hint_512))[:2] == ((64, 128), 128)
+    assert next(iter(hint_1024))[:2] == ((128, 128), 64)
     assert next(iter(hint_2048))[:2] == ((128, 128), 64)
-    assert hint_1024 != hint_2048
+    assert hint_512 != hint_1024
+
+
+def test_wave16_1_bk64_prefill_wo_a_and_wo_b_at_m1280():
+    from b12x._lib.dense_gemm.policy import _select_default_dense_gemm_plan
+    from b12x._lib.dense_gemm.preparation import _lower_dense_gemm
+
+    # wo_b (DS41 hidden=5120, k=2048/4096/8192) at M=1280 on 188 SMs gets 128x128/BK64.
+    for k in (2048, 4096, 8192):
+        plan = _select_default_dense_gemm_plan(
+            1280, 5120, k, HIGH_SM, is_mxfp8=True, expected_m=1280, batch=1
+        )
+        assert plan.mma_tiler_mn == (128, 128)
+        assert _select_mxfp8_tile_k(1280, 5120, k, 1280, HIGH_SM, batch=1) == 64
+
+    # wo_a (n=1024, k=4096) accounts for batch count l:
+    # l=4 at M=1280 -> 320 CTAs -> 128x128/BK64; l=1 or l=2 -> stays 64x128/BK128.
+    plan_woa_l4 = _select_default_dense_gemm_plan(
+        1280, 1024, 4096, HIGH_SM, is_mxfp8=True, expected_m=1280, batch=4
+    )
+    assert plan_woa_l4.mma_tiler_mn == (128, 128)
+    assert _select_mxfp8_tile_k(1280, 1024, 4096, 1280, HIGH_SM, batch=4) == 64
+    for small_l in (1, 2):
+        plan_small = _select_default_dense_gemm_plan(
+            1280, 1024, 4096, HIGH_SM, is_mxfp8=True, expected_m=1280, batch=small_l
+        )
+        assert plan_small.mma_tiler_mn == (64, 128)
+        assert _select_mxfp8_tile_k(1280, 1024, 4096, 1280, HIGH_SM, batch=small_l) == 128
+
+    # Verify quantize_c=True + BK64 lowers cleanly on grouped wo_a (batch=4, M=1280).
+    a = torch.empty((1280, 4096, 4), dtype=torch.float8_e4m3fn, device="meta")
+    sfa = torch.empty((32, 4, 10, 4, 32, 4), dtype=torch.float8_e8m0fnu, device="meta")
+    b = torch.empty((1024, 4096, 4), dtype=torch.float8_e4m3fn, device="meta")
+    sfb = torch.empty((32, 4, 8, 4, 32, 4), dtype=torch.float8_e8m0fnu, device="meta")
+    out = torch.empty((1280, 1024, 4), dtype=torch.bfloat16, device="meta")
+    quant_c = (
+        torch.empty((1280, 4096), dtype=torch.float8_e4m3fn, device="meta"),
+        torch.empty((1280, 128), dtype=torch.float8_e8m0fnu, device="meta"),
+        torch.empty((32, 4, 10, 4, 32, 1), dtype=torch.float8_e8m0fnu, device="meta"),
+    )
+    lowering = _lower_dense_gemm(
+        (a, sfa),
+        (b, sfb),
+        ab_dtype="float8_e4m3fn",
+        sf_dtype="float8_e8m0fnu",
+        sf_vec_size=32,
+        c_dtype="bfloat16",
+        sm_count=HIGH_SM,
+        out=out,
+        expected_m=1280,
+        _quantized_c=quant_c,
+    )
+    assert lowering.mma_tiler_mn == (128, 128)
+    assert lowering.tile_k == 64
+    assert lowering.quantize_c is True
 
 
 def test_short_k_no_hint_does_not_cross_bk64_cache_boundary():

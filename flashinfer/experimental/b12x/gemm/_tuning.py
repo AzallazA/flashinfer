@@ -592,6 +592,7 @@ def validate_config(query, config, device):
                 query.in_features,
                 query.expected_m,
                 query.sm_count if query.sm_count is not None else device.sm_count,
+                batch=query.batch,
             )
         )
         if config.tile_k != tile_k:
@@ -784,7 +785,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=39,
+    candidate_contract_version=40,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

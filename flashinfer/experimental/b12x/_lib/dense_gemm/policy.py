@@ -48,6 +48,7 @@ def _select_default_mma_tiler_mn(
     is_mxfp6: bool = False,
     expected_m: Optional[int] = None,
     k: Optional[int] = None,
+    batch: int = 1,
 ) -> Tuple[int, int]:
     coarse_tile = (128, 128)
     if is_mxfp6:
@@ -94,7 +95,9 @@ def _select_default_mma_tiler_mn(
                 and _use_low_sm_dense_tactics(sm_count)
             ):
                 return (64, 128)
-            if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count):
+            if _use_high_sm_mxfp8_bk64_prefill(
+                expected_m, n, k, sm_count, batch=batch
+            ):
                 return (128, 128)
             if (
                 expected_m >= 2048
@@ -159,6 +162,8 @@ def _select_default_mma_tiler_mn(
         # contract.
         if expected_m == 1 or (expected_m is None and m == 1):
             return (16, 64)
+        if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count, batch=batch):
+            return (128, 128)
         if (
             expected_m is not None
             and expected_m >= 2048
@@ -255,22 +260,43 @@ def _use_high_sm_mxfp8_bk64_prefill(
     n: int,
     k: Optional[int],
     sm_count: int,
+    *,
+    batch: int = 1,
 ) -> bool:
     if (
         expected_m is None
-        or expected_m < 2048
+        or expected_m < 1024
         or k is None
         or _use_low_sm_dense_tactics(sm_count)
     ):
         return False
-    return (
+    is_wo_a = n == 1024 and k == 4096
+    shape_ok = (
         (n >= 4096 and k <= 1536)
         or (n == 4096 and 4096 <= k <= 6144)
         or (n >= 8192 and k <= 6144)
-        or (n == 5120 and k == 8192)
+        or (n == 5120 and k in (2048, 4096, 8192))
         or (n == 2048 and k == 5120)
+        or (is_wo_a and batch >= 2)
         or (expected_m >= 4096 and n == 1792 and k == 5120)
     )
+    if not shape_ok:
+        return False
+    m_tiles = (expected_m + 127) // 128
+    n_tiles = (n + 127) // 128
+    cta_count = m_tiles * n_tiles * max(int(batch), 1)
+    if expected_m < 2048 or is_wo_a:
+        if sm_count < 128:
+            return False
+        # Grouped wo_a (l=4, M=1280 -> 320 CTAs) and wo_b (4096x4096, M=1280 -> 320 CTAs)
+        # sit at ~1.7x SMs on 188-SM parts; general shapes require >= 2x SMs.
+        min_ctas = (
+            (3 * sm_count) // 2
+            if is_wo_a or (n == 4096 and k == 4096)
+            else 2 * sm_count
+        )
+        return cta_count >= min_ctas
+    return True
 
 
 def _select_mxfp8_tile_k(
@@ -279,11 +305,13 @@ def _select_mxfp8_tile_k(
     k: int,
     expected_m: Optional[int],
     sm_count: int,
+    *,
+    batch: int = 1,
 ) -> int:
     if k % 128 != 0 and k % 64 == 0:
         return 64
     plan_m = expected_m if expected_m is not None else m
-    if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count):
+    if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count, batch=batch):
         return 64
     if (
         expected_m is not None
@@ -371,6 +399,7 @@ def _select_default_dense_gemm_plan(
     expected_m: Optional[int] = None,
     select_swapped_output_storage: bool = False,
     allow_fp4_swap: bool = True,
+    batch: int = 1,
 ) -> _DenseGemmPlan:
     tile = _select_default_mma_tiler_mn(
         m,
@@ -380,6 +409,7 @@ def _select_default_dense_gemm_plan(
         is_mxfp6=is_mxfp6,
         expected_m=expected_m,
         k=k,
+        batch=batch,
     )
     plan_m = expected_m if expected_m is not None else m
     if block_fp8 and _select_block_fp8_decode_slices(plan_m, n, k, sm_count) > 1:
@@ -475,7 +505,7 @@ def _select_default_dense_gemm_plan(
         and expected_m >= 2048
         and k >= 8192
         and (n + 127) // 128 < sm_count
-        and not _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count)
+        and not _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count, batch=batch)
     ):
         # Deep-K prefill reloads the full weight matrix once per M tile. A
         # 128-row tile halves those reloads while the large M dimension still
