@@ -3783,6 +3783,10 @@ def run_unified_decode(
             raise ValueError("SM120 sparse MLA decode out must be contiguous")
         output = out
     else:
+        if workspace.output_buffer is None:
+            raise RuntimeError(
+                "SM120 sparse MLA decode workspace has no internal output buffer; pass out="
+            )
         output = workspace.output_buffer.as_strided(
             (rows, heads, d_v), workspace.output_buffer.stride()
         )

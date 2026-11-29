@@ -67,6 +67,7 @@ def compressed_sparse_mla_decode_forward(
     indexed_topk_lengths: torch.Tensor | None = None,
     indexed_page_size: int | None = None,
     indexed_page_table: torch.Tensor | None = None,
+    indexed_request_ids: torch.Tensor | None = None,
     attn_sink: torch.Tensor | None = None,
     expected_num_q_heads: int | None = None,
     return_lse: bool = False,
@@ -98,6 +99,7 @@ def compressed_sparse_mla_decode_forward(
             ("indexed_indices", indexed_indices),
             ("indexed_topk_lengths", indexed_topk_lengths),
             ("indexed_page_table", indexed_page_table),
+            ("indexed_request_ids", indexed_request_ids),
         )
         if value is not None
     ]
@@ -119,6 +121,7 @@ def compressed_sparse_mla_decode_forward(
     indexed_indices = getattr(binding, "indexed_indices", None)
     indexed_topk_lengths = getattr(binding, "indexed_lengths", None)
     indexed_page_table = getattr(binding, "indexed_page_table", None)
+    indexed_request_ids = getattr(binding, "indexed_request_ids", None)
 
     q3 = _normalize_compressed_q(q_all)
     rows, heads, _ = q3.shape
@@ -235,13 +238,22 @@ def compressed_sparse_mla_decode_forward(
                 mapped,
                 page_size=int(indexed_page_size),
                 num_pages=int(indexed_k_cache.shape[0]),
+                request_ids=indexed_request_ids,
                 launcher=mapper_launcher,
+            )
+        elif indexed_request_ids is not None:
+            raise ValueError(
+                "indexed_request_ids requires mapped indexed_page_table execution"
             )
     else:
         indexed_indices_2d = None
         if indexed_page_table is not None:
             raise ValueError(
                 "indexed_page_table requires indexed_k_cache/indices/lengths"
+            )
+        if indexed_request_ids is not None:
+            raise ValueError(
+                "indexed_request_ids requires indexed_page_table"
             )
 
     if attn_sink is not None:
@@ -272,7 +284,14 @@ def compressed_sparse_mla_decode_forward(
     if out is not None:
         _validate_compressed_sparse_mla_out(out, q3=q3)
     if rows == 0:
-        output = out if out is not None else scratch.output_buffer[:0]
+        if out is not None:
+            output = out
+        elif scratch.output_buffer is not None:
+            output = scratch.output_buffer[:0]
+        else:
+            raise RuntimeError(
+                "compressed MLA scratch has no internal output buffer; pass out="
+            )
         return (output, scratch.final_lse[:0]) if return_lse else output
 
     # A prepared compressed execution owns one exact route.  In particular,

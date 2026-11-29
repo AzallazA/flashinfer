@@ -247,6 +247,7 @@ def _caps(
         indexed_page_size=query.indexed_page_size,
         use_cuda_graph=query.use_cuda_graph,
         compute_mode=query.compute_mode,
+        output_mode=query.output_mode,
     )
 
 
