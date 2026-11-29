@@ -44,7 +44,8 @@ SCRATCH_ALIGN = 256
 FP8_QUANT_BLOCK = 128
 # Flag slots [0 .. 2 * (max_world - 1) * MAX_PIECES - 1] (= 0..143 for TP10)
 # belong to ring/FP8 data steps, and slots 254..255 belong to ring done and
-# priming. Reserve disjoint ranges in 144..253 for all_to_all data and barriers.
+# priming. Reserve disjoint ranges in 144..253 for all_to_all data and shared
+# all-peer entry/exit barriers (used by both all_to_all and _all_reduce_fp8).
 _A2A_DATA_FLAG_BASE = 144
 _A2A_READY_FLAG_BASE = 224
 _A2A_DONE_FLAG_BASE = 240
@@ -544,6 +545,11 @@ class PCIeDmaAllReduce:
         ):
             raise TypeError("plan does not contain a prepared DMA channel")
         state.require_runtime(self)
+        if not self.should_all_gather(inp):
+            raise ValueError(
+                "input does not satisfy ring allgather requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
+            )
         if out is None:
             out = torch.empty(
                 (self.world_size, *inp.shape), dtype=inp.dtype, device=inp.device
@@ -1452,10 +1458,11 @@ class PCIeDmaAllReduce:
         next chunk's, with broadcast copies on their own CE stream so the
         two phases' wire time overlaps rather than queues.
 
-        No end handshake is needed: a rank re-enters the op only after its
-        stream finished, which required every peer's broadcast of every
-        chunk and therefore every peer's accumulate and placement; peers'
-        next-call writes are stream-ordered after that.
+        All-peer entry (ready) and exit (done) handshakes on the shared A2A
+        barrier slots keep scratch buffers and monotonic flag slots race-free
+        when interleaved on the same channel with ring collectives (whose
+        neighbor-only exit handshake does not synchronize non-neighbor peers)
+        or with differently chunked compressed all-reduce calls.
         """
 
         kernels = self._kernels
@@ -1508,11 +1515,39 @@ class PCIeDmaAllReduce:
         half = len(copied) // 2
         peers = [(rank + 1 + i) % world for i in range(world - 1)]
         pos_at = [(rank - j - 1) % world for j in peers]
+        steps = world - 1
 
-        # Quantize all outgoing chunks up front (cheap kernels on main);
-        # per-chunk events let the scatter start as soon as its chunk is
-        # ready while later quants still run.
-        for c in range(chunks):
+        # Entry handshake across every peer prevents overwriting remote scratch
+        # or flag slots still in use by a preceding collective on this channel
+        # (e.g. ring all_gather's decoupled local_stream reads on a non-neighbor
+        # rank, or a differently chunked collective). Uses the same all-peer
+        # bijection as _run_prepared_all_to_all so monotonic counters stay in
+        # lockstep across arbitrary call sequences, while overlapping chunk-0
+        # quantization on main.
+        for step in range(steps):
+            src_peer = (rank - 1 - step) % world
+            slot = _A2A_READY_FLAG_BASE + step
+            kernels.dma_set_flag(
+                self._flag_ptr(src_peer, slot),
+                self._counter_ptr(self._send_counters, slot),
+            )
+        # Quantize chunk 0 into local _fp8_stage while ready flags propagate;
+        # later chunks remain pipelined behind chunk 0's scatter.
+        for j in peers:
+            quantize(
+                in_base + j * shard_bytes,
+                stage_chunk(j, 0),
+                stage_chunk(j, 0) + chunk_payload,
+                chunk_elems,
+            )
+        for step in range(steps):
+            slot = _A2A_READY_FLAG_BASE + step
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, slot),
+                self._counter_ptr(self._wait_counters, slot),
+            )
+        self._a2a_qdone[0].record(main)
+        for c in range(1, chunks):
             for j in peers:
                 quantize(
                     in_base + j * shard_bytes + c * chunk_bytes,
@@ -1609,6 +1644,22 @@ class PCIeDmaAllReduce:
         main.wait_stream(flag_stream)
         main.wait_stream(ag_copy)
         main.wait_stream(ag_flag)
+        # All-peer exit handshake guarantees every peer finished reading
+        # ag_chunk scratch and waiting on ag_slot flags before any rank enters
+        # a subsequent ring collective or differently chunked _all_reduce_fp8.
+        for step in range(steps):
+            src_peer = (rank - 1 - step) % world
+            slot = _A2A_DONE_FLAG_BASE + step
+            kernels.dma_set_flag(
+                self._flag_ptr(src_peer, slot),
+                self._counter_ptr(self._send_counters, slot),
+            )
+        for step in range(steps):
+            slot = _A2A_DONE_FLAG_BASE + step
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, slot),
+                self._counter_ptr(self._wait_counters, slot),
+            )
         return out
 
     def _destroy_owned_streams(self) -> None:
