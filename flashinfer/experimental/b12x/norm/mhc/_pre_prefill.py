@@ -17,6 +17,7 @@ from cutlass import Float32, Int32, Int64, Uint32, const_expr
 from b12x._lib.compiler import DimKey, KernelCompileSpec, run_compiled, tensor_key
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_v4_u32,
     u32_as_f32,
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
@@ -239,7 +240,7 @@ class _PrepareLaggedPrefill:
                         outw = cute.make_rmem_tensor((4,), Uint32)
                         if norm_aligned:
                             if const_expr(norm_weight.element_type == cutlass.BFloat16):
-                                ww = _load_mhc_pack(norm_base + boff)
+                                ww = ld_global_v4_u32(norm_base + boff)
                                 for wd in cutlass.range_constexpr(4):
                                     yw = y_reg[pack_iter, wd]
                                     v0 = u32_as_f32(yw << Uint32(16))
@@ -251,10 +252,10 @@ class _PrepareLaggedPrefill:
                                         v1 * inv_y * w1,
                                     )
                             else:
-                                wlo = _load_mhc_pack(
+                                wlo = ld_global_v4_u32(
                                     norm_base + Int64(pack) * Int64(32)
                                 )
-                                whi = _load_mhc_pack(
+                                whi = ld_global_v4_u32(
                                     norm_base + Int64(pack) * Int64(32) + Int64(16)
                                 )
                                 ws = (
@@ -375,6 +376,8 @@ def prepare_lagged_prefill(
             or not pre_mix.is_contiguous()
         ):
             raise ValueError("lagged MHC pre_mix must be contiguous FP32 [tokens,4]")
+        if overlaps(pre_mix, output) or overlaps(pre_mix, partials):
+            raise ValueError("lagged MHC pre_mix must not alias output or partials")
         if (
             y.dtype != torch.bfloat16
             or tuple(y.shape) != (tokens, hidden)
@@ -389,6 +392,21 @@ def prepare_lagged_prefill(
             raise ValueError(
                 "lagged MHC y output must not alias inputs, outputs, or scratch"
             )
+        if fuse_norm:
+            assert norm_weight is not None
+            if (
+                norm_weight.dtype not in (torch.bfloat16, torch.float32)
+                or tuple(norm_weight.shape) != (hidden,)
+                or norm_weight.device != residual.device
+                or not norm_weight.is_contiguous()
+            ):
+                raise ValueError(
+                    "lagged MHC norm_weight must be contiguous BF16 or FP32 [hidden] on the residual device"
+                )
+            if overlaps(norm_weight, output) or overlaps(norm_weight, partials):
+                raise ValueError(
+                    "lagged MHC norm_weight must not alias output or partials"
+                )
     if not tokens:
         return
     pre_mix_arg = pre_mix if lagged_y else partials
@@ -404,7 +422,9 @@ def prepare_lagged_prefill(
         _to_kernel_tensor(
             output, cutlass.BFloat16, assumed_align=2, dynamic_layout=True
         ),
-        _to_kernel_tensor(partials, cutlass.Float32, dynamic_layout=True),
+        _to_kernel_tensor(
+            partials, cutlass.Float32, assumed_align=4, dynamic_layout=True
+        ),
         _to_kernel_tensor(
             pre_mix_arg, cutlass.Float32, assumed_align=4, dynamic_layout=True
         ),
@@ -450,7 +470,7 @@ def prepare_lagged_prefill(
     return _compile_mhc_entry(
         _kernel(hidden, lagged_y, fuse_norm, float(norm_eps) if fuse_norm else 0.0),
         compile_spec=KernelCompileSpec.from_key(
-            "norm.mhc.lagged_prefill_prepare", 4, key
+            "norm.mhc.lagged_prefill_prepare", 5, key
         ),
         compile_args=args,
         runtime_args=args,

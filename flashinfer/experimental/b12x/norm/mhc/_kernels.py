@@ -70,7 +70,7 @@ def _load_mhc_word(address: Int64, *, loc=None, ip=None):
     return Uint32(
         llvm.inline_asm(
             T.i32(),
-            [address.ir_value(loc=loc, ip=ip)],
+            [Int64(address).ir_value(loc=loc, ip=ip)],
             "ld.global.u32 $0, [$1];",
             "=r,l",
             has_side_effects=True,
@@ -83,11 +83,19 @@ def _load_mhc_word(address: Int64, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _load_mhc_finalize_u32(address: Int64, *, loc=None, ip=None):
+    """Load 32 bits coherently when consumer PDL is enabled."""
+    if _MHC_PDL:
+        return _load_mhc_word(address, loc=loc, ip=ip)
+    return ld_global_nc_u32(address, loc=loc, ip=ip)
+
+
+@dsl_user_op
 def _load_mhc_halfwords(address: Int64, *, loc=None, ip=None):
     return Uint32(
         llvm.inline_asm(
             T.i32(),
-            [address.ir_value(loc=loc, ip=ip)],
+            [Int64(address).ir_value(loc=loc, ip=ip)],
             "{ .reg .b16 lo, hi; ld.global.u16 lo, [$1]; "
             "ld.global.u16 hi, [$1+2]; mov.b32 $0, {lo, hi}; }",
             "=r,l",
@@ -98,6 +106,27 @@ def _load_mhc_halfwords(address: Int64, *, loc=None, ip=None):
             ip=ip,
         )
     )
+
+
+@cute.jit
+def _load_mhc_finalize_word(address: Int64):
+    """Load 32 bits from an aligned or 2-byte storage-offset BF16 address."""
+    word = Uint32(0)
+    if (address & Int64(3)) == Int64(0):
+        word = _load_mhc_finalize_u32(address)
+    else:
+        word = _load_mhc_halfwords(address)
+    return word
+
+
+@cute.jit
+def _store_mhc_word(address: Int64, word):
+    """Store 32 bits to an aligned or 2-byte storage-offset BF16 address."""
+    if (address & Int64(3)) == Int64(0):
+        st_global_u32(address, word)
+    else:
+        st_global_u16(address, word)
+        st_global_u16(address + Int64(2), word >> Uint32(16))
 
 
 @cute.jit
@@ -548,12 +577,13 @@ def _to_kernel_tensor(
     return cute_tensor
 
 
-def _aligned_tma_source(tensor: torch.Tensor) -> torch.Tensor:
-    # TMA descriptors require a 16-byte base even when the producer can
-    # write its packed BF16 words to a storage-offset view.
-    if not compile_only_launches_enabled() and tensor.data_ptr() % 16:
-        return tensor.clone(memory_format=torch.contiguous_format)
-    return tensor
+def _require_tma_aligned(tensor: torch.Tensor, *, name: str) -> None:
+    """Fail closed on non-16-byte-aligned TMA operands (never allocate/clone)."""
+    if not compile_only_launches_enabled() and tensor.data_ptr() % 16 != 0:
+        raise ValueError(
+            f"{name} must be 16-byte aligned for TMA prefill projection, "
+            f"got data_ptr()={hex(tensor.data_ptr())}"
+        )
 
 
 def _assume_tma_source_aligned(tensor: cute.Tensor) -> cute.Tensor:
@@ -2462,7 +2492,7 @@ class MHCPostPrePrefillGramKernel:
                         outw = cute.make_rmem_tensor((4,), Uint32)
                         if norm_aligned:
                             if const_expr(norm_weight.element_type == cutlass.BFloat16):
-                                ww = _load_mhc_pack(norm_base + boff)
+                                ww = ld_global_v4_u32(norm_base + boff)
                                 for wd in cutlass.range_constexpr(4):
                                     yw = y_reg[pack_iter, wd]
                                     v0 = u32_as_f32(yw << Uint32(16))
@@ -2474,10 +2504,10 @@ class MHCPostPrePrefillGramKernel:
                                         v1 * inv_y * w1,
                                     )
                             else:
-                                wlo = _load_mhc_pack(
+                                wlo = ld_global_v4_u32(
                                     norm_base + Int64(pack) * Int64(32)
                                 )
-                                whi = _load_mhc_pack(
+                                whi = ld_global_v4_u32(
                                     norm_base + Int64(pack) * Int64(32) + Int64(16)
                                 )
                                 ws = (
@@ -4519,7 +4549,7 @@ class MHCFinalizeGramKernel:
                                 if const_expr(
                                     norm_weight.element_type == cutlass.BFloat16
                                 ):
-                                    ww = _load_mhc_pack(norm_base + boff)
+                                    ww = ld_global_v4_u32(norm_base + boff)
                                     for wd in cutlass.range_constexpr(4):
                                         yw = y_reg[pack_iter, wd]
                                         v0 = u32_as_f32(yw << Uint32(16))
@@ -4531,10 +4561,10 @@ class MHCFinalizeGramKernel:
                                             v1 * inv_y * w1,
                                         )
                                 else:
-                                    wlo = _load_mhc_pack(
+                                    wlo = ld_global_v4_u32(
                                         norm_base + Int64(pack) * Int64(32)
                                     )
-                                    whi = _load_mhc_pack(
+                                    whi = ld_global_v4_u32(
                                         norm_base + Int64(pack) * Int64(32) + Int64(16)
                                     )
                                     ws = (
@@ -4609,7 +4639,7 @@ class MHCFinalizeGramKernel:
                     if const_expr(self.fuse_norm):
                         if norm_aligned:
                             if const_expr(norm_weight.element_type == cutlass.BFloat16):
-                                ww = _load_mhc_pack(norm_base + boff)
+                                ww = ld_global_v4_u32(norm_base + boff)
                                 for wd in cutlass.range_constexpr(4):
                                     r0_lo = u32_as_f32(rw0[wd] << Uint32(16))
                                     r0_hi = u32_as_f32(rw0[wd] & Uint32(0xFFFF0000))
@@ -4638,10 +4668,10 @@ class MHCFinalizeGramKernel:
                                         Float32(y_pre1) * rms * w1,
                                     )
                             else:
-                                wlo = _load_mhc_pack(
+                                wlo = ld_global_v4_u32(
                                     norm_base + Int64(pack) * Int64(32)
                                 )
-                                whi = _load_mhc_pack(
+                                whi = ld_global_v4_u32(
                                     norm_base + Int64(pack) * Int64(32) + Int64(16)
                                 )
                                 ws = (
@@ -4718,7 +4748,6 @@ class MHCFinalizeGramKernel:
                             )
                     _store_mhc_pack(y_base + boff, outw[0], outw[1], outw[2], outw[3])
         elif const_expr(self.single_cta):
-            y_u32 = cute.recast_tensor(y, Uint32)
             first_pair = Int32(0)
             if const_expr(self.single_cta and self.single_cta_groups > 1):
                 first_pair = tile_group * Int32(
@@ -4729,23 +4758,25 @@ class MHCFinalizeGramKernel:
             ):
                 h = (first_pair + Int32(pair_iter * self.num_threads) + tidx) * Int32(2)
                 residual_base = token * Int64(_MHC_MULT * self.hidden_size) + Int64(h)
-                ro0_pair = ld_global_nc_u32(get_ptr_as_int64(residual, residual_base))
-                ro1_pair = ld_global_nc_u32(
+                ro0_pair = _load_mhc_finalize_word(
+                    get_ptr_as_int64(residual, residual_base)
+                )
+                ro1_pair = _load_mhc_finalize_word(
                     get_ptr_as_int64(
                         residual,
-                        residual_base + Int32(self.hidden_size),
+                        residual_base + Int64(self.hidden_size),
                     )
                 )
-                ro2_pair = ld_global_nc_u32(
+                ro2_pair = _load_mhc_finalize_word(
                     get_ptr_as_int64(
                         residual,
-                        residual_base + Int32(2 * self.hidden_size),
+                        residual_base + Int64(2 * self.hidden_size),
                     )
                 )
-                ro3_pair = ld_global_nc_u32(
+                ro3_pair = _load_mhc_finalize_word(
                     get_ptr_as_int64(
                         residual,
-                        residual_base + Int32(3 * self.hidden_size),
+                        residual_base + Int64(3 * self.hidden_size),
                     )
                 )
                 ro00, ro01 = bfloat2_to_float2_scaled(ro0_pair, Float32(1.0))
@@ -4756,7 +4787,9 @@ class MHCFinalizeGramKernel:
                 norm1 = Float32(1.0)
                 if const_expr(self.fuse_norm):
                     if const_expr(norm_weight.element_type == cutlass.BFloat16):
-                        norm_pair = ld_global_nc_u32(get_ptr_as_int64(norm_weight, h))
+                        norm_pair = _load_mhc_finalize_word(
+                            get_ptr_as_int64(norm_weight, h)
+                        )
                         norm0, norm1 = bfloat2_to_float2_scaled(
                             norm_pair,
                             Float32(1.0),
@@ -4776,7 +4809,10 @@ class MHCFinalizeGramKernel:
                     rms = Float32(s_post[0])
                     y0 = y0 * rms * norm0
                     y1 = y1 * rms * norm1
-                y_u32[token, h // Int32(2)] = pack_f32x2_to_bfloat2(y0, y1)
+                _store_mhc_word(
+                    get_ptr_as_int64(y, token * Int64(self.hidden_size) + Int64(h)),
+                    pack_f32x2_to_bfloat2(y0, y1),
+                )
         else:
             first_tile_h = tile_group * Int32(self.tiles_per_cta)
             for tile_iter in cutlass.range_constexpr(self.tiles_per_cta):
@@ -5565,14 +5601,46 @@ def _run_mhc_post_pre_prefill_gram_launch(
     _validate_tensor_shape("prev_comb", prev_comb, (tokens, _MHC_MULT, _MHC_MULT))
     _validate_tensor_shape("partials", partials, (tokens, split_k, _PARTIALS))
     _validate_tensor_shape("out", out, (tokens, _MHC_MULT, hidden_size))
+    if not x.is_contiguous() or not residual.is_contiguous() or not out.is_contiguous():
+        raise ValueError("x, residual, and out must be contiguous")
     if lagged_mix:
         assert pre_mix is not None and y is not None
         _validate_tensor_shape("pre_mix", pre_mix, (tokens, _MHC_MULT))
         _validate_tensor_shape("y", y, (tokens, hidden_size))
+        if not y.is_contiguous():
+            raise ValueError("y must be contiguous")
         if fuse_norm:
             if norm_weight is None:
                 raise ValueError("norm_weight must be supplied when fuse_norm=True")
             _validate_tensor_shape("norm_weight", norm_weight, (hidden_size,))
+            if not norm_weight.is_contiguous():
+                raise ValueError("norm_weight must be contiguous")
+        if any(
+            tensor is not None and overlaps(y, tensor)
+            for tensor in (
+                x,
+                residual,
+                prev_post,
+                prev_comb,
+                partials,
+                out,
+                pre_mix,
+                norm_weight if fuse_norm else None,
+            )
+        ):
+            raise ValueError(
+                "lagged mHC y output must not alias inputs, outputs, or scratch"
+            )
+        if overlaps(pre_mix, out) or overlaps(pre_mix, partials):
+            raise ValueError("lagged mHC pre_mix must not alias out or partials")
+        if fuse_norm:
+            assert norm_weight is not None
+            if overlaps(norm_weight, out) or overlaps(norm_weight, partials):
+                raise ValueError(
+                    "lagged mHC norm_weight must not alias out or partials"
+                )
+    if tokens == 0 and not compile_only_launches_enabled():
+        return
     pre_mix_arg = pre_mix if lagged_mix else prev_post
     y_arg = y if lagged_mix else x
     norm_weight_tensor = _norm_weight_kernel_tensor(
@@ -5704,7 +5772,7 @@ def _run_mhc_post_pre_prefill_gram_launch(
             fuse_norm=fuse_norm,
             norm_eps=norm_eps,
         ),
-        compile_spec=KernelCompileSpec.from_key(compile_name, 5, compile_key),
+        compile_spec=KernelCompileSpec.from_key(compile_name, 6, compile_key),
         compile_args=args,
         runtime_args=args,
     )
@@ -5736,8 +5804,11 @@ def _run_mhc_prefill_bf16_project_launch(
     if use_tma:
         if not out.is_contiguous():
             raise ValueError("out must be contiguous for TMA BF16 prefill projection")
-        out_flat = _aligned_tma_source(out).view(tokens, _MHC_MULT * hidden_size)
-        fn_bf16 = _aligned_tma_source(fn_bf16)
+        _require_tma_aligned(out, name="out")
+        _require_tma_aligned(fn_bf16, name="fn_bf16")
+        if tokens == 0 and not compile_only_launches_enabled():
+            return
+        out_flat = out.view(tokens, _MHC_MULT * hidden_size)
         args = (
             _to_kernel_tensor(out_flat, cutlass.BFloat16, dynamic_layout=True),
             _to_kernel_tensor(fn_bf16, cutlass.BFloat16),
@@ -5888,8 +5959,11 @@ def _run_mhc_prefill_tf32_project_launch(
         raise ValueError("out must be contiguous for TF32 prefill projection")
     if not fn.is_contiguous():
         raise ValueError("fn must be contiguous")
-    out_flat = _aligned_tma_source(out).view(tokens, _MHC_MULT * hidden_size)
-    fn = _aligned_tma_source(fn)
+    _require_tma_aligned(out, name="out")
+    _require_tma_aligned(fn, name="fn")
+    if tokens == 0 and not compile_only_launches_enabled():
+        return
+    out_flat = out.view(tokens, _MHC_MULT * hidden_size)
     args = (
         _to_kernel_tensor(out_flat, cutlass.BFloat16, dynamic_layout=True),
         _to_kernel_tensor(fn, cutlass.Float32),
@@ -6306,8 +6380,14 @@ def _run_mhc_finalize_gram_launch(
     _validate_tensor_shape("y", y, (tokens, hidden_size))
     _validate_tensor_shape("post", post, (tokens, _MHC_MULT))
     _validate_tensor_shape("comb", comb, (tokens, _MHC_MULT, _MHC_MULT))
+    if not residual.is_contiguous() or not y.is_contiguous():
+        raise ValueError("residual and y must be contiguous")
     if fuse_norm:
         _validate_tensor_shape("norm_weight", norm_weight, (hidden_size,))
+        if not norm_weight.is_contiguous():
+            raise ValueError("norm_weight must be contiguous")
+    if tokens == 0 and not compile_only_launches_enabled():
+        return
     args = (
         _to_kernel_tensor(
             residual, cutlass.BFloat16, assumed_align=2, dynamic_layout=True
@@ -6387,7 +6467,7 @@ def _run_mhc_finalize_gram_launch(
                 "prefill_finalize_gram_v4_u32_warp_v4"
                 if compact_partials
                 else (
-                    "finalize_gram_single_cta_bf16x2_io_v2"
+                    "finalize_gram_single_cta_bf16x2_io_v3"
                     if single_cta
                     else "finalize_gram_multicta_v3"
                 )
@@ -6479,7 +6559,7 @@ def _run_mhc_finalize_gram_launch(
         )
     return _compile_mhc_entry(
         kernel,
-        compile_spec=KernelCompileSpec.from_key(compile_name, 7, compile_key),
+        compile_spec=KernelCompileSpec.from_key(compile_name, 9, compile_key),
         compile_args=args,
         runtime_args=args,
     )

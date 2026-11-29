@@ -660,3 +660,116 @@ def test_wave16_1_v6_d4a_p5_mxfp4_tuning_and_non_pow2_q_tiles():
         hier = MultiQueryHierarchicalMXFP4(heads=32, page_size=128, ctas=2, q_tile=qt, use_pdl=True)
         assert dense.q_tile == qt and dense.use_pdl is True
         assert hier.q_tile == qt and hier.use_pdl is True
+
+    # Wave 16.2 S6: layer20.index0 (q=128, k=1M, candidate_topk_blocks>0) is NOT capped to ctas<=4.
+    q128_hier = SimpleNamespace(
+        max_candidates=0,
+        max_page_table_width=8192,
+        page_size=128,
+        max_q_rows=128,
+        candidate_topk_blocks=2048,
+    )
+    assert max(configuration_values(q128_hier, device)) > 4
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+@pytest.mark.parametrize(
+    "pt_shape,pt_strides,uses_multiquery",
+    [
+        ((1, 512), (512, 1), False),
+        ((1, 512), None, False),
+        ((8, 512), (0, 1), False),
+        ((2, 512), (0, 1), False),
+        ((2, 512), (512, 1), True),
+    ],
+)
+def test_one_row_and_broadcast_page_tables_stay_on_fused_decode_path(
+    hierarchical, pt_shape, pt_strides, uses_multiquery
+):
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_spec,
+        _multiquery_hierarchical_spec,
+    )
+    from b12x.attention.dsa_indexer._tuning import TUNING
+
+    device = SimpleNamespace(sm_count=188)
+    pt_desc = {"shape": pt_shape}
+    if pt_strides is not None:
+        pt_desc["strides"] = pt_strides
+    query = SimpleNamespace(
+        max_q_rows=8,
+        max_page_table_width=512,
+        page_size=128,
+        num_q_heads=64,
+        cache_format="mxfp4",
+        candidate_topk_blocks=2048 if hierarchical else 0,
+        max_candidates=0,
+        operands=FrozenMapping({"page_table": pt_desc}),
+    )
+    config = TUNING.default_config(query, device)
+    spec = (
+        _multiquery_hierarchical_spec(query, config, SimpleNamespace(identity=device))
+        if hierarchical
+        else _multiquery_dense_spec(query, config, SimpleNamespace(identity=device))
+    )
+    assert (spec is not None) is uses_multiquery
+
+
+@pytest.mark.parametrize("width_k", [256, 1024])
+@pytest.mark.parametrize("hierarchical", [False, True])
+@pytest.mark.parametrize("pt_rows", [1, 2048])
+@pytest.mark.parametrize("effort", ["default", "audit"])
+def test_m2048_prefill_tuning_bounds_scratch_at_256k_and_1m_context(
+    width_k, hierarchical, pt_rows, effort
+):
+    from b12x.attention import dsa_indexer
+    from b12x.attention.dsa_indexer._mxfp4_preparation import workspace_layout
+    from b12x.attention.dsa_indexer._tuning import TUNING
+    from b12x.preparation import DeviceIdentity
+
+    pages = (width_k * 1024) // 128
+    caps = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=32,
+        max_q_rows=2048,
+        max_page_table_width=pages,
+        topk=512,
+        mode="prefill",
+        page_size=128,
+        cache_format="mxfp4",
+        candidate_topk_blocks=2048 if hierarchical else 0,
+    )
+    inv = dsa_indexer.invocation_from_descriptors(
+        caps,
+        operands={
+            "page_table": {
+                "shape": (pt_rows, pages),
+                "strides": (pages, 1),
+                "dtype": "int32",
+                "alignment": 16,
+            }
+        },
+    )
+    query = replace(
+        dsa_indexer.plan(caps, invocation=inv).query, autotune_effort=effort
+    )
+    device = DeviceIdentity("nvidia", (12, 0), 188, "Blackwell")
+    candidates = [
+        config for _, config in TUNING.eligible_plan(query, device).candidates
+    ]
+    ctas_set = {config.mxfp4.ctas_per_row for config in candidates}
+    if hierarchical and width_k == 1024:
+        assert ctas_set == {1, 2}
+    else:
+        assert ctas_set == {1, 2, 4, 8}
+
+    max_scratch = max(
+        workspace_layout(caps, query, config, SimpleNamespace(identity=device)).nbytes
+        for config in candidates
+    )
+    if not hierarchical:
+        assert max_scratch <= 70 * 1024 * 1024
+    elif width_k == 256:
+        assert max_scratch <= 185 * 1024 * 1024
+    else:
+        assert max_scratch <= 120 * 1024 * 1024

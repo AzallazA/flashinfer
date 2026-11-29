@@ -343,12 +343,39 @@ def _equivalence(query, device, config):
     )
 
 
+_MAX_PREFILL_PARTIAL_SCRATCH_BYTES = 128 * 1024 * 1024
+
+
+def _partial_bytes_per_cta(query) -> int:
+    from ._mxfp4_preparation import (
+        _MAX_MQ_HIER_BLOCKS,
+        _MAX_MQ_HIER_BLOCK_ELEMENTS,
+        _single_row_page_table,
+    )
+
+    rows = query.max_q_rows
+    if query.candidate_topk_blocks:
+        width = query.max_page_table_width * query.page_size
+        max_blocks = max(1, (width + 7) // 8)
+        if (
+            max_blocks <= _MAX_MQ_HIER_BLOCKS
+            and rows * max_blocks <= _MAX_MQ_HIER_BLOCK_ELEMENTS
+            and rows >= 2
+            and not (rows < 16 and _single_row_page_table(query))
+        ):
+            return rows * (512 * 6 + 4)
+        return rows * (2560 * 8 + 8)
+    return rows * 512 * 8
+
+
 def _parameters(query, device):
     choices = (None,)
     if query.cache_format == "mxfp4":
         from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
 
-        width = query.max_page_table_width * query.page_size
+        width = query.max_candidates or query.max_page_table_width * query.page_size
+        tiles = max(1, (width + 511) // 512)
+        def_c = default_ctas(query.max_q_rows, width, device.sm_count)
         requires_mq_dense = _requires_multiquery_dense(query)
         cta_values = configuration_values(query, device)
         if requires_mq_dense:
@@ -362,9 +389,19 @@ def _parameters(query, device):
                 num_requests=_query_num_requests(query),
             )
             mq_cap = multiquery_ctas(query.max_q_rows, width, device.sm_count, mq_qt)
-            def_c = default_ctas(query.max_q_rows, width, device.sm_count)
             max_c = max(mq_cap, 4) if query.max_q_rows >= 512 else mq_cap
             cta_values = tuple(c for c in cta_values if c == def_c or c <= max_c)
+        elif query.max_q_rows >= 512 and not query.max_candidates:
+            prefill_splits = tuple(c for c in (1, 2, 4, 8) if c <= tiles)
+            cta_values = tuple(
+                sorted({def_c, *prefill_splits, *(c for c in cta_values if c <= 8)})
+            )
+        max_scratch_ctas = max(
+            1, _MAX_PREFILL_PARTIAL_SCRATCH_BYTES // _partial_bytes_per_cta(query)
+        )
+        cta_values = tuple(
+            c for c in cta_values if c in (1, def_c) or c <= max_scratch_ctas
+        )
         configs = []
         for ctas in cta_values:
             base = default_fused_config(query, device, ctas_per_row=ctas)
@@ -523,7 +560,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=11,
+    candidate_contract_version=12,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

@@ -133,6 +133,17 @@ _MAX_MQ_HIER_BLOCKS = 131072
 _MAX_MQ_HIER_BLOCK_ELEMENTS = 67108864  # <= 128 MiB uint16 block-max buffer
 
 
+def _single_row_page_table(query) -> bool:
+    pt = query.operands.get("page_table")
+    if pt is None:
+        return False
+    pt_rows = int(pt["shape"][0])
+    strides = pt.get("strides")
+    return pt_rows == 1 or (
+        strides is not None and len(strides) > 0 and int(strides[0]) == 0
+    )
+
+
 def _explicit_request_page_table(query) -> bool:
     if (
         query.operands.get("request_ids") is not None
@@ -140,12 +151,9 @@ def _explicit_request_page_table(query) -> bool:
     ):
         return True
     pt = query.operands.get("page_table")
-    if pt is None:
+    if pt is None or _single_row_page_table(query):
         return False
     pt_rows = int(pt["shape"][0])
-    pt_strides = pt.get("strides")
-    if pt_rows == 1 or (pt_strides is not None and int(pt_strides[0]) == 0):
-        return False
     return pt_rows != query.max_q_rows
 
 
@@ -213,6 +221,8 @@ def _multiquery_dense_spec(query, config, device):
 def _multiquery_hierarchical_spec(query, config, device):
     """Return ``(q_tile, ctas, max_blocks)`` for direct multi-query Layer-20 path."""
     if not query.candidate_topk_blocks or query.max_q_rows < 2:
+        return None
+    if query.max_q_rows < 16 and _single_row_page_table(query):
         return None
     width = query.max_page_table_width * query.page_size
     max_blocks = max(1, (width + 7) // 8)

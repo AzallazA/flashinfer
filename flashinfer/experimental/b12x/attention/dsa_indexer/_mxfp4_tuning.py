@@ -156,9 +156,10 @@ def configuration_values(query, device):
     tiles = max(1, (width + 511) // 512)
     carry4 = max(1, (tiles + 3) // 4)
     carry8 = max(1, (tiles + 7) // 8)
-    if rows >= 64:
+    if rows >= 64 and (not getattr(query, "candidate_topk_blocks", 0) or rows > 128):
         # Cap carry-split CTAs at large row counts so prefill shapes (e.g. M=768)
-        # never explore 128/256/512 CTAs/row and blow up partial scratch VRAM.
+        # never explore 128/256/512 CTAs/row and blow up partial scratch VRAM,
+        # without capping layer20.index0 (q=128, k=1M, candidate_topk_blocks>0).
         max_ctas = min(8, max(4 if rows <= 512 else 2, (2 * sms) // rows))
         carry4 = min(carry4, max_ctas)
         carry8 = min(carry8, max_ctas)
