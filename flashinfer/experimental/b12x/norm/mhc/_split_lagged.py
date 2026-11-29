@@ -52,6 +52,7 @@ from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     current_cuda_stream,
 )
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.comm.pcie._cute_intrinsics import (
     add_bf16x2,
@@ -265,6 +266,7 @@ class ClusterMhcPostYNorm:
         emit_mxfp8_dense: bool = False,
         min_amax: float = 0.0,
         emit_scale_rows: bool | None = None,
+        use_pdl: bool = False,
     ):
         self.hidden = int(hidden)
         self.pre_only = bool(pre_only)
@@ -297,6 +299,7 @@ class ClusterMhcPostYNorm:
             else bool(emit_scale_rows)
         )
         self.min_amax = float(min_amax)
+        self.use_pdl = bool(use_pdl)
         self.groups_k = self.hidden // 32
         self.mma_tile_m_stride = ((self.groups_k + 3) // 4) * 512
 
@@ -341,12 +344,14 @@ class ClusterMhcPostYNorm:
                 block=(self.threads, 1, 1),
                 cluster=(self.cluster_size, 1, 1),
                 stream=stream,
+                use_pdl=self.use_pdl,
             )
         else:
             launch_call.launch(
                 grid=(1, tokens, 1),
                 block=(self.threads, 1, 1),
                 stream=stream,
+                use_pdl=self.use_pdl,
             )
 
     @cute.kernel
@@ -365,6 +370,10 @@ class ClusterMhcPostYNorm:
         a_scales: cute.Tensor,
         a_scales_mma: cute.Tensor,
     ):
+        if const_expr(self.use_pdl):
+            # Wait on all threads across all CTAs in the cluster before reading
+            # producer-written x / residual / incoming (e.g. BRRR sm.last).
+            cute.arch.griddepcontrol_wait()
         if const_expr(self.emit_mxfp8_dense):
             # Allow downstream PDL-enabled dense GEMM (qkv_a) to prefetch immutable
             # weights while this producer runs; it calls griddepcontrol_wait()
@@ -1132,7 +1141,7 @@ class _SplitFinalize:
 
 
 @program_cache
-def compile_cluster_post_y_norm(
+def _compile_cluster_post_y_norm(
     ordinal: int,
     hidden: int,
     pre_only: bool,
@@ -1144,6 +1153,7 @@ def compile_cluster_post_y_norm(
     emit_mxfp8_dense: bool = False,
     min_amax: float = 0.0,
     emit_scale_rows: bool | None = None,
+    use_pdl: bool = False,
 ):
     hidden = int(hidden)
     pre_only = bool(pre_only)
@@ -1155,6 +1165,7 @@ def compile_cluster_post_y_norm(
         (not emit_mxfp8_dense) if emit_scale_rows is None else bool(emit_scale_rows)
     )
     min_amax = float(min_amax)
+    use_pdl = bool(use_pdl)
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
     cluster_sizes = (8, 4, 1) if cluster_size is None else (int(cluster_size),)
 
@@ -1184,6 +1195,7 @@ def compile_cluster_post_y_norm(
                 emit_mxfp8_dense=emit_mxfp8_dense,
                 min_amax=min_amax,
                 emit_scale_rows=emit_scale_rows_resolved,
+                use_pdl=use_pdl,
             )
             key = (
                 hidden,
@@ -1195,6 +1207,7 @@ def compile_cluster_post_y_norm(
                 emit_mxfp8_dense,
                 min_amax,
                 emit_scale_rows_resolved,
+                use_pdl,
             )
             compiled_by_cluster[cs] = b12x_compile(
                 kernel,
@@ -1202,7 +1215,7 @@ def compile_cluster_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_post_y_norm", 3, key
+                    "norm.mhc.cluster_post_y_norm", 4, key
                 ),
             )
     fixed_raw = (
@@ -1297,6 +1310,40 @@ def compile_cluster_post_y_norm(
         )
 
     return attach_programs(run, *compiled_by_cluster.values())
+
+
+def compile_cluster_post_y_norm(
+    ordinal: int,
+    hidden: int,
+    pre_only: bool,
+    norm_eps: float,
+    norm_dtype: torch.dtype,
+    *,
+    cluster_size: int | None = None,
+    emit_mxfp8: bool = False,
+    emit_mxfp8_dense: bool = False,
+    min_amax: float = 0.0,
+    emit_scale_rows: bool | None = None,
+    use_pdl: bool | None = None,
+):
+    resolved_pdl = (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MHC_SPLIT_PDL")
+        if use_pdl is None
+        else bool(use_pdl)
+    )
+    return _compile_cluster_post_y_norm(
+        ordinal,
+        hidden,
+        pre_only,
+        norm_eps,
+        norm_dtype,
+        cluster_size=cluster_size,
+        emit_mxfp8=emit_mxfp8,
+        emit_mxfp8_dense=emit_mxfp8_dense,
+        min_amax=min_amax,
+        emit_scale_rows=emit_scale_rows,
+        use_pdl=resolved_pdl,
+    )
 
 
 @program_cache

@@ -3802,11 +3802,11 @@ class DenseGemmKernel:
                             )
                             if _k_tile == 0:
                                 cute.arch.griddepcontrol_wait()
-                                if cutlass.const_expr(self.split_k_slices > 1):
-                                    # The reducer waits for every FP32 partial
-                                    # before reading it. Release its launch while
-                                    # this CTA computes its split of K.
-                                    cute.arch.griddepcontrol_launch_dependents()
+                                # Any downstream PDL consumer (split-K reducer
+                                # or H24DecodeKernel after q_b) waits via
+                                # griddepcontrol_wait() before reading our
+                                # outputs. Release its launch while this CTA runs.
+                                cute.arch.griddepcontrol_launch_dependents()
 
                         if cutlass.const_expr(self.fused_quant_a and self.b_tile_major):
                             # Start the large weight transfer before synchronous

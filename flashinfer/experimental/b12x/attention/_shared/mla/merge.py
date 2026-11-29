@@ -632,6 +632,10 @@ class SparseMLASplitDecodeMergeKernel:
         )
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
+            # Release downstream PDL consumer (e.g. BRRR / wo_a) so it can
+            # prefetch immutable weights while merge finishes; downstream must
+            # griddepcontrol_wait() before reading merge's output.
+            cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(self.static_num_chunks is None):
             num_chunks = Int32(num_chunks_ptr[Int32(0)])
         else:
@@ -706,6 +710,10 @@ class SparseMLASplitDecodeSinkMergeKernel:
         )
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
+            # Release downstream PDL consumer (e.g. BRRR / wo_a) so it can
+            # prefetch immutable weights while merge finishes; downstream must
+            # griddepcontrol_wait() before reading merge's output.
+            cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(self.static_num_chunks is None):
             num_chunks = Int32(num_chunks_ptr[Int32(0)])
         else:
@@ -823,7 +831,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         )
         merge_spec = KernelCompileSpec.from_key(
             "attention.mla.merge",
-            8,
+            9,
             merge_cache_key,
             labels=(
                 "tmp_output",
@@ -888,7 +896,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.mla.sink_merge",
-        8,
+        9,
         merge_cache_key,
         labels=(
             "tmp_output",

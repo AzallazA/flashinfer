@@ -208,6 +208,9 @@ def test_pdl_ast_contract_all_decode_kernels() -> None:
         b12x_root / "gemm" / "bf16_gemv" / "_kernel.py",
         b12x_root / "attention" / "_shared" / "mla" / "kernel.py",
         b12x_root / "attention" / "_shared" / "mla" / "merge.py",
+        b12x_root / "attention" / "dsa_indexer" / "mxfp4.py",
+        b12x_root / "attention" / "dsa_indexer" / "hierarchical_fused.py",
+        b12x_root / "norm" / "mhc" / "_split_lagged.py",
         b12x_root / "moe" / "_shared" / "kernels" / "w4a8_compact_projection.py",
     ]
     for path in targets:
@@ -223,6 +226,24 @@ def test_pdl_ast_contract_all_decode_kernels() -> None:
         )
         assert has_use_pdl_kw, f"{path.name}: missing use_pdl= launch keyword"
         assert has_gdc_wait, f"{path.name}: missing griddepcontrol_wait()"
+
+    # Verify D1 producer-bridge kernels emit griddepcontrol_launch_dependents().
+    producer_targets = [
+        b12x_root / "attention" / "_shared" / "mla" / "merge.py",
+        b12x_root / "attention" / "dsa_indexer" / "mxfp4.py",
+        b12x_root / "attention" / "dsa_indexer" / "hierarchical_fused.py",
+        b12x_root / "_lib" / "dense_gemm" / "kernel.py",
+        b12x_root / "norm" / "mhc" / "_split_lagged.py",
+    ]
+    for path in producer_targets:
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        has_gdc_launch = any(
+            isinstance(node, ast.Attribute)
+            and node.attr == "griddepcontrol_launch_dependents"
+            for node in ast.walk(tree)
+        )
+        assert has_gdc_launch, f"{path.name}: missing griddepcontrol_launch_dependents()"
 
 
 @torch.inference_mode()

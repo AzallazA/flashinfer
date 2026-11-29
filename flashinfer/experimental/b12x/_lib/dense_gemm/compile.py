@@ -1889,7 +1889,7 @@ def _get_compiled_dense_gemm(
         *_make_runtime_pointers(None),
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("gemm.dense", 5, compile_key),
+        compile_spec=KernelCompileSpec.from_key("gemm.dense", 6, compile_key),
     )
 
     def tensor_api(
