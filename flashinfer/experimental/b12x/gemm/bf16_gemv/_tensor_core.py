@@ -52,11 +52,12 @@ TC_K_MULTIPLE = 32
 TC_SPLIT_K_VALUES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 28, 40, 56, 80)
 _LANES = 32
 
-_TC_SPLITK_MAX_STREAMS = 2
-# Fixed-capacity per-device pool tiers: 2 stream slots x 1 MiB = 2 MiB (one
-# VMM granule), unifying every decode shape up to 2048 CTA-tiles (including
-# 1 MiB/slot M<=32 shapes) in a single 2 MiB pool without moving captured
-# CUDA-graph pointers. Larger shapes fall back to a shared power-of-two tier.
+_TC_SPLITK_MAX_STREAMS = 4
+# Fixed-capacity per-device pool tiers: 4 stream slots x 1 MiB = 4 MiB (two
+# VMM granules, vs 6 MiB previously), unifying every decode shape up to 2048
+# CTA-tiles across main + up to 3 concurrent side streams in CUDA graph capture
+# without moving captured pointers. Larger shapes fall back to a shared
+# power-of-two tier.
 _TC_SPLITK_DEFAULT_SCRATCH_SLOT_BYTES = 1024 * 1024
 _TC_SPLITK_DEFAULT_FLAGS_SLOT_ELEMS = 1024
 _TC_SPLITK_POOL_LOCK = Lock()
