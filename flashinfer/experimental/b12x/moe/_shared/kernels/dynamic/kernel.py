@@ -2545,6 +2545,7 @@ class MoEDynamicKernelBackend:
                     Int32(0),
                     stream,
                     task_head=producers_done_count,
+                    p1_task_head=task_head,
                 )
 
     @cute.kernel
@@ -2984,7 +2985,9 @@ class MoEDynamicKernelBackend:
         ):
             scatter_rows = Int32(scatter_output.shape[0])
             scatter_total_u32 = scatter_rows * cols_u32
-            scatter_vecs = scatter_total_u32 // Int32(4)
+            scatter_vecs = Int32(0)
+            if (scatter_base & Int64(15)) == Int64(0):
+                scatter_vecs = scatter_total_u32 // Int32(4)
             zero_u32 = Uint32(0)
             zv = flat_tid
             while zv < scatter_vecs:
@@ -7376,6 +7379,11 @@ class MoEDynamicKernelBackend:
                     # handles B_down availability for FC2 GEMM.
                     # ============================================================
                     scatter_N = Int32(scatter_output.shape[1])
+                    scatter_vec16_aligned = (
+                        cutlass.const_expr(self.tile_shape_mnk[1] % 8 == 0)
+                        and ((scatter_base & Int64(15)) == Int64(0))
+                        and ((scatter_N & Int32(7)) == Int32(0))
+                    )
                     lane_id = Int32(tidx) & Int32(31)
                     warp_in_tile = Int32(tidx) >> Int32(5)
                     warp_m_base = (warp_in_tile >> Int32(1)) * Int32(64)
@@ -8267,20 +8275,44 @@ class MoEDynamicKernelBackend:
                                                 + sc_v7
                                             )
                                         else:
-                                            scatter_add_v4_bf16x2(
-                                                get_ptr_as_int64(
-                                                    scatter_output,
-                                                    tok * scatter_N + global_col,
-                                                ),
-                                                sc_v0,
-                                                sc_v1,
-                                                sc_v2,
-                                                sc_v3,
-                                                sc_v4,
-                                                sc_v5,
-                                                sc_v6,
-                                                sc_v7,
+                                            scatter_addr = get_ptr_as_int64(
+                                                scatter_output,
+                                                Int64(tok) * Int64(scatter_N)
+                                                + Int64(global_col),
                                             )
+                                            if scatter_vec16_aligned:
+                                                scatter_add_v4_bf16x2(
+                                                    scatter_addr,
+                                                    sc_v0,
+                                                    sc_v1,
+                                                    sc_v2,
+                                                    sc_v3,
+                                                    sc_v4,
+                                                    sc_v5,
+                                                    sc_v6,
+                                                    sc_v7,
+                                                )
+                                            else:
+                                                scatter_add_bf16x2(
+                                                    scatter_addr,
+                                                    sc_v0,
+                                                    sc_v1,
+                                                )
+                                                scatter_add_bf16x2(
+                                                    scatter_addr + Int64(4),
+                                                    sc_v2,
+                                                    sc_v3,
+                                                )
+                                                scatter_add_bf16x2(
+                                                    scatter_addr + Int64(8),
+                                                    sc_v4,
+                                                    sc_v5,
+                                                )
+                                                scatter_add_bf16x2(
+                                                    scatter_addr + Int64(12),
+                                                    sc_v6,
+                                                    sc_v7,
+                                                )
                                         vec_idx += Int32(self.num_threads_per_warp)
 
                                     # All warps must finish the current scatter

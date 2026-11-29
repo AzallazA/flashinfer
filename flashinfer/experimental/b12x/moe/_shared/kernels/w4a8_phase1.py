@@ -2136,17 +2136,20 @@ class W4A8MaterializedPhase1Kernel:
         slot_smem = smem_base + Int32(self.slot_smem_offset)
         task_slot = Int32(bidz)
         if cutlass.const_expr(use_dyn):
-            if tid == Int32(0):
-                st_shared_u32(
-                    slot_smem,
-                    Uint32(
-                        atomic_add_global_i32(
-                            get_ptr_as_int64(task_head, Int32(0)), Int32(1)
-                        )
-                    ),
-                )
-            cute.arch.sync_threads()
-            task_slot = ld_shared_u32(slot_smem).to(Int32)
+            if task_tail > Int32(0):
+                if tid == Int32(0):
+                    st_shared_u32(
+                        slot_smem,
+                        Uint32(
+                            atomic_add_global_i32(
+                                get_ptr_as_int64(task_head, Int32(0)), Int32(1)
+                            )
+                        ),
+                    )
+                cute.arch.sync_threads()
+                task_slot = ld_shared_u32(slot_smem).to(Int32)
+            else:
+                task_slot = task_tail
         while task_slot < task_tail:
             output_tile = Int32(0)
             source_half = Int32(0)

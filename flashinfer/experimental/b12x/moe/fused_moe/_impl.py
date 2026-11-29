@@ -12255,9 +12255,9 @@ def _get_dynamic_kernel(
     )
     scatter_fake = make_ptr(
         cutlass.Float32 if raw_routes else a_dtype,
-        16,
+        4,
         cute.AddressSpace.gmem,
-        assumed_align=16,
+        assumed_align=4,
     )
     token_map_fake = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
     token_weights_fake = make_ptr(
@@ -12351,7 +12351,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            24,
+            25,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -12676,8 +12676,11 @@ def _launch_dynamic_flat(
     if volatile_launch_state and not external_route_plan:
         # _resident_grid_barrier reads barrier_epoch[0] as an arbitrary initial
         # epoch and increments it on the last arriver, so only barrier_count[0]
-        # must start at zero across shared-arena reuse.
+        # must start at zero across shared-arena reuse. Work-stealing task_head
+        # and producers_done_count must also start at zero across volatile reuse.
         barrier_count[:1].zero_()
+        task_head[:1].zero_()
+        producers_done_count[:1].zero_()
 
     if external_route_plan:
         block_e = 1 << (int(E) - 1).bit_length()
@@ -12850,7 +12853,7 @@ def _launch_dynamic_flat(
         w1_alpha,
         w2_alpha,
         down_input_scale,
-        _gptr(cutlass.Float32 if raw_routes else cutlass.BFloat16, scatter_output),
+        _gptr(cutlass.Float32 if raw_routes else cutlass.BFloat16, scatter_output, 4),
         _gptr(cutlass.Int32, token_map, 4),
         _gptr(cutlass.Float32, token_weights, 4),
         m,
@@ -14794,6 +14797,11 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         )
     if not scatter_output.is_contiguous():
         raise ValueError("output must be contiguous")
+    required_output_align = 4 if (impl == "dynamic" and not raw_routes) else 16
+    if int(scatter_output.data_ptr()) % required_output_align != 0:
+        raise ValueError(
+            f"output must be at least {required_output_align}-byte aligned"
+        )
 
     compact_w4a8_micro = bool(
         impl == "micro"

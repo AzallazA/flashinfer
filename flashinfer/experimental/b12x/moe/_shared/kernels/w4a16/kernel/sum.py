@@ -11,7 +11,11 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _covering_count,
     _materialize_w4a16_topk_route_f32,
 )
-from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_v4_u32
+from b12x._lib.intrinsics.memory import (
+    ld_global_v4_u32,
+    st_global_u32,
+    st_global_v4_u32,
+)
 from b12x.comm.pcie._cute_intrinsics import (
     pack_f32x2_to_bf16x2,
     pack_f32x2_to_f16x2,
@@ -569,6 +573,7 @@ class W4A16TopKSumKernel:
             )
             fc2_base_addr = Int64(fc2_flat.iterator.toint())
             out_base_addr = Int64(output_flat.iterator.toint())
+            out_aligned16 = (out_base_addr & Int64(15)) == Int64(0)
             pack = tile_start + tid
             while pack < tile_end:
                 acc = cute.make_rmem_tensor((8,), cutlass.Float32)
@@ -591,13 +596,18 @@ class W4A16TopKSumKernel:
                             acc[p * 2] = acc[p * 2] + _materialize_w4a16_topk_route_f32(lo)
                             acc[p * 2 + 1] = acc[p * 2 + 1] + _materialize_w4a16_topk_route_f32(hi)
                     i += Int32(1)
-                st_global_v4_u32(
-                    out_base_addr + (Int64(tok) * Int64(packs) + Int64(pack)) * Int64(16),
-                    self._pack_pair(acc[0], acc[1]),
-                    self._pack_pair(acc[2], acc[3]),
-                    self._pack_pair(acc[4], acc[5]),
-                    self._pack_pair(acc[6], acc[7]),
-                )
+                w0 = self._pack_pair(acc[0], acc[1])
+                w1 = self._pack_pair(acc[2], acc[3])
+                w2 = self._pack_pair(acc[4], acc[5])
+                w3 = self._pack_pair(acc[6], acc[7])
+                out_addr = out_base_addr + (Int64(tok) * Int64(packs) + Int64(pack)) * Int64(16)
+                if out_aligned16:
+                    st_global_v4_u32(out_addr, w0, w1, w2, w3)
+                else:
+                    st_global_u32(out_addr, w0)
+                    st_global_u32(out_addr + Int64(4), w1)
+                    st_global_u32(out_addr + Int64(8), w2)
+                    st_global_u32(out_addr + Int64(12), w3)
                 pack += Int32(self.vec8_threads)
             return
         idx = Int32(bidx) * Int32(self.cta_threads) + Int32(tidx)

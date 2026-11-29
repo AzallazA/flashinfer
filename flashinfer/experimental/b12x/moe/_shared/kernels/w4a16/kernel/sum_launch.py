@@ -81,7 +81,7 @@ def compile_w4a16_topk_sum(
 
     fc2_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     output_dtype = cutlass.Float32 if full_rotation or float32_output else cutlass_dtype
-    output_fake = make_ptr(output_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
+    output_fake = make_ptr(output_dtype, 4, cute.AddressSpace.gmem, assumed_align=4)
     topk_weights_fake = make_ptr(
         cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4
     )
@@ -126,7 +126,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            7,
+            8,
             cache_key,
         ),
     )
@@ -206,7 +206,7 @@ def _w4a16_topk_sum_launch_flat(
         broadcast_svh=broadcast_svh,
         float32_output=output.dtype == torch.float32,
     )
-    dummy_addr = output.data_ptr()
+    dummy_addr = fc2_out.data_ptr()
     weights_addr = dummy_addr if topk_weights is None else topk_weights.data_ptr()
     route_ids_addr = (
         dummy_addr if route_expert_ids is None else route_expert_ids.data_ptr()
@@ -230,7 +230,7 @@ def _w4a16_topk_sum_launch_flat(
             else _cutlass_element_dtype(element_dtype),
             output.data_ptr(),
             cute.AddressSpace.gmem,
-            assumed_align=16,
+            assumed_align=4,
         ),
         make_ptr(
             cutlass.Float32,
