@@ -8,6 +8,7 @@ import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.dsmem import sm120_dsmem_context_key
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
@@ -54,7 +55,10 @@ def query_from_call(
 
 def _bf16_gemv_pdl_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
-    return sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL"),
+        sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
+    )
 
 
 @program_cache(scope="preparation", context_key=_bf16_gemv_pdl_key)
@@ -217,8 +221,16 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
     def memory(config, device):
         TUNING.validate_config(query, config, device)
         if config.backend == "tc" and config.split_k > 1:
-            from ._tensor_core import tc_splitk_pool_memory
+            from ._tensor_core import tc_gemv_auto_dsmem, tc_splitk_pool_memory
 
+            if tc_gemv_auto_dsmem(
+                device.ordinal,
+                query.max_rows,
+                config.split_k,
+                query.out_features,
+                query.in_features,
+            ):
+                return MemoryRequirements()
             entries = tuple(
                 PersistentMemory(owner, required, resident)
                 for owner, required, resident in tc_splitk_pool_memory(
@@ -244,7 +256,11 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         load_programs(programs)
         resolved = torch.device("cuda", device.ordinal)
         tc_scratch = tc_flags = None
-        if selection.config.backend == "tc" and selection.config.split_k > 1:
+        if (
+            selection.config.backend == "tc"
+            and selection.config.split_k > 1
+            and not getattr(programs["gemv"], "use_dsmem", False)
+        ):
             from ._tensor_core import tc_splitk_buffers
 
             tc_scratch, tc_flags = tc_splitk_buffers(

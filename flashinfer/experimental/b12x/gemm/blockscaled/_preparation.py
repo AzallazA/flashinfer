@@ -20,6 +20,7 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import current_cuda_stream, cuda_stream_to_int
+from b12x._lib.utils.dsmem import sm120_dsmem_context_key
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
@@ -125,6 +126,7 @@ def _packed_pdl_key(
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL"),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL"),
+        sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
     )
 
 
@@ -717,13 +719,14 @@ class _PackedExecutionState:
                         cuda_stream_to_int(stream),
                     )
                 else:
+                    uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
                     self.programs["gemm"](
                         src_2d,
                         values,
                         scale_bytes,
                         out.view(m, q.out_features),
-                        workspace if config.split_k > 1 else None,
-                        self.tc_flags,
+                        workspace if (config.split_k > 1 and not uses_dsmem) else None,
+                        None if uses_dsmem else self.tc_flags,
                         cuda_stream_to_int(stream),
                     )
                 return out
@@ -854,10 +857,36 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             ),
         )
 
+    def _uses_mxfp8_dsmem(config, ordinal):
+        if (
+            config.mode != "a16"
+            or config.a16_backend != "tc_gemv"
+            or query.recipe == "nvfp4"
+            or config.split_k <= 1
+        ):
+            return False
+        from ._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
+
+        return _mxfp8_tc_gemv_auto_dsmem(
+            ordinal,
+            query.out_features,
+            config.split_k,
+            config.tile_n or 16,
+            max_rows=query.num_tokens,
+            warps=config.mma_warps or 8,
+            in_features=query.in_features,
+            padded_k=query.padded_in_features,
+        )
+
     def memory(config, device):
         from b12x.preparation import current_plan, current_prepared_state
 
-        needed = _workspace_bytes(query, config, device.identity)
+        uses_dsmem = _uses_mxfp8_dsmem(config, device.ordinal)
+        needed = (
+            _activation_bytes(query, config)
+            if uses_dsmem
+            else _workspace_bytes(query, config, device.identity)
+        )
         scratch = (
             (
                 scratch_buffer_spec(
@@ -870,7 +899,11 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             else ()
         )
         persistent = []
-        owned = _owned_bytes(query, config, device.identity)
+        owned = (
+            (needed if query.workspace_form == "owned" else 0)
+            if uses_dsmem
+            else _owned_bytes(query, config, device.identity)
+        )
         if owned:
             existing = current_prepared_state()
             resident = 0 if existing is None else min(owned, existing.owned_nbytes)
@@ -912,6 +945,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             config.mode == "a16"
             and config.a16_backend == "tc_gemv"
             and config.split_k > 1
+            and not uses_dsmem
         ):
             from b12x.gemm.bf16_gemv._tensor_core import _TC_SPLITK_MAX_STREAMS
 
@@ -996,7 +1030,18 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             if config.mode == "a16" or functional_mxfp8_quantization(query, config)
             else _quantized_layout(query, config, device.identity)
         )
-        needed = _workspace_bytes(query, config, device.identity)
+        gemm_uses_dsmem = bool(
+            config.mode == "a16"
+            and config.a16_backend == "tc_gemv"
+            and query.recipe != "nvfp4"
+            and config.split_k > 1
+            and getattr(programs.get("gemm"), "use_dsmem", False)
+        )
+        needed = (
+            _activation_bytes(query, config)
+            if gemm_uses_dsmem
+            else _workspace_bytes(query, config, device.identity)
+        )
         workspace = bases = None
         if query.workspace_form == "owned":
             from b12x.preparation import current_prepared_state
@@ -1048,6 +1093,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             config.mode == "a16"
             and config.a16_backend == "tc_gemv"
             and config.split_k > 1
+            and not gemm_uses_dsmem
         ):
             if query.recipe == "nvfp4":
                 from ._nvfp4_tc_gemv import cached_nvfp4_tc_gemv_flags

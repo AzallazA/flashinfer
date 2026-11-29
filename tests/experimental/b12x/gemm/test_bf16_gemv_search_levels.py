@@ -107,7 +107,7 @@ def test_audit_restores_small_projection_backends_and_preserves_pins():
                 "output_aligned",
             )
         ],
-        ("tc", {"max_rows": 9}),
+        ("tc", {"max_rows": 33}),
         ("tc", {"max_rows": 8, "in_features": 65}),
         ("tc", {"max_rows": 8, "source_dtype": "float32"}),
         ("tc", {"max_rows": 8, "weight_dtype": "float32"}),
@@ -138,6 +138,7 @@ def test_audit_keeps_backend_support_mandatory(backend, changes, output_dtype):
 @pytest.mark.parametrize("rows", [1, 8])
 def test_tensor_core_fp32_joins_existing_projection_candidates(n, rows):
     import torch
+    from b12x.gemm.bf16_gemv._tuning import _tc_split_k_candidates
 
     q = replace(query(), max_rows=rows, in_features=4096, out_features=n)
     expected = {
@@ -145,20 +146,21 @@ def test_tensor_core_fp32_joins_existing_projection_candidates(n, rows):
         for tile in (1, 2, 4, 8)
         for threads in (128, 256)
     }
-    expected.add(GemvConfig(backend="tc"))
+    for sk in _tc_split_k_candidates(q):
+        expected.add(GemvConfig(backend="tc", split_k=sk))
     if n >= 256:
         expected.add(GemvConfig(backend="mma"))
     for output_dtype in ("bfloat16", "float32"):
         active = replace(q, output_dtype=output_dtype, autotune_effort="default")
-        dtype_expected = set(expected)
-        if output_dtype == "bfloat16" or hasattr(torch.ops.aten.mm, "dtype_out"):
-            dtype_expected.add(GemvConfig(backend="torch"))
-        TUNING.validate_config(active, GemvConfig(backend="tc"), None)
-        assert choices(active) == dtype_expected
-        assert choices(replace(active, autotune_effort="audit")) == dtype_expected | {
+        audit_expected = set(expected) | {
             GemvConfig(backend="mma"),
             GemvConfig(backend="prefill"),
         }
+        if output_dtype == "bfloat16" or hasattr(torch.ops.aten.mm, "dtype_out"):
+            audit_expected.add(GemvConfig(backend="torch"))
+        TUNING.validate_config(active, GemvConfig(backend="tc"), None)
+        assert choices(active) == expected
+        assert choices(replace(active, autotune_effort="audit")) == audit_expected
         assert TUNING.default_config(active, None).backend == "simt"
 
 
@@ -182,3 +184,44 @@ def test_tensor_core_projection_needs_no_workspace(output_dtype):
     )
     assert requirements.scratch_nbytes == 0
     assert not requirements.persistent
+
+
+@pytest.mark.parametrize(
+    "k,n", [(1536, 8192), (4096, 12288), (4096, 12448)]
+)
+@pytest.mark.parametrize("rows", [4, 5, 8, 16])
+def test_small_m_l2_resident_projections_exclude_hot_l2_torch(k, n, rows):
+    q = replace(query(), max_rows=rows, in_features=k, out_features=n)
+    default_choices = choices(q)
+    assert GemvConfig(backend="torch") not in default_choices
+    assert GemvConfig(backend="tc", split_k=1) in default_choices
+    assert GemvConfig(backend="torch") in choices(replace(q, autotune_effort="audit"))
+
+
+def test_vocab_and_large_m_keep_torch_eligible():
+    vocab_q = replace(query(), max_rows=8, in_features=4096, out_features=77440)
+    assert GemvConfig(backend="torch") in choices(vocab_q)
+    large_m_q = replace(query(), max_rows=20, in_features=4096, out_features=12448)
+    assert GemvConfig(backend="torch") in choices(large_m_q)
+
+
+def test_router_sparse_wave2_and_large_n_split_k_pruning():
+    device = SimpleNamespace(sm_count=188)
+    # DS41 router: N=384 -> n_blocks=24; split_k=8 -> 192 CTAs (sparse wave-2 on 188 SMs)
+    router_q = replace(query(), max_rows=8, in_features=5120, out_features=384)
+    router_choices = {config for _, config in TUNING.choices(router_q, device)}
+    assert GemvConfig(backend="tc", split_k=5) in router_choices
+    assert GemvConfig(backend="tc", split_k=8) not in router_choices
+    assert GemvConfig(backend="tc", split_k=2) not in router_choices
+    # n_blocks >= 96 (N=1536): split_k > 1 excluded in default search, restored in audit
+    wide_q = replace(query(), max_rows=8, in_features=4096, out_features=1536)
+    wide_choices = {config for _, config in TUNING.choices(wide_q, device)}
+    assert GemvConfig(backend="tc", split_k=1) in wide_choices
+    assert all(
+        c.split_k == 1 for c in wide_choices if c.backend == "tc"
+    )
+    wide_audit = {
+        config
+        for _, config in TUNING.choices(replace(wide_q, autotune_effort="audit"), device)
+    }
+    assert any(c.split_k > 1 for c in wide_audit if c.backend == "tc")

@@ -307,12 +307,27 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             from b12x._lib.scratch import scratch_buffer_spec
             from ._tc_gemv import (
                 _WOA_FLAGS_CACHE,
+                grouped_woa_auto_dsmem,
                 wo_a16_tc_gemv_flags_bytes,
                 wo_a16_tc_gemv_scratch_bytes,
+                wo_a16_tc_gemv_tmp_bytes,
             )
 
-            nbytes = wo_a16_tc_gemv_scratch_bytes(
-                caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
+            woa_uses_dsmem = config.wo_a_split_k > 1 and grouped_woa_auto_dsmem(
+                device.ordinal,
+                caps.groups,
+                caps.rank,
+                caps.group_width,
+                caps.max_tokens,
+                config.wo_a_split_k,
+                config.wo_a_warps,
+            )
+            nbytes = (
+                wo_a16_tc_gemv_tmp_bytes(caps.max_tokens, caps.groups, caps.rank)
+                if woa_uses_dsmem
+                else wo_a16_tc_gemv_scratch_bytes(
+                    caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
+                )
             )
             scratch = (
                 scratch_buffer_spec(
@@ -322,7 +337,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 ),
             )
             persistent = ()
-            if config.wo_a_split_k > 1:
+            if config.wo_a_split_k > 1 and not woa_uses_dsmem:
                 fbytes = wo_a16_tc_gemv_flags_bytes(
                     caps.groups, caps.rank, config.wo_a_split_k
                 )
@@ -437,6 +452,9 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
 
             a_fn = compile_grouped_woa_tc_gemv(device.ordinal, *_a16_woa_args(config))
             b_fn = compile_mxfp8_tc_gemv(device.ordinal, *_a16_wob_args(config))
+            woa_uses_dsmem = bool(
+                config.wo_a_split_k > 1 and getattr(a_fn, "use_dsmem", False)
+            )
             woa_flags = (
                 cached_wo_a16_tc_gemv_flags(
                     torch.device("cuda", device.ordinal),
@@ -445,11 +463,11 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     caps.group_width,
                     config.wo_a_split_k,
                 )
-                if config.wo_a_split_k > 1
+                if config.wo_a_split_k > 1 and not woa_uses_dsmem
                 else None
             )
             return _PreparedWO(
-                _A16WOScratchState(caps, config),
+                _A16WOScratchState(caps, config, use_dsmem=woa_uses_dsmem),
                 query,
                 None,
                 None,
@@ -499,14 +517,21 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
 class _A16WOScratchState:
     """Minimal scratch state for the A16 TC-GEMV WO backend."""
 
-    def __init__(self, caps: WOProjectionScratchCaps, config):
+    def __init__(
+        self, caps: WOProjectionScratchCaps, config, *, use_dsmem: bool = False
+    ):
         from b12x._lib.scratch import scratch_buffer_spec
-        from ._tc_gemv import wo_a16_tc_gemv_scratch_bytes
+        from ._tc_gemv import wo_a16_tc_gemv_scratch_bytes, wo_a16_tc_gemv_tmp_bytes
 
         self.caps = caps
         self.config = config
-        nbytes = wo_a16_tc_gemv_scratch_bytes(
-            caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
+        self.use_dsmem = bool(use_dsmem)
+        nbytes = (
+            wo_a16_tc_gemv_tmp_bytes(caps.max_tokens, caps.groups, caps.rank)
+            if self.use_dsmem
+            else wo_a16_tc_gemv_scratch_bytes(
+                caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
+            )
         )
         self._specs = (
             scratch_buffer_spec(
@@ -543,7 +568,7 @@ class _A16WOScratchState:
             .view(torch.bfloat16)
             .view(tokens, self.caps.groups * self.caps.rank)
         )
-        if self.config.wo_a_split_k > 1:
+        if self.config.wo_a_split_k > 1 and not self.use_dsmem:
             splitk_bytes = wo_a16_tc_gemv_splitk_bytes(
                 self.caps.max_tokens,
                 self.caps.groups,
