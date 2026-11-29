@@ -2197,6 +2197,9 @@ class MHCPostPrePrefillGramKernel:
             _post_pre_prefill_gram_storage_cls(self.num_threads, self.lagged_mix)
         )
 
+        if const_expr(_MHC_PDL):
+            cute.arch.griddepcontrol_wait()
+
         # Broadcast per-token post and comb coefficients across every warp via registers.
         pv = Float32(prev_post[token, lane]) if lane < Int32(4) else Float32(0.0)
         cv = (
@@ -5701,7 +5704,7 @@ def _run_mhc_post_pre_prefill_gram_launch(
             fuse_norm=fuse_norm,
             norm_eps=norm_eps,
         ),
-        compile_spec=KernelCompileSpec.from_key(compile_name, 4, compile_key),
+        compile_spec=KernelCompileSpec.from_key(compile_name, 5, compile_key),
         compile_args=args,
         runtime_args=args,
     )

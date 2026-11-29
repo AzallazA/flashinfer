@@ -100,6 +100,9 @@ class _PrepareLaggedPrefill:
         )
         sq_total = smem.allocate_tensor(Float32, cute.make_layout((1,)), 16)
 
+        if const_expr(_MHC_PDL):
+            cute.arch.griddepcontrol_wait()
+
         in0 = Float32(0.0)
         in1 = Float32(0.0)
         in2 = Float32(0.0)
@@ -447,7 +450,7 @@ def prepare_lagged_prefill(
     return _compile_mhc_entry(
         _kernel(hidden, lagged_y, fuse_norm, float(norm_eps) if fuse_norm else 0.0),
         compile_spec=KernelCompileSpec.from_key(
-            "norm.mhc.lagged_prefill_prepare", 3, key
+            "norm.mhc.lagged_prefill_prepare", 4, key
         ),
         compile_args=args,
         runtime_args=args,

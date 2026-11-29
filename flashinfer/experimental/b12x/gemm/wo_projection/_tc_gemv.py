@@ -140,7 +140,7 @@ def _ld_global_nc_v4_f32(addr: Int64, *, loc=None, ip=None):
         [Int64(addr).ir_value(loc=loc, ip=ip)],
         "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
         "=f,=f,=f,=f,l",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -606,7 +606,7 @@ def _compile_grouped_woa_tc_gemv_cached(
             Int64(rope_dim),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.wo_projection.grouped_woa_tc_gemv", 2, key
+                "gemm.wo_projection.grouped_woa_tc_gemv", 3, key
             ),
         )
 

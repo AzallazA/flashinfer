@@ -429,7 +429,7 @@ def _ld_shared_v4_u32(addr: Uint32, *, loc=None, ip=None):
         [Uint32(addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.v4.u32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -1444,7 +1444,7 @@ def _compile_nvfp4_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.nvfp4_tc_gemv", 4, key
+                "gemm.blockscaled.nvfp4_tc_gemv", 5, key
             ),
         )
 
