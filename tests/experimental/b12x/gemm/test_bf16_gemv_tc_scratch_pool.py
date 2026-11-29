@@ -28,8 +28,9 @@ def test_many_shapes_share_single_2mib_scratch_pool_and_16kib_flags_pool():
         (1, 512, 5120, 8),
         (1, 1024, 5120, 8),
         (4, 1536, 5120, 8),
-        (8, 2048, 5120, 8),  # 128 * 8 * 1 * 512 = exact 512 KiB slot boundary
-        (16, 1024, 5120, 8),  # 64 * 8 * 2 * 512 = exact 512 KiB slot boundary
+        (8, 2048, 5120, 8),  # 128 * 8 * 1 * 512 = 512 KiB
+        (16, 1024, 5120, 8),  # 64 * 8 * 2 * 512 = 512 KiB
+        (32, 2048, 5120, 4),  # 128 * 4 * 4 * 512 = exact 1 MiB unified slot boundary
     )
     device = torch.device("cpu")
     scratch_storages = set()
@@ -40,13 +41,13 @@ def test_many_shapes_share_single_2mib_scratch_pool_and_16kib_flags_pool():
     with torch.inference_mode():
         for max_rows, n, k, split_k in shapes:
             scratches, flags = tc.tc_splitk_buffers(device, max_rows, n, k, split_k)
-            assert len(scratches) == tc._TC_SPLITK_MAX_STREAMS == 4
-            assert len(flags) == tc._TC_SPLITK_MAX_STREAMS == 4
+            assert len(scratches) == tc._TC_SPLITK_MAX_STREAMS == 2
+            assert len(flags) == tc._TC_SPLITK_MAX_STREAMS == 2
 
             n_blocks = (n + 15) // 16
             m_tiles = (max_rows + 7) // 8
             expected_scratch_elems = n_blocks * split_k * m_tiles * 128
-            for slot in range(4):
+            for slot in range(tc._TC_SPLITK_MAX_STREAMS):
                 sc = scratches[slot]
                 fl = flags[slot]
                 assert sc.shape == (expected_scratch_elems,)
@@ -63,7 +64,7 @@ def test_many_shapes_share_single_2mib_scratch_pool_and_16kib_flags_pool():
                 scratch_storages.add(sc.untyped_storage().data_ptr())
                 flags_storages.add(fl.untyped_storage().data_ptr())
 
-            # All 4 stream slots must occupy strictly disjoint byte ranges.
+            # All stream slots must occupy strictly disjoint byte ranges.
             sc_intervals = sorted(
                 (s.data_ptr(), s.data_ptr() + s.numel() * s.element_size())
                 for s in scratches
@@ -80,8 +81,8 @@ def test_many_shapes_share_single_2mib_scratch_pool_and_16kib_flags_pool():
             slot0_scratch_ptrs.append(scratches[0].data_ptr())
             slot0_flags_ptrs.append(flags[0].data_ptr())
 
-    # Every one of the 9 shapes must share the exact same single 2 MiB scratch pool
-    # and 16 KiB flags pool (and stable base pointer per stream slot).
+    # Every one of the 10 shapes must share the exact same single 2 MiB scratch pool
+    # and 8 KiB flags pool (and stable base pointer per stream slot).
     assert len(scratch_storages) == 1
     assert len(flags_storages) == 1
     assert len(set(slot0_scratch_ptrs)) == 1
@@ -91,7 +92,7 @@ def test_many_shapes_share_single_2mib_scratch_pool_and_16kib_flags_pool():
     scratch_pool = next(iter(tc._TC_SPLITK_SCRATCH_POOLS.values()))
     flags_pool = next(iter(tc._TC_SPLITK_FLAGS_POOLS.values()))
     assert scratch_pool.numel() * scratch_pool.element_size() == 2 * 1024 * 1024
-    assert flags_pool.numel() * flags_pool.element_size() == 16 * 1024
+    assert flags_pool.numel() * flags_pool.element_size() == 8 * 1024
 
 
 def test_oversized_shape_uses_overflow_tier_without_moving_default_pool():
@@ -100,16 +101,36 @@ def test_oversized_shape_uses_overflow_tier_without_moving_default_pool():
     default_sc_ptr = default_sc[0].data_ptr()
     default_fl_ptr = default_fl[0].data_ptr()
 
-    # 32 rows (m_tiles=4), N=2048 (n_blocks=128), split_k=4 -> 1 MiB per slot.
-    big_sc, big_fl = tc.tc_splitk_buffers(device, 32, 2048, 5120, 4)
-    assert big_sc[0].numel() * 4 == 1024 * 1024
+    # 32 rows (m_tiles=4), N=2048 (n_blocks=128), split_k=8 -> 2 MiB per slot (> 1 MiB default).
+    big_sc, big_fl = tc.tc_splitk_buffers(device, 32, 2048, 5120, 8)
+    assert big_sc[0].numel() * 4 == 2 * 1024 * 1024
     assert big_sc[0].untyped_storage().data_ptr() != default_sc[0].untyped_storage().data_ptr()
-    # Flags still fit in the shared default 16 KiB flags pool!
+    # Flags still fit in the shared default 8 KiB flags pool!
     assert big_fl[0].untyped_storage().data_ptr() == default_fl[0].untyped_storage().data_ptr()
     # Default pool pointers did not move (CUDA-graph safe).
     default_sc_again, default_fl_again = tc.tc_splitk_buffers(device, 8, 512, 5120, 8)
     assert default_sc_again[0].data_ptr() == default_sc_ptr
     assert default_fl_again[0].data_ptr() == default_fl_ptr
+
+
+def test_capture_stream_pool_exhaustion_raises_cleanly(monkeypatch):
+    import cuda.bindings.driver as cuda
+
+    monkeypatch.setattr(tc, "_TC_CAPTURE_STREAMS", tc.OrderedDict())
+    monkeypatch.setattr(
+        tc.cuda,
+        "cuStreamGetCaptureInfo",
+        lambda _s: (
+            cuda.CUresult.CUDA_SUCCESS,
+            cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE,
+            42,
+        ),
+    )
+    assert tc.select_tc_splitk_stream_slot(0, 0x1001) == 0
+    assert tc.select_tc_splitk_stream_slot(0, 0x2002) == 1
+    assert tc.select_tc_splitk_stream_slot(0, 0x1001) == 0
+    with pytest.raises(RuntimeError, match="split-K stream pool exhausted"):
+        tc.select_tc_splitk_stream_slot(0, 0x3003)
 
 
 def test_preparation_memory_deduplicates_shared_pool_across_shapes():
@@ -153,9 +174,9 @@ def test_preparation_memory_deduplicates_shared_pool_across_shapes():
     assert [e.key for e in m1_before.persistent] == [
         e.key for e in m2_before.persistent
     ]
-    assert [e.required_nbytes for e in m1_before.persistent] == [2 * 1024 * 1024, 16 * 1024]
+    assert [e.required_nbytes for e in m1_before.persistent] == [2 * 1024 * 1024, 8 * 1024]
     assert [e.resident_nbytes for e in m1_before.persistent] == [0, 0]
 
     tc.tc_splitk_buffers(torch.device("cpu"), 1, 512, 5120, 8)
     m2_after = p2._memory_requirements(cfg, device_meta)
-    assert [e.resident_nbytes for e in m2_after.persistent] == [2 * 1024 * 1024, 16 * 1024]
+    assert [e.resident_nbytes for e in m2_after.persistent] == [2 * 1024 * 1024, 8 * 1024]
