@@ -1384,6 +1384,7 @@ class TPMoEFP4Binding:
     mixed_trellis_buffers: object | None = None
     compiler_scratch: torch.Tensor | None = None
     compiler_a4_prefill: bool | None = None
+    share_csf_sfb: bool = False
 
     def run(self) -> torch.Tensor:
         from .api import run
@@ -2442,6 +2443,141 @@ def _w4a8_dynamic_materialized_enabled(
         and w4a8_repacked
         and share_input_across_experts
         and _env_flag(_DYNAMIC_W4A8_MATERIALIZED_ENV, default=candidate)
+    )
+
+
+_MOE_SHARE_CSF_SFB_ENV = "B12X_MOE_SHARE_CSF_SFB"
+
+
+def moe_share_csf_sfb_enabled() -> bool:
+    """Return whether split-materialized dynamic MoE shares w1_sfb/w2_sfb sequentially."""
+    return _env_flag(_MOE_SHARE_CSF_SFB_ENV, default=True)
+
+
+def _dynamic_uses_split_materialized(
+    *,
+    quant_mode: str,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool,
+    materialize_intermediate: bool,
+    tile_m: int,
+) -> bool:
+    if not materialize_intermediate:
+        return False
+    if w4a8_repacked:
+        return (w4a8_n64_repacked and int(tile_m) == 16) or int(tile_m) in (64, 128)
+    return _normalize_quant_mode(quant_mode) == "nvfp4" and int(tile_m) == 128
+
+
+def _binding_supports_split_csf_sfb(
+    binding, *, ignore_scales_expanded: bool = False
+) -> bool:
+    """Return True when a dynamic MoE binding can sequentially share w1_sfb/w2_sfb."""
+    if not moe_share_csf_sfb_enabled():
+        return False
+    if not hasattr(binding, "experts"):
+        return False
+    experts = binding.experts
+    decoder = getattr(experts, "nvfp4_csf", None)
+    if decoder is None or getattr(decoder, "indexed_scales", None) is not None:
+        return False
+    if binding.implementation != "dynamic":
+        return False
+    plan = binding.execution_plan
+    if plan is None or plan.decode_config.csf_inline_scales:
+        return False
+    if not ignore_scales_expanded and binding.scales_expanded:
+        return False
+    if binding.csf_route_pack or getattr(binding, "a4_prefill_launches", None) is not None:
+        return False
+    w1_scale, w2_scale = experts.w1_blockscale, experts.w2_blockscale
+    if not (w1_scale.is_contiguous() and w2_scale.is_contiguous()):
+        return False
+    w1_nbytes = w1_scale.numel() * w1_scale.element_size()
+    w2_nbytes = w2_scale.numel() * w2_scale.element_size()
+    if w2_nbytes <= 0 or w1_nbytes < w2_nbytes:
+        return False
+    quant_mode = _normalize_quant_mode(
+        _normalize_quant_mode_for_source(binding.quant_mode, experts.source_format)
+    )
+    prepared_payload = (
+        None if experts.representation is None else experts.representation.value
+    )
+    dynamic_w4a8_prepared = (
+        _w4a8_prepared_dict(prepared_payload)
+        if prepared_payload is not None and quant_mode == "w4a8_mx"
+        else None
+    )
+    w4a8_repacked = dynamic_w4a8_prepared is not None
+    w4a8_n64_repacked = bool(getattr(prepared_payload, "n64_repack", False))
+    planned_tile_m = plan.execution.tile_m
+    if planned_tile_m is None:
+        return False
+    logical_n = int(binding.n)
+    kernel_n = (
+        _dynamic_kernel_intermediate_size(logical_n, quant_mode)
+        if (w4a8_repacked and logical_n % 128 != 0 and not w4a8_n64_repacked)
+        else logical_n
+    )
+    planned_num_tokens = plan.routed_rows // plan.num_topk
+    selected_tile_m = _select_dynamic_tile_mn(
+        plan.routed_rows,
+        kernel_n,
+        quant_mode,
+        num_experts=binding.weight_E,
+        activation=experts.activation,
+        planned_tile_m=planned_tile_m,
+    )[0]
+    decode_config = plan.decode_config
+    if w4a8_repacked:
+        dense_cand = _w4a8_dynamic_dense_candidate(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            k=binding.k,
+            n=logical_n,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        decode_cand = _w4a8_dynamic_decode_candidate(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            n=logical_n,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        share_input = _env_flag(
+            _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+            default=(dense_cand or decode_cand),
+        )
+    else:
+        share_input = bool(quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
+    materialize = (
+        _w4a8_dynamic_materialized_enabled(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            num_tokens=planned_num_tokens,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            k=binding.k,
+            n=kernel_n,
+            w4a8_repacked=w4a8_repacked,
+            share_input_across_experts=share_input,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        or (quant_mode == "nvfp4" and decode_config.nvfp4_materialize_intermediate)
+        or w4a8_n64_repacked
+    )
+    return _dynamic_uses_split_materialized(
+        quant_mode=quant_mode,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        materialize_intermediate=materialize,
+        tile_m=selected_tile_m,
     )
 
 
@@ -11869,6 +12005,7 @@ def _get_dynamic_kernel(
     trellis_intermediate_hadamard: bool = False,
     planned_tile_m: int | None = None,
     planned_num_tokens: int | None = None,
+    split_phase_launch: int = 0,
 ):
     """Resolve, compile, and cache the dynamic MoE kernel specialization for this
     launch geometry.
@@ -11877,6 +12014,8 @@ def _get_dynamic_kernel(
         materialized_fc1_cta_budget
     ) is not int or materialized_fc1_cta_budget not in (2, 3):
         raise ValueError("materialized FC1 CTA budget must be two or three")
+    if type(split_phase_launch) is not int or split_phase_launch not in (0, 1, 2):
+        raise ValueError("split_phase_launch must be 0, 1, or 2")
     quant_mode = _normalize_quant_mode(quant_mode)
     # Both MX byte-container recipes ride the nvfp4-shaped launch ABI (no
     # repack/residual operands) and the MXFP8 activation scratch with UE8M0
@@ -12018,6 +12157,7 @@ def _get_dynamic_kernel(
         *(("csf_inline_scales",) if csf_inline_scales else ()),
         *(("prequantized_input",) if prequantized_input else ()),
         *(("w4a8_n256_tma",) if w4a8_n256_tma else ()),
+        *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
     )
     reuse_compiled = _first_env(
         "B12X_DYNAMIC_REUSE_COMPILED",
@@ -12097,6 +12237,8 @@ def _get_dynamic_kernel(
         kernel_kwargs["quant_recipe"] = quant_mode
     if csf_inline_scales:
         kernel_kwargs["csf_inline_scales"] = True
+    if split_phase_launch:
+        kernel_kwargs["split_phase_launch"] = int(split_phase_launch)
     kernel = activation_spec.make_dynamic_kernel(**kernel_kwargs)
     if is_w4a8:
         launch = _DynamicMoEW4A8Launch(
@@ -12370,7 +12512,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            26,
+            27,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -12460,6 +12602,7 @@ def _launch_dynamic_flat(
     planned_direct_routing: bool,
     planned_num_tokens: int,
     reserve_sms: int = -1,
+    split_phase_launch: int = 0,
 ) -> None:
     """Launch the compiled dynamic MoE kernel over bound workspace and weight views."""
     quant_mode = _normalize_quant_mode(quant_mode)
@@ -12691,8 +12834,9 @@ def _launch_dynamic_flat(
         trellis_intermediate_hadamard=trellis_intermediate_hadamard,
         planned_tile_m=planned_tile_m,
         planned_num_tokens=planned_num_tokens,
+        split_phase_launch=split_phase_launch,
     )
-    if volatile_launch_state and not external_route_plan:
+    if volatile_launch_state and not external_route_plan and split_phase_launch != 2:
         # _resident_grid_barrier reads barrier_epoch[0] as an arbitrary initial
         # epoch and increments it on the last arriver, so only barrier_count[0]
         # must start at zero across shared-arena reuse. Work-stealing task_head
@@ -12701,7 +12845,7 @@ def _launch_dynamic_flat(
         task_head[:1].zero_()
         producers_done_count[:1].zero_()
 
-    if external_route_plan:
+    if external_route_plan and split_phase_launch != 2:
         block_e = 1 << (int(E) - 1).bit_length()
         if prequantized_input:
             full_route_plan = bool(
@@ -12905,13 +13049,16 @@ def _launch_dynamic_flat(
 
 _DYNAMIC_TILE_M_POLICY_CODES = {16: 0, 32: 1, 64: 2, 128: 3}
 _DYNAMIC_POLICY_TILE_MS = tuple(_DYNAMIC_TILE_M_POLICY_CODES)
-# Bits 10..44 encode the cluster limit (35 bits); bits 45..60 encode optional
-# reserve_sms (0 = unspecified, k+1 = reserve k SMs); bit 61 selects
-# prequantized input; bit 62 selects FC1 budget three; the signed high bit
-# selects unweighted route output storage.
+# Bits 10..42 encode the cluster limit (33 bits); bits 43..44 encode
+# split_phase_launch (0 = fused, 1 = frontend+FC1, 2 = FC2); bits 45..60
+# encode optional reserve_sms (0 = unspecified, k+1 = reserve k SMs); bit 61
+# selects prequantized input; bit 62 selects FC1 budget three; the signed high
+# bit selects unweighted route output storage.
+_DYNAMIC_SPLIT_PHASE_SHIFT = 43
+_DYNAMIC_SPLIT_PHASE_MASK = 0x3
 _DYNAMIC_RESERVE_SMS_SHIFT = 45
 _DYNAMIC_RESERVE_SMS_MASK = 0xFFFF
-_DYNAMIC_CLUSTER_FIELD_LIMIT = 1 << _DYNAMIC_RESERVE_SMS_SHIFT
+_DYNAMIC_CLUSTER_FIELD_LIMIT = 1 << _DYNAMIC_SPLIT_PHASE_SHIFT
 _DYNAMIC_PREQUANTIZED_INPUT_BIT = 1 << 61
 _DYNAMIC_FC1_BUDGET3_BIT = 1 << 62
 _DYNAMIC_RAW_ROUTES_BIT = 1 << 63
@@ -12932,6 +13079,7 @@ def _encode_dynamic_launch_policy(
     swiglu_clamp_after_silu: bool = False,
     prequantized_input: bool = False,
     reserve_sms: int | None = None,
+    split_phase_launch: int = 0,
 ) -> int:
     try:
         tile_code = _DYNAMIC_TILE_M_POLICY_CODES[int(planned_tile_m)]
@@ -12941,12 +13089,14 @@ def _encode_dynamic_launch_policy(
         ) from exc
     if policy_max_active_clusters < -1:
         raise ValueError("policy_max_active_clusters must be -1 or nonnegative")
-    if policy_max_active_clusters > (1 << (_DYNAMIC_RESERVE_SMS_SHIFT - 10)) - 2:
+    if policy_max_active_clusters > (1 << (_DYNAMIC_SPLIT_PHASE_SHIFT - 10)) - 2:
         raise ValueError("policy_max_active_clusters exceeds the launch policy field")
     if type(
         materialized_fc1_cta_budget
     ) is not int or materialized_fc1_cta_budget not in (2, 3):
         raise ValueError("materialized FC1 CTA budget must be two or three")
+    if type(split_phase_launch) is not int or split_phase_launch not in (0, 1, 2):
+        raise ValueError("split_phase_launch must be 0, 1, or 2")
     if mma_warps not in (None, 4):
         raise ValueError("compute warps must be four or the tile default")
     if reserve_sms is not None:
@@ -12966,6 +13116,7 @@ def _encode_dynamic_launch_policy(
         | (int(bool(swiglu_clamp_after_silu)) << 8)
         | (int(bool(csf_inline_scales)) << 9)
         | ((int(policy_max_active_clusters) + 1) << 10)
+        | (int(split_phase_launch) << _DYNAMIC_SPLIT_PHASE_SHIFT)
         | (reserve_code << _DYNAMIC_RESERVE_SMS_SHIFT)
         | (_DYNAMIC_PREQUANTIZED_INPUT_BIT if prequantized_input else 0)
         | (_DYNAMIC_FC1_BUDGET3_BIT if materialized_fc1_cta_budget == 3 else 0)
@@ -12986,6 +13137,10 @@ def _decode_dynamic_launch_policy(
         4 if value & 128 else None,
         ((value & (_DYNAMIC_CLUSTER_FIELD_LIMIT - 1)) >> 10) - 1,
     )
+
+
+def _decode_dynamic_split_phase_launch(value: int) -> int:
+    return (int(value) >> _DYNAMIC_SPLIT_PHASE_SHIFT) & _DYNAMIC_SPLIT_PHASE_MASK
 
 
 def _decode_dynamic_reserve_sms(value: int) -> int | None:
@@ -13188,6 +13343,7 @@ def _tp_moe_dynamic_launch_op(
             is None
             else decoded_reserve_sms
         ),
+        split_phase_launch=_decode_dynamic_split_phase_launch(launch_policy),
     )
 
 
@@ -13303,6 +13459,7 @@ def _launch_dynamic(
     dynamic_route_mode: str = "grouped",
     planned_num_tokens: int | None = None,
     reserve_sms: int | None = None,
+    split_phase_launch: int = 0,
 ) -> None:
     del stream
     if dynamic_route_mode not in {"direct", "grouped"}:
@@ -13321,6 +13478,7 @@ def _launch_dynamic(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         prequantized_input=prequantized_input,
         reserve_sms=reserve_sms,
+        split_phase_launch=split_phase_launch,
     )
     if raw_routes:
         launch_policy -= _DYNAMIC_RAW_ROUTES_BIT
@@ -14284,11 +14442,16 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             experts.nvfp4_csf.first.scales,
             experts.nvfp4_csf.second.scales,
         )
-    if (
+    split_dynamic_csf = bool(
+        binding.share_csf_sfb
+        or _binding_supports_split_csf_sfb(binding, ignore_scales_expanded=True)
+    )
+    need_csf_decode = bool(
         experts.nvfp4_csf is not None
         and inline_scales is None
         and not (binding.scales_expanded and not csf_reset_barriers)
-    ):
+    )
+    if need_csf_decode:
         barriers = (
             (
                 _require_binding_field(binding, "barrier_count"),
@@ -14297,21 +14460,31 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             if csf_reset_barriers
             else None
         )
-        experts.nvfp4_csf.decode(
-            topk_ids,
-            w1_blockscale,
-            w2_blockscale,
-            barriers=barriers,
-            packed_routes=(
-                _require_binding_field(binding, "packed_route_indices"),
-                _require_binding_field(binding, "block_expert_ids"),
-                _require_binding_field(binding, "packed_route_count"),
+        if split_dynamic_csf:
+            experts.nvfp4_csf.decode(
+                topk_ids,
+                w1_blockscale,
+                w2_blockscale,
+                barriers=barriers,
+                expert_map=binding.route_expert_map,
+                plane_select=1,
             )
-            if binding.csf_route_pack
-            else None,
-            expert_map=binding.route_expert_map,
-        )
-        routes_packed = binding.csf_route_pack
+        else:
+            experts.nvfp4_csf.decode(
+                topk_ids,
+                w1_blockscale,
+                w2_blockscale,
+                barriers=barriers,
+                packed_routes=(
+                    _require_binding_field(binding, "packed_route_indices"),
+                    _require_binding_field(binding, "block_expert_ids"),
+                    _require_binding_field(binding, "packed_route_count"),
+                )
+                if binding.csf_route_pack
+                else None,
+                expert_map=binding.route_expert_map,
+            )
+            routes_packed = binding.csf_route_pack
     workspace = None
     apply_router_weight_on_input = binding.apply_router_weight_on_input
     output = binding.output
@@ -14921,7 +15094,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 "the W4A8-MX weight plan did not materialize its required "
                 "QMMA representation"
             )
-        _launch_dynamic(
+        dynamic_launch_kwargs = dict(
             workspace=s,
             weights=wv,
             a=a,
@@ -14975,6 +15148,20 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 )
             ),
         )
+        if split_dynamic_csf:
+            _launch_dynamic(**dynamic_launch_kwargs, split_phase_launch=1)
+            if need_csf_decode:
+                experts.nvfp4_csf.decode(
+                    topk_ids,
+                    w1_blockscale,
+                    w2_blockscale,
+                    expert_map=binding.route_expert_map,
+                    plane_select=2,
+                    reuse_active=True,
+                )
+            _launch_dynamic(**dynamic_launch_kwargs, split_phase_launch=2)
+        else:
+            _launch_dynamic(**dynamic_launch_kwargs)
         if raw_routes:
             _launch_raw_route_sum(
                 s.route_output,

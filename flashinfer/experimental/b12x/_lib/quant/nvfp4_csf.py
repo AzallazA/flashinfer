@@ -388,7 +388,13 @@ class _Pair:
         fuse_tasks=False,
         packed_routes=None,
         mapped=False,
+        plane_select=0,
     ):
+        if plane_select not in (0, 1, 2):
+            raise ValueError("plane_select must be 0, 1, or 2")
+        if plane_select != 0 and packed_routes is not None:
+            raise ValueError("Split-plane CSF expansion does not support packed routes")
+        self.plane_select = int(plane_select)
         self.fuse_tasks = fuse_tasks
         self.mapped = mapped
         if mapped and packed_routes is not None:
@@ -421,6 +427,13 @@ class _Pair:
         }
         self.first = readers.get(first[3], plane)(first)
         self.second = readers.get(second[3], plane)(second)
+        self.tasks_per_slot = (
+            self.first.tasks
+            if self.plane_select == 1
+            else self.second.tasks
+            if self.plane_select == 2
+            else self.first.tasks + self.second.tasks
+        )
         self.compact_pair = isinstance(
             self.first, CompactBlockStoragePlane
         ) and isinstance(self.second, CompactBlockStoragePlane)
@@ -505,7 +518,7 @@ class _Pair:
             packed_count_ptr,
         ).launch(
             grid=(
-                capacity * Int32(self.first.tasks + self.second.tasks)
+                capacity * Int32(self.tasks_per_slot)
                 + Int32(self.packed_routes is not None),
                 1,
                 1,
@@ -578,8 +591,8 @@ class _Pair:
                     barrier_count[slot_to_reset] = Int32(0)
                     barrier_epoch[slot_to_reset] = Int32(0)
                     slot_to_reset += Int32(self.threads)
-            slot = scale_block // Int32(self.first.tasks + self.second.tasks)
-            task = scale_block % Int32(self.first.tasks + self.second.tasks)
+            slot = scale_block // Int32(self.tasks_per_slot)
+            task = scale_block % Int32(self.tasks_per_slot)
             expert = slot
             # mode 0: potentially repeated routes; mode 1: unique IDs;
             # mode 2: expert counts; mode 3: every expert, no route read.
@@ -633,7 +646,17 @@ class _Pair:
                             task_expert[prefix + tile] = expert
                             task_begin[prefix + tile] = tile * task_block_m
                             tile += Int32(32)
-                if cutlass.const_expr(self.compact_pair):
+                if cutlass.const_expr(self.plane_select == 1):
+                    if cutlass.const_expr(self.compact_pair):
+                        self.first.decode(first, expert, task, Int32(tid), shared)
+                    else:
+                        self.first.decode(first, expert, task, Int32(tid))
+                elif cutlass.const_expr(self.plane_select == 2):
+                    if cutlass.const_expr(self.compact_pair):
+                        self.second.decode(second, expert, task, Int32(tid), shared)
+                    else:
+                        self.second.decode(second, expert, task, Int32(tid))
+                elif cutlass.const_expr(self.compact_pair):
                     # Each CTA executes exactly one plane or route-metadata branch.
                     if task < Int32(self.first.tasks):
                         self.first.decode(first, expert, task, Int32(tid), shared)
@@ -663,8 +686,17 @@ def compile_nvfp4_csf_pair(
     fuse_tasks=False,
     packed_routes=None,
     mapped=False,
+    plane_select=0,
 ):
-    launch = _Pair(first, second, indexed, fuse_tasks, packed_routes, mapped)
+    launch = _Pair(
+        first,
+        second,
+        indexed,
+        fuse_tasks,
+        packed_routes,
+        mapped,
+        plane_select=plane_select,
+    )
     key = (
         first,
         second,
@@ -673,6 +705,7 @@ def compile_nvfp4_csf_pair(
         bool(fuse_tasks),
         packed_routes,
         bool(mapped),
+        *(("plane_select", int(plane_select)) if plane_select else ()),
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     plane = (
@@ -711,7 +744,7 @@ def compile_nvfp4_csf_pair(
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("quant.nvfp4_csf_pair", 12, key),
+        compile_spec=KernelCompileSpec.from_key("quant.nvfp4_csf_pair", 13, key),
     )
 
 
@@ -751,6 +784,7 @@ def decode_nvfp4_csf_pair(
     task_block_m=0,
     packed_routes=None,
     expert_map=None,
+    plane_select=0,
 ):
     """Launch the precompiled pair into caller-owned native NVFP4 scale grids.
 
@@ -758,6 +792,8 @@ def decode_nvfp4_csf_pair(
     caller clears expert indices to -1 and provides capacity for the sum of
     ceil(count / task_block_m) across experts; inactive row starts are untouched.
     """
+    if plane_select not in (0, 1, 2):
+        raise ValueError("NVFP4-CSF plane_select must be 0, 1, or 2")
     if first.num_experts != second.num_experts or mode not in (0, 1, 2, 3):
         raise ValueError("NVFP4-CSF expert counts or routing mode disagree")
     if expert_map is not None and (
@@ -787,7 +823,8 @@ def decode_nvfp4_csf_pair(
     if first.fixed.device != second.fixed.device:
         raise ValueError("NVFP4-CSF projections must be on one CUDA device")
     if (
-        out13.data_ptr() < out2.data_ptr() + out2.numel() * out2.element_size()
+        plane_select == 0
+        and out13.data_ptr() < out2.data_ptr() + out2.numel() * out2.element_size()
         and out2.data_ptr() < out13.data_ptr() + out13.numel() * out13.element_size()
     ):
         raise ValueError("NVFP4-CSF output buffers must not overlap")
@@ -852,6 +889,7 @@ def decode_nvfp4_csf_pair(
             indexed_scales is not None,
             task_metadata is not None,
             mapped=expert_map is not None,
+            plane_select=plane_select,
         )
 
     sources = []
@@ -1036,6 +1074,10 @@ class Nvfp4CsfDecoder:
     mapped_programs: tuple | None = None
     mapped_routing_programs: tuple | None = None
     mapped_indexed_programs: tuple | None = None
+    plane1_programs: tuple | None = None
+    plane2_programs: tuple | None = None
+    mapped_plane1_programs: tuple | None = None
+    mapped_plane2_programs: tuple | None = None
 
     @classmethod
     def prepare(cls, first, second, out13, out2, *, indexed_scales=None):
@@ -1127,11 +1169,24 @@ class Nvfp4CsfDecoder:
         )
 
     def decode(
-        self, ids, out13, out2, *, barriers=None, packed_routes=None, expert_map=None
+        self,
+        ids,
+        out13,
+        out2,
+        *,
+        barriers=None,
+        packed_routes=None,
+        expert_map=None,
+        plane_select=0,
+        reuse_active=False,
     ):
         from b12x._lib.quant.csf_routing import mark_active_experts
 
+        if plane_select not in (0, 1, 2):
+            raise ValueError("NVFP4-CSF plane_select must be 0, 1, or 2")
         if packed_routes is not None:
+            if plane_select != 0:
+                raise ValueError("Split-plane CSF decode does not support packed routes")
             geometry = self.packed_route_geometry
             if (
                 geometry is None
@@ -1162,24 +1217,42 @@ class Nvfp4CsfDecoder:
             mode = 3
             expert_map = None
         elif ids.numel() >= 64 and not self.direct_routes:
-            routing = (
-                self.routing_programs
-                if expert_map is None
-                else self.mapped_routing_programs
-            )
-            mark_active_experts(
-                ids, self.active, routing[int(ids.dtype == torch.int64)], expert_map
-            )
+            if not reuse_active:
+                routing = (
+                    self.routing_programs
+                    if expert_map is None
+                    else self.mapped_routing_programs
+                )
+                mark_active_experts(
+                    ids, self.active, routing[int(ids.dtype == torch.int64)], expert_map
+                )
             ids, mode = self.active, 2
             expert_map = None
         # Short route lists retain direct duplicate checks. Equal-size spans
         # avoid assigning a large gate/up slab and a small down slab the same
         # CTA budget. Presence and full-expert expansion retain their slab grid.
-        indexed = self.indexed_programs is not None and mode == 0
-        if expert_map is None:
-            programs = self.indexed_programs if indexed else self.programs
+        if plane_select == 1:
+            indexed = False
+            programs = (
+                self.plane1_programs
+                if expert_map is None
+                else self.mapped_plane1_programs
+            )
+        elif plane_select == 2:
+            indexed = False
+            programs = (
+                self.plane2_programs
+                if expert_map is None
+                else self.mapped_plane2_programs
+            )
         else:
-            programs = self.mapped_indexed_programs if indexed else self.mapped_programs
+            indexed = self.indexed_programs is not None and mode == 0
+            if expert_map is None:
+                programs = self.indexed_programs if indexed else self.programs
+            else:
+                programs = (
+                    self.mapped_indexed_programs if indexed else self.mapped_programs
+                )
         decode_nvfp4_csf_pair(
             self.first,
             self.second,
@@ -1187,8 +1260,11 @@ class Nvfp4CsfDecoder:
             out13,
             out2,
             mode=mode,
-            program=programs[int(ids.dtype == torch.int64)],
+            program=(
+                None if programs is None else programs[int(ids.dtype == torch.int64)]
+            ),
             barriers=barriers,
             indexed_scales=self.indexed_scales if indexed else None,
             expert_map=expert_map,
+            plane_select=plane_select,
         )

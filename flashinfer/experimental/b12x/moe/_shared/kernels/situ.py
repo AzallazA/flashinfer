@@ -76,6 +76,7 @@ class MoEDynamicKernelSitu(MoEDynamicKernelBackend):
         swiglu_limit: float | None = None,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        split_phase_launch: int = 0,
     ):
         super().__init__(
             sf_vec_size,
@@ -105,6 +106,7 @@ class MoEDynamicKernelSitu(MoEDynamicKernelBackend):
             swiglu_limit=swiglu_limit,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            split_phase_launch=split_phase_launch,
         )
 
 

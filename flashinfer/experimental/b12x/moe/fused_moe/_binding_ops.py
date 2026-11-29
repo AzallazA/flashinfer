@@ -2,6 +2,7 @@
 
 from copy import copy
 from dataclasses import dataclass, replace
+import math
 
 import torch
 
@@ -165,12 +166,19 @@ def release_scale_templates(experts, plan):
 
 def scale_buffers(binding):
     """Expose CSF planes as reads or mutations according to the invocation."""
+    from . import _impl
+
     if hasattr(binding, "experts"):
         experts = binding.experts
         decoder = experts.nvfp4_csf
         if decoder is None or binding.execution_plan.decode_config.csf_inline_scales:
             return [], []
         writes = not binding.scales_expanded or binding.implementation == "micro"
+        if writes and _impl._binding_supports_split_csf_sfb(binding):
+            return [], [
+                experts.w1_blockscale.view(torch.uint8),
+                decoder.active,
+            ]
     else:
         experts = binding.state.experts._impl
         decoder = binding.state.scale_decoder
@@ -202,6 +210,7 @@ def _scale_view(experts, buffers, decoder=None):
             raise ValueError("CSF scale buffers must preserve prepared tensor metadata")
     # Weight values were validated at preparation; only mutable storage is rebound.
     result = copy(experts)
+    object.__setattr__(result, "_csf_scale_templates", metadata)
     object.__setattr__(result, "w1_blockscale", buffers[0])
     object.__setattr__(result, "w2_blockscale", buffers[1])
     representation = experts.representation
@@ -226,9 +235,49 @@ def _scale_view(experts, buffers, decoder=None):
     return result
 
 
+def _resolve_scale_buffers(experts, buffers):
+    if len(buffers) == 3:
+        return list(buffers)
+    if len(buffers) != 2:
+        raise ValueError("CSF execution requires two scale planes and routing storage")
+    metadata = _scale_templates(experts)
+    w2_layout = metadata.planes[1]
+    w2_nbytes = math.prod(w2_layout.shape) * w2_layout.dtype.itemsize
+    w1_u8 = buffers[0].view(torch.uint8)
+    if not w1_u8.is_contiguous() or w1_u8.numel() < w2_nbytes:
+        raise ValueError("CSF scale buffers must preserve prepared tensor metadata")
+    w2_u8 = (
+        w1_u8.reshape(-1)[:w2_nbytes]
+        .view(w2_layout.dtype)
+        .reshape(w2_layout.shape)
+        .view(torch.uint8)
+    )
+    return [buffers[0], w2_u8, buffers[1]]
+
+
 def _bind_scale_buffers(binding, buffers):
+    from . import _impl
+
     if not buffers:
         return binding
+    if len(buffers) == 2 and _impl._binding_supports_split_csf_sfb(binding):
+        experts = binding.experts
+        metadata = _scale_templates(experts)
+        active = metadata.active
+        if (
+            buffers[1].shape != active.shape
+            or buffers[1].stride() != active.stride
+            or buffers[1].dtype != active.dtype
+            or buffers[1].device != active.device
+        ):
+            raise ValueError("CSF routing storage must preserve prepared tensor metadata")
+        resolved = _resolve_scale_buffers(experts, buffers)
+        decoder = replace(experts.nvfp4_csf, active=resolved[2])
+        return replace(
+            binding,
+            experts=_scale_view(experts, resolved, decoder),
+            share_csf_sfb=True,
+        )
     if len(buffers) != 3:
         raise ValueError("CSF execution requires two scale planes and routing storage")
     decoder = (

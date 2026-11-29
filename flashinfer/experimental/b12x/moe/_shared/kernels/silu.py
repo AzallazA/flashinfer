@@ -103,6 +103,7 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         mxfp6_fmt_b: str | None = None,
         csf_inline_scales: bool = False,
         materialized_fc1_cta_budget: int = 2,
+        split_phase_launch: int = 0,
     ):
         super().__init__(
             sf_vec_size,
@@ -138,6 +139,7 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             mxfp6_fmt_b=mxfp6_fmt_b,
             csf_inline_scales=csf_inline_scales,
             materialized_fc1_cta_budget=materialized_fc1_cta_budget,
+            split_phase_launch=split_phase_launch,
         )
 
 

@@ -943,6 +943,55 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
     }
 
 
+def _plan_shares_csf_sfb(plan, caps) -> bool:
+    """Return True when a prepared dynamic MoE plan supports sequential CSF SFB sharing."""
+    from . import _impl
+
+    if (
+        not _impl.moe_share_csf_sfb_enabled()
+        or plan.implementation != "dynamic"
+        or plan.decode_config.csf_inline_scales
+    ):
+        return False
+    dynamic = _dynamic_program_arguments(plan, caps)
+    exact_m = plan.routed_rows // plan.num_topk
+    materialize = (
+        _impl._w4a8_dynamic_materialized_enabled(
+            quant_mode=plan.quant_mode,
+            activation=plan.activation,
+            num_tokens=exact_m,
+            routed_rows=plan.routed_rows,
+            num_experts=plan.weight_E,
+            k=plan.k,
+            n=dynamic["n"],
+            w4a8_repacked=dynamic["w4a8_repacked"],
+            share_input_across_experts=dynamic["share_input_across_experts"],
+            deterministic_output=plan.deterministic_output,
+            planned_tile_m=dynamic["planned_tile_m"],
+        )
+        or (
+            plan.quant_mode == "nvfp4"
+            and plan.decode_config.nvfp4_materialize_intermediate
+        )
+        or dynamic["w4a8_n64_repacked"]
+    )
+    selected_tile_m = _impl._select_dynamic_tile_mn(
+        plan.routed_rows,
+        dynamic["n"],
+        plan.quant_mode,
+        num_experts=plan.weight_E,
+        activation=plan.activation,
+        planned_tile_m=dynamic["planned_tile_m"],
+    )[0]
+    return _impl._dynamic_uses_split_materialized(
+        quant_mode=plan.quant_mode,
+        w4a8_repacked=dynamic["w4a8_repacked"],
+        w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
+        materialize_intermediate=materialize,
+        tile_m=selected_tile_m,
+    )
+
+
 @dataclass(frozen=True)
 class _CompactLaunches:
     kernels: object
@@ -1227,11 +1276,126 @@ def compile_csf_packed_routes(first, second, geometry, ordinal):
         )
 
 
+@program_cache(scope="preparation")
+def compile_csf_split_planes(first, second, ordinal):
+    """Declare single-plane CSF expansion programs for sequential SFB sharing."""
+    from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
+
+    with torch.cuda.device(ordinal):
+        plane1 = tuple(
+            compile_nvfp4_csf_pair(first, second, ids64, plane_select=1)
+            for ids64 in (False, True)
+        )
+        plane2 = tuple(
+            compile_nvfp4_csf_pair(first, second, ids64, plane_select=2)
+            for ids64 in (False, True)
+        )
+        mapped_plane1 = tuple(
+            compile_nvfp4_csf_pair(first, second, ids64, mapped=True, plane_select=1)
+            for ids64 in (False, True)
+        )
+        mapped_plane2 = tuple(
+            compile_nvfp4_csf_pair(first, second, ids64, mapped=True, plane_select=2)
+            for ids64 in (False, True)
+        )
+    return plane1, plane2, mapped_plane1, mapped_plane2
+
+
 def _fused_moe_pdl_key(
     query_payload, config_payload, weight_payload, scale_counts, ordinal
 ):
     del query_payload, config_payload, weight_payload, scale_counts
-    return sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL")
+    from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_n256_tma_enabled
+
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
+        w4a8_n256_tma_enabled(),
+    )
+
+
+def _fused_moe_split_phase_key(
+    query_payload, config_payload, weight_payload, ordinal
+):
+    del query_payload, config_payload, weight_payload
+    from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_n256_tma_enabled
+
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
+        w4a8_n256_tma_enabled(),
+    )
+
+
+@program_cache(scope="preparation", context_key=_fused_moe_split_phase_key)
+def compile_fused_moe_split_phases(
+    query_payload, config_payload, weight_payload, ordinal
+):
+    """Compile split-phase dynamic MoE kernels (frontend+FC1 and FC2) for CSF SFB sharing."""
+    from . import _impl
+
+    query = _decode_query(query_payload)
+    config = MoeDecodeConfig.from_config(FrozenMapping(config_payload))
+    weight_args = dict(weight_payload)
+    weight_args["params_dtype"] = getattr(
+        torch, str(weight_args["params_dtype"]).removeprefix("torch.")
+    )
+    weight_plan = plan_b12x_fp4_moe_weights(**weight_args)
+    caps = _lower_caps(query, config, weight_plan, torch.device("cuda", ordinal))
+    scratch = plan_tp_moe_scratch(caps, prewarm_launches=False)
+    plan = scratch.launch_plan
+    if not _plan_shares_csf_sfb(plan, caps):
+        return ()
+    exact_m = plan.routed_rows // plan.num_topk
+    dynamic = _dynamic_program_arguments(plan, caps)
+    launches = []
+    for split_phase in (1, 2):
+        for dtype in (torch.int32, torch.int64):
+            launch, _ = _impl._get_dynamic_kernel(
+                plan.weight_E,
+                exact_m,
+                plan.k,
+                dynamic["n"],
+                plan.num_topk,
+                plan.max_rows,
+                topk_ids_dtype=dtype,
+                fast_math=caps.w4a16_fast_math,
+                activation=plan.activation,
+                quant_mode=plan.quant_mode,
+                w4a8_repacked=dynamic["w4a8_repacked"],
+                w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
+                nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+                csf_inline_scales=dynamic["csf_inline_scales"],
+                separate_w13_halves=(
+                    _impl._get_activation_kernel_spec(
+                        plan.activation, quant_mode=plan.quant_mode
+                    ).is_gated
+                    and dynamic["n"] % 128 != 0
+                    and (
+                        not caps.weight_plan.csf_inline_scales
+                        or dynamic["n"] % 32 == 16
+                    )
+                    if plan.quant_mode == "nvfp4"
+                    else None
+                ),
+                direct_routing=dynamic["direct_routing"],
+                external_route_plan=dynamic["external_route_plan"],
+                share_input_across_experts=dynamic["share_input_across_experts"],
+                prequantized_input=dynamic["prequantized_input"],
+                deterministic_output=plan.deterministic_output,
+                raw_routes=dynamic["raw_routes"],
+                split_fc1_scales=caps.split_fc1_scales,
+                swiglu_limit=plan.swiglu_limit,
+                swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+                swiglu_alpha=plan.swiglu_alpha,
+                swiglu_beta=plan.swiglu_beta,
+                trellis_bits=caps.weight_plan.trellis_bits or 0,
+                trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
+                planned_tile_m=dynamic["planned_tile_m"],
+                mma_warps=dynamic["mma_warps"],
+                materialized_fc1_cta_budget=dynamic["materialized_fc1_cta_budget"],
+                split_phase_launch=split_phase,
+            )
+            launches.append(launch)
+    return tuple(launches)
 
 
 @program_cache(scope="preparation", context_key=_fused_moe_pdl_key)
@@ -1369,11 +1533,12 @@ class _FusedMoeState:
         kwargs["fast_math"] = fast_math
         kwargs["experts"] = self.execution_experts or self.experts._impl
         if scale_buffers:
-            from ._binding_ops import _scale_view
+            from ._binding_ops import _resolve_scale_buffers, _scale_view
 
             impl = kwargs["experts"]
+            resolved = _resolve_scale_buffers(impl, scale_buffers)
             kwargs["experts"] = _scale_view(
-                impl, scale_buffers, replace(impl.nvfp4_csf, active=scale_buffers[2])
+                impl, resolved, replace(impl.nvfp4_csf, active=resolved[2])
             )
         kwargs["unit_scale_contract"] = (
             _quant_mode(self.experts, self.config) == "w4a16"
@@ -1704,12 +1869,46 @@ def plan(
                 (routes, block_m, max(slots, 1), max(blocks, 1)),
             )
 
+        def split_plane_arguments(config, device, scale_config=None):
+            if (
+                lsc is None
+                or lsc.indexed_scales is not None
+                or config.csf_inline_scales
+            ):
+                return None
+            caps = caps_for(config, device)
+            launch_plan = plan_tp_moe_scratch(caps, prewarm_launches=False).launch_plan
+            if not _plan_shares_csf_sfb(launch_plan, caps):
+                return None
+            w1_scale = experts._impl.w1_blockscale
+            w2_scale = experts._impl.w2_blockscale
+            if (
+                not (w1_scale.is_contiguous() and w2_scale.is_contiguous())
+                or w1_scale.numel() * w1_scale.element_size()
+                < w2_scale.numel() * w2_scale.element_size()
+            ):
+                return None
+            if scale_config is not None:
+                first, second = tuple(
+                    replace(
+                        plane,
+                        groups_per_task=scale_config.groups_per_task,
+                        shared_exceptions=scale_config.shared_exceptions,
+                    )
+                    for plane in (lsc.first, lsc.second)
+                )
+            else:
+                decoder = expansion.prepared.state if expansion is not None else lsc
+                first, second = decoder.first, decoder.second
+            return (first.geometry, second.geometry)
+
         def compile_jobs(config, device):
             route_query = _route_query_from_moe(query, routing)
             caps = caps_for(config, device)
             launch_plan = plan_tp_moe_scratch(caps, prewarm_launches=False).launch_plan
             if expansion is None:
                 packed_expansions = (packed_expansion_arguments(config, device),)
+                split_expansions = (split_plane_arguments(config, device),)
             else:
                 scale_configs = (
                     (expansion.override,)
@@ -1727,6 +1926,13 @@ def plan(
                         for scale_config in scale_configs
                     )
                 )
+                split_expansions = tuple(
+                    dict.fromkeys(
+                        split_plane_arguments(config, device, scale_config)
+                        for scale_config in scale_configs
+                    )
+                )
+            has_split_csf = any(item is not None for item in split_expansions)
             return (
                 CompileJob.create(
                     "b12x.moe.fused_moe._preparation:compile_fused_moe",
@@ -1760,6 +1966,28 @@ def plan(
                     )
                     for packed_expansion in packed_expansions
                     if packed_expansion is not None
+                ),
+                *(
+                    CompileJob.create(
+                        "b12x.moe.fused_moe._preparation:compile_csf_split_planes",
+                        *split_expansion,
+                        CompileJob.DEVICE_ORDINAL,
+                    )
+                    for split_expansion in split_expansions
+                    if split_expansion is not None
+                ),
+                *(
+                    (
+                        CompileJob.create(
+                            "b12x.moe.fused_moe._preparation:compile_fused_moe_split_phases",
+                            _program_query_payload(query),
+                            TUNING.encode_config(config),
+                            weight_payload,
+                            CompileJob.DEVICE_ORDINAL,
+                        ),
+                    )
+                    if has_split_csf
+                    else ()
                 ),
                 *(
                     CompileJob.create(
@@ -1813,6 +2041,30 @@ def plan(
                     packed_route_programs=packed_programs,
                 )
                 launchers.extend(packed_programs)
+            split_expansion = split_plane_arguments(selection.config, device)
+            if split_expansion is not None:
+                plane1, plane2, mapped_plane1, mapped_plane2 = (
+                    compile_csf_split_planes(*split_expansion, device.ordinal)
+                )
+                scale_decoder = replace(
+                    scale_decoder or lsc,
+                    plane1_programs=plane1,
+                    plane2_programs=plane2,
+                    mapped_plane1_programs=mapped_plane1,
+                    mapped_plane2_programs=mapped_plane2,
+                )
+                launchers.extend(plane1)
+                launchers.extend(plane2)
+                launchers.extend(mapped_plane1)
+                launchers.extend(mapped_plane2)
+                launchers.extend(
+                    compile_fused_moe_split_phases(
+                        _program_query_payload(query),
+                        TUNING.encode_config(selection.config),
+                        weight_payload,
+                        device.ordinal,
+                    )
+                )
             route_query = _route_query_from_moe(query, routing)
             route_launcher = compile_route_topk(
                 ROUTE_TUNING.encode_query(route_query), device.ordinal

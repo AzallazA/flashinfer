@@ -189,6 +189,7 @@ class MoEDynamicKernelBackend:
         w4a8_n64_tail: bool = False,
         w4a8_n256_tma: bool | None = None,
         materialized_fc1_cta_budget: int = 2,
+        split_phase_launch: int = 0,
         direct_routing: bool = False,
         external_route_plan: bool = False,
         materialize_intermediate: bool = False,
@@ -464,6 +465,15 @@ class MoEDynamicKernelBackend:
             self.w4a8_split_materialized or self.nvfp4_split_materialized
         )
         self.external_materialized_fc2 = self.external_materialized_fc1
+        if type(split_phase_launch) is not int or split_phase_launch not in (0, 1, 2):
+            raise ValueError("split_phase_launch must be 0, 1, or 2")
+        if split_phase_launch != 0 and not (
+            self.external_materialized_fc1 and self.external_materialized_fc2
+        ):
+            raise ValueError(
+                "split_phase_launch requires split-materialized FC1 and FC2 kernels"
+            )
+        self.split_phase_launch = int(split_phase_launch)
         if type(
             materialized_fc1_cta_budget
         ) is not int or materialized_fc1_cta_budget not in (2, 3):
@@ -2127,7 +2137,9 @@ class MoEDynamicKernelBackend:
                     self.materialized_phase2_kernel.csf_inline = True
                     self.materialized_phase2_kernel.csf_reader = self.csf_down_reader
 
-        if cutlass.const_expr(not self.external_full_route_plan):
+        if cutlass.const_expr(
+            not self.external_full_route_plan and self.split_phase_launch != 2
+        ):
             sfa_layout = blockscaled_utils.tile_atom_to_shape_SF(
                 packed_a.shape, self.sf_vec_size
             )
@@ -2253,6 +2265,13 @@ class MoEDynamicKernelBackend:
                 1,
                 internal_type=cutlass.Int16,
             )
+        elif cutlass.const_expr(
+            self.nvfp4_split_materialized and self.split_phase_launch == 2
+        ):
+            sfb_down_layout = blockscaled_utils.tile_atom_to_shape_SF(
+                b_down.shape, self.sf_vec_size
+            )
+            sfb_down_tensor = cute.make_tensor(sfb_down_ptr, sfb_down_layout)
 
         if cutlass.const_expr(self.separate_w13_halves):
             n_int = Int32(b_w13.shape[0])
@@ -2355,7 +2374,9 @@ class MoEDynamicKernelBackend:
                 frontend_clusters = max_active_clusters - scaled_reserve
             else:
                 frontend_clusters = Int32(1)
-        if cutlass.const_expr(not self.external_full_route_plan):
+        if cutlass.const_expr(
+            not self.external_full_route_plan and self.split_phase_launch != 2
+        ):
             # Raw u32 views over the packed-FP4 weight bytes for the w4a8 direct
             # global-load path (the TMA-derived gB tensors are coordinate tensors
             # and not byte-addressable).
@@ -2458,6 +2479,10 @@ class MoEDynamicKernelBackend:
                 cooperative=True,
                 stream=stream,
             )
+        elif cutlass.const_expr(
+            self.nvfp4_split_materialized and self.split_phase_launch == 2
+        ):
+            b_down_u32 = cute.recast_tensor(b_down, cutlass.Uint32)
         # External split-materialized launch (same @cute.jit call, same
         # stream as the cooperative front-end above, so CUDA-graph capture
         # covers every kernel with no host reads and no replay-time
@@ -2472,7 +2497,9 @@ class MoEDynamicKernelBackend:
         #     scale (the a1 scale is already carried by the published SFA
         #     plane), down_alpha[e] the FC2 weight dequant.  Every pool-scaled
         #     row/byte offset is computed inside the phase kernels in Int64.
-        if cutlass.const_expr(self.external_materialized_fc1):
+        if cutlass.const_expr(
+            self.external_materialized_fc1 and self.split_phase_launch != 2
+        ):
             if cutlass.const_expr(self.nvfp4_split_materialized):
                 self.materialized_phase1_kernel(
                     packed_a_storage,
@@ -2516,7 +2543,9 @@ class MoEDynamicKernelBackend:
                     task_head=task_head,
                     p2_task_head=producers_done_count,
                 )
-        if cutlass.const_expr(self.external_materialized_fc2):
+        if cutlass.const_expr(
+            self.external_materialized_fc2 and self.split_phase_launch != 1
+        ):
             if cutlass.const_expr(self.nvfp4_split_materialized):
                 self.materialized_phase2_kernel(
                     intermediate_u32,
