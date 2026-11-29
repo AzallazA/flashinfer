@@ -10,7 +10,12 @@ from ..._lib.gating import default_is_supported
 from ...preparation import Plan
 from . import META
 from ._kernel import SMALL_M_MAX
-from ._preparation import bf16_gemv_small_n, bf16_gemv_small_n_out  # noqa: F401
+from ._preparation import (  # noqa: F401
+    bf16_gemv_small_n,
+    bf16_gemv_small_n_out,
+    bf16_gemv_small_n_out_workspace,
+    bf16_gemv_small_n_workspace,
+)
 from ._preparation import plan, query_from_call
 from ._tuning import GemvConfig, GemvQuery
 from ._vocab_summary import (
@@ -52,6 +57,7 @@ def mm(
     out: torch.Tensor | None = None,
     output_dtype: torch.dtype | None = None,
     alpha: float | None = None,
+    workspace: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the selected native projection; caller-owned output supports replay."""
     if alpha is not None and float(alpha) != plan.query.alpha:
@@ -59,11 +65,20 @@ def mm(
     if output_dtype is None:
         output_dtype = getattr(torch, plan.query.output_dtype)
     if out is None:
+        if workspace is not None:
+            return torch.ops.b12x.bf16_gemv_small_n_workspace(
+                x, weight, workspace, plan.handle, bias, output_dtype
+            )
         return torch.ops.b12x.bf16_gemv_small_n(
             x, weight, plan.handle, bias, output_dtype
         )
     if output_dtype is not None and out.dtype != output_dtype:
         raise ValueError("output_dtype disagrees with caller-owned output")
+    if workspace is not None:
+        torch.ops.b12x.bf16_gemv_small_n_out_workspace(
+            x, weight, out, workspace, plan.handle, bias
+        )
+        return out
     torch.ops.b12x.bf16_gemv_small_n_out(x, weight, out, plan.handle, bias)
     return out
 

@@ -307,3 +307,165 @@ def test_route_collector_is_cuda_graph_replay_safe() -> None:
     assert buffers.tokens_routed.cpu().tolist() == [2, 4, 2]
     assert buffers.sample_cursor.item() == 4
     assert paired_ready[:4].cpu().tolist() == [1, 1, 1, 1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_calibration_int64_out_of_int32_range_captured_replay() -> None:
+    """Full-width INT64 expert IDs outside INT32 must not wrap into valid experts."""
+    dev = torch.device("cuda")
+    x = torch.arange(16, dtype=torch.bfloat16, device=dev).reshape(4, 4) + 1
+    topk_ids = torch.tensor(
+        [[0, 1], [1, 2], [2, 0], [0, 2]], dtype=torch.int64, device=dev
+    )
+    topk_weights = torch.full((4, 2), 0.5, dtype=torch.float32, device=dev)
+    padding = torch.zeros(4, dtype=torch.bool, device=dev)
+    expert_map = torch.tensor([0, 1, 2], dtype=torch.int32, device=dev)
+    scales = torch.full((3, 4), 2.0, dtype=torch.float32, device=dev)
+    route_vals = torch.full((8, 4), 8.0, dtype=torch.float32, device=dev)
+
+    route_buf = RouteInputBuffers(
+        enabled=torch.ones(1, dtype=torch.int32, device=dev),
+        epoch_counter=_zeros(1, dtype=torch.int64),
+        epoch=_zeros(1, dtype=torch.int64),
+        tokens_routed=_zeros(3, dtype=torch.int64),
+        gate_sum=_zeros(3, dtype=torch.float64),
+        gate_sq_sum=_zeros(3, dtype=torch.float64),
+        input_sq_sum=_zeros(3, 4, dtype=torch.float32),
+        input_weight_sum=_zeros(3, dtype=torch.float64),
+        input_count=_zeros(3, dtype=torch.int64),
+        sample_cursor=_zeros(1, dtype=torch.int64),
+        sample_dropped=_zeros(1, dtype=torch.int64),
+        sample_slots=torch.full((4,), -1, dtype=torch.int32, device=dev),
+        sample_values=_zeros(16, 4, dtype=torch.bfloat16),
+        sample_weight=_zeros(16, dtype=torch.float32),
+        sample_observation=_zeros(16, dtype=torch.int64),
+        sample_experts=torch.full((16, 2), -9, dtype=torch.int32, device=dev),
+        sample_gates=_zeros(16, 2, dtype=torch.float32),
+        sample_split=_zeros(16, dtype=torch.int8),
+    )
+    mid_buf = MidBuffers(
+        enabled=torch.ones(1, dtype=torch.int32, device=dev),
+        epoch=route_buf.epoch,
+        mid_sq_sum=_zeros(3, 4, dtype=torch.float32),
+        mid_weight_sum=_zeros(3, dtype=torch.float64),
+        mid_count=_zeros(3, dtype=torch.int64),
+        sample_cursor=_zeros(1, dtype=torch.int64),
+        sample_dropped=_zeros(1, dtype=torch.int64),
+        sample_slots=torch.full((8,), -1, dtype=torch.int32, device=dev),
+        sample_values=_zeros(16, 4, dtype=torch.float32),
+        sample_weight=_zeros(16, dtype=torch.float32),
+        sample_observation=_zeros(16, dtype=torch.int64),
+        sample_expert=torch.full((16,), -9, dtype=torch.int32, device=dev),
+        sample_split=_zeros(16, dtype=torch.int8),
+    )
+
+    def launch() -> None:
+        collect_route_input(
+            x,
+            topk_weights,
+            topk_ids,
+            padding,
+            route_buf,
+            num_experts=3,
+            expert_begin=0,
+            expert_end=3,
+            moment_sample_rate=1,
+            hessian_sample_rate=1,
+            validation_modulus=16,
+            collect_routing=True,
+        )
+        collect_mid(
+            route_vals,
+            topk_weights,
+            topk_ids,
+            expert_map,
+            padding,
+            mid_buf,
+            num_experts=3,
+            width=4,
+            source_stride=4,
+            moment_sample_rate=1,
+            hessian_sample_rate=1,
+            validation_modulus=16,
+        )
+        unscale_route_rows_(
+            route_vals,
+            topk_ids,
+            expert_map,
+            scales,
+            num_experts=3,
+            scale_stride=4,
+        )
+
+    launch()
+    torch.cuda.synchronize()
+    for t in (
+        route_buf.epoch_counter,
+        route_buf.epoch,
+        route_buf.tokens_routed,
+        route_buf.gate_sum,
+        route_buf.gate_sq_sum,
+        route_buf.input_sq_sum,
+        route_buf.input_weight_sum,
+        route_buf.input_count,
+        route_buf.sample_cursor,
+        route_buf.sample_dropped,
+        route_buf.sample_values,
+        route_buf.sample_weight,
+        route_buf.sample_observation,
+        route_buf.sample_gates,
+        route_buf.sample_split,
+        mid_buf.mid_sq_sum,
+        mid_buf.mid_weight_sum,
+        mid_buf.mid_count,
+        mid_buf.sample_cursor,
+        mid_buf.sample_dropped,
+        mid_buf.sample_values,
+        mid_buf.sample_weight,
+        mid_buf.sample_observation,
+        mid_buf.sample_split,
+    ):
+        t.zero_()
+    route_buf.sample_experts.fill_(-9)
+    mid_buf.sample_expert.fill_(-9)
+    route_vals.fill_(8.0)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    torch.cuda.synchronize()
+
+    # Mutate in-place before replay: only route (0, 0) has a valid ID (expert 1).
+    # All other IDs would alias to {0, 1, 2} if narrowed to int32 before range checks!
+    topk_ids.copy_(
+        torch.tensor(
+            [
+                [1, 1 << 32],
+                [(1 << 32) + 1, -(1 << 32) + 2],
+                [(1 << 62) + 0, -(1 << 62) + 1],
+                [(1 << 33) + 2, -1],
+            ],
+            dtype=torch.int64,
+            device=dev,
+        )
+    )
+    route_vals.fill_(8.0)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert route_buf.tokens_routed.cpu().tolist() == [0, 1, 0]
+    assert route_buf.input_count.cpu().tolist() == [0, 1, 0]
+    assert route_buf.sample_cursor.item() == 4
+    # Out-of-range int64 IDs must be sanitized to -1 in sample_experts (never 0/1/2).
+    assert route_buf.sample_experts[:4].cpu().tolist() == [
+        [1, -1],
+        [-1, -1],
+        [-1, -1],
+        [-1, -1],
+    ]
+    assert mid_buf.mid_count.cpu().tolist() == [0, 1, 0]
+    assert mid_buf.sample_cursor.item() == 1
+    assert mid_buf.sample_expert[0].item() == 1
+    # Only route 0 (expert 1) should be unscaled (8.0 / 2.0 == 4.0); all others stay 8.0.
+    assert torch.all(route_vals[0] == 4.0)
+    assert torch.all(route_vals[1:] == 8.0)

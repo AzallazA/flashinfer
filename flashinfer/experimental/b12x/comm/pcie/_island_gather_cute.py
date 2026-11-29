@@ -9,12 +9,15 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_u32,
     st_global_v4_u32,
 )
-from ._cute_intrinsics import ld_relaxed_gpu_u32
+from ._cute_intrinsics import (
+    graph_epoch_arrive_serialized,
+    ld_relaxed_gpu_u32,
+    sync_threads_after_u32,
+)
 from ._dcp_a2a_cute import (
     _GRAPH_ARRIVED_INDEX,
     _GRAPH_EPOCH_INDEX,
     _MAX_BLOCKS,
-    _a2a_graph_epoch_arrive,
 )
 from ._dcp_cute_common import (
     _FLAG_STRIDE,
@@ -104,6 +107,7 @@ class SwitchPushGather(SelectedGather):
             generation = ld_relaxed_gpu_u32(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
             )
+            generation = sync_threads_after_u32(generation)
             bank = Int64(generation % Uint32(2)) * stride
             local = self._staging_words(stages[self._rank] + bank)
             first = Int32(block) * Int32(self._threads) + Int32(tid)
@@ -163,8 +167,9 @@ class SwitchPushGather(SelectedGather):
                     st_global_v4_u32((output + out_pack * Int64(4)).toint(), *words)
                     index += step
 
+            cute.arch.sync_threads()
             if Int32(tid) == Int32(0):
-                _a2a_graph_epoch_arrive(
+                graph_epoch_arrive_serialized(
                     (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                     (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                     Uint32(active),

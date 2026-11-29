@@ -100,22 +100,47 @@ def _warp_gemm(
 class Bf16PrefillKernel:
     """TMA-fed BF16 matrix product with FP32 accumulators and runtime rows."""
 
-    num_threads = 160
-    num_compute_warps = 4
-    producer_warp = 4
+    num_compute_warps = 8
+    producer_warp = 8
+    num_threads = 288
     tile_m = 64
     tile_n = 64
     tile_k = 64
-    num_stages = 2
-    # Keep the long K pipeline compact. Full unrolling increases register live
-    # ranges without changing the ordered compensated accumulation contract.
+    num_stages = 3
+    # Keep the long K pipeline compact so register pressure stays low.
     unroll_k = False
-    buffer_align_bytes = 1024
+    # 128B swizzled TMA layouts require 128B alignment; keeping alignment at
+    # 128B gives 1,792 B of headroom under SM120's 100,352 B 2-CTA/SM ceiling
+    # at tile_m=64, num_stages=3 (49,280 B/CTA) and 36,992 B/CTA at tile_m=32.
+    buffer_align_bytes = 128
 
-    def __init__(self, n: int, k: int, split_k: int = 1, has_alpha: bool = False):
+    def __init__(
+        self,
+        n: int,
+        k: int,
+        split_k: int = 1,
+        has_alpha: bool = False,
+        tile_m: int | None = None,
+        num_stages: int | None = None,
+    ):
         self.n, self.k = int(n), int(k)
         if self.n <= 0 or self.k <= 0 or self.k % self.tile_k:
             raise ValueError("BF16 prefill needs positive N and K divisible by 64")
+        if tile_m is not None:
+            self.tile_m = int(tile_m)
+        if self.tile_m not in (16, 32, 64):
+            raise ValueError("BF16 prefill supports tile_m in (16, 32, 64)")
+        if num_stages is not None:
+            self.num_stages = int(num_stages)
+        if self.num_stages not in (2, 3):
+            raise ValueError("BF16 prefill supports num_stages in (2, 3)")
+        self.m_warps = self.tile_m // 16
+        if self.num_compute_warps % self.m_warps != 0:
+            raise ValueError(
+                f"BF16 prefill requires num_compute_warps ({self.num_compute_warps}) "
+                f"divisible by m_warps ({self.m_warps})"
+            )
+        self.n_warps = self.num_compute_warps // self.m_warps
         self.k_tiles = self.k // self.tile_k
         if split_k < 1 or self.k_tiles % split_k:
             raise ValueError("split K must divide the number of reduction tiles")
@@ -127,8 +152,8 @@ class Bf16PrefillKernel:
     def _get_tiled_mma(self) -> cute.TiledMma:
         return cute.make_tiled_mma(
             warp.MmaF16BF16Op(cutlass.BFloat16, Float32, (16, 8, 16)),
-            (self.num_compute_warps, 1, 1),
-            permutation_mnk=(self.num_compute_warps * 16, self.tile_n, 16),
+            (self.m_warps, self.n_warps, 1),
+            permutation_mnk=(self.tile_m, self.tile_n, 16),
         )
 
     def _get_smem_layouts(self) -> tuple[cute.ComposedLayout, cute.ComposedLayout]:
@@ -178,16 +203,16 @@ class Bf16PrefillKernel:
         return cute.struct(SharedStorage)
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         source: cute.Tensor,
         weight: cute.Tensor,
         output: cute.Tensor,
         num_tokens: Int32,
         stream: cuda.CUstream,
-        alpha: Float32 = Float32(1.0),
-        epilogue: cutlass.Constexpr = None,
-        epilogue_args: tuple = (),
+        epilogue: cutlass.Constexpr,
+        epilogue_args: tuple,
+        alpha: Float32,
     ):
         if const_expr(source.element_type != cutlass.BFloat16):
             raise TypeError("source must be BFloat16")
@@ -236,7 +261,50 @@ class Bf16PrefillKernel:
             grid=(grid_m, self.n_tiles, self.split_k),
             block=[self.num_threads, 1, 1],
             stream=stream,
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=2 if self.tile_m == 32 else 1,
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        source: cute.Tensor,
+        weight: cute.Tensor,
+        output: cute.Tensor,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+        epilogue: cutlass.Constexpr = None,
+        epilogue_args: tuple = (),
+    ):
+        self._launch(
+            source,
+            weight,
+            output,
+            num_tokens,
+            stream,
+            epilogue,
+            epilogue_args,
+            Float32(1.0),
+        )
+
+    @cute.jit
+    def launch_alpha(
+        self,
+        source: cute.Tensor,
+        weight: cute.Tensor,
+        output: cute.Tensor,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+        alpha: Float32,
+    ):
+        self._launch(
+            source,
+            weight,
+            output,
+            num_tokens,
+            stream,
+            None,
+            (),
+            alpha,
         )
 
     @cute.kernel
@@ -407,9 +475,18 @@ class Bf16PrefillKernel:
             epilogue(output, num_tokens, m_tile, *epilogue_args)
 
 
+def _select_tile_m(max_rows: int, n: int) -> int:
+    # 64x64x64 (8 compute warps, 3 stages) beats 32x64x64 on M>=1024 (avoids
+    # 192-CTA wave-2 spill on 188 SMs while doubling FLOPs/TMA-byte); smaller
+    # shapes retain 32x64x64 for wider SM coverage.
+    return 32 if int(max_rows) < 512 else 64
+
+
 @cache
-def _kernel(n, k, has_alpha=False):
-    return Bf16PrefillKernel(n, k, has_alpha=has_alpha)
+def _kernel(n, k, has_alpha=False, tile_m=64, num_stages=3):
+    return Bf16PrefillKernel(
+        n, k, has_alpha=has_alpha, tile_m=tile_m, num_stages=num_stages
+    )
 
 
 def supports_prefill(x, weight, out, bias) -> bool:
@@ -458,7 +535,6 @@ def prefill_mm(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None
         ),
         Int32(x.shape[0]),
         current_cuda_stream(),
-        Float32(1.0),
     )
     key = tuple(
         tensor_key(
@@ -472,16 +548,18 @@ def prefill_mm(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None
         for name, t in (("source", x), ("weight", weight), ("output", out))
     )
     launch(
-        _kernel(weight.shape[0], weight.shape[1]),
-        compile_spec=KernelCompileSpec.from_key("gemm.bf16_prefill", 3, key),
+        _kernel(weight.shape[0], weight.shape[1], tile_m=32),
+        compile_spec=KernelCompileSpec.from_key(
+            "gemm.bf16_prefill", 5, (*key, ("tile_m", 32))
+        ),
         compile_args=args,
         runtime_args=args,
     )
 
 
-def _prepared_args(x, weight, out, alpha=1.0):
+def _prepared_args(x, weight, out, alpha=1.0, *, has_alpha: bool = False):
     # Match the eager descriptor's singleton-row handling during fake compilation.
-    return (
+    base = (
         _to_kernel_tensor(x, cutlass.BFloat16, dynamic_layout=True),
         _to_kernel_tensor(
             weight, cutlass.BFloat16, dynamic_layout=weight.shape[0] == 1
@@ -493,8 +571,8 @@ def _prepared_args(x, weight, out, alpha=1.0):
         ),
         Int32(x.shape[0]),
         current_cuda_stream(),
-        Float32(float(alpha)),
     )
+    return (*base, Float32(float(alpha))) if has_alpha else base
 
 
 @program_cache
@@ -510,7 +588,7 @@ def compile_prefill(ordinal, max_rows, n, k, output_dtype, has_alpha: bool = Fal
         out = torch.empty(
             (max_rows, n), dtype=getattr(torch, output_dtype), device=device
         )
-        args = _prepared_args(x, weight, out)
+        args = _prepared_args(x, weight, out, has_alpha=has_alpha)
         key = tuple(
             tensor_key(
                 name,
@@ -522,16 +600,23 @@ def compile_prefill(ordinal, max_rows, n, k, output_dtype, has_alpha: bool = Fal
             )
             for name, t in (("source", x), ("weight", weight), ("output", out))
         ) + (has_alpha,)
+        tile_m = _select_tile_m(max_rows, n)
+        kernel = _kernel(n, k, has_alpha=has_alpha, tile_m=tile_m)
+        entry = kernel.launch_alpha if has_alpha else kernel
         raw = b12x_compile(
-            _kernel(n, k, has_alpha),
+            entry,
             *args,
-            compile_spec=KernelCompileSpec.from_key("gemm.bf16_prefill", 4, key),
+            compile_spec=KernelCompileSpec.from_key(
+                "gemm.bf16_prefill", 5, (*key, ("tile_m", tile_m))
+            ),
         )
 
     def run(x, weight, out, bias=None, *, alpha=1.0):
         if bias is not None:
             raise ValueError("TMA prefill projection does not consume bias")
         with torch.cuda.device(ordinal):
-            run_compiled(raw, _prepared_args(x, weight, out, alpha=alpha))
+            run_compiled(
+                raw, _prepared_args(x, weight, out, alpha=alpha, has_alpha=has_alpha)
+            )
 
     return attach_programs(run, raw)

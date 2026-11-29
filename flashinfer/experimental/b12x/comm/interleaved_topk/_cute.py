@@ -23,6 +23,7 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
+from b12x.comm.pcie._cute_intrinsics import graph_epoch_arrive_serialized
 
 K = 2048
 BLOCK_ITEMS = 32
@@ -35,7 +36,7 @@ _PAD_KEY = 0x007FFFFF  # ordered(-infinity)
 _WRAP_MASK = 31  # 32 generations x 64 rows = 2048 signal records
 _WRAP_SHIFT = 5
 _GEN_ROLLOVER = 0xFFFFFF80  # divisible by 32 and 64
-_SPEC_VERSION = 1
+_SPEC_VERSION = 2
 
 
 # ---------------------------------------------------------------------------
@@ -635,45 +636,6 @@ def _ld_acquire_sys_u64(addr: Int64, *, loc=None, ip=None) -> Uint64:
             loc=loc,
             ip=ip,
         )
-    )
-
-
-@dsl_user_op
-def _advance_graph_epoch(
-    epoch_addr: Int64,
-    arrived_addr: Int64,
-    grid_x: Uint32,
-    *,
-    loc=None,
-    ip=None,
-) -> None:
-    """Advance the channel graph epoch once every CTA has finished staging."""
-    llvm.inline_asm(
-        None,
-        [
-            Int64(epoch_addr).ir_value(loc=loc, ip=ip),
-            Int64(arrived_addr).ir_value(loc=loc, ip=ip),
-            Uint32(grid_x).ir_value(loc=loc, ip=ip),
-        ],
-        """
-        {
-            .reg .pred not_last;
-            .reg .u32 prior, arrived, discarded;
-            atom.global.add.u32 prior, [$1], 1;
-            add.u32 arrived, prior, 1;
-            setp.ne.u32 not_last, arrived, $2;
-            @not_last bra itk_epoch_done;
-            atom.global.exch.b32 discarded, [$1], 0;
-            atom.global.add.u32 discarded, [$0], 1;
-        itk_epoch_done:
-        }
-        """,
-        "l,l,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
     )
 
 
@@ -1354,10 +1316,11 @@ class InterleavedTopKSlotsLaunch:
             _st_global_i32(slots_addr + out_off, Int32(-1))
             pad_j = pad_j + Int32(THREADS)
 
+        cute.arch.sync_threads()
         if tid == Int32(0):
             _st_global_i32(counts_addr + Int64(row) * Int64(4), local_nout)
             if staging != Int32(0):
-                _advance_graph_epoch(
+                graph_epoch_arrive_serialized(
                     header_addr + Int64(1025 * 4),
                     header_addr + Int64(1026 * 4),
                     Uint32(grid_x),

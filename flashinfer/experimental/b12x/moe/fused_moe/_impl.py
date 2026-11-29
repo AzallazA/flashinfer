@@ -854,6 +854,7 @@ class TPMoEPlan:
     dynamic_physical_tiles: int | None = None
     dynamic_task_capacity: int | None = None
     reserve_sms: int | None = None
+    skip_zero_scatter: bool = False
 
     @property
     def deterministic_output(self) -> bool:
@@ -891,6 +892,7 @@ class TPMoEScratchCaps:
     w4a16_a4_prefill_warps: int = 8
     prequantized_input: bool = False
     reserve_sms: int | None = None
+    skip_zero_scatter: bool = False
     frozen: bool = True
 
     def __post_init__(self) -> None:
@@ -1063,6 +1065,9 @@ class TPMoEScratchPlan:
         a_scales: torch.Tensor | None = None,
         scales_expanded: bool = False,
         a4_prefill: bool | None = None,
+        skip_zero_scatter: bool | None = None,
+        pre_phase2_event: torch.cuda.Event | None = None,
+        pre_phase2_stream: int = 0,
         _w4a16_launches: object | None = None,
     ) -> "TPMoEFP4Binding":
         """Bind live tensors to this scratch plan.
@@ -1102,19 +1107,41 @@ class TPMoEScratchPlan:
                 raise ValueError(
                     "a_scales requires a prequantized_input TP MoE scratch plan"
                 )
+            a_strided_ok = (
+                a.ndim == 2
+                and a.stride(1) == 1
+                and a.stride(0) >= int(a.shape[1])
+                and a.stride(0) % 16 == 0
+            )
             if (
                 a.dtype != torch.float8_e4m3fn
-                or not a.is_contiguous()
+                or not (a.is_contiguous() or a_strided_ok)
                 or a.data_ptr() % 16
             ):
                 raise ValueError(
-                    "prequantized MoE input a must be contiguous 16B-aligned float8_e4m3fn"
+                    "prequantized MoE input a must be 16B-aligned float8_e4m3fn "
+                    "with stride(1) == 1, stride(0) >= K, and stride(0) % 16 == 0"
                 )
+            if (
+                not a.is_contiguous()
+                and self.launch_plan.implementation != "dynamic"
+            ):
+                raise ValueError(
+                    "strided prequantized MoE input a is only supported by the dynamic W4A8 path"
+                )
+            scales_strided_ok = (
+                a_scales.ndim in (2, 3)
+                and a_scales.stride(-1) == 1
+                and a_scales.stride(-2) >= int(a.shape[1]) // 32
+                and a_scales.stride(-2) % 4 == 0
+                and (a_scales.ndim == 2 or int(a_scales.shape[0]) == 1)
+            )
             if (
                 a_scales.dtype not in (torch.uint8, torch.float8_e8m0fnu)
                 or a_scales.device != a.device
-                or not a_scales.is_contiguous()
-                or a_scales.data_ptr() % 16
+                or not (a_scales.is_contiguous() or scales_strided_ok)
+                or a_scales.data_ptr() % 4
+                or (a_scales.is_contiguous() and a_scales.data_ptr() % 16)
                 or tuple(a_scales.shape)
                 not in (
                     (int(a.shape[0]), int(a.shape[1]) // 32),
@@ -1122,7 +1149,15 @@ class TPMoEScratchPlan:
                 )
             ):
                 raise ValueError(
-                    "prequantized MoE a_scales must be contiguous 16B-aligned [M, K//32] UE8M0"
+                    "prequantized MoE a_scales must be contiguous 16B-aligned or "
+                    "strided 4B-aligned [M, K//32] UE8M0"
+                )
+            if (
+                not a_scales.is_contiguous()
+                and self.launch_plan.implementation != "dynamic"
+            ):
+                raise ValueError(
+                    "strided prequantized MoE a_scales is only supported by the dynamic W4A8 path"
                 )
         elif self.caps.prequantized_input:
             raise ValueError("prequantized_input TP MoE scratch plan requires a_scales")
@@ -1272,9 +1307,17 @@ class TPMoEScratchPlan:
             route_pack_launches=route_pack_launches,
             a4_prefill_launches=a4_prefill_launches,
         )
+        resolved_skip_zero_scatter = (
+            bool(self.caps.skip_zero_scatter)
+            if skip_zero_scatter is None
+            else bool(skip_zero_scatter)
+        )
         return replace(
             binding,
             scales_expanded=bool(scales_expanded),
+            skip_zero_scatter=resolved_skip_zero_scatter,
+            pre_phase2_event=pre_phase2_event,
+            pre_phase2_stream=int(pre_phase2_stream),
         )
 
 
@@ -1385,11 +1428,18 @@ class TPMoEFP4Binding:
     compiler_scratch: torch.Tensor | None = None
     compiler_a4_prefill: bool | None = None
     share_csf_sfb: bool = False
+    skip_zero_scatter: bool = False
+    pre_phase2_event: torch.cuda.Event | None = None
+    pre_phase2_stream: int = 0
 
-    def run(self) -> torch.Tensor:
+    def run(
+        self,
+        *,
+        pre_phase2_event: torch.cuda.Event | None = None,
+    ) -> torch.Tensor:
         from .api import run
 
-        return run(binding=self)
+        return run(binding=self, pre_phase2_event=pre_phase2_event)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -3297,7 +3347,7 @@ def _heuristic_moe_decode_config(
             if (
                 query.prequantized_input
                 and query.quant_mode == "w4a8_mx"
-                and query.routed_rows >= 96 * query.num_experts
+                and query.routed_rows >= 48 * query.num_experts
                 and (device is None or device.compute_capability != (12, 1))
             ):
                 dynamic_tile_m = 128
@@ -9763,6 +9813,7 @@ def plan_tp_moe_scratch(
         deterministic_output=deterministic_output,
         decode_config=caps.decode_config,
         reserve_sms=caps.reserve_sms,
+        skip_zero_scatter=caps.skip_zero_scatter,
     )
     resolved_block_size_m = _resolve_trellis_route_block_size(caps)
     core_workspace_plan = _plan_core_workspace(
@@ -11130,6 +11181,29 @@ def _get_kernel_cache(impl: str) -> Dict[Tuple, Tuple]:
     raise ValueError(f"unsupported implementation {impl!r}")
 
 
+def _apply_dynamic_reserve_sms(
+    effective_mac: int,
+    *,
+    num_sm: int,
+    blocks_per_sm: int,
+    reserve_sms: int,
+) -> int:
+    """Cap resident CTA count ``effective_mac`` to leave ``reserve_sms`` SMs free.
+
+    ``effective_mac`` is measured in resident CTAs (``num_sm * blocks_per_sm``
+    at full occupancy), whereas ``reserve_sms`` is measured in SMs.
+    """
+    reserve_sms = int(reserve_sms)
+    num_sm = int(num_sm)
+    blocks_per_sm = max(1, int(blocks_per_sm))
+    if reserve_sms == 0:
+        return int(effective_mac)
+    if reserve_sms < 0 or reserve_sms >= num_sm:
+        raise ValueError(f"reserve_sms must be in [0, {num_sm}), got {reserve_sms}")
+    available_ctas = (num_sm - reserve_sms) * blocks_per_sm
+    return max(1, min(int(effective_mac), available_ctas))
+
+
 def _get_impl_mac(impl: str, *, routed_rows: int | None = None) -> int:
     dev_idx = torch.cuda.current_device()
     key = (dev_idx, impl)
@@ -11448,6 +11522,9 @@ class _DynamicMoELaunch:
         max_phys_tiles: cutlass.Int32,
         max_active_clusters: cutlass.Int32,
         reserve_sms: cutlass.Int32,
+        skip_zero_scatter: cutlass.Int32,
+        a_row_stride_bytes: cutlass.Int32,
+        sfa_row_stride_bytes: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         """Assemble the kernel's tensor views from flat pointers and invoke it."""
@@ -11590,6 +11667,9 @@ class _DynamicMoELaunch:
             b_w13_gate=b_w13_gate,
             sfb_w13_gate_ptr=sfb_w13_gate_ptr,
             reserve_sms=reserve_sms,
+            skip_zero_scatter=skip_zero_scatter,
+            a_row_stride_bytes=a_row_stride_bytes,
+            sfa_row_stride_bytes=sfa_row_stride_bytes,
         )
 
 
@@ -11683,6 +11763,9 @@ class _DynamicMoEW4A8Launch:
         max_phys_tiles: cutlass.Int32,
         max_active_clusters: cutlass.Int32,
         reserve_sms: cutlass.Int32,
+        skip_zero_scatter: cutlass.Int32,
+        a_row_stride_bytes: cutlass.Int32,
+        sfa_row_stride_bytes: cutlass.Int32,
         stream: cuda.CUstream,
         trellis_lut_ptr: cute.Pointer | None = None,
         trellis_rot_ptr: cute.Pointer | None = None,
@@ -11938,6 +12021,9 @@ class _DynamicMoEW4A8Launch:
             down_rp=down_rp,
             down_sfb_rp=down_sfb_rp,
             reserve_sms=reserve_sms,
+            skip_zero_scatter=skip_zero_scatter,
+            a_row_stride_bytes=a_row_stride_bytes,
+            sfa_row_stride_bytes=sfa_row_stride_bytes,
             trellis_lut=(
                 cute.make_tensor(
                     trellis_lut_ptr,
@@ -12106,8 +12192,13 @@ def _get_dynamic_kernel(
     if separate_w13_halves:
         swap_ab = False
     dynamic_down_n = align_up(n, 32) if quant_mode == "nvfp4" and n % 32 == 16 else n
-    from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_n256_tma_enabled
+    from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_n256_tma_enabled,
+        w4a8_p1_n128_enabled,
+        w4a8_pdl_enabled,
+    )
 
+    w4a8_n64_tail = bool(w4a8_n64_repacked and int(n) % 128)
     w4a8_n256_tma = bool(
         is_w4a8
         and w4a8_repacked
@@ -12117,6 +12208,26 @@ def _get_dynamic_kernel(
         and int(mma_tiler_mn[0]) == 128
         and activation_spec.activation in ("silu", SITU)
         and w4a8_n256_tma_enabled()
+    )
+    w4a8_p1_n128 = bool(
+        is_w4a8
+        and w4a8_repacked
+        and not w4a8_n64_tail
+        and int(n) % 128 == 0
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) == 128
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_p1_n128_enabled()
+    )
+    w4a8_pdl = bool(
+        is_w4a8
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) == 128
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_pdl_enabled()
     )
 
     # The key is also the program's compile spec, so every element is spelled
@@ -12157,6 +12268,8 @@ def _get_dynamic_kernel(
         *(("csf_inline_scales",) if csf_inline_scales else ()),
         *(("prequantized_input",) if prequantized_input else ()),
         *(("w4a8_n256_tma",) if w4a8_n256_tma else ()),
+        *(("w4a8_p1_n128",) if w4a8_p1_n128 else ()),
+        *(("w4a8_pdl",) if w4a8_pdl else ()),
         *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
     )
     reuse_compiled = _first_env(
@@ -12227,9 +12340,11 @@ def _get_dynamic_kernel(
         kernel_kwargs["quant_recipe"] = quant_mode
         kernel_kwargs["w4a8_repacked"] = bool(w4a8_repacked)
         kernel_kwargs["w4a8_n64_repacked"] = w4a8_n64_repacked
-        kernel_kwargs["w4a8_n64_tail"] = bool(w4a8_n64_repacked and n % 128)
+        kernel_kwargs["w4a8_n64_tail"] = w4a8_n64_tail
         if activation_spec.activation in ("silu", SITU):
             kernel_kwargs["w4a8_n256_tma"] = w4a8_n256_tma
+            kernel_kwargs["w4a8_p1_n128"] = w4a8_p1_n128
+            kernel_kwargs["w4a8_pdl"] = w4a8_pdl
     elif is_w6a8 or is_w8a8:
         # w6a8_mx keeps the ctor defaults ("e4m3" MXFP8 activations against
         # "e2m3" FP6 weights); w8a8_mx keeps mxfp6_fmt_a/b unset so the kernel
@@ -12496,6 +12611,9 @@ def _get_dynamic_kernel(
         1,
         1,
         _DYNAMIC_DEFAULT_RESERVE_SMS,
+        0,
+        int(k),
+        int(k) // 32,
         current_cuda_stream(),
         *(
             (
@@ -12512,7 +12630,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            27,
+            28,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -12603,6 +12721,7 @@ def _launch_dynamic_flat(
     planned_num_tokens: int,
     reserve_sms: int = -1,
     split_phase_launch: int = 0,
+    skip_zero_scatter: bool = False,
 ) -> None:
     """Launch the compiled dynamic MoE kernel over bound workspace and weight views."""
     quant_mode = _normalize_quant_mode(quant_mode)
@@ -12737,13 +12856,15 @@ def _launch_dynamic_flat(
                 f"{physical_tiles_capacity}, selected_tile_m={selected_tile_m}, "
                 f"n={n}, routed_rows={routed_rows}, m={m}, num_topk={num_topk}"
             )
+    num_sm = get_num_sm(a.device)
+    blocks_per_sm = 1
     if not multicta_enabled:
         effective_mac = 1
     elif w4a8_n64_repacked and selected_tile_m == 16:
         # The compact split-M16 front-end retains one cooperative participant
         # per SM. Its standalone phase kernels launch their own two-wave grids,
         # but those CTAs do not join the front-end's grid-wide barrier.
-        effective_mac = min(effective_mac, get_num_sm(torch.device("cuda")))
+        effective_mac = min(effective_mac, num_sm)
     elif w4a8_repacked and selected_tile_m <= 32:
         # The compact repacked-W4A8 storage specialization is deliberately
         # sized for two resident CTAs/SM (49.15 KiB and a two-block register
@@ -12752,9 +12873,10 @@ def _launch_dynamic_flat(
         # resident second wave, so expose it to the same materialized work
         # queue.  Preserve routed-row MAC tuning proportionally and cap at the
         # physical two-wave grid.
+        blocks_per_sm = 2
         effective_mac = min(
             effective_mac * 2,
-            get_num_sm(torch.device("cuda")) * 2,
+            num_sm * 2,
         )
         if (
             _current_compute_capability() == (12, 1)
@@ -12794,6 +12916,16 @@ def _launch_dynamic_flat(
         effective_mac = min(
             effective_mac,
             policy_max_active_clusters,
+        )
+    resolved_reserve_sms = _resolve_dynamic_reserve_sms(
+        None if reserve_sms < 0 else reserve_sms
+    )
+    if resolved_reserve_sms > 0:
+        effective_mac = _apply_dynamic_reserve_sms(
+            effective_mac,
+            num_sm=num_sm,
+            blocks_per_sm=blocks_per_sm,
+            reserve_sms=resolved_reserve_sms,
         )
     # Do not enlarge this grid beyond the measured resident count: the fused
     # kernel has a resident-grid barrier, so over-launching would deadlock.
@@ -12855,7 +12987,10 @@ def _launch_dynamic_flat(
                 and not w4a8_trellis
             )
             zero_output = bool(
-                full_route_plan and not raw_routes and not deterministic_output
+                full_route_plan
+                and not raw_routes
+                and not deterministic_output
+                and not skip_zero_scatter
             )
             if zero_output:
                 scatter_output[:scatter_rows].zero_()
@@ -12963,13 +13098,19 @@ def _launch_dynamic_flat(
     sf_cutlass_dtype = (
         cutlass.Float8E8M0FNU if is_byte_container else cutlass.Float8E4M3FN
     )
+    a_row_stride_bytes = int(a.stride(0)) if prequantized_input else int(k)
+    sfa_row_stride_bytes = (
+        int(scale_flat.stride(-2))
+        if prequantized_input and scale_flat.ndim >= 2
+        else int(k) // 32
+    )
     compiled(
         _gptr(cutlass.Float8E4M3FN if prequantized_input else cutlass.BFloat16, a),
         _gptr(ids_cutlass_dtype, flat_ids, ids_align),
         _gptr(cutlass.Float32, flat_weights, 4),
         _gptr(packed_a_cutlass_dtype, packed_a_view),
         _gptr(sf_cutlass_dtype, scale_flat),
-        _gptr(cutlass.Uint8, packed_a_flat),
+        _gptr(cutlass.Uint8, a if prequantized_input else packed_a_flat),
         _gptr(cutlass.Uint8, scale_flat),
         _gptr(cutlass.Uint32, materialized_intermediate),
         barrier_count,
@@ -13034,7 +13175,10 @@ def _launch_dynamic_flat(
         task_capacity,
         physical_tiles_capacity,
         mac,
-        _resolve_dynamic_reserve_sms(None if reserve_sms < 0 else reserve_sms),
+        0,
+        int(bool(skip_zero_scatter)),
+        a_row_stride_bytes,
+        sfa_row_stride_bytes,
         current_cuda_stream(),
         *(
             (
@@ -13049,16 +13193,18 @@ def _launch_dynamic_flat(
 
 _DYNAMIC_TILE_M_POLICY_CODES = {16: 0, 32: 1, 64: 2, 128: 3}
 _DYNAMIC_POLICY_TILE_MS = tuple(_DYNAMIC_TILE_M_POLICY_CODES)
-# Bits 10..42 encode the cluster limit (33 bits); bits 43..44 encode
-# split_phase_launch (0 = fused, 1 = frontend+FC1, 2 = FC2); bits 45..60
-# encode optional reserve_sms (0 = unspecified, k+1 = reserve k SMs); bit 61
-# selects prequantized input; bit 62 selects FC1 budget three; the signed high
-# bit selects unweighted route output storage.
+# Bits 10..41 encode the cluster limit (32 bits); bit 42 selects
+# skip_zero_scatter; bits 43..44 encode split_phase_launch (0 = fused,
+# 1 = frontend+FC1, 2 = FC2); bits 45..60 encode optional reserve_sms
+# (0 = unspecified, k+1 = reserve k SMs); bit 61 selects prequantized input;
+# bit 62 selects FC1 budget three; the signed high bit selects unweighted
+# route output storage.
+_DYNAMIC_SKIP_ZERO_SCATTER_BIT = 1 << 42
 _DYNAMIC_SPLIT_PHASE_SHIFT = 43
 _DYNAMIC_SPLIT_PHASE_MASK = 0x3
 _DYNAMIC_RESERVE_SMS_SHIFT = 45
 _DYNAMIC_RESERVE_SMS_MASK = 0xFFFF
-_DYNAMIC_CLUSTER_FIELD_LIMIT = 1 << _DYNAMIC_SPLIT_PHASE_SHIFT
+_DYNAMIC_CLUSTER_FIELD_LIMIT = _DYNAMIC_SKIP_ZERO_SCATTER_BIT
 _DYNAMIC_PREQUANTIZED_INPUT_BIT = 1 << 61
 _DYNAMIC_FC1_BUDGET3_BIT = 1 << 62
 _DYNAMIC_RAW_ROUTES_BIT = 1 << 63
@@ -13080,6 +13226,7 @@ def _encode_dynamic_launch_policy(
     prequantized_input: bool = False,
     reserve_sms: int | None = None,
     split_phase_launch: int = 0,
+    skip_zero_scatter: bool = False,
 ) -> int:
     try:
         tile_code = _DYNAMIC_TILE_M_POLICY_CODES[int(planned_tile_m)]
@@ -13089,7 +13236,7 @@ def _encode_dynamic_launch_policy(
         ) from exc
     if policy_max_active_clusters < -1:
         raise ValueError("policy_max_active_clusters must be -1 or nonnegative")
-    if policy_max_active_clusters > (1 << (_DYNAMIC_SPLIT_PHASE_SHIFT - 10)) - 2:
+    if policy_max_active_clusters > (1 << (42 - 10)) - 2:
         raise ValueError("policy_max_active_clusters exceeds the launch policy field")
     if type(
         materialized_fc1_cta_budget
@@ -13116,6 +13263,7 @@ def _encode_dynamic_launch_policy(
         | (int(bool(swiglu_clamp_after_silu)) << 8)
         | (int(bool(csf_inline_scales)) << 9)
         | ((int(policy_max_active_clusters) + 1) << 10)
+        | (_DYNAMIC_SKIP_ZERO_SCATTER_BIT if skip_zero_scatter else 0)
         | (int(split_phase_launch) << _DYNAMIC_SPLIT_PHASE_SHIFT)
         | (reserve_code << _DYNAMIC_RESERVE_SMS_SHIFT)
         | (_DYNAMIC_PREQUANTIZED_INPUT_BIT if prequantized_input else 0)
@@ -13137,6 +13285,10 @@ def _decode_dynamic_launch_policy(
         4 if value & 128 else None,
         ((value & (_DYNAMIC_CLUSTER_FIELD_LIMIT - 1)) >> 10) - 1,
     )
+
+
+def _decode_dynamic_skip_zero_scatter(value: int) -> bool:
+    return bool(int(value) & _DYNAMIC_SKIP_ZERO_SCATTER_BIT)
 
 
 def _decode_dynamic_split_phase_launch(value: int) -> int:
@@ -13344,6 +13496,7 @@ def _tp_moe_dynamic_launch_op(
             else decoded_reserve_sms
         ),
         split_phase_launch=_decode_dynamic_split_phase_launch(launch_policy),
+        skip_zero_scatter=_decode_dynamic_skip_zero_scatter(launch_policy),
     )
 
 
@@ -13460,6 +13613,7 @@ def _launch_dynamic(
     planned_num_tokens: int | None = None,
     reserve_sms: int | None = None,
     split_phase_launch: int = 0,
+    skip_zero_scatter: bool = False,
 ) -> None:
     del stream
     if dynamic_route_mode not in {"direct", "grouped"}:
@@ -13479,6 +13633,7 @@ def _launch_dynamic(
         prequantized_input=prequantized_input,
         reserve_sms=reserve_sms,
         split_phase_launch=split_phase_launch,
+        skip_zero_scatter=skip_zero_scatter,
     )
     if raw_routes:
         launch_policy -= _DYNAMIC_RAW_ROUTES_BIT
@@ -13517,11 +13672,9 @@ def _launch_dynamic(
         if w4a8_repacked:
             w13_sfb_rp, down_sfb_rp = dynamic_w13_sf, dynamic_down_sf
     sfb_down_mx = weights.sfb_down_mx
-    launch_packed_a_flat = (
-        a.view(torch.uint8).view(-1) if prequantized_input else workspace.packed_a_flat
-    )
+    launch_packed_a_flat = workspace.packed_a_flat
     launch_scale_flat = (
-        prequantized_scales.view(torch.uint8).view(-1)
+        prequantized_scales.view(torch.uint8)
         if prequantized_input
         else workspace.scale_flat
     )
@@ -14379,7 +14532,11 @@ def _finalize_trellis_output(
     return target
 
 
-def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
+def b12x_moe_fp4(
+    *,
+    binding: TPMoEFP4Binding,
+    pre_phase2_event: torch.cuda.Event | None = None,
+) -> torch.Tensor:
     """Execute one fully planned, prepared, and scratch-bound FP4 MoE launch."""
     if not isinstance(binding, TPMoEFP4Binding):
         raise TypeError("binding must be a TPMoEFP4Binding")
@@ -15137,6 +15294,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             reserve_sms=plan.reserve_sms,
             prequantized_input=prequantized_input,
             prequantized_scales=binding.a_scales,
+            skip_zero_scatter=bool(binding.skip_zero_scatter),
             share_input_across_experts=(
                 (quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
                 or (
@@ -15148,9 +15306,18 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 )
             ),
         )
-        if split_dynamic_csf:
+        resolved_pre_phase2_event = (
+            pre_phase2_event
+            if pre_phase2_event is not None
+            else binding.pre_phase2_event
+        )
+        resolved_pre_phase2_stream = int(binding.pre_phase2_stream)
+        split_for_pre_phase2 = (
+            resolved_pre_phase2_event is not None or resolved_pre_phase2_stream != 0
+        )
+        if split_dynamic_csf or split_for_pre_phase2:
             _launch_dynamic(**dynamic_launch_kwargs, split_phase_launch=1)
-            if need_csf_decode:
+            if split_dynamic_csf and need_csf_decode:
                 experts.nvfp4_csf.decode(
                     topk_ids,
                     w1_blockscale,
@@ -15159,6 +15326,15 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                     plane_select=2,
                     reuse_active=True,
                 )
+            if resolved_pre_phase2_event is not None:
+                torch.cuda.current_stream(a.device).wait_event(
+                    resolved_pre_phase2_event
+                )
+            if resolved_pre_phase2_stream:
+                aux_stream = torch.cuda.ExternalStream(
+                    resolved_pre_phase2_stream, device=a.device
+                )
+                torch.cuda.current_stream(a.device).wait_stream(aux_stream)
             _launch_dynamic(**dynamic_launch_kwargs, split_phase_launch=2)
         else:
             _launch_dynamic(**dynamic_launch_kwargs)

@@ -54,9 +54,14 @@ def test_mxfp8_tc_gemv_default_limits_decode_width_and_strided_rows(
 # ---------------------------------------------------------------------------
 
 
-def test_wo_a16_splitk_flags_live_in_persistent_memory_and_skip_memset():
+def test_wo_a16_splitk_flags_live_in_caller_scratch_and_zero_per_launch(monkeypatch):
+    from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
     from b12x.gemm._shared.wo_mxfp8 import WOProjectionScratchCaps
-    from b12x.gemm.wo_projection._preparation import _PreparedWO, plan as wo_plan
+    from b12x.gemm.wo_projection._preparation import (
+        _A16WOScratchState,
+        _PreparedWO,
+        plan as wo_plan,
+    )
     from b12x.gemm.wo_projection._tc_gemv import (
         wo_a16_tc_gemv_flags_bytes,
         wo_a16_tc_gemv_scratch_bytes,
@@ -73,12 +78,16 @@ def test_wo_a16_splitk_flags_live_in_persistent_memory_and_skip_memset():
         rank=1024,
         hidden=5120,
     )
-    # Scratch holds tmp + split-K partials only; completion flags are persistent.
+    # Scratch holds tmp + split-K partials + aligned completion flags.
     assert wo_a16_tc_gemv_scratch_bytes(8, 2, 1024, split_k=2) == (
-        wo_a16_tc_gemv_tmp_bytes(8, 2, 1024)
-        + wo_a16_tc_gemv_splitk_bytes(8, 2, 1024, 2)
+        align_up(
+            wo_a16_tc_gemv_tmp_bytes(8, 2, 1024)
+            + wo_a16_tc_gemv_splitk_bytes(8, 2, 1024, 2),
+            SCRATCH_ALIGN_BYTES,
+        )
+        + wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=2)
     )
-    assert wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=2) == 4 * 128 * 4
+    assert wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=2) == 128 * 4
     assert wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=1) == 0
 
     declaration = wo_plan(
@@ -101,31 +110,36 @@ def test_wo_a16_splitk_flags_live_in_persistent_memory_and_skip_memset():
         wo_b_warps=4,
     )
     mem_sk2 = declaration._memory_requirements(cfg_sk2, dev)
-    assert len(mem_sk2.persistent) == 1
-    assert mem_sk2.persistent[0].key == (
-        "wo_projection.a16_woa_flags",
-        0,
-        2,
-        1024,
-        4096,
-        2,
-    )
-    assert mem_sk2.persistent[0].required_nbytes == 2048
-    assert mem_sk2.persistent[0].resident_nbytes == 0
+    assert mem_sk2.persistent == ()
+    assert mem_sk2.scratch[0].nbytes == wo_a16_tc_gemv_scratch_bytes(8, 2, 1024, 2)
 
     cfg_sk1 = replace(cfg_sk2, wo_a_split_k=1)
     mem_sk1 = declaration._memory_requirements(cfg_sk1, dev)
     assert mem_sk1.persistent == ()
+    assert mem_sk1.scratch[0].nbytes == wo_a16_tc_gemv_scratch_bytes(8, 2, 1024, 1)
 
-    # Verify _PreparedWO.run and run_inv_rope pass persistent flags without zero_().
-    class _GuardFlags:
-        def zero_(self):
-            raise AssertionError(
-                "persistent split-K flags must not be memset per launch"
-            )
+    # _A16WOScratchState slices splitk_flags from caller scratch into binding.tmp_q.
+    scratch_state = _A16WOScratchState(caps, cfg_sk2)
+    storage = torch.full(
+        (mem_sk2.scratch[0].nbytes,), 0xFF, dtype=torch.uint8, device="cpu"
+    )
+    tmp, splitk_scratch, splitk_flags, _ = scratch_state._slice_scratch(
+        storage, 8, None
+    )
+    assert splitk_scratch is not None
+    assert splitk_flags is not None
+    assert splitk_flags.dtype == torch.uint32
+    assert splitk_flags.numel() == 128
+    assert splitk_flags.data_ptr() >= splitk_scratch.data_ptr() + splitk_scratch.nbytes
 
-    guard_flags = _GuardFlags()
+    # _PreparedWO.run and run_inv_rope zero binding.tmp_q on the active stream.
+    zeroed = []
     captured = {}
+
+    def fake_zero_u32_async(tensor, stream=None):
+        zeroed.append((tensor, stream))
+
+    monkeypatch.setattr("b12x._lib.utils.device.zero_u32_async", fake_zero_u32_async)
 
     def fake_wo_a(*args):
         captured["wo_a"] = args
@@ -142,7 +156,6 @@ def test_wo_a16_splitk_flags_live_in_persistent_memory_and_skip_memset():
         quantizers=None,
         a16_wo_a=fake_wo_a,
         a16_wo_b=fake_wo_b,
-        a16_woa_flags=guard_flags,
         a16_split_k=2,
     )
     dummy_out = torch.empty((8, 5120, 1), dtype=torch.bfloat16)
@@ -156,16 +169,59 @@ def test_wo_a16_splitk_flags_live_in_persistent_memory_and_skip_memset():
         positions="pos",
         cos_sin_cache="cs",
         weights=dummy_weights,
-        tmp="tmp",
-        x_q="splitk_scratch",
-        tmp_q=None,
+        tmp=tmp,
+        x_q=splitk_scratch,
+        tmp_q=splitk_flags,
         output=dummy_out,
         return_3d=False,
     )
-    prepared.run_inv_rope(binding)
-    assert captured["wo_a"][7] is guard_flags
-    prepared.run(binding)
-    assert captured["wo_a"][7] is guard_flags
+    prepared.run_inv_rope(binding, stream=1234)
+    assert captured["wo_a"][7] is splitk_flags
+    assert zeroed[-1] == (splitk_flags, 1234)
+    prepared.run(binding, stream=5678)
+    assert captured["wo_a"][7] is splitk_flags
+    assert zeroed[-1] == (splitk_flags, 5678)
+
+
+def test_all_tc_gemv_families_drop_process_global_flag_caches():
+    from b12x.gemm.bf16_gemv import _preparation as bf16_prep, _tensor_core as bf16_tc
+    from b12x.gemm.bf16_gemv._tuning import GemvConfig, GemvQuery
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv, _nvfp4_tc_gemv
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc
+
+    assert not hasattr(bf16_tc, "_TC_SPLITK_BUFFERS")
+    assert not hasattr(bf16_tc, "tc_splitk_buffers")
+    assert not hasattr(_mxfp8_tc_gemv, "_FLAGS_CACHE")
+    assert not hasattr(_mxfp8_tc_gemv, "cached_mxfp8_tc_gemv_flags")
+    assert not hasattr(_nvfp4_tc_gemv, "_FLAGS_CACHE")
+    assert not hasattr(_nvfp4_tc_gemv, "cached_nvfp4_tc_gemv_flags")
+    assert not hasattr(wo_tc, "_WOA_FLAGS_CACHE")
+    assert not hasattr(wo_tc, "cached_wo_a16_tc_gemv_flags")
+
+    # bf16_gemv split-K declares scratch memory (not persistent memory).
+    query = GemvQuery(
+        source_dtype="bfloat16",
+        weight_dtype="bfloat16",
+        max_rows=16,
+        in_features=2048,
+        out_features=128,
+        source_contiguous=True,
+        source_aligned=True,
+        weight_contiguous=True,
+        weight_aligned=True,
+        output_dtype="bfloat16",
+        output_contiguous=True,
+        output_aligned=True,
+        bias_dtype=None,
+    )
+    decl = bf16_prep.plan(query)
+    dev = SimpleNamespace(ordinal=0, identity=RTX)
+    cfg = GemvConfig(backend="tc", split_k=4)
+    mem = decl._memory_requirements(cfg, dev)
+    assert mem.persistent == ()
+    assert len(mem.scratch) == 1
+    assert mem.scratch[0].name == "bf16_gemv.tc_splitk"
+    assert mem.scratch[0].nbytes == bf16_tc.tc_splitk_workspace_bytes(16, 128, 4)
 
 
 # ---------------------------------------------------------------------------

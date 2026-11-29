@@ -4890,13 +4890,11 @@ class DSAFusedIndexerKernel:
                                                 page_id * Int32(_PAGE_SIZE) + slot_idx
                                             )
                                         s_c0_gindex[carry_count + slot_idx] = output_idx
-                            # page_splits==1 (always for 1/2/4 head tiles): no post-reduce
-                            # barrier — the next page's load barrier (or the trim's leading
-                            # sync, or the pre-output sync) orders this reduce before any
-                            # later writer of s_partial_logits / reader of the carry. Multi-
-                            # split would need the barrier between splits, so keep it then.
-                            if cutlass.const_expr(self.page_splits > 1):
-                                cute.arch.sync_threads()
+                            # Always synchronize after reducing a split: even on
+                            # page_splits==1 (CONTIGUOUS_MLA), non-score warps
+                            # otherwise advance to the next page and overwrite
+                            # s_scale before score warps finish reading it.
+                            cute.arch.sync_threads()
                             split_idx += Int32(1)
                 # ---- accumulate + conditional trim ----
                 is_last = page_col == (page_end - Int32(1))
@@ -5529,7 +5527,9 @@ class DSAFusedIndexerKernel:
                 cute.arch.sync_threads()
                 if Int32(s_relay[1]) == (ctas_pg - Int32(1)):
                     threadfence()  # acquire: observe every producer's packed writes
-                    total = Int32(merge_state[output_offset])
+                    total = ld_global_acquire_i32(
+                        get_ptr_as_int64(merge_state, output_offset)
+                    )
                     if total > topk_static:
                         _fused_radix_select(
                             pack_v_row,
@@ -5669,14 +5669,14 @@ def _launch_fused(kernel, cute_args, key_tensors, policy, *, launcher=None):
         # so this keeps its historical key. The suffix keeps the key honest (no trace
         # collision) if a <16-SM device ever oversubscribes a direct-K build.
         variant = (
-            "fused_indexer_v13_deferred_sync_directk64"
+            "fused_indexer_v14_deferred_sync_directk64"
             if kernel.coop_co_resident
-            else "fused_indexer_v13_deferred_sync_directk64_oversub_serial"
+            else "fused_indexer_v14_deferred_sync_directk64_oversub_serial"
         )
     elif kernel.coop_co_resident:
-        variant = "fused_indexer_v13_deferred_sync_coop"
+        variant = "fused_indexer_v14_deferred_sync_coop"
     else:
-        variant = "fused_indexer_v13_deferred_sync_oversub_serial"
+        variant = "fused_indexer_v14_deferred_sync_oversub_serial"
     cache_key = tuple(_fused_indexer_tensor_key(name, t) for name, t in key_tensors) + (
         (variant,) + tuple(policy),
     )

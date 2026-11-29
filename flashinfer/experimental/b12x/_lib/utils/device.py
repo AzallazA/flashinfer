@@ -58,6 +58,30 @@ def cuda_stream_from_int_or_current(stream_int: int | None) -> cuda.CUstream:
     return cuda.CUstream(int(stream_int))
 
 
+def zero_u32_async(
+    tensor: torch.Tensor,
+    stream: cuda.CUstream | int | None = None,
+) -> None:
+    """Asynchronously zero a contiguous 32-bit CUDA tensor on ``stream``.
+
+    Uses ``cuMemsetD32Async`` directly so the memset captures cleanly into CUDA
+    graphs and Helios native graph exports without launching a separate kernel.
+    """
+    nwords = int(tensor.numel())
+    if nwords == 0:
+        return
+    if tensor.element_size() != 4 or not tensor.is_contiguous():
+        raise ValueError("zero_u32_async requires a contiguous 32-bit tensor")
+    cu_stream = (
+        stream
+        if isinstance(stream, cuda.CUstream)
+        else cuda_stream_from_int_or_current(stream)
+    )
+    (err,) = cuda.cuMemsetD32Async(tensor.data_ptr(), 0, nwords, cu_stream)
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuMemsetD32Async failed with {err}")
+
+
 def get_hardware_info() -> "cutlass.utils.HardwareInfo":
     """Get cached HardwareInfo singleton.
 

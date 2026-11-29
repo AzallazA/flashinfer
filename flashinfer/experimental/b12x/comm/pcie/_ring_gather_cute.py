@@ -17,12 +17,15 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_u32,
     st_global_v4_u32,
 )
-from ._cute_intrinsics import ld_relaxed_gpu_u32
+from ._cute_intrinsics import (
+    graph_epoch_arrive_serialized,
+    ld_relaxed_gpu_u32,
+    sync_threads_after_u32,
+)
 from ._dcp_a2a_cute import (
     _GRAPH_ARRIVED_INDEX,
     _GRAPH_EPOCH_INDEX,
     _MAX_BLOCKS,
-    _a2a_graph_epoch_arrive,
     _copy_16b,
 )
 from ._dcp_cute_common import (
@@ -81,6 +84,7 @@ class RingGather(SelectedGather):
         generation = ld_relaxed_gpu_u32(
             (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
         )
+        generation = sync_threads_after_u32(generation)
         bank = Int64(generation % Uint32(2)) * stride
         local = self._staging_words(stages[self._rank] + bank)
         remote = self._staging_words(stages[self.next] + bank)
@@ -185,7 +189,7 @@ class RingGather(SelectedGather):
             observed = _load_acquire_sys_u32(acknowledged)
             while observed != outgoing:
                 observed = _load_acquire_sys_u32(acknowledged)
-            _a2a_graph_epoch_arrive(
+            graph_epoch_arrive_serialized(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                 (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                 Uint32(self.blocks),
@@ -303,6 +307,7 @@ class VarlenRingGather(RingGather):
         generation = ld_relaxed_gpu_u32(
             (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
         )
+        generation = sync_threads_after_u32(generation)
         bank = Int64(generation % Uint32(2)) * stride
         local = self._staging_words(stages[self._rank] + bank)
         remote = self._staging_words(stages[self.next] + bank)
@@ -327,8 +332,9 @@ class VarlenRingGather(RingGather):
                     _copy_16b(local + pack * Int64(4), output + destination)
                     pack += Int64(1024)
                 self._acknowledge(signals, block, tid, incoming, outgoing)
+        cute.arch.sync_threads()
         if Int32(tid) == Int32(0):
-            _a2a_graph_epoch_arrive(
+            graph_epoch_arrive_serialized(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                 (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                 Uint32(8),
@@ -353,7 +359,7 @@ def compile_varlen_ring(world, rank, capacity, bank_bytes):
         Int64(256),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.varlen_ring", 1, (world, rank, capacity, bank_bytes)
+            "comm.pcie.varlen_ring", 2, (world, rank, capacity, bank_bytes)
         ),
     )
 

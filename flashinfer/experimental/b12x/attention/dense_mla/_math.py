@@ -22,12 +22,15 @@ from b12x._lib.intrinsics.atomics import (
     st_shared_bf16_from_f32,
     st_shared_f32,
 )
-from b12x._lib.intrinsics.packed import byte_perm
+from b12x._lib.intrinsics.packed import byte_perm, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
     get_ptr_as_int64,
     ldmatrix_m8n8x2_b16,
     ldmatrix_m8n8x4_b16,
+    st_global_f32,
+    st_global_u32,
+    st_global_v2_f32,
     st_shared_u8,
 )
 from b12x._lib.intrinsics.conversion import cvt_f32_to_e4m3, fp8_e4m3_to_f32
@@ -748,6 +751,16 @@ def write_partial_or_final(
         scale = scale * value_scale
 
     if query_valid != Int32(0) and head_base + gid < Int32(num_heads):
+        head = head_base + gid
+        if cutlass.const_expr(has_splits):
+            num_splits_i64 = Int64(output.shape[2])
+            row_head = Int64(query_row) * Int64(num_heads) + Int64(head)
+            row_split = row_head * num_splits_i64 + Int64(split)
+            output_base = row_split * Int64(value_dim)
+        else:
+            output_base = Int64(query_row) * Int64(output.stride[0]) + Int64(
+                head
+            ) * Int64(output.stride[1])
         for value_chunk in cutlass.range_constexpr(value_dim // 64):
             for n_tile in cutlass.range_constexpr(2):
                 tile = value_chunk * 2 + n_tile
@@ -756,30 +769,13 @@ def write_partial_or_final(
                     + (Int32(n_tile * MATH_WARPS_PER_QUERY) + local_warp) * Int32(8)
                     + tid * Int32(2)
                 )
-                if cutlass.const_expr(has_splits):
-                    output[
-                        query_row,
-                        head_base + gid,
-                        split,
-                        dimension,
-                    ] = (acc[tile][0] * scale).to(output.element_type)
-                    output[
-                        query_row,
-                        head_base + gid,
-                        split,
-                        dimension + Int32(1),
-                    ] = (acc[tile][1] * scale).to(output.element_type)
+                v0 = acc[tile][0] * scale
+                v1 = acc[tile][1] * scale
+                elem_addr = get_ptr_as_int64(output, output_base + Int64(dimension))
+                if cutlass.const_expr(output.element_type == cutlass.Float32):
+                    st_global_v2_f32(elem_addr, v0, v1)
                 else:
-                    output[
-                        query_row,
-                        head_base + gid,
-                        dimension,
-                    ] = (acc[tile][0] * scale).to(output.element_type)
-                    output[
-                        query_row,
-                        head_base + gid,
-                        dimension + Int32(1),
-                    ] = (acc[tile][1] * scale).to(output.element_type)
+                    st_global_u32(elem_addr, pack_f32x2_to_bfloat2(v0, v1))
 
         if local_warp == Int32(0) and tid == Int32(0):
             lse = Float32(-Float32.inf)
@@ -788,13 +784,12 @@ def write_partial_or_final(
                 if cutlass.const_expr(not has_splits):
                     lse = lse * Float32(ln2)
             if cutlass.const_expr(has_splits):
-                output_lse[
-                    query_row,
-                    head_base + gid,
-                    split,
-                ] = lse
+                lse_offset = (
+                    Int64(query_row) * Int64(num_heads) + Int64(head)
+                ) * Int64(output_lse.shape[2]) + Int64(split)
             else:
-                output_lse[query_row, head_base + gid] = lse
+                lse_offset = Int64(query_row) * Int64(num_heads) + Int64(head)
+            st_global_f32(get_ptr_as_int64(output_lse, lse_offset), lse)
 
 
 __all__ = [

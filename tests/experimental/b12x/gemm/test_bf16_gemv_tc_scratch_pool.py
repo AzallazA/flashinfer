@@ -1,141 +1,52 @@
-"""CPU unit tests for the consolidated bf16_gemv split-K scratch/flags pool."""
+"""CPU unit tests for caller-owned bf16_gemv TC split-K workspace (PR #183)."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
 import torch
 
+from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x.gemm.bf16_gemv import _preparation as gemv_prep
 from b12x.gemm.bf16_gemv import _tensor_core as tc
 from b12x.gemm.bf16_gemv._tuning import GemvConfig, GemvQuery
 
 
-@pytest.fixture(autouse=True)
-def _clean_tc_pools(monkeypatch):
-    monkeypatch.setattr(tc, "_TC_SPLITK_SCRATCH_POOLS", {})
-    monkeypatch.setattr(tc, "_TC_SPLITK_FLAGS_POOLS", {})
-    monkeypatch.setattr(tc, "_TC_SPLITK_BUFFERS", {})
+def test_no_process_global_tc_splitk_pools_or_stream_slots():
+    for attr in (
+        "_TC_SPLITK_SCRATCH_POOLS",
+        "_TC_SPLITK_FLAGS_POOLS",
+        "_TC_SPLITK_BUFFERS",
+        "_TC_CAPTURE_STREAMS",
+        "_TC_EAGER_STREAMS",
+        "tc_splitk_buffers",
+        "select_tc_splitk_stream_slot",
+    ):
+        assert not hasattr(tc, attr), f"retired global TC split-K symbol still exists: {attr}"
 
 
-def test_many_shapes_share_single_2mib_scratch_pool_and_16kib_flags_pool():
-    shapes = (
-        (1, 32, 5120, 16),
-        (1, 128, 5120, 8),
-        (1, 256, 5120, 8),
-        (1, 384, 5120, 8),
-        (1, 512, 5120, 8),
-        (1, 1024, 5120, 8),
-        (4, 1536, 5120, 8),
-        (8, 2048, 5120, 8),  # 128 * 8 * 1 * 512 = 512 KiB
-        (16, 1024, 5120, 8),  # 64 * 8 * 2 * 512 = 512 KiB
-        (32, 2048, 5120, 4),  # 128 * 4 * 4 * 512 = exact 1 MiB unified slot boundary
-    )
-    device = torch.device("cpu")
-    scratch_storages = set()
-    flags_storages = set()
-    slot0_scratch_ptrs = []
-    slot0_flags_ptrs = []
+def test_tc_splitk_workspace_bytes_packs_aligned_partials_and_flags():
+    for max_rows, n, split_k in (
+        (1, 32, 16),
+        (8, 2048, 8),
+        (16, 1024, 4),
+        (32, 2048, 8),
+    ):
+        partials = tc.tc_splitk_partials_bytes(max_rows, n, split_k)
+        flags = tc.tc_splitk_flags_bytes(n, split_k)
+        workspace = tc.tc_splitk_workspace_bytes(max_rows, n, split_k)
+        assert partials > 0
+        assert flags > 0
+        assert workspace == align_up(
+            align_up(partials, SCRATCH_ALIGN_BYTES) + flags, SCRATCH_ALIGN_BYTES
+        )
 
-    with torch.inference_mode():
-        for max_rows, n, k, split_k in shapes:
-            scratches, flags = tc.tc_splitk_buffers(device, max_rows, n, k, split_k)
-            assert len(scratches) == tc._TC_SPLITK_MAX_STREAMS == 4
-            assert len(flags) == tc._TC_SPLITK_MAX_STREAMS == 4
-
-            n_blocks = (n + 15) // 16
-            m_tiles = (max_rows + 7) // 8
-            expected_scratch_elems = n_blocks * split_k * m_tiles * 128
-            for slot in range(tc._TC_SPLITK_MAX_STREAMS):
-                sc = scratches[slot]
-                fl = flags[slot]
-                assert sc.shape == (expected_scratch_elems,)
-                assert sc.dtype == torch.float32
-                assert sc.is_contiguous()
-                assert not sc.is_inference()
-                assert sc.data_ptr() % 16 == 0
-                assert fl.shape == (n_blocks,)
-                assert fl.dtype == torch.uint32
-                assert fl.is_contiguous()
-                assert not fl.is_inference()
-                assert fl.data_ptr() % 4 == 0
-                assert torch.all(fl == 0)
-                scratch_storages.add(sc.untyped_storage().data_ptr())
-                flags_storages.add(fl.untyped_storage().data_ptr())
-
-            # All stream slots must occupy strictly disjoint byte ranges.
-            sc_intervals = sorted(
-                (s.data_ptr(), s.data_ptr() + s.numel() * s.element_size())
-                for s in scratches
-            )
-            fl_intervals = sorted(
-                (f.data_ptr(), f.data_ptr() + f.numel() * f.element_size())
-                for f in flags
-            )
-            for (_, end), (start, _) in zip(sc_intervals, sc_intervals[1:]):
-                assert end <= start
-            for (_, end), (start, _) in zip(fl_intervals, fl_intervals[1:]):
-                assert end <= start
-
-            slot0_scratch_ptrs.append(scratches[0].data_ptr())
-            slot0_flags_ptrs.append(flags[0].data_ptr())
-
-    # Every one of the 10 shapes must share the exact same single 4 MiB scratch pool
-    # and 16 KiB flags pool (and stable base pointer per stream slot).
-    assert len(scratch_storages) == 1
-    assert len(flags_storages) == 1
-    assert len(set(slot0_scratch_ptrs)) == 1
-    assert len(set(slot0_flags_ptrs)) == 1
-    assert len(tc._TC_SPLITK_SCRATCH_POOLS) == 1
-    assert len(tc._TC_SPLITK_FLAGS_POOLS) == 1
-    scratch_pool = next(iter(tc._TC_SPLITK_SCRATCH_POOLS.values()))
-    flags_pool = next(iter(tc._TC_SPLITK_FLAGS_POOLS.values()))
-    assert scratch_pool.numel() * scratch_pool.element_size() == 4 * 1024 * 1024
-    assert flags_pool.numel() * flags_pool.element_size() == 16 * 1024
+    assert tc.tc_splitk_partials_bytes(8, 512, 1) == 0
+    assert tc.tc_splitk_flags_bytes(512, 1) == 0
+    assert tc.tc_splitk_workspace_bytes(8, 512, 1) == 0
 
 
-def test_oversized_shape_uses_overflow_tier_without_moving_default_pool():
-    device = torch.device("cpu")
-    default_sc, default_fl = tc.tc_splitk_buffers(device, 8, 512, 5120, 8)
-    default_sc_ptr = default_sc[0].data_ptr()
-    default_fl_ptr = default_fl[0].data_ptr()
-
-    # 32 rows (m_tiles=4), N=2048 (n_blocks=128), split_k=8 -> 2 MiB per slot (> 1 MiB default).
-    big_sc, big_fl = tc.tc_splitk_buffers(device, 32, 2048, 5120, 8)
-    assert big_sc[0].numel() * 4 == 2 * 1024 * 1024
-    assert big_sc[0].untyped_storage().data_ptr() != default_sc[0].untyped_storage().data_ptr()
-    # Flags still fit in the shared default 8 KiB flags pool!
-    assert big_fl[0].untyped_storage().data_ptr() == default_fl[0].untyped_storage().data_ptr()
-    # Default pool pointers did not move (CUDA-graph safe).
-    default_sc_again, default_fl_again = tc.tc_splitk_buffers(device, 8, 512, 5120, 8)
-    assert default_sc_again[0].data_ptr() == default_sc_ptr
-    assert default_fl_again[0].data_ptr() == default_fl_ptr
-
-
-def test_capture_stream_pool_exhaustion_raises_cleanly(monkeypatch):
-    import cuda.bindings.driver as cuda
-
-    monkeypatch.setattr(tc, "_TC_CAPTURE_STREAMS", tc.OrderedDict())
-    monkeypatch.setattr(
-        tc.cuda,
-        "cuStreamGetCaptureInfo",
-        lambda _s: (
-            cuda.CUresult.CUDA_SUCCESS,
-            cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE,
-            42,
-        ),
-    )
-    assert tc.select_tc_splitk_stream_slot(0, 0x1001) == 0
-    assert tc.select_tc_splitk_stream_slot(0, 0x2002) == 1
-    assert tc.select_tc_splitk_stream_slot(0, 0x3003) == 2
-    assert tc.select_tc_splitk_stream_slot(0, 0x4004) == 3
-    assert tc.select_tc_splitk_stream_slot(0, 0x1001) == 0
-    with pytest.raises(RuntimeError, match="split-K stream pool exhausted"):
-        tc.select_tc_splitk_stream_slot(0, 0x5005)
-
-
-def test_preparation_memory_deduplicates_shared_pool_across_shapes():
+def test_preparation_declares_caller_scratch_not_persistent_memory():
     device_meta = SimpleNamespace(ordinal=0)
     q1 = GemvQuery(
         source_dtype="bfloat16",
@@ -168,17 +79,73 @@ def test_preparation_memory_deduplicates_shared_pool_across_shapes():
         bias_dtype=None,
     )
     cfg = GemvConfig(backend="tc", split_k=8)
-    p1 = gemv_prep.plan(q1)
-    p2 = gemv_prep.plan(q2)
+    m1 = gemv_prep.plan(q1)._memory_requirements(cfg, device_meta)
+    m2 = gemv_prep.plan(q2)._memory_requirements(cfg, device_meta)
 
-    m1_before = p1._memory_requirements(cfg, device_meta)
-    m2_before = p2._memory_requirements(cfg, device_meta)
-    assert [e.key for e in m1_before.persistent] == [
-        e.key for e in m2_before.persistent
-    ]
-    assert [e.required_nbytes for e in m1_before.persistent] == [4 * 1024 * 1024, 16 * 1024]
-    assert [e.resident_nbytes for e in m1_before.persistent] == [0, 0]
+    assert m1.persistent == ()
+    assert m2.persistent == ()
+    assert len(m1.scratch) == 1 and m1.scratch[0].name == "bf16_gemv.tc_splitk"
+    assert m1.scratch[0].nbytes == tc.tc_splitk_workspace_bytes(1, 512, 8)
+    assert len(m2.scratch) == 1 and m2.scratch[0].name == "bf16_gemv.tc_splitk"
+    assert m2.scratch[0].nbytes == tc.tc_splitk_workspace_bytes(8, 1024, 8)
 
-    tc.tc_splitk_buffers(torch.device("cpu"), 1, 512, 5120, 8)
-    m2_after = p2._memory_requirements(cfg, device_meta)
-    assert [e.resident_nbytes for e in m2_after.persistent] == [4 * 1024 * 1024, 16 * 1024]
+
+def test_gemv_execution_state_slices_workspace_and_supports_stream_local_fallback(
+    monkeypatch,
+):
+    zeroed = []
+    launched = []
+
+    monkeypatch.setattr(
+        "b12x._lib.utils.device.zero_u32_async",
+        lambda tensor, stream=None: zeroed.append((tensor, stream)),
+    )
+    monkeypatch.setattr(
+        "b12x.gemm.bf16_gemv._kernel._validate",
+        lambda x, weight, out, bias: None,
+    )
+
+    def fake_launcher(source, weight, out, bias, *, scratch, flags, alpha=None):
+        launched.append((scratch, flags))
+
+    query = GemvQuery(
+        source_dtype="bfloat16",
+        weight_dtype="bfloat16",
+        max_rows=8,
+        in_features=2048,
+        out_features=128,
+        source_contiguous=True,
+        source_aligned=True,
+        weight_contiguous=True,
+        weight_aligned=True,
+        output_dtype="bfloat16",
+        output_contiguous=True,
+        output_aligned=True,
+        bias_dtype=None,
+    )
+    state = gemv_prep._GemvExecutionState(
+        query=query,
+        device=torch.device("cpu"),
+        launcher=fake_launcher,
+        tc_split_k=4,
+        required_workspace=tc.tc_splitk_workspace_bytes(8, 128, 4),
+    )
+
+    src = torch.zeros((8, 2048), dtype=torch.bfloat16)
+    wt = torch.zeros((128, 2048), dtype=torch.bfloat16)
+    out = torch.empty((8, 128), dtype=torch.bfloat16)
+    ws = torch.full((state.required_workspace,), 0xFF, dtype=torch.uint8)
+
+    # 1) Caller-provided workspace is forwarded intact with flags=None (launcher slices & zeroes).
+    state.run(src, wt, out=out, workspace=ws)
+    sc0, fl0 = launched[-1]
+    assert sc0 is ws
+    assert fl0 is None
+
+    # 2) Omitted workspace allocates a fresh stream-local workspace (no global pool cap).
+    state.run(src, wt, out=out, workspace=None)
+    sc1, fl1 = launched[-1]
+    assert sc1 is not ws
+    assert sc1.dtype == torch.uint8
+    assert sc1.nbytes == state.required_workspace
+    assert fl1 is None

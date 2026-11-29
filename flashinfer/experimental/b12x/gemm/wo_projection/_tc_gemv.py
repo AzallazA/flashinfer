@@ -10,8 +10,6 @@ contiguous ``[tokens, groups * rank]`` BF16 intermediate activations directly fo
 
 from __future__ import annotations
 
-from threading import Lock
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -30,7 +28,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import cuda_stream_from_int_or_current, current_cuda_stream
+from b12x._lib.utils.device import (
+    cuda_stream_from_int_or_current,
+    current_cuda_stream,
+    zero_u32_async,
+)
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
     dsmem_partials_smem_bytes,
@@ -54,24 +56,6 @@ from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
 )
 
 _LANES = 32
-_WOA_FLAGS_LOCK = Lock()
-_WOA_FLAGS_CACHE: dict[tuple[int, int, int, int, int], torch.Tensor] = {}
-
-
-def _resolve_woa_flags(ordinal: int, flags, stream):
-    if flags is None:
-        return None
-    if isinstance(flags, tuple) or (isinstance(flags, torch.Tensor) and flags.ndim == 2):
-        from b12x.gemm.bf16_gemv._tensor_core import select_tc_splitk_stream_slot
-
-        if hasattr(stream, "cuda_stream"):
-            stream_ptr = int(stream.cuda_stream)
-        elif stream is not None:
-            stream_ptr = int(stream)
-        else:
-            stream_ptr = int(torch.cuda.current_stream(ordinal).cuda_stream)
-        return flags[select_tc_splitk_stream_slot(ordinal, stream_ptr)]
-    return flags
 
 
 def _align_up(value: int, alignment: int = 256) -> int:
@@ -95,55 +79,18 @@ def wo_a16_tc_gemv_splitk_bytes(
 def wo_a16_tc_gemv_flags_bytes(groups: int, rank: int, split_k: int) -> int:
     if int(split_k) <= 1:
         return 0
-    from b12x.gemm.bf16_gemv._tensor_core import _TC_SPLITK_MAX_STREAMS
-
-    return _TC_SPLITK_MAX_STREAMS * int(groups) * ((int(rank) + 15) // 16) * 4
+    return int(groups) * ((int(rank) + 15) // 16) * 4
 
 
 def wo_a16_tc_gemv_scratch_bytes(
     max_tokens: int, groups: int, rank: int, split_k: int = 1
 ) -> int:
-    return wo_a16_tc_gemv_tmp_bytes(max_tokens, groups, rank) + (
-        wo_a16_tc_gemv_splitk_bytes(max_tokens, groups, rank, split_k)
+    """Return total caller-owned scratch bytes (tmp + aligned split-K partials + flags)."""
+    return (
+        wo_a16_tc_gemv_tmp_bytes(max_tokens, groups, rank)
+        + wo_a16_tc_gemv_splitk_bytes(max_tokens, groups, rank, split_k)
+        + _align_up(wo_a16_tc_gemv_flags_bytes(groups, rank, split_k), 256)
     )
-
-
-def cached_wo_a16_tc_gemv_flags(
-    device: torch.device, groups: int, rank: int, group_width: int, split_k: int
-) -> torch.Tensor:
-    """Return a cached zero-initialized split-K completion-counter tensor.
-
-    ``GroupedWoaTCGemvKernel`` resets each counter back to zero on the final
-    split CTA before exit, so persistent zero-initialized flags require no
-    per-launch memset and remain CUDA-graph safe.
-
-    Like ``_mxfp8_tc_gemv`` and ``_nvfp4_tc_gemv``, allocates 4 stream-isolated
-    flag slots ``(4, n_blocks)`` indexed via ``select_tc_splitk_stream_slot``
-    so concurrent streams sharing a prepared plan never race on flags.
-    """
-    from b12x.gemm.bf16_gemv._tensor_core import (
-        _TC_SPLITK_MAX_STREAMS,
-        _tc_splitk_device_ordinal,
-    )
-
-    key = (
-        _tc_splitk_device_ordinal(device),
-        int(groups),
-        int(rank),
-        int(group_width),
-        int(split_k),
-    )
-    with _WOA_FLAGS_LOCK:
-        cached = _WOA_FLAGS_CACHE.get(key)
-        if cached is not None:
-            return cached
-        n_blocks = int(groups) * ((int(rank) + 15) // 16)
-        with torch.inference_mode(False):
-            flags = torch.zeros(
-                (_TC_SPLITK_MAX_STREAMS, n_blocks), dtype=torch.uint32, device=device
-            )
-        _WOA_FLAGS_CACHE[key] = flags
-        return flags
 
 
 @dsl_user_op
@@ -739,6 +686,10 @@ def _compile_grouped_woa_tc_gemv_cached(
             ),
         )
 
+    splitk_bytes = wo_a16_tc_gemv_splitk_bytes(max_m_tiles * 8, groups, rank, split_k)
+    flags_bytes = wo_a16_tc_gemv_flags_bytes(groups, rank, split_k)
+    required_splitk = splitk_bytes + _align_up(flags_bytes, 256)
+
     def run(
         source,
         positions,
@@ -750,11 +701,24 @@ def _compile_grouped_woa_tc_gemv_cached(
         flags,
         stream,
     ):
-        if split_k > 1 and not use_dsmem and (scratch is None or flags is None):
-            raise ValueError(
-                "split_k > 1 without DSMEM requires scratch and flags buffers"
-            )
-        flags = _resolve_woa_flags(ordinal, flags, stream)
+        cu_stream = cuda_stream_from_int_or_current(stream)
+        if split_k > 1 and not use_dsmem:
+            if scratch is None:
+                raise ValueError(
+                    "split_k > 1 without DSMEM requires scratch and flags buffers "
+                    "(or a combined workspace)"
+                )
+            if flags is None:
+                scratch_u8 = scratch.view(-1).view(torch.uint8)
+                if scratch_u8.numel() < required_splitk:
+                    raise ValueError(
+                        "split_k > 1 without DSMEM requires scratch and flags buffers "
+                        f"(or a combined workspace of {required_splitk} bytes, got {scratch_u8.numel()})"
+                    )
+                flags = scratch_u8[splitk_bytes : splitk_bytes + flags_bytes].view(
+                    torch.uint32
+                )
+                zero_u32_async(flags, cu_stream)
         pos_ptr = (
             make_ptr(
                 pos_ct,
@@ -783,14 +747,14 @@ def _compile_grouped_woa_tc_gemv_cached(
             )
             if scratch is not None
             else make_ptr(
-                Float32, tmp_out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
             )
         )
         fl_ptr = (
             make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
             if flags is not None
             else make_ptr(
-                Uint32, tmp_out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
             )
         )
         run_compiled(
@@ -823,7 +787,7 @@ def _compile_grouped_woa_tc_gemv_cached(
                 fl_ptr,
                 Int32(source.shape[0]),
                 cs_stride,
-                cuda_stream_from_int_or_current(stream),
+                cu_stream,
             ),
         )
 

@@ -274,6 +274,7 @@ def _query(
         autotune_effort=capture_autotune_effort().value,
         prequantized_input=capacity.input_format == "mxfp8",
         reserve_sms=capacity.reserve_sms,
+        skip_zero_scatter=capacity.skip_zero_scatter,
     )
 
 
@@ -402,6 +403,7 @@ def _lower_caps(
         ),
         swiglu_beta=_decode_scalar(query.swiglu_beta),
         prequantized_input=query.prequantized_input,
+        skip_zero_scatter=query.skip_zero_scatter,
         reserve_sms=(
             query.reserve_sms
             if query.reserve_sms is not None
@@ -943,15 +945,11 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
     }
 
 
-def _plan_shares_csf_sfb(plan, caps) -> bool:
-    """Return True when a prepared dynamic MoE plan supports sequential CSF SFB sharing."""
+def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
+    """Return True when a prepared dynamic MoE plan uses split-materialized phases."""
     from . import _impl
 
-    if (
-        not _impl.moe_share_csf_sfb_enabled()
-        or plan.implementation != "dynamic"
-        or plan.decode_config.csf_inline_scales
-    ):
+    if plan.implementation != "dynamic":
         return False
     dynamic = _dynamic_program_arguments(plan, caps)
     exact_m = plan.routed_rows // plan.num_topk
@@ -990,6 +988,19 @@ def _plan_shares_csf_sfb(plan, caps) -> bool:
         materialize_intermediate=materialize,
         tile_m=selected_tile_m,
     )
+
+
+def _plan_shares_csf_sfb(plan, caps) -> bool:
+    """Return True when a prepared dynamic MoE plan supports sequential CSF SFB sharing."""
+    from . import _impl
+
+    if (
+        not _impl.moe_share_csf_sfb_enabled()
+        or plan.implementation != "dynamic"
+        or plan.decode_config.csf_inline_scales
+    ):
+        return False
+    return _plan_uses_split_materialized_dynamic(plan, caps)
 
 
 @dataclass(frozen=True)
@@ -1305,11 +1316,17 @@ def _fused_moe_pdl_key(
     query_payload, config_payload, weight_payload, scale_counts, ordinal
 ):
     del query_payload, config_payload, weight_payload, scale_counts
-    from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_n256_tma_enabled
+    from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_n256_tma_enabled,
+        w4a8_p1_n128_enabled,
+        w4a8_pdl_enabled,
+    )
 
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
         w4a8_n256_tma_enabled(),
+        w4a8_pdl_enabled(ordinal),
+        w4a8_p1_n128_enabled(ordinal),
     )
 
 
@@ -1317,11 +1334,17 @@ def _fused_moe_split_phase_key(
     query_payload, config_payload, weight_payload, ordinal
 ):
     del query_payload, config_payload, weight_payload
-    from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_n256_tma_enabled
+    from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_n256_tma_enabled,
+        w4a8_p1_n128_enabled,
+        w4a8_pdl_enabled,
+    )
 
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
         w4a8_n256_tma_enabled(),
+        w4a8_pdl_enabled(ordinal),
+        w4a8_p1_n128_enabled(ordinal),
     )
 
 
@@ -1329,7 +1352,7 @@ def _fused_moe_split_phase_key(
 def compile_fused_moe_split_phases(
     query_payload, config_payload, weight_payload, ordinal
 ):
-    """Compile split-phase dynamic MoE kernels (frontend+FC1 and FC2) for CSF SFB sharing."""
+    """Compile split-phase dynamic MoE kernels (frontend+FC1 and FC2)."""
     from . import _impl
 
     query = _decode_query(query_payload)
@@ -1342,7 +1365,10 @@ def compile_fused_moe_split_phases(
     caps = _lower_caps(query, config, weight_plan, torch.device("cuda", ordinal))
     scratch = plan_tp_moe_scratch(caps, prewarm_launches=False)
     plan = scratch.launch_plan
-    if not _plan_shares_csf_sfb(plan, caps):
+    if not (
+        _plan_shares_csf_sfb(plan, caps)
+        or (caps.skip_zero_scatter and _plan_uses_split_materialized_dynamic(plan, caps))
+    ):
         return ()
     exact_m = plan.routed_rows // plan.num_topk
     dynamic = _dynamic_program_arguments(plan, caps)
@@ -1581,8 +1607,8 @@ class _FusedMoeState:
                 binding = replace(binding, csf_route_pack=True)
         return binding
 
-    def run(self, binding):
-        return binding.run()
+    def run(self, binding, *, pre_phase2_event: torch.cuda.Event | None = None):
+        return binding.run(pre_phase2_event=pre_phase2_event)
 
     def _check_route(self, route):
         if (
@@ -1693,8 +1719,8 @@ class _FusedMoeCapacityState:
             scales_expanded=kwargs.get("scales_expanded", False),
         ).bind(**kwargs)
 
-    def run(self, binding):
-        return binding.run()
+    def run(self, binding, *, pre_phase2_event: torch.cuda.Event | None = None):
+        return binding.run(pre_phase2_event=pre_phase2_event)
 
 
 def plan(
@@ -1933,6 +1959,10 @@ def plan(
                     )
                 )
             has_split_csf = any(item is not None for item in split_expansions)
+            needs_split_phases = has_split_csf or (
+                caps.skip_zero_scatter
+                and _plan_uses_split_materialized_dynamic(launch_plan, caps)
+            )
             return (
                 CompileJob.create(
                     "b12x.moe.fused_moe._preparation:compile_fused_moe",
@@ -1986,7 +2016,7 @@ def plan(
                             CompileJob.DEVICE_ORDINAL,
                         ),
                     )
-                    if has_split_csf
+                    if needs_split_phases
                     else ()
                 ),
                 *(
@@ -2057,6 +2087,17 @@ def plan(
                 launchers.extend(plane2)
                 launchers.extend(mapped_plane1)
                 launchers.extend(mapped_plane2)
+                launchers.extend(
+                    compile_fused_moe_split_phases(
+                        _program_query_payload(query),
+                        TUNING.encode_config(selection.config),
+                        weight_payload,
+                        device.ordinal,
+                    )
+                )
+            elif caps.skip_zero_scatter and _plan_uses_split_materialized_dynamic(
+                scratch.launch_plan, caps
+            ):
                 launchers.extend(
                     compile_fused_moe_split_phases(
                         _program_query_payload(query),

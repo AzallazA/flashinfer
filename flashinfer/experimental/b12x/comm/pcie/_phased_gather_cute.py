@@ -5,11 +5,14 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
 
-from ._cute_intrinsics import ld_relaxed_gpu_u32
+from ._cute_intrinsics import (
+    graph_epoch_arrive_serialized,
+    ld_relaxed_gpu_u32,
+    sync_threads_after_u32,
+)
 from ._dcp_a2a_cute import (
     _GRAPH_ARRIVED_INDEX,
     _GRAPH_EPOCH_INDEX,
-    _a2a_graph_epoch_arrive,
     _copy_16b,
     _copy_16b_addr,
 )
@@ -62,6 +65,7 @@ class PhasedGather(SelectedGather):
             generation = ld_relaxed_gpu_u32(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
             )
+            generation = sync_threads_after_u32(generation)
             bank = Int64(generation % Uint32(2)) * stride
             own_stage = self._staging_words(stages[self._rank] + bank)
             lane = Int32(tid) % Int32(32)
@@ -147,8 +151,9 @@ class PhasedGather(SelectedGather):
                         address, Int64((output + output_pack * Int64(4)).toint())
                     )
                 tile += step
+            cute.arch.sync_threads()
             if Int32(tid) == Int32(0):
-                _a2a_graph_epoch_arrive(
+                graph_epoch_arrive_serialized(
                     (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                     (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                     Uint32(8),

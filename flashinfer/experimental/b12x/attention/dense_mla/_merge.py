@@ -199,9 +199,10 @@ class DenseMlaMergeKernel:
                 split += Int32(1)
 
             inverse = Float32(inverse_storage[0])
-            output_offset = cute.crd2idx(
-                (query, head, dimension),
-                output.layout,
+            output_offset = (
+                Int64(query) * Int64(output.stride[0])
+                + Int64(head) * Int64(output.stride[1])
+                + Int64(dimension)
             )
             st_global_v2_u32(
                 get_ptr_as_int64(output, output_offset),

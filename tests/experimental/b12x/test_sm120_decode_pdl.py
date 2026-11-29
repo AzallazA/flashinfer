@@ -218,6 +218,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         "B12X_BF16_GEMV_PDL",
         "B12X_MLA_DECODE_PDL",
         "B12X_MLA_MERGE_PDL",
+        "B12X_MLA_PREFILL_PDL",
         "B12X_W4A8_COMPACT_PDL",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -266,6 +267,13 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             True,
         ),
         (
+            "compressed_sparse_mla_prefill",
+            compile_compressed_sparse_mla,
+            ({"q": 3}, {"c": 3}, 0),
+            "B12X_MLA_PREFILL_PDL",
+            True,
+        ),
+        (
             "sparse_mla_decode",
             compile_sparse_mla,
             ("fake_caps", 0, True),
@@ -280,11 +288,18 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             True,
         ),
         (
+            "sparse_mla_prefill",
+            compile_sparse_mla,
+            ("fake_caps_3", 0, True),
+            "B12X_MLA_PREFILL_PDL",
+            True,
+        ),
+        (
             "fused_moe",
             compile_fused_moe,
             ({"q": 1}, {"c": 1}, {"w": 1}, (1, 1), 0),
             "B12X_W4A8_COMPACT_PDL",
-            False,
+            True,
         ),
     ]
 
@@ -344,6 +359,45 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
                 else:
                     assert entry_global_on is entry_on
                     assert len(calls) == 2
+
+
+def test_prefill_mg_sm120_pdl_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """UnifiedPrefillMGKernel wires SM120 PDL gated by B12X_MLA_PREFILL_PDL (default ON)."""
+    from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+    from b12x.attention._shared.mla import io_mg, prefill_mg
+
+    monkeypatch.delenv("B12X_MLA_PREFILL_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    assert sm120_consumer_pdl_enabled(0, env_var="B12X_MLA_PREFILL_PDL", default=True)
+    monkeypatch.setenv("B12X_MLA_PREFILL_PDL", "0")
+    assert not sm120_consumer_pdl_enabled(
+        0, env_var="B12X_MLA_PREFILL_PDL", default=True
+    )
+    monkeypatch.delenv("B12X_MLA_PREFILL_PDL", raising=False)
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 89)
+    assert not sm120_consumer_pdl_enabled(
+        0, env_var="B12X_MLA_PREFILL_PDL", default=True
+    )
+
+    call_src = inspect.getsource(prefill_mg.UnifiedPrefillMGKernel.__call__)
+    dual_src = inspect.getsource(prefill_mg.UnifiedPrefillMGKernel.call_dual)
+    body_src = inspect.getsource(prefill_mg.UnifiedPrefillMGKernel._body)
+    launch_src = inspect.getsource(prefill_mg._sparse_mla_prefill_mg_flat_launch)
+    io_src = inspect.getsource(io_mg)
+
+    assert "use_pdl=self.use_pdl" in call_src
+    assert "use_pdl=self.use_pdl" in dual_src
+    wait_idx = body_src.index("cute.arch.griddepcontrol_wait()")
+    len_idx = body_src.index("section_len = Int32(topk_length[token_idx])")
+    dep_idx = body_src.index("cute.arch.griddepcontrol_launch_dependents()")
+    epilogue_idx = body_src.index("s7_epilogue(")
+    assert wait_idx < len_idx < dep_idx < epilogue_idx
+    assert "coherent_q_loads=self.use_pdl" in body_src
+    assert "coherent_loads=self.use_pdl" in body_src
+    assert "ld_global_v2_u32" in io_src
+    assert 'env_var="B12X_MLA_PREFILL_PDL"' in launch_src
+    assert 'key_field("use_pdl", int(use_pdl))' in launch_src
 
 
 def test_pdl_ast_contract_all_decode_kernels() -> None:

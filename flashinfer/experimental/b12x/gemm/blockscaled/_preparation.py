@@ -941,49 +941,6 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                     else resident.numel() * resident.element_size(),
                 )
             )
-        if (
-            config.mode == "a16"
-            and config.a16_backend == "tc_gemv"
-            and config.split_k > 1
-            and not uses_dsmem
-        ):
-            from b12x.gemm.bf16_gemv._tensor_core import _TC_SPLITK_MAX_STREAMS
-
-            n_per_cta = config.tile_n or 16
-            if query.recipe == "nvfp4":
-                from ._nvfp4_tc_gemv import _FLAGS_CACHE, nvfp4_tc_gemv_flags_bytes
-
-                fbytes = (
-                    nvfp4_tc_gemv_flags_bytes(
-                        query.out_features, config.split_k, n_per_cta
-                    )
-                    * _TC_SPLITK_MAX_STREAMS
-                )
-                flag_tag = "blockscaled.nvfp4_tc_gemv_flags"
-            else:
-                from ._mxfp8_tc_gemv import _FLAGS_CACHE, mxfp8_tc_gemv_flags_bytes
-
-                fbytes = (
-                    mxfp8_tc_gemv_flags_bytes(
-                        query.out_features, config.split_k, n_per_cta
-                    )
-                    * _TC_SPLITK_MAX_STREAMS
-                )
-                flag_tag = "blockscaled.mxfp8_tc_gemv_flags"
-            fkey = (
-                device.ordinal,
-                query.out_features,
-                query.padded_in_features,
-                config.split_k,
-                n_per_cta,
-            )
-            persistent.append(
-                PersistentMemory(
-                    (flag_tag, *fkey),
-                    fbytes,
-                    fbytes if fkey in _FLAGS_CACHE else 0,
-                )
-            )
         return MemoryRequirements(scratch, tuple(persistent))
 
     def materialize(selection, device):
@@ -1088,33 +1045,11 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                 selectors=config.tile_n != 4,
                 codec=query.recipe,
             )
-        tc_flags = None
-        if (
-            config.mode == "a16"
-            and config.a16_backend == "tc_gemv"
-            and config.split_k > 1
-            and not gemm_uses_dsmem
-        ):
-            if query.recipe == "nvfp4":
-                from ._nvfp4_tc_gemv import cached_nvfp4_tc_gemv_flags
-
-                tc_flags = cached_nvfp4_tc_gemv_flags(
-                    resolved_device,
-                    query.out_features,
-                    query.padded_in_features,
-                    config.split_k,
-                    config.tile_n or 16,
-                )
-            else:
-                from ._mxfp8_tc_gemv import cached_mxfp8_tc_gemv_flags
-
-                tc_flags = cached_mxfp8_tc_gemv_flags(
-                    resolved_device,
-                    query.out_features,
-                    query.padded_in_features,
-                    config.split_k,
-                    config.tile_n or 16,
-                )
+        # Split-K completion flags live inside the caller/owned scratch
+        # workspace and are zeroed per launch on the active stream, so
+        # concurrent multi-stream projections with identical shapes never alias.
+        # Keep ``tc_flags = None`` on ``_PackedExecutionState`` for callers that
+        # forward ``(workspace, state.tc_flags, stream)`` to ``compile_*_tc_gemv*``.
         return _PackedExecutionState(
             query,
             config,
@@ -1131,7 +1066,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             bases,
             short_core,
             lut,
-            tc_flags,
+            None,
         )
 
     return Plan(

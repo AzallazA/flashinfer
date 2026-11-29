@@ -222,7 +222,11 @@ def bind(plan: Plan, **kwargs: Any) -> Binding:
     )
 
 
-def run(*, binding: Binding):
+def run(
+    *,
+    binding: Binding,
+    pre_phase2_event: torch.cuda.Event | None = None,
+):
     """Run a binding through its prepared or heuristic native launch path."""
     plan = binding.plan
     if plan is not None:
@@ -235,7 +239,11 @@ def run(*, binding: Binding):
         from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
         if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-            from ._binding_ops import prepared_moe_out, scale_buffers
+            from ._binding_ops import (
+                prepared_moe_mxfp8_out,
+                prepared_moe_out,
+                scale_buffers,
+            )
 
             output = (
                 binding.output_cast_target
@@ -262,6 +270,29 @@ def run(*, binding: Binding):
                     binding.scales_expanded,
                 )
                 return output
+            if getattr(binding, "a_scales", None) is not None:
+                prepared_moe_mxfp8_out(
+                    binding.a,
+                    binding.a_scales,
+                    binding.topk_weights,
+                    binding.topk_ids,
+                    output,
+                    binding.compiler_scratch,
+                    *scale_buffers(binding),
+                    plan._handle,
+                    binding.input_scales_static,
+                    binding.fast_math,
+                    binding.activation_amax,
+                    binding.layer_idx,
+                    binding.route_expert_map,
+                    binding.output_expert_map,
+                    binding.scales_expanded,
+                    binding.compiler_a4_prefill,
+                    binding.skip_zero_scatter,
+                    binding.pre_phase2_stream,
+                    0,
+                )
+                return output
             prepared_moe_out(
                 binding.a,
                 binding.topk_weights,
@@ -278,13 +309,16 @@ def run(*, binding: Binding):
                 binding.output_expert_map,
                 binding.scales_expanded,
                 binding.compiler_a4_prefill,
+                binding.skip_zero_scatter,
+                binding.pre_phase2_stream,
+                0,
             )
             return output
     from ._token_outer import TokenOuterBinding
 
     if isinstance(binding, TokenOuterBinding):
         return binding.run()
-    return _run(binding=binding)
+    return _run(binding=binding, pre_phase2_event=pre_phase2_event)
 
 
 def expand_scales(experts: PreparedExperts) -> bool:

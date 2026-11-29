@@ -223,33 +223,30 @@ def test_graph_epoch_uses_only_barrier_record_padding() -> None:
 
 
 def test_a2a_graph_epoch_tail_uses_serialized_stream_fast_path() -> None:
+    from b12x.comm.interleaved_topk import _cute as interleaved_topk
     from b12x.comm.pcie import _cute_intrinsics, _dcp_a2a_cute as kernels
 
-    source = inspect.getsource(kernels._a2a_graph_epoch_arrive)
-    assert "setp.eq.u32 single_block, $2, 1;" in source
-    assert "@single_block bra a2a_epoch_advance;" in source
-    assert source.count("atom.global.add.u32") == 1
-    assert "atom.global.add.u32 prior, [$1], 1;" in source
-    assert "st.global.u32 [$1], 0;" in source
-    assert "ld.global.u32 generation, [$0];" in source
-    assert "st.global.u32 [$0], generation;" in source
-    assert "fence.sc.gpu" not in source
-    assert (
-        "generation"
-        not in inspect.signature(kernels._a2a_graph_epoch_arrive).parameters
-    )
+    # All three legacy unscoped epoch helpers have been retired in favor of
+    # GPU-scope graph_epoch_arrive_serialized.
+    assert not hasattr(kernels, "_a2a_graph_epoch_arrive")
+    assert not hasattr(_cute_intrinsics, "graph_epoch_arrive")
+    assert not hasattr(interleaved_topk, "_advance_graph_epoch")
 
-    assert "_a2a_graph_epoch_arrive(" in inspect.getsource(
-        kernels._LseReduceScatterLaunch.kernel
-    )
-    assert "_a2a_graph_epoch_arrive(" in inspect.getsource(
-        kernels._AllGatherHeadsLaunch.kernel
-    )
+    source = inspect.getsource(_cute_intrinsics.graph_epoch_arrive_serialized)
+    assert source.count("atom.release.gpu.global.inc.u32") == 1
+    assert "atom.global.add" not in source
+    assert "fence.acquire.gpu;" in source
+    assert "ld.relaxed.gpu.global.u32" in source
+    assert "st.relaxed.gpu.global.u32 [$0]," in source
 
-    # OneShot and TwoShot retain the stronger shared primitive.
-    shared_source = inspect.getsource(_cute_intrinsics.graph_epoch_arrive)
-    assert "fence.sc.gpu" in shared_source
-    assert shared_source.count("atom.global.add.u32") == 2
+    for kernel_fn in (
+        kernels._LseReduceScatterLaunch.kernel,
+        kernels._AllGatherHeadsLaunch.gather,
+        kernels._AllGatherPairLaunch.kernel,
+    ):
+        ksrc = inspect.getsource(kernel_fn)
+        assert "sync_threads_after_u32(generation)" in ksrc
+        assert "graph_epoch_arrive_serialized(" in ksrc
 
 
 def test_a2a_epoch_change_bumps_both_compile_specs() -> None:
@@ -259,12 +256,12 @@ def test_a2a_epoch_change_bumps_both_compile_specs() -> None:
         (
             kernels._get_compiled_lse_reduce_scatter,
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            35,
+            42,
         ),
         (
             kernels._get_compiled_all_gather_heads,
             "comm.pcie.dcp_a2a.all_gather_heads",
-            14,
+            16,
         ),
     )
     for launcher, identity, version in identities:

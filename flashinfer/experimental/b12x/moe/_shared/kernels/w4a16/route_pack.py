@@ -56,12 +56,11 @@ def _pack_topk_routes_sorted_kernel(
     routes = tl.arange(0, triton.next_power_of_2(NUMEL_CAPACITY))
     raw_ids = tl.load(topk_ids + routes, mask=routes < live_numel, other=-1)
     valid = (routes < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
-    ids = raw_ids
+    ids = tl.where(valid, raw_ids, 0).to(tl.int32)
     if HAS_EXPERT_MAP:
-        safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
-        ids = tl.load(expert_map + safe_ids, mask=valid, other=-1)
+        ids = tl.load(expert_map + ids, mask=valid, other=-1)
         valid = valid & (ids >= 0) & (ids < NUM_EXPERTS)
-    ids = ids.to(tl.int32)
+        ids = tl.where(valid, ids, 0).to(tl.int32)
     key_dtype: tl.constexpr = (
         tl.int32
         if (NUM_EXPERTS + 1) * triton.next_power_of_2(NUMEL_CAPACITY) <= 2**31
@@ -125,12 +124,11 @@ def _w4a16_route_count_kernel(
     offsets = pid * BLOCK_T + tl.arange(0, BLOCK_T)
     raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
     valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
-    ids = raw_ids
+    ids = tl.where(valid, raw_ids, 0).to(tl.int32)
     if HAS_EXPERT_MAP:
-        safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
-        ids = tl.load(expert_map + safe_ids, mask=valid, other=-1)
+        ids = tl.load(expert_map + ids, mask=valid, other=-1)
         valid = valid & (ids >= 0) & (ids < NUM_EXPERTS)
-    ids = ids.to(tl.int32)
+        ids = tl.where(valid, ids, 0).to(tl.int32)
     tl.atomic_add(counts + ids, 1, sem="relaxed", mask=valid)
 
 
@@ -295,12 +293,11 @@ def _pack_topk_routes_small_prefix_kernel(
         offsets = start + route_offsets
         raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
         valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
-        ids = raw_ids
+        ids = tl.where(valid, raw_ids, 0).to(tl.int32)
         if HAS_EXPERT_MAP:
-            safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
-            ids = tl.load(expert_map + safe_ids, mask=valid, other=-1)
+            ids = tl.load(expert_map + ids, mask=valid, other=-1)
             valid = valid & (ids >= 0) & (ids < NUM_EXPERTS)
-        ids = ids.to(tl.int32)
+            ids = tl.where(valid, ids, 0).to(tl.int32)
         tl.atomic_add(expert_counts + ids, 1, sem="relaxed", mask=valid)
     tl.debug_barrier()
 
@@ -365,12 +362,11 @@ def _pack_topk_routes_sort_kernel(
     offsets = pid * BLOCK_T + tl.arange(0, BLOCK_T)
     raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
     valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
-    ids = raw_ids
+    ids = tl.where(valid, raw_ids, 0).to(tl.int32)
     if HAS_EXPERT_MAP:
-        safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
-        ids = tl.load(expert_map + safe_ids, mask=valid, other=-1)
+        ids = tl.load(expert_map + ids, mask=valid, other=-1)
         valid = valid & (ids >= 0) & (ids < NUM_EXPERTS)
-    ids = ids.to(tl.int32)
+        ids = tl.where(valid, ids, 0).to(tl.int32)
 
     ranks = tl.atomic_add(expert_offsets + ids, 1, sem="relaxed", mask=valid)
     tl.store(packed_route_indices + ranks, offsets, mask=valid)

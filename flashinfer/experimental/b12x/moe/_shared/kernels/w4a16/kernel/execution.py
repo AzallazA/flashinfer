@@ -1048,8 +1048,14 @@ def run_w4a16_moe(
         and prefer_tc_decode
     )
     if use_tc_decode and topk_ids.dtype != torch.int32:
-        # The inline direct-topk route path needs int32 route indices.
-        topk_ids = topk_ids.to(torch.int32)
+        # The inline direct-topk route path needs int32 route indices; validate
+        # full-width int64 IDs before narrowing so out-of-range values cannot
+        # wrap into valid expert IDs.
+        id_limit = (
+            route_num_experts if expert_map is not None else int(prepared.num_experts)
+        )
+        valid_ids = (topk_ids >= 0) & (topk_ids < id_limit)
+        topk_ids = torch.where(valid_ids, topk_ids, -1).to(torch.int32)
 
     mapped_direct = expert_map is not None
     direct_m_cap = (

@@ -385,3 +385,36 @@ def test_mxfp4_explicit_layout_preserves_source_and_rejects_a_partial_mma_tile()
             n=352,
             w4a16_layout=PreparedWeightLayout.MMA_PACKED,
         )
+
+
+def test_dynamic_reserve_sms_scales_ctas_by_blocks_per_sm():
+    from b12x.moe.fused_moe._impl import _apply_dynamic_reserve_sms
+
+    # 1 CTA/SM full grid: leaves reserve_sms SMs free.
+    assert (
+        _apply_dynamic_reserve_sms(188, num_sm=188, blocks_per_sm=1, reserve_sms=8)
+        == 180
+    )
+    # 2 CTAs/SM full grid: reserving 8 SMs must remove 16 CTAs (not 8).
+    assert (
+        _apply_dynamic_reserve_sms(376, num_sm=188, blocks_per_sm=2, reserve_sms=8)
+        == 360
+    )
+    assert (
+        _apply_dynamic_reserve_sms(96, num_sm=48, blocks_per_sm=2, reserve_sms=8) == 80
+    )
+    # Small task-capped grids already leave >= reserve_sms SMs free; do not slash them.
+    assert (
+        _apply_dynamic_reserve_sms(16, num_sm=188, blocks_per_sm=2, reserve_sms=8) == 16
+    )
+    # Large reserve_sms >= effective_mac must still enforce the remaining SM cap.
+    assert (
+        _apply_dynamic_reserve_sms(32, num_sm=48, blocks_per_sm=1, reserve_sms=40) == 8
+    )
+    assert (
+        _apply_dynamic_reserve_sms(32, num_sm=48, blocks_per_sm=1, reserve_sms=0) == 32
+    )
+    with pytest.raises(ValueError, match="reserve_sms"):
+        _apply_dynamic_reserve_sms(188, num_sm=188, blocks_per_sm=1, reserve_sms=188)
+    with pytest.raises(ValueError, match="reserve_sms"):
+        _apply_dynamic_reserve_sms(188, num_sm=188, blocks_per_sm=1, reserve_sms=-1)

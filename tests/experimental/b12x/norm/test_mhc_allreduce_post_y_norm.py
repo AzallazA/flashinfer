@@ -1933,3 +1933,14 @@ def test_cluster_allreduce_post_y_norm_live_multi_gpu(hidden: int, tokens: int):
         nprocs=world_size,
         join=True,
     )
+
+
+def test_cluster_allreduce_post_y_norm_orders_cluster_and_cta_sync_before_pdl_release():
+    """PDL launch_dependents must follow cluster_wait() and sync_threads()."""
+    import inspect
+
+    src = inspect.getsource(_split_lagged_mod.ClusterMhcAllReducePostYNorm.kernel)
+    cluster_wait_idx = src.rindex("cute.arch.cluster_wait()")
+    sync_idx = src.rindex("cute.arch.sync_threads()")
+    pdl_idx = src.rindex("cute.arch.griddepcontrol_launch_dependents()")
+    assert cluster_wait_idx < sync_idx < pdl_idx

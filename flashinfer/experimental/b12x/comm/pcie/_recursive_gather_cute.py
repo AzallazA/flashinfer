@@ -9,12 +9,15 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_u32,
     st_global_v4_u32,
 )
-from ._cute_intrinsics import ld_relaxed_gpu_u32
+from ._cute_intrinsics import (
+    graph_epoch_arrive_serialized,
+    ld_relaxed_gpu_u32,
+    sync_threads_after_u32,
+)
 from ._dcp_a2a_cute import (
     _GRAPH_ARRIVED_INDEX,
     _GRAPH_EPOCH_INDEX,
     _MAX_BLOCKS,
-    _a2a_graph_epoch_arrive,
     _copy_16b,
 )
 from ._dcp_cute_common import (
@@ -59,6 +62,7 @@ def _run_lane_ring4_sw4_tp16(
     generation = ld_relaxed_gpu_u32(
         (signals[op._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
     )
+    generation = sync_threads_after_u32(generation)
     slot = generation % Uint32(2)
     tag = generation + Uint32(1)
     bank = Int64(slot) * stride
@@ -180,8 +184,9 @@ def _run_lane_ring4_sw4_tp16(
                 st_global_v4_u32((output + out_p * Int64(4)).toint(), *words)
                 idx += step
 
+    cute.arch.sync_threads()
     if Int32(tid) == Int32(0):
-        _a2a_graph_epoch_arrive(
+        graph_epoch_arrive_serialized(
             (signals[op._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
             (signals[op._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
             Uint32(op.blocks),
@@ -325,6 +330,7 @@ class RecursiveGather(SelectedGather):
                 generation = ld_relaxed_gpu_u32(
                     (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
                 )
+                generation = sync_threads_after_u32(generation)
                 bank = Int64(generation % Uint32(2)) * stride
                 local = self._staging_words(stages[self._rank] + bank)
                 lane = Int32(tid) % Int32(32)
@@ -441,8 +447,9 @@ class RecursiveGather(SelectedGather):
                                 (output + out_p * Int64(4)).toint(), *words
                             )
                     tile += step
+                cute.arch.sync_threads()
                 if Int32(tid) == Int32(0):
-                    _a2a_graph_epoch_arrive(
+                    graph_epoch_arrive_serialized(
                         (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                         (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                         Uint32(active),
@@ -456,6 +463,7 @@ class RecursiveGather(SelectedGather):
             generation = ld_relaxed_gpu_u32(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
             )
+            generation = sync_threads_after_u32(generation)
             bank = Int64(generation % Uint32(2)) * stride
             local = self._staging_words(stages[self._rank] + bank)
             lane = Int32(tid) % Int32(32)
@@ -590,8 +598,9 @@ class RecursiveGather(SelectedGather):
                         self._pair_barrier(signals, peer, block, tid)
                     else:
                         cute.arch.sync_threads()
+            cute.arch.sync_threads()
             if Int32(tid) == Int32(0):
-                _a2a_graph_epoch_arrive(
+                graph_epoch_arrive_serialized(
                     (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                     (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                     Uint32(self.blocks),

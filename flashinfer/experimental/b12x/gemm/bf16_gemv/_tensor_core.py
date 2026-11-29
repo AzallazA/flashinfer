@@ -13,9 +13,6 @@ CTA before exit (CUDA-graph safe).
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from threading import Lock
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -35,7 +32,8 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+from b12x._lib.utils.device import current_cuda_stream, zero_u32_async
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
     dsmem_partials_smem_bytes,
@@ -52,85 +50,22 @@ TC_K_MULTIPLE = 32
 TC_SPLIT_K_VALUES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 28, 40, 56, 80)
 _LANES = 32
 
-_TC_SPLITK_MAX_STREAMS = 4
-# Fixed-capacity per-device pool tiers: 4 stream slots x 1 MiB = 4 MiB (two
-# VMM granules, vs 6 MiB previously), unifying every decode shape up to 2048
-# CTA-tiles across main + up to 3 concurrent side streams in CUDA graph capture
-# without moving captured pointers. Larger shapes fall back to a shared
-# power-of-two tier.
-_TC_SPLITK_DEFAULT_SCRATCH_SLOT_BYTES = 1024 * 1024
-_TC_SPLITK_DEFAULT_FLAGS_SLOT_ELEMS = 1024
-_TC_SPLITK_POOL_LOCK = Lock()
-_TC_SPLITK_SCRATCH_POOLS: dict[tuple[int, int], torch.Tensor] = {}
-_TC_SPLITK_FLAGS_POOLS: dict[tuple[int, int], torch.Tensor] = {}
-_TC_SPLITK_BUFFERS: dict[
-    tuple[int, int, int, int, int],
-    tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]],
-] = {}
-_TC_CAPTURE_STREAMS_MAX_ENTRIES = 64
-_TC_CAPTURE_STREAMS: OrderedDict[tuple[int, int], dict[int, int]] = OrderedDict()
-_TC_EAGER_STREAMS: dict[int, dict[int, int]] = {}
-
-
-def _tc_splitk_device_ordinal(device: torch.device) -> int:
-    """Resolve a torch.device ordinal without collapsing unset indices to 0."""
-    if device.index is not None:
-        return int(device.index)
-    if device.type == "cuda":
-        return int(torch.cuda.current_device())
-    return 0
-
-
-def select_tc_splitk_stream_slot(device_ordinal: int, stream_ptr: int) -> int:
-    """Assign each concurrent stream inside a CUDA graph capture a disjoint buffer slot.
-
-    Prevent concurrent side-stream and main-stream split-K TC-GEMV launches of the same
-    shape (e.g. ``compressor.project_gates`` on a side stream beside ``compressor.project_values``
-    on the main stream) from racing on a shared process-global scratch/flags buffer.
-    """
-    ordinal = int(device_ordinal)
-    stream_ptr = int(stream_ptr)
-    res = cuda.cuStreamGetCaptureInfo(cuda.CUstream(stream_ptr))
-    if (
-        res[0] == cuda.CUresult.CUDA_SUCCESS
-        and res[1] == cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
-    ):
-        cap_id = int(res[2])
-        cap_key = (ordinal, cap_id)
-        with _TC_SPLITK_POOL_LOCK:
-            mapping = _TC_CAPTURE_STREAMS.get(cap_key)
-            if mapping is None:
-                mapping = {stream_ptr: 0}
-                _TC_CAPTURE_STREAMS[cap_key] = mapping
-                while len(_TC_CAPTURE_STREAMS) > _TC_CAPTURE_STREAMS_MAX_ENTRIES:
-                    _TC_CAPTURE_STREAMS.popitem(last=False)
-                return 0
-            _TC_CAPTURE_STREAMS.move_to_end(cap_key)
-            slot = mapping.get(stream_ptr)
-            if slot is None:
-                slot = len(mapping)
-                if slot >= _TC_SPLITK_MAX_STREAMS:
-                    raise RuntimeError(
-                        f"split-K stream pool exhausted ({_TC_SPLITK_MAX_STREAMS} concurrent streams in capture)"
-                    )
-                mapping[stream_ptr] = slot
-            return slot
-    with _TC_SPLITK_POOL_LOCK:
-        mapping = _TC_EAGER_STREAMS.setdefault(ordinal, {})
-        slot = mapping.get(stream_ptr)
-        if slot is None:
-            slot = len(mapping) % _TC_SPLITK_MAX_STREAMS
-            mapping[stream_ptr] = slot
-        return slot
-
 
 def tc_chunk_k(k: int) -> int:
     """Return K-elements per warp chunk (64 when K >= 256 and K % 64 == 0, else 32)."""
     return 64 if (int(k) >= 256 and int(k) % 64 == 0) else 32
 
 
+def tc_splitk_partials_bytes(max_rows: int, n: int, split_k: int) -> int:
+    if int(split_k) <= 1:
+        return 0
+    n_blocks = (int(n) + 15) // 16
+    m_tiles = (int(max_rows) + 7) // 8
+    return align_up(n_blocks * int(split_k) * m_tiles * 128 * 4, SCRATCH_ALIGN_BYTES)
+
+
 def tc_splitk_scratch_bytes(max_rows: int, n: int, split_k: int) -> int:
-    if split_k <= 1:
+    if int(split_k) <= 1:
         return 0
     n_blocks = (int(n) + 15) // 16
     m_tiles = (int(max_rows) + 7) // 8
@@ -138,110 +73,18 @@ def tc_splitk_scratch_bytes(max_rows: int, n: int, split_k: int) -> int:
 
 
 def tc_splitk_flags_bytes(n: int, split_k: int) -> int:
-    if split_k <= 1:
+    if int(split_k) <= 1:
         return 0
     return ((int(n) + 15) // 16) * 4
 
 
-def _tc_splitk_scratch_tier_bytes(scratch_bytes: int) -> int:
-    required = int(scratch_bytes)
-    if required <= _TC_SPLITK_DEFAULT_SCRATCH_SLOT_BYTES:
-        return _TC_SPLITK_DEFAULT_SCRATCH_SLOT_BYTES
-    return 1 << (required - 1).bit_length()
-
-
-def _tc_splitk_flags_tier_elems(n_blocks: int) -> int:
-    required = int(n_blocks)
-    if required <= _TC_SPLITK_DEFAULT_FLAGS_SLOT_ELEMS:
-        return _TC_SPLITK_DEFAULT_FLAGS_SLOT_ELEMS
-    return 1 << (required - 1).bit_length()
-
-
-def tc_splitk_pool_memory(
-    device_ordinal: int, max_rows: int, n: int, split_k: int
-) -> tuple[tuple[tuple[object, ...], int, int], ...]:
-    """Return shared persistent pool accounting entries for split-K TC-GEMV."""
-    if split_k <= 1:
-        return ()
-    ordinal = int(device_ordinal)
-    n_blocks = (int(n) + 15) // 16
-    scratch_tier = _tc_splitk_scratch_tier_bytes(
-        tc_splitk_scratch_bytes(max_rows, n, split_k)
+def tc_splitk_workspace_bytes(max_rows: int, n: int, split_k: int) -> int:
+    """Return total caller-owned scratch bytes (aligned partials + flags)."""
+    if int(split_k) <= 1:
+        return 0
+    return tc_splitk_partials_bytes(max_rows, n, split_k) + align_up(
+        tc_splitk_flags_bytes(n, split_k), SCRATCH_ALIGN_BYTES
     )
-    flags_tier = _tc_splitk_flags_tier_elems(n_blocks)
-    scratch_total = scratch_tier * _TC_SPLITK_MAX_STREAMS
-    flags_total = flags_tier * 4 * _TC_SPLITK_MAX_STREAMS
-    scratch_key = (ordinal, scratch_tier)
-    flags_key = (ordinal, flags_tier)
-    with _TC_SPLITK_POOL_LOCK:
-        scratch_resident = (
-            scratch_total if scratch_key in _TC_SPLITK_SCRATCH_POOLS else 0
-        )
-        flags_resident = flags_total if flags_key in _TC_SPLITK_FLAGS_POOLS else 0
-    return (
-        (
-            ("bf16_gemv.tc_splitk.scratch", ordinal, scratch_tier),
-            scratch_total,
-            scratch_resident,
-        ),
-        (
-            ("bf16_gemv.tc_splitk.flags", ordinal, flags_tier),
-            flags_total,
-            flags_resident,
-        ),
-    )
-
-
-def tc_splitk_buffers(
-    device: torch.device, max_rows: int, n: int, k: int, split_k: int
-) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
-    """Return stream-isolated views sliced from fixed-capacity per-device pools.
-
-    All shapes that fit within a pool tier share one contiguous backing tensor
-    per device (one 2 MiB granule for the default tier), avoiding per-shape VMM
-    fragmentation while keeping captured CUDA-graph pointers permanently stable.
-    """
-    ordinal = _tc_splitk_device_ordinal(device)
-    n_blocks = (int(n) + 15) // 16
-    m_tiles = (int(max_rows) + 7) // 8
-    scratch_elems = n_blocks * int(split_k) * m_tiles * 128
-    scratch_bytes = scratch_elems * 4
-    scratch_tier = _tc_splitk_scratch_tier_bytes(scratch_bytes)
-    flags_tier = _tc_splitk_flags_tier_elems(n_blocks)
-    key = (ordinal, int(n), int(k), m_tiles, int(split_k))
-    with _TC_SPLITK_POOL_LOCK:
-        cached = _TC_SPLITK_BUFFERS.get(key)
-        if cached is not None:
-            return cached
-        scratch_pool_key = (ordinal, scratch_tier)
-        scratch_pool = _TC_SPLITK_SCRATCH_POOLS.get(scratch_pool_key)
-        if scratch_pool is None:
-            with torch.inference_mode(False):
-                scratch_pool = torch.empty(
-                    (_TC_SPLITK_MAX_STREAMS, scratch_tier // 4),
-                    dtype=torch.float32,
-                    device=device,
-                )
-            _TC_SPLITK_SCRATCH_POOLS[scratch_pool_key] = scratch_pool
-        flags_pool_key = (ordinal, flags_tier)
-        flags_pool = _TC_SPLITK_FLAGS_POOLS.get(flags_pool_key)
-        if flags_pool is None:
-            with torch.inference_mode(False):
-                flags_pool = torch.zeros(
-                    (_TC_SPLITK_MAX_STREAMS, flags_tier),
-                    dtype=torch.uint32,
-                    device=device,
-                )
-            _TC_SPLITK_FLAGS_POOLS[flags_pool_key] = flags_pool
-        scratches = tuple(
-            scratch_pool[slot, :scratch_elems]
-            for slot in range(_TC_SPLITK_MAX_STREAMS)
-        )
-        flags = tuple(
-            flags_pool[slot, :n_blocks] for slot in range(_TC_SPLITK_MAX_STREAMS)
-        )
-        _TC_SPLITK_BUFFERS[key] = (scratches, flags)
-        return scratches, flags
 
 
 @dsl_user_op
@@ -798,31 +641,51 @@ def _compile_tc_projection_cached(
             ),
         )
 
+    partials_bytes = tc_splitk_partials_bytes(max_m_tiles * 8, n, split_k)
+    flags_bytes = tc_splitk_flags_bytes(n, split_k)
+    required_workspace = tc_splitk_workspace_bytes(max_m_tiles * 8, n, split_k)
+
     def run(x, weight, out, bias=None, *, scratch=None, flags=None, alpha=1.0):
         del bias
-        if split_k > 1 and not use_dsmem and (scratch is None or flags is None):
-            raise ValueError(
-                "split_k > 1 without DSMEM requires scratch and flags buffers"
-            )
         with torch.cuda.device(ordinal):
-            stream_ptr = int(torch.cuda.current_stream(ordinal).cuda_stream)
-            if isinstance(scratch, tuple):
-                slot = select_tc_splitk_stream_slot(ordinal, stream_ptr)
-                scratch = scratch[slot]
-                if isinstance(flags, tuple):
-                    flags = flags[slot]
-            elif isinstance(flags, tuple):
-                slot = select_tc_splitk_stream_slot(ordinal, stream_ptr)
-                flags = flags[slot]
+            cu_stream = current_cuda_stream()
+            if split_k > 1 and not use_dsmem:
+                if scratch is None:
+                    raise ValueError(
+                        "split_k > 1 without DSMEM requires scratch and flags buffers "
+                        "(or a combined workspace)"
+                    )
+                if flags is None:
+                    scratch_u8 = scratch.view(-1).view(torch.uint8)
+                    if scratch_u8.numel() < required_workspace:
+                        raise ValueError(
+                            "split_k > 1 without DSMEM requires scratch and flags buffers "
+                            f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
+                        )
+                    flags = scratch_u8[
+                        partials_bytes : partials_bytes + flags_bytes
+                    ].view(torch.uint32)
+                    zero_u32_async(flags, cu_stream)
             sc_ptr = (
-                make_ptr(Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+                make_ptr(
+                    Float32,
+                    scratch.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
                 if scratch is not None
-                else make_ptr(Float32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
+                else make_ptr(
+                    Float32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
             )
             fl_ptr = (
-                make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
+                make_ptr(
+                    Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
                 if flags is not None
-                else make_ptr(Uint32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
+                else make_ptr(
+                    Uint32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
             )
             run_compiled(
                 raw,
@@ -837,7 +700,7 @@ def _compile_tc_projection_cached(
                     Int64(weight.stride(0)),
                     Int64(out.stride(0)),
                     Float32(float(alpha)),
-                    current_cuda_stream(),
+                    cu_stream,
                 ),
             )
 

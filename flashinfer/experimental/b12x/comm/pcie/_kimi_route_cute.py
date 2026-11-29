@@ -17,7 +17,11 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.utils.device import current_cuda_stream
-from ._cute_intrinsics import ld_relaxed_gpu_u32
+from ._cute_intrinsics import (
+    graph_epoch_arrive_serialized,
+    ld_relaxed_gpu_u32,
+    sync_threads_after_u32,
+)
 from ._island_rs_cute import (
     _fence_sc_sys,
     _load_acquire_sys_u32,
@@ -28,7 +32,6 @@ from ._dcp_a2a_cute import (
     _GRAPH_EPOCH_INDEX,
     _MAX_BLOCKS,
     _SLOT_ALIGNMENT,
-    _a2a_graph_epoch_arrive,
     _copy_16b,
     _u32_ptr,
     _u8_ptr,
@@ -205,6 +208,7 @@ class GatherRouterTopK(_DCPA2ABase):
             epoch = ld_relaxed_gpu_u32(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
             )
+            epoch = sync_threads_after_u32(epoch)
             slot_offset = (
                 Int64(epoch % Uint32(2)) * Int64(stride) * Int64(_SLOT_ALIGNMENT)
             )
@@ -403,7 +407,7 @@ class GatherRouterTopK(_DCPA2ABase):
         if cutlass.const_expr(self._device_slot_selection):
             if tid == 0:
                 flags = signals[self._rank]
-                _a2a_graph_epoch_arrive(
+                graph_epoch_arrive_serialized(
                     (flags + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                     (flags + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                     Uint32(self._rows),
@@ -526,7 +530,7 @@ def compile_row_route(rank, device_slot_selection, rows=4):
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.row_gather_kimi_topk",
-            9,
+            10,
             (rank, device_slot_selection, rows),
             labels=("rank", "device_slot_selection", "rows"),
         ),

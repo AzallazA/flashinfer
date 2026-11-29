@@ -60,6 +60,7 @@ class MoeDecodeQuery:
     autotune_effort: str = "default"
     prequantized_input: bool = False
     reserve_sms: int | None = None
+    skip_zero_scatter: bool = False
 
     def to_dict(self) -> dict[str, object]:
         d = {
@@ -102,6 +103,8 @@ class MoeDecodeQuery:
             d["prequantized_input"] = True
         if self.reserve_sms is not None:
             d["reserve_sms"] = self.reserve_sms
+        if self.skip_zero_scatter:
+            d["skip_zero_scatter"] = True
         return d
 
 

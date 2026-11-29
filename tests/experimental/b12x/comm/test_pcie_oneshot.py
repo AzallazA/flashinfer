@@ -3415,6 +3415,7 @@ def test_oneshot_pdl_resolved_outside_program_cache(monkeypatch):
         device_index,
         has_addend,
         wait_nanosleep_ns,
+        x8_rank,
         use_pdl,
     ):
         seen_pdl.append(use_pdl)
@@ -3435,9 +3436,15 @@ def test_oneshot_pdl_resolved_outside_program_cache(monkeypatch):
     ) == ("pull", True)
     assert _oneshot_cute_mod.get_oneshot_launcher(
         "bfloat16", 4, 0, True, True, 0, "remote_push_rsag", 128, 0
-    ) == ("remote_push_rsag", False)
+    ) == ("remote_push_rsag", True)
+    assert _oneshot_cute_mod.get_oneshot_launcher(
+        "bfloat16", 4, 0, True, True, 0, "remote_push_rsag_x8", 128, 0
+    ) == ("remote_push_rsag_x8", True)
+    assert _oneshot_cute_mod.get_oneshot_launcher(
+        "bfloat16", 4, 0, True, True, 0, "remote_push_ll", 128, 0
+    ) == ("remote_push_ll", False)
     key_on = _oneshot_cute_mod._oneshot_process_key(
         "bfloat16", 4, 0, True, True, 0, "pull", 128, 0
     )
     assert key_off != key_on
-    assert seen_pdl == [False, True, False]
+    assert seen_pdl == [False, True, True, True, False]

@@ -65,6 +65,8 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
     _w4a8_trellis_pair_words_both,
     _w4a8_trellis_permute_k32,
 )
+from b12x._lib.intrinsics.arch import get_sm_version
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.moe._shared.kernels.activations import (
     SITU,
     SITU_DEFAULT_BETA,
@@ -75,6 +77,31 @@ from b12x.moe._shared.kernels.activations import (
 def w4a8_n256_tma_enabled() -> bool:
     """Return whether 1D TMA bulk copy + .L2::evict_first is enabled for N256 W4A8."""
     return os.getenv("B12X_W4A8_N256_TMA", "1") != "0"
+
+
+def w4a8_pdl_enabled(device=None) -> bool:
+    """Return whether SM120 PDL is enabled for split-materialized M128 W4A8 MoE.
+
+    Guarded by ``B12X_MOE_W4A8_PDL`` (default ``"1"`` on SM120).
+    """
+    return sm120_consumer_pdl_enabled(
+        device, env_var="B12X_MOE_W4A8_PDL", default=True
+    )
+
+
+def w4a8_p1_n128_enabled(device=None) -> bool:
+    """Return whether M128xN128 (8-warp) W4A8 Phase 1 is enabled on SM120.
+
+    Guarded by ``B12X_MOE_W4A8_P1_N128`` (default ``"1"`` on SM120 when
+    ``tile_m == 128`` and ``N % 128 == 0``).
+    """
+    raw = os.environ.get("B12X_MOE_W4A8_P1_N128")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    try:
+        return get_sm_version(device) == 120
+    except Exception:
+        return False
 
 
 class W4A8MaterializedPhase1Kernel:
@@ -103,6 +130,8 @@ class W4A8MaterializedPhase1Kernel:
         n64_repacked: bool = False,
         n64_tail: bool = False,
         n256_tma_b: bool | None = None,
+        p1_n128: bool = False,
+        use_pdl: bool = False,
     ):
         if type(cta_budget) is not int or cta_budget not in (2, 3):
             raise ValueError("materialized FC1 CTA budget must be two or three")
@@ -113,18 +142,31 @@ class W4A8MaterializedPhase1Kernel:
         self.swiglu_limit = 0.0 if swiglu_limit is None else float(swiglu_limit)
         self.n64_repacked = bool(n64_repacked)
         self.n64_tail = bool(n64_tail)
+        self.use_pdl = bool(use_pdl)
         if source_tile_m not in (16, 64, 128):
             raise ValueError(
                 "materialized phase 1 source_tile_m must be 16, 64, or 128, "
                 f"got {source_tile_m}"
             )
         self.fast_m128_src = source_tile_m == 128 and trellis_bits is None
+        self.p1_n128 = bool(p1_n128 and self.fast_m128_src and not self.n64_tail)
         if source_tile_m == 16:
             self.tile_m = 16
             self.tile_n = 128
             self.num_warps = 4
             self.stages = 2
             self.launch_cta_budget = cta_budget
+        elif self.p1_n128:
+            # M128xN128 (8 warps, 2 stages, 1 CTA/SM): halves N-tiles (and
+            # A-gather traffic) for N % 128 == 0 while using 36,384 B SMEM
+            # (<= 100,352 B DSL limit / 101,376 B SM120 HW limit) and full
+            # 256 regs/thread headroom (65,536 / 256) with 4B coalesced
+            # scale stores.
+            self.tile_m = 128
+            self.tile_n = 128
+            self.num_warps = 8
+            self.stages = 2
+            self.launch_cta_budget = 1
         elif self.fast_m128_src:
             self.tile_m = 128
             self.tile_n = 64
@@ -233,6 +275,8 @@ class W4A8MaterializedPhase1Kernel:
         stream: cuda.CUstream,
         task_head: cute.Tensor | None = None,
         p2_task_head: cute.Tensor | None = None,
+        a_row_stride_bytes: cutlass.Int32 | None = None,
+        sfa_row_stride_bytes: cutlass.Int32 | None = None,
     ):
         if cutlass.const_expr(self.cta_budget == 3):
             assert (
@@ -242,6 +286,14 @@ class W4A8MaterializedPhase1Kernel:
                 and not self.w4a8_trellis
                 and not self.is_situ
             )
+        a_row_stride_words = input_k128_tiles * Int32(32)
+        if cutlass.const_expr(a_row_stride_bytes is not None):
+            if a_row_stride_bytes > Int32(0):
+                a_row_stride_words = a_row_stride_bytes >> Int32(2)
+        resolved_sfa_stride = input_k128_tiles * Int32(4)
+        if cutlass.const_expr(sfa_row_stride_bytes is not None):
+            if sfa_row_stride_bytes > Int32(0):
+                resolved_sfa_stride = sfa_row_stride_bytes
         self.kernel(
             cute.recast_tensor(packed_a_storage, cutlass.Uint32),
             scale_storage,
@@ -260,6 +312,8 @@ class W4A8MaterializedPhase1Kernel:
             input_k128_tiles,
             intermediate_tiles,
             packed_w13_tiles,
+            a_row_stride_words,
+            resolved_sfa_stride,
             task_head,
             p2_task_head,
         ).launch(
@@ -267,6 +321,7 @@ class W4A8MaterializedPhase1Kernel:
             block=[self.threads_per_cta, 1, 1],
             min_blocks_per_mp=self.launch_cta_budget,
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -284,27 +339,30 @@ class W4A8MaterializedPhase1Kernel:
         # Prepared weights are [K32, N32-chunk, lane, n8-in-chunk].  Select
         # two K32 blocks and one tile_n part from the enclosing N256xK128 tile.
         if cutlass.const_expr(self.use_tma_b):
-            # fast_m128_src uses tile_n=64 (2 adjacent N32 chunks): each kb in {0, 1}
-            # spans 2 * 32 * 16 B == 1024 B contiguously in both gmem and smem,
-            # with a 1024-word (4096 B) stride between kb=0 and kb=1.
-            assert self.tile_n == 64
+            # Each kb in {0, 1} spans (tile_n // 32) adjacent N32 chunks *
+            # 32 lanes * 16 B == tile_n * 16 B contiguously in both gmem and
+            # smem (1024 B for tile_n=64, 2048 B for tile_n=128), with a
+            # 1024-word (4096 B) stride between kb=0 and kb=1.
+            assert self.tile_n in (64, 128)
+            chunk_bytes = self.tile_n * 16
+            half_words = self.tile_n * 4
             if tid == Int32(0):
                 src_word_k0 = (
                     tile_word_base
                     + Int64(k_half * Int32(2048))
-                    + Int64(packed_half * Int32(256))
+                    + Int64(packed_half * Int32(half_words))
                 )
                 cp_async_bulk_g2s_mbar_l2hint(
                     dst_base,
                     get_ptr_as_int64(weights, src_word_k0),
-                    Int32(1024),
+                    Int32(chunk_bytes),
                     mbar_u32,
                     l2_policy,
                 )
                 cp_async_bulk_g2s_mbar_l2hint(
-                    dst_base + Int32(1024),
+                    dst_base + Int32(chunk_bytes),
                     get_ptr_as_int64(weights, src_word_k0 + Int64(1024)),
-                    Int32(1024),
+                    Int32(chunk_bytes),
                     mbar_u32,
                     l2_policy,
                 )
@@ -442,38 +500,59 @@ class W4A8MaterializedPhase1Kernel:
             if cutlass.const_expr(self.n64_tail):
                 if output_tile == intermediate_tiles - Int32(1):
                     n_rows = Int32(64)
-            transfers = 2 * 4 * 32
             tile_base = output_tile * Int32(128 * total_k32 * 4)
-            for i in cutlass.range_constexpr(
-                (transfers + self.threads_per_cta - 1) // self.threads_per_cta
-            ):
-                idx = tid + Int32(i * self.threads_per_cta)
-                if idx < Int32(transfers):
-                    lane = idx & Int32(31)
-                    tmp = idx >> Int32(5)
-                    n32 = tmp & Int32(3)
-                    kb = tmp >> Int32(2)
-                    dst_transfer = (kb * Int32(4) + n32) * Int32(32) + lane
-                    dst_addr = dst_base + (dst_transfer << Int32(4))
-                    if n32 < n_rows // Int32(32):
-                        source_k32 = k64_slice * Int32(2) + kb
-                        source_word = (
-                            Int64(expert_idx) * Int64(expert_words)
-                            + Int64(projection) * Int64(projection_words)
-                            + Int64(tile_base)
-                            + Int64(source_k32 * (n_rows // Int32(32)) * Int32(128))
-                            + Int64(n32 * Int32(128))
-                            + Int64(lane * Int32(4))
-                        )
-                        cp_async4_shared_global(
-                            dst_addr,
-                            get_ptr_as_int64(weights, source_word),
-                        )
-                    else:
-                        st_shared_u32(dst_addr, Uint32(0))
-                        st_shared_u32(dst_addr + Int32(4), Uint32(0))
-                        st_shared_u32(dst_addr + Int32(8), Uint32(0))
-                        st_shared_u32(dst_addr + Int32(12), Uint32(0))
+            if cutlass.const_expr(self.use_tma_b and not self.n64_tail):
+                # When N % 128 == 0 (not n64_tail), every N128 tile has 4 N32
+                # chunks so kb=0 and kb=1 span 2 * 4 * 32 * 16 B == 4096 B
+                # contiguously in both global and shared memory.
+                if tid == Int32(0):
+                    source_word_k0 = (
+                        Int64(expert_idx) * Int64(expert_words)
+                        + Int64(projection) * Int64(projection_words)
+                        + Int64(tile_base)
+                        + Int64(k64_slice * Int32(1024))
+                    )
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst_base,
+                        get_ptr_as_int64(weights, source_word_k0),
+                        Int32(4096),
+                        mbar_u32,
+                        l2_policy,
+                    )
+            else:
+                transfers = 2 * 4 * 32
+                for i in cutlass.range_constexpr(
+                    (transfers + self.threads_per_cta - 1) // self.threads_per_cta
+                ):
+                    idx = tid + Int32(i * self.threads_per_cta)
+                    if idx < Int32(transfers):
+                        lane = idx & Int32(31)
+                        tmp = idx >> Int32(5)
+                        n32 = tmp & Int32(3)
+                        kb = tmp >> Int32(2)
+                        dst_transfer = (kb * Int32(4) + n32) * Int32(32) + lane
+                        dst_addr = dst_base + (dst_transfer << Int32(4))
+                        if n32 < n_rows // Int32(32):
+                            source_k32 = k64_slice * Int32(2) + kb
+                            source_word = (
+                                Int64(expert_idx) * Int64(expert_words)
+                                + Int64(projection) * Int64(projection_words)
+                                + Int64(tile_base)
+                                + Int64(
+                                    source_k32 * (n_rows // Int32(32)) * Int32(128)
+                                )
+                                + Int64(n32 * Int32(128))
+                                + Int64(lane * Int32(4))
+                            )
+                            cp_async4_shared_global(
+                                dst_addr,
+                                get_ptr_as_int64(weights, source_word),
+                            )
+                        else:
+                            st_shared_u32(dst_addr, Uint32(0))
+                            st_shared_u32(dst_addr + Int32(4), Uint32(0))
+                            st_shared_u32(dst_addr + Int32(8), Uint32(0))
+                            st_shared_u32(dst_addr + Int32(12), Uint32(0))
 
     @cute.jit
     def _stage_n64_sfb(
@@ -608,6 +687,8 @@ class W4A8MaterializedPhase1Kernel:
         input_k128_tiles: Int32,
         intermediate_tiles: Int32,
         packed_w13_tiles: Int32,
+        a_row_stride_words: Int32,
+        sfa_row_stride_bytes: Int32,
         gate_bounds=None,
         up_bounds=None,
         csf_value_offset=None,
@@ -636,7 +717,7 @@ class W4A8MaterializedPhase1Kernel:
         physical_row_base = Int64(source_m_tile) * Int64(self.source_tile_m) + Int64(
             m_half * self.tile_m
         )
-        words_per_token = input_k128_tiles * Int32(32)
+        words_per_token = a_row_stride_words
         k128_slice = k64_slice >> Int32(1)
         k_half = k64_slice & Int32(1)
 
@@ -695,7 +776,7 @@ class W4A8MaterializedPhase1Kernel:
                     tok = token_map[physical_row_base + tid].to(Int32)
                     if cutlass.const_expr(self.deterministic_output):
                         tok = tok // Int32(self.num_topk)
-            sf_src = Int64(tok) * Int64(input_k128_tiles) * Int64(4) + Int64(
+            sf_src = Int64(tok) * Int64(sfa_row_stride_bytes) + Int64(
                 k128_slice
             ) * Int64(4)
             if cutlass.const_expr(self.tile_m == 16 and not self.w4a8_trellis):
@@ -769,7 +850,7 @@ class W4A8MaterializedPhase1Kernel:
                 mbar_u32 = smem_base + Int32(self.mbar_offset) + stage * Int32(8)
                 if tid == Int32(0):
                     cute.arch.mbarrier_arrive_and_expect_tx(
-                        mbar_base + stage, Int32(4096)
+                        mbar_base + stage, Int32(2 * self.b_payload_bytes)
                     )
             self._stage_n64_b_k64(
                 w13_rp,
@@ -832,7 +913,7 @@ class W4A8MaterializedPhase1Kernel:
                 mbar_u32 = smem_base + Int32(self.mbar_offset) + stage * Int32(8)
                 if tid == Int32(0):
                     cute.arch.mbarrier_arrive_and_expect_tx(
-                        mbar_base + stage, Int32(4096)
+                        mbar_base + stage, Int32(2 * self.b_payload_bytes)
                     )
             self._stage_b_half_k64(
                 w13_rp,
@@ -956,6 +1037,8 @@ class W4A8MaterializedPhase1Kernel:
         input_k128_tiles: Int32,
         intermediate_tiles: Int32,
         packed_w13_tiles: Int32,
+        a_row_stride_words: Int32,
+        sfa_row_stride_bytes: Int32,
         compute_m: cutlass.Constexpr[int],
         transpose_grouped: cutlass.Constexpr = False,
     ):
@@ -1077,6 +1160,8 @@ class W4A8MaterializedPhase1Kernel:
                     input_k128_tiles,
                     intermediate_tiles,
                     packed_w13_tiles,
+                    a_row_stride_words,
+                    sfa_row_stride_bytes,
                     gate_bounds,
                     up_bounds,
                     csf_value_offset,
@@ -1154,6 +1239,8 @@ class W4A8MaterializedPhase1Kernel:
                     input_k128_tiles,
                     intermediate_tiles,
                     packed_w13_tiles,
+                    a_row_stride_words,
+                    sfa_row_stride_bytes,
                     gate_bounds,
                     up_bounds,
                     csf_value_offset,
@@ -1358,17 +1445,13 @@ class W4A8MaterializedPhase1Kernel:
                             )
                             up_b0[nt], up_b1[nt] = e2m1x8_to_qmma_e2m1x8(up_words[nt])
 
-                    if cutlass.const_expr(is_m128_n64):
+                    if cutlass.const_expr(is_m128_n64 or is_m128_n128):
                         # Stream one M16 A-fragment at a time so only 4 A regs
-                        # stay live (instead of 32) and ld.shared overlaps MMAs.
-                        g_sfb0 = gate_scale_words[0] >> scale_shift
-                        g_sfb1 = gate_scale_words[1] >> scale_shift
-                        u_sfb0 = up_scale_words[0] >> scale_shift
-                        u_sfb1 = up_scale_words[1] >> scale_shift
+                        # stay live (instead of 16-32) and ld.shared overlaps MMAs.
                         for blk in cutlass.range_constexpr(m_blocks):
                             a_lo = (
                                 a_base
-                                + Int32(blk * 16 * 64)
+                                + (warp_row_base + Int32(blk * 16)) * Int32(64)
                                 + (q << Int32(6))
                                 + (u_phys << Int32(4))
                                 + ((c & Int32(1)) << Int32(3))
@@ -1376,13 +1459,9 @@ class W4A8MaterializedPhase1Kernel:
                             a0, a2 = ld_shared_v2_u32(a_lo)
                             a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
                             asc_val = asc[blk] >> scale_shift
-                            for nt in cutlass.range_constexpr(2):
-                                gate_sfb = (
-                                    g_sfb0 if cutlass.const_expr(nt == 0) else g_sfb1
-                                )
-                                up_sfb = (
-                                    u_sfb0 if cutlass.const_expr(nt == 0) else u_sfb1
-                                )
+                            for nt in cutlass.range_constexpr(n_fragments):
+                                gate_sfb = gate_scale_words[nt] >> scale_shift
+                                up_sfb = up_scale_words[nt] >> scale_shift
                                 gate_fragment = gate_acc[blk][nt]
                                 g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1(
                                     gate_fragment[0],
@@ -2004,6 +2083,79 @@ class W4A8MaterializedPhase1Kernel:
                         intermediate_u16[sf_u16_idx] = Uint16(
                             scale_word & Uint32(0xFFFF)
                         )
+        elif cutlass.const_expr(is_m128_n128):
+            subgroup_lane = tid & Int32(3)
+            rows_per_iter = self.threads_per_cta // 4
+            row_iters = (compute_m + rows_per_iter - 1) // rows_per_iter
+            for row_iter in cutlass.range_constexpr(row_iters):
+                row = (tid >> Int32(2)) + Int32(row_iter * rows_per_iter)
+                warp_first_row = warp_idx * Int32(8) + Int32(row_iter * rows_per_iter)
+                if warp_first_row < valid_rows:
+                    scale_word = Uint32(0)
+                    for block in cutlass.range_constexpr(4):
+                        values = cute.make_rmem_tensor((8,), cutlass.Float32)
+                        block_max = cutlass.Float32(0.0)
+                        if row < valid_rows:
+                            w0, w1, w2, w3 = ld_shared_v4_u32(
+                                epilogue_base
+                                + (
+                                    row * Int32(128)
+                                    + Int32(block * 32)
+                                    + subgroup_lane * Int32(8)
+                                )
+                                * Int32(2)
+                            )
+                            values[0] = u32_as_f32(w0 << Uint32(16))
+                            values[1] = u32_as_f32(w0 & Uint32(0xFFFF0000))
+                            values[2] = u32_as_f32(w1 << Uint32(16))
+                            values[3] = u32_as_f32(w1 & Uint32(0xFFFF0000))
+                            values[4] = u32_as_f32(w2 << Uint32(16))
+                            values[5] = u32_as_f32(w2 & Uint32(0xFFFF0000))
+                            values[6] = u32_as_f32(w3 << Uint32(16))
+                            values[7] = u32_as_f32(w3 & Uint32(0xFFFF0000))
+                            for elem in cutlass.range_constexpr(8):
+                                block_max = fmax_f32(block_max, fabs_f32(values[elem]))
+                        else:
+                            for elem in cutlass.range_constexpr(8):
+                                values[elem] = cutlass.Float32(0.0)
+                        for shift in cutlass.range_constexpr(2):
+                            block_max = fmax_f32(
+                                block_max,
+                                cute.arch.shuffle_sync_bfly(
+                                    block_max, offset=1 << shift
+                                ),
+                            )
+                        _, scale_byte = pow2_ceil_ue8m0(
+                            block_max * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
+                        )
+                        inv_scale = ue8m0_to_output_scale(scale_byte)
+                        dst_word = (
+                            (physical_row_base + Int64(row)) * Int64(words_per_row)
+                            + Int64(output_tile * Int32(32))
+                            + Int64(block * 8)
+                            + Int64(subgroup_lane * Int32(2))
+                        )
+                        if row < valid_rows:
+                            for word in cutlass.range_constexpr(2):
+                                intermediate_u32[dst_word + Int64(word)] = (
+                                    cvt_f32x4_to_e4m3x4(
+                                        values[word * 4] * inv_scale,
+                                        values[word * 4 + 1] * inv_scale,
+                                        values[word * 4 + 2] * inv_scale,
+                                        values[word * 4 + 3] * inv_scale,
+                                    )
+                                )
+                        scale_word = scale_word | (
+                            (scale_byte & Uint32(0xFF)) << Uint32(block * 8)
+                        )
+                    if row < valid_rows and subgroup_lane == Int32(0):
+                        sf_base = Int64(rows_capacity) * Int64(words_per_row)
+                        intermediate_u32[
+                            sf_base
+                            + Int64(output_tile) * Int64(rows_capacity)
+                            + physical_row_base
+                            + Int64(row)
+                        ] = scale_word
         elif cutlass.const_expr(
             self.n64_repacked and self.tile_m == 64 and not self.w4a8_trellis
         ):
@@ -2138,6 +2290,8 @@ class W4A8MaterializedPhase1Kernel:
         input_k128_tiles: cutlass.Int32,
         intermediate_tiles: cutlass.Int32,
         packed_w13_tiles: cutlass.Int32,
+        a_row_stride_words: cutlass.Int32,
+        sfa_row_stride_bytes: cutlass.Int32,
         task_head: cute.Tensor | None = None,
         p2_task_head: cute.Tensor | None = None,
     ):
@@ -2146,9 +2300,6 @@ class W4A8MaterializedPhase1Kernel:
         _, _, gdimz = cute.arch.grid_dim()
         tid = Int32(tidx)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        if cutlass.const_expr(p2_task_head is not None):
-            if Int32(bidz) == Int32(0) and tid == Int32(0):
-                p2_task_head[Int32(0)] = Int32(0)
 
         smem = cutlass.utils.SmemAllocator()
 
@@ -2182,11 +2333,16 @@ class W4A8MaterializedPhase1Kernel:
         else:
             output_tiles = intermediate_tiles
         num_experts = Int32(expert_tile_base.shape[0] - 1)
+        use_dyn = self.fast_m128_src and task_head is not None
+        slot_smem = smem_base + Int32(self.slot_smem_offset)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(p2_task_head is not None):
+            if Int32(bidz) == Int32(0) and tid == Int32(0):
+                p2_task_head[Int32(0)] = Int32(0)
         source_m_tiles = expert_tile_base[num_experts].to(Int32)
         total_source_halves = source_m_tiles * Int32(self.source_halves)
         task_tail = total_source_halves * output_tiles
-        use_dyn = self.fast_m128_src and task_head is not None
-        slot_smem = smem_base + Int32(self.slot_smem_offset)
         task_slot = Int32(bidz)
         if cutlass.const_expr(use_dyn):
             if task_tail > Int32(0):
@@ -2260,6 +2416,8 @@ class W4A8MaterializedPhase1Kernel:
                     input_k128_tiles,
                     intermediate_tiles,
                     packed_w13_tiles,
+                    a_row_stride_words,
+                    sfa_row_stride_bytes,
                 )
                 if cutlass.const_expr(
                     self.n64_repacked
@@ -2271,6 +2429,17 @@ class W4A8MaterializedPhase1Kernel:
                         self._run_task(*task_args, 16, transpose_grouped=True)
                     else:
                         self._run_task(*task_args, 16)
+                elif cutlass.const_expr(
+                    self.tile_m == 128 and self.tile_n == 128 and self.num_warps == 8
+                ):
+                    if valid_rows <= Int32(32):
+                        self._run_task(*task_args, 32)
+                    elif valid_rows <= Int32(64):
+                        self._run_task(*task_args, 64)
+                    elif valid_rows <= Int32(96):
+                        self._run_task(*task_args, 96)
+                    else:
+                        self._run_task(*task_args, 128)
                 elif cutlass.const_expr(self.tile_m == 128):
                     if valid_rows <= Int32(16):
                         self._run_task(*task_args, 16)
@@ -2313,6 +2482,14 @@ class W4A8MaterializedPhase1Kernel:
                 task_slot = ld_shared_u32(slot_smem).to(Int32)
             else:
                 task_slot += Int32(gdimz)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
-__all__ = ["W4A8MaterializedPhase1Kernel", "w4a8_n256_tma_enabled"]
+__all__ = [
+    "W4A8MaterializedPhase1Kernel",
+    "w4a8_n256_tma_enabled",
+    "w4a8_p1_n128_enabled",
+    "w4a8_pdl_enabled",
+]

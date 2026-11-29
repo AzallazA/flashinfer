@@ -100,7 +100,18 @@ def test_twoshot_graph_slot_retires_epoch_before_remote_push() -> None:
 
 
 def test_twoshot_serialized_epoch_arrival_orders_reads_before_advance() -> None:
-    from b12x.comm.pcie import _cute_intrinsics, _oneshot_cute, _twoshot_bf16_cute
+    from b12x.comm.interleaved_topk import _cute as _interleaved_topk
+    from b12x.comm.pcie import (
+        _cute_intrinsics,
+        _dcp_a2a_cute,
+        _island_gather_cute,
+        _kimi_route_cute,
+        _oneshot_cute,
+        _phased_gather_cute,
+        _recursive_gather_cute,
+        _ring_gather_cute,
+        _twoshot_bf16_cute,
+    )
     from b12x.norm.mhc import _split_lagged
 
     sync_source = inspect.getsource(_cute_intrinsics.sync_threads_after_u32)
@@ -119,7 +130,11 @@ def test_twoshot_serialized_epoch_arrival_orders_reads_before_advance() -> None:
         assert "st.relaxed.gpu.global.u32 [$0]," in source
         assert "st.global.u32 [$0]," not in source
         # Only the final CTA branches past @not_last to execute fence.acquire.gpu.
-        assert source.index("@not_last bra") < source.index("fence.acquire.gpu;") < source.index("st.relaxed.gpu.global.u32")
+        assert (
+            source.index("@not_last bra")
+            < source.index("fence.acquire.gpu;")
+            < source.index("st.relaxed.gpu.global.u32")
+        )
 
     for kernel_fn in (
         _twoshot_cute._TwoShotLaunch.kernel,
@@ -128,9 +143,31 @@ def test_twoshot_serialized_epoch_arrival_orders_reads_before_advance() -> None:
         _oneshot_cute._OneshotLaunch.kernel,
         _oneshot_cute._FusedOneshotLaunch.kernel,
         _split_lagged.ClusterMhcAllReducePostYNorm.kernel,
+        _dcp_a2a_cute._LseReduceScatterLaunch.kernel,
+        _dcp_a2a_cute._AllGatherHeadsLaunch.gather,
+        _dcp_a2a_cute._AllGatherPairLaunch.kernel,
+        _ring_gather_cute.RingGather._run_ring,
+        _ring_gather_cute.VarlenRingGather.gather,
+        _phased_gather_cute.PhasedGather.phased,
+        _island_gather_cute.SwitchPushGather.selected,
+        _recursive_gather_cute._run_lane_ring4_sw4_tp16,
+        _recursive_gather_cute.RecursiveGather.selected,
     ):
         ksrc = inspect.getsource(kernel_fn)
         assert "sync_threads_after_u32(generation)" in ksrc
+
+    for kernel_fn in (
+        _kimi_route_cute.GatherRouterTopK.kernel,
+    ):
+        ksrc = inspect.getsource(kernel_fn)
+        assert "sync_threads_after_u32(epoch)" in ksrc
+        assert "graph_epoch_arrive_serialized(" in ksrc
+
+    itk_src = inspect.getsource(_interleaved_topk.InterleavedTopKSlotsLaunch.kernel)
+    assert "graph_epoch_arrive_serialized(" in itk_src
+    assert itk_src.rindex("cute.arch.sync_threads()") < itk_src.rindex(
+        "graph_epoch_arrive_serialized("
+    )
 
 
 def test_twoshot_graph_slot_size_is_a_precomputed_kernel_argument() -> None:

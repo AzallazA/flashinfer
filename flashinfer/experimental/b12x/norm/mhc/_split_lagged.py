@@ -2437,13 +2437,15 @@ class ClusterMhcAllReducePostYNorm:
                         Int64(row) * Int64(self.hidden // 32) + Int64(pack >> Int32(2))
                     ] = scale_byte.to(Uint8)
 
-        if const_expr(self.release_dependents):
-            cute.arch.griddepcontrol_launch_dependents()
-
         if const_expr(self.cluster_size > 1):
-            # Hold shared memory until every CTA in the cluster has read cta_sq.
+            # Hold shared memory until every CTA in the cluster has read cta_sq
+            # and completed its output writes before releasing dependents.
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
+
+        if const_expr(self.release_dependents):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 @program_cache
@@ -2564,7 +2566,7 @@ def compile_cluster_allreduce_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_allreduce_post_y_norm", 3, key
+                    "norm.mhc.cluster_allreduce_post_y_norm", 4, key
                 ),
             )
             compiled_by_spec[(cs, resolved_t)] = compiled

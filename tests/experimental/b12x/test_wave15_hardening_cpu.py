@@ -16,188 +16,53 @@ from b12x.preparation import FrozenMapping
 
 
 # ---------------------------------------------------------------------------
-# P0-1 & P1-6: split-K stream slot isolation, locking, LRU capture map,
-# device.index handling, and GroupedWoaTCGemvKernel 4-slot flags.
+# P0-1 & P1-6: PR #183 removed process-global TC-GEMV split-K pools/flags caches
+# in favor of caller-owned scratch workspaces + per-launch zero_u32_async.
 # ---------------------------------------------------------------------------
 
 
-def test_select_tc_splitk_stream_slot_concurrent_captures_lru_and_threads(monkeypatch):
-    import cuda.bindings.driver as cuda
-
+def test_tc_splitk_caller_workspace_contract_replaces_global_caches():
+    from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
     from b12x.gemm.bf16_gemv import _tensor_core as tc
-
-    tc._TC_CAPTURE_STREAMS.clear()
-    tc._TC_EAGER_STREAMS.clear()
-
-    stream_caps: dict[int, int | None] = {}
-
-    def fake_capture_info(stream_handle):
-        ptr = int(stream_handle)
-        cap_id = stream_caps.get(ptr)
-        if cap_id is None:
-            return (
-                cuda.CUresult.CUDA_SUCCESS,
-                cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE,
-                0,
-            )
-        return (
-            cuda.CUresult.CUDA_SUCCESS,
-            cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE,
-            cap_id,
-        )
-
-    monkeypatch.setattr(tc.cuda, "cuStreamGetCaptureInfo", fake_capture_info)
-
-    # Interleaved concurrent captures on the same device must not clobber each other.
-    stream_caps[1001] = 10
-    stream_caps[1002] = 10
-    stream_caps[2001] = 20
-    stream_caps[2002] = 20
-    assert tc.select_tc_splitk_stream_slot(0, 1001) == 0
-    assert tc.select_tc_splitk_stream_slot(0, 2001) == 0
-    assert tc.select_tc_splitk_stream_slot(0, 1002) == 1
-    assert tc.select_tc_splitk_stream_slot(0, 2002) == 1
-    assert tc.select_tc_splitk_stream_slot(0, 1001) == 0
-    assert tc.select_tc_splitk_stream_slot(0, 1002) == 1
-    assert tc.select_tc_splitk_stream_slot(0, 2002) == 1
-
-    # Exceeding 4 streams inside one capture raises cleanly.
-    for extra in (1003, 1004):
-        stream_caps[extra] = 10
-    assert tc.select_tc_splitk_stream_slot(0, 1003) == 2
-    assert tc.select_tc_splitk_stream_slot(0, 1004) == 3
-    stream_caps[1005] = 10
-    with pytest.raises(RuntimeError, match="split-K stream pool exhausted"):
-        tc.select_tc_splitk_stream_slot(0, 1005)
-
-    # Bounded LRU eviction caps _TC_CAPTURE_STREAMS at _TC_CAPTURE_STREAMS_MAX_ENTRIES.
-    for i in range(tc._TC_CAPTURE_STREAMS_MAX_ENTRIES + 20):
-        ptr = 5000 + i
-        stream_caps[ptr] = 1000 + i
-        assert tc.select_tc_splitk_stream_slot(0, ptr) == 0
-    assert len(tc._TC_CAPTURE_STREAMS) == tc._TC_CAPTURE_STREAMS_MAX_ENTRIES
-
-    # Multi-threaded eager and capture slot selection stays consistent.
-    errors: list[BaseException] = []
-
-    def worker(tid: int):
-        try:
-            cap_id = 9000 + tid
-            for s in range(4):
-                ptr = 100_000 + tid * 10 + s
-                stream_caps[ptr] = cap_id
-                assert tc.select_tc_splitk_stream_slot(0, ptr) == s
-            for s in range(4):
-                assert tc.select_tc_splitk_stream_slot(0, 200_000 + tid * 10 + s) in range(
-                    tc._TC_SPLITK_MAX_STREAMS
-                )
-        except BaseException as exc:  # pragma: no cover - error collector
-            errors.append(exc)
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert errors == []
-
-
-def test_tc_splitk_device_ordinal_resolves_current_cuda_device(monkeypatch):
-    from b12x.gemm.bf16_gemv._tensor_core import _tc_splitk_device_ordinal
-
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
-    assert _tc_splitk_device_ordinal(torch.device("cuda")) == 3
-    assert _tc_splitk_device_ordinal(torch.device("cuda:1")) == 1
-    assert _tc_splitk_device_ordinal(torch.device("cuda:0")) == 0
-    assert _tc_splitk_device_ordinal(torch.device("cpu")) == 0
-
-
-def test_woa_tc_gemv_flags_4slot_isolation_and_device_key(monkeypatch):
-    import cuda.bindings.driver as cuda
-
-    from b12x.gemm.bf16_gemv import _tensor_core as tc
-    from b12x.gemm.wo_projection import _tc_gemv as woa
-
-    woa._WOA_FLAGS_CACHE.clear()
-    tc._TC_CAPTURE_STREAMS.clear()
-    tc._TC_EAGER_STREAMS.clear()
-
-    assert woa.wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=1) == 0
-    assert woa.wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=2) == 4 * 128 * 4
-
-    with torch.inference_mode():
-        flags = woa.cached_wo_a16_tc_gemv_flags(torch.device("cpu"), 2, 1024, 4096, 2)
-    assert flags.shape == (4, 128)
-    assert flags.dtype == torch.uint32
-    assert not flags.is_inference()
-    assert int(flags.sum().item()) == 0
-    assert woa.cached_wo_a16_tc_gemv_flags(torch.device("cpu"), 2, 1024, 4096, 2) is flags
-
-    # Verify _resolve_woa_flags picks disjoint rows for concurrent streams.
-    monkeypatch.setattr(
-        tc.cuda,
-        "cuStreamGetCaptureInfo",
-        lambda _s: (
-            cuda.CUresult.CUDA_SUCCESS,
-            cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE,
-            777,
-        ),
-    )
-    row0 = woa._resolve_woa_flags(0, flags, 0x1110)
-    row1 = woa._resolve_woa_flags(0, flags, 0x2220)
-    assert row0.shape == (128,)
-    assert row1.shape == (128,)
-    assert row0.data_ptr() == flags[0].data_ptr()
-    assert row1.data_ptr() == flags[1].data_ptr()
-    assert row0.data_ptr() != row1.data_ptr()
-
-    # 1D direct tensor passes through untouched.
-    direct = torch.zeros((128,), dtype=torch.uint32)
-    assert woa._resolve_woa_flags(0, direct, 0x1110) is direct
-
-    # Device index None on CUDA keys by torch.cuda.current_device(), not 0.
     from b12x.gemm.blockscaled import _mxfp8_tc_gemv as mxfp8_tc
     from b12x.gemm.blockscaled import _nvfp4_tc_gemv as nvfp4_tc
+    from b12x.gemm.wo_projection import _tc_gemv as woa
 
-    real_zeros = torch.zeros
-    real_empty = torch.empty
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
-    monkeypatch.setattr(
-        torch,
-        "zeros",
-        lambda shape, *a, dtype=None, device=None, **kw: real_zeros(
-            shape, *a, dtype=dtype, device="cpu", **kw
-        ),
+    # All process-global split-K caches and stream-slot tables are retired.
+    assert not hasattr(tc, "_TC_CAPTURE_STREAMS")
+    assert not hasattr(tc, "_TC_EAGER_STREAMS")
+    assert not hasattr(tc, "_TC_SPLITK_BUFFERS")
+    assert not hasattr(tc, "_TC_SPLITK_SCRATCH_POOLS")
+    assert not hasattr(tc, "_TC_SPLITK_FLAGS_POOLS")
+    assert not hasattr(mxfp8_tc, "_FLAGS_CACHE")
+    assert not hasattr(nvfp4_tc, "_FLAGS_CACHE")
+    assert not hasattr(woa, "_WOA_FLAGS_CACHE")
+
+    # Single-stream flags sizing is embedded at the aligned tail of caller workspace.
+    assert woa.wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=1) == 0
+    assert woa.wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=2) == 128 * 4
+    assert woa.wo_a16_tc_gemv_scratch_bytes(8, 2, 1024, split_k=2) == (
+        align_up(
+            woa.wo_a16_tc_gemv_tmp_bytes(8, 2, 1024)
+            + woa.wo_a16_tc_gemv_splitk_bytes(8, 2, 1024, 2),
+            SCRATCH_ALIGN_BYTES,
+        )
+        + woa.wo_a16_tc_gemv_flags_bytes(2, 1024, split_k=2)
     )
-    monkeypatch.setattr(
-        torch,
-        "empty",
-        lambda shape, *a, dtype=None, device=None, **kw: real_empty(
-            shape, *a, dtype=dtype, device="cpu", **kw
-        ),
+    assert mxfp8_tc.mxfp8_tc_gemv_workspace_bytes(8, 256, 4) == align_up(
+        align_up(
+            mxfp8_tc.mxfp8_tc_gemv_partials_bytes(8, 256, 4), SCRATCH_ALIGN_BYTES
+        )
+        + mxfp8_tc.mxfp8_tc_gemv_flags_bytes(256, 4),
+        SCRATCH_ALIGN_BYTES,
     )
-    woa._WOA_FLAGS_CACHE.clear()
-    mxfp8_tc._FLAGS_CACHE.clear()
-    nvfp4_tc._FLAGS_CACHE.clear()
-    tc._TC_SPLITK_BUFFERS.clear()
-    tc._TC_SPLITK_SCRATCH_POOLS.clear()
-    tc._TC_SPLITK_FLAGS_POOLS.clear()
-
-    _ = woa.cached_wo_a16_tc_gemv_flags(torch.device("cuda"), 2, 1024, 4096, 4)
-    assert (2, 2, 1024, 4096, 4) in woa._WOA_FLAGS_CACHE
-    assert (0, 2, 1024, 4096, 4) not in woa._WOA_FLAGS_CACHE
-
-    _ = mxfp8_tc.cached_mxfp8_tc_gemv_flags(torch.device("cuda"), 256, 512, 2, 16)
-    assert (2, 256, 512, 2, 16) in mxfp8_tc._FLAGS_CACHE
-    assert (0, 256, 512, 2, 16) not in mxfp8_tc._FLAGS_CACHE
-
-    _ = nvfp4_tc.cached_nvfp4_tc_gemv_flags(torch.device("cuda"), 256, 512, 2, 16)
-    assert (2, 256, 512, 2, 16) in nvfp4_tc._FLAGS_CACHE
-    assert (0, 256, 512, 2, 16) not in nvfp4_tc._FLAGS_CACHE
-
-    _ = tc.tc_splitk_buffers(torch.device("cuda"), 8, 256, 512, 2)
-    assert (2, 256, 512, 1, 2) in tc._TC_SPLITK_BUFFERS
-    assert (0, 256, 512, 1, 2) not in tc._TC_SPLITK_BUFFERS
+    assert nvfp4_tc.nvfp4_tc_gemv_workspace_bytes(8, 256, 4) == align_up(
+        align_up(
+            nvfp4_tc.nvfp4_tc_gemv_partials_bytes(8, 256, 4), SCRATCH_ALIGN_BYTES
+        )
+        + nvfp4_tc.nvfp4_tc_gemv_flags_bytes(256, 4),
+        SCRATCH_ALIGN_BYTES,
+    )
 
 
 # ---------------------------------------------------------------------------

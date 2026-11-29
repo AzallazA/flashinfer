@@ -20,6 +20,7 @@ from cutlass.cutlass_dsl import Uint8
 from b12x.moe._shared.kernels.w4a8_phase1 import (
     W4A8MaterializedPhase1Kernel,
     w4a8_n256_tma_enabled,
+    w4a8_p1_n128_enabled,
 )
 from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
 from b12x._lib.dense_gemm.config import _expand_packed_b_stage_smem
@@ -188,6 +189,9 @@ class MoEDynamicKernelBackend:
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
         w4a8_n256_tma: bool | None = None,
+        w4a8_p1_n128: bool | None = None,
+        w4a8_pdl: bool = False,
+        skip_zero_scatter: bool = False,
         materialized_fc1_cta_budget: int = 2,
         split_phase_launch: int = 0,
         direct_routing: bool = False,
@@ -490,6 +494,20 @@ class MoEDynamicKernelBackend:
         if int(num_topk) <= 0:
             raise ValueError(f"num_topk must be positive, got {num_topk}")
         self.num_topk = int(num_topk)
+        self.skip_zero_scatter = bool(skip_zero_scatter)
+        self.w4a8_p1_n128 = bool(
+            (w4a8_p1_n128_enabled() if w4a8_p1_n128 is None else w4a8_p1_n128)
+            and self.w4a8_split_materialized
+            and mma_tiler_mn[0] == 128
+            and not self.w4a8_n64_tail
+            and not self.w4a8_trellis
+        )
+        self.w4a8_pdl = bool(
+            w4a8_pdl
+            and self.w4a8_split_materialized
+            and mma_tiler_mn[0] == 128
+            and not self.w4a8_trellis
+        )
         materialized_source_tile_m = (
             mma_tiler_mn[0]
             if (self.w4a8_split_materialized or self.nvfp4_split_materialized)
@@ -527,6 +545,8 @@ class MoEDynamicKernelBackend:
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
                 n256_tma_b=self.w4a8_n256_tma,
+                p1_n128=self.w4a8_p1_n128,
+                use_pdl=self.w4a8_pdl,
                 trellis_bits=(
                     trellis_bits
                     if self.w4a8_trellis and self.w4a8_split_materialized
@@ -553,6 +573,7 @@ class MoEDynamicKernelBackend:
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
                 n256_tma_b=self.w4a8_n256_tma,
+                use_pdl=self.w4a8_pdl,
                 trellis_bits=(
                     trellis_bits
                     if self.w4a8_trellis and self.w4a8_split_materialized
@@ -2066,6 +2087,9 @@ class MoEDynamicKernelBackend:
         trellis_lut: cute.Tensor | None = None,  # 4 KiB lut_e4m3 value table (u8)
         trellis_rotations: cute.Tensor | None = None,  # [E*3I] fp16
         reserve_sms: cutlass.Int32 | None = None,
+        skip_zero_scatter: cutlass.Int32 | None = None,
+        a_row_stride_bytes: cutlass.Int32 | None = None,
+        sfa_row_stride_bytes: cutlass.Int32 | None = None,
     ):
         """Build TMA descriptors for the bound tensors and launch the persistent
         kernel.
@@ -2300,7 +2324,12 @@ class MoEDynamicKernelBackend:
             gate_tile_cnt = (n_int + Int32(self.tile_shape_mnk[1]) - Int32(1)) // Int32(
                 self.tile_shape_mnk[1]
             )
-        launch_params = DynamicLaunchParams(row_counts, gate_tile_cnt)
+        skip_zero_flag = (
+            Int32(0)
+            if cutlass.const_expr(skip_zero_scatter is None)
+            else skip_zero_scatter
+        )
+        launch_params = DynamicLaunchParams(row_counts, gate_tile_cnt, skip_zero_flag)
         if cutlass.const_expr(self.is_w4a8):
             assert sfb_w13_mx is not None and sfb_down_mx is not None, (
                 "w4a8 recipes require sfb_w13_mx and sfb_down_mx"
@@ -2542,6 +2571,8 @@ class MoEDynamicKernelBackend:
                     stream,
                     task_head=task_head,
                     p2_task_head=producers_done_count,
+                    a_row_stride_bytes=a_row_stride_bytes,
+                    sfa_row_stride_bytes=sfa_row_stride_bytes,
                 )
         if cutlass.const_expr(
             self.external_materialized_fc2 and self.split_phase_launch != 1
@@ -3020,28 +3051,30 @@ class MoEDynamicKernelBackend:
         if cutlass.const_expr(
             not self.raw_routes
             and not (self.deterministic_output and self.external_materialized_fc2)
+            and not self.skip_zero_scatter
         ):
-            scatter_rows = Int32(scatter_output.shape[0])
-            scatter_total_u32 = scatter_rows * cols_u32
-            scatter_vecs = Int32(0)
-            if (scatter_base & Int64(15)) == Int64(0):
-                scatter_vecs = scatter_total_u32 // Int32(4)
-            zero_u32 = Uint32(0)
-            zv = flat_tid
-            while zv < scatter_vecs:
-                st_global_v4_u32(
-                    scatter_base + Int64(zv) * Int64(16),
-                    zero_u32,
-                    zero_u32,
-                    zero_u32,
-                    zero_u32,
-                )
-                zv += flat_stride
+            if launch_params.skip_zero_scatter == Int32(0):
+                scatter_rows = Int32(scatter_output.shape[0])
+                scatter_total_u32 = scatter_rows * cols_u32
+                scatter_vecs = Int32(0)
+                if (scatter_base & Int64(15)) == Int64(0):
+                    scatter_vecs = scatter_total_u32 // Int32(4)
+                zero_u32 = Uint32(0)
+                zv = flat_tid
+                while zv < scatter_vecs:
+                    st_global_v4_u32(
+                        scatter_base + Int64(zv) * Int64(16),
+                        zero_u32,
+                        zero_u32,
+                        zero_u32,
+                        zero_u32,
+                    )
+                    zv += flat_stride
 
-            j = scatter_vecs * Int32(4) + flat_tid
-            while j < scatter_total_u32:
-                scatter_output_u32[j // cols_u32, j % cols_u32] = Uint32(0)
-                j += flat_stride
+                j = scatter_vecs * Int32(4) + flat_tid
+                while j < scatter_total_u32:
+                    scatter_output_u32[j // cols_u32, j % cols_u32] = Uint32(0)
+                    j += flat_stride
 
         # Materialized slots are overwritten before the second grid barrier;
         # only a true ready queue needs generation flags cleared up front.
@@ -9814,4 +9847,7 @@ class MoEDynamicKernelBackend:
                     )
                     cute.arch.sync_threads()
                     phase2_slot += Int32(gdim_z)
+        if cutlass.const_expr(self.w4a8_pdl and self.external_materialized_fc1):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
         return

@@ -28,12 +28,15 @@ class ExecutionCapacity:
     output_layout: str = "token"
     input_format: str = "bf16"
     reserve_sms: int | None = None
+    skip_zero_scatter: bool = False
 
     def __post_init__(self):
         if self.output_layout not in ("token", "routes"):
             raise ValueError("MoE output layout must be token or routes")
         if self.input_format not in ("bf16", "mxfp8"):
             raise ValueError("MoE input_format must be bf16 or mxfp8")
+        if not isinstance(self.skip_zero_scatter, bool):
+            raise TypeError("skip_zero_scatter must be a boolean")
         max_tokens, top_k = int(self.max_tokens), int(self.top_k)
         if max_tokens <= 0 or top_k <= 0:
             raise ValueError("max_tokens and top_k must be positive")

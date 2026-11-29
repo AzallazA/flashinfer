@@ -1058,3 +1058,86 @@ def test_fp32_split_partials_reduce_error_against_reference(live_tokens: int) ->
         )
     print(f"live {live_tokens}: relative L2 error {errors}")
     assert errors[torch.float32] < errors[torch.bfloat16]
+
+
+@pytest.mark.parametrize(
+    ("num_splits", "partial_dtype"),
+    [
+        (
+            10,
+            torch.bfloat16,
+        ),  # 2.50 GiB partial_output (> 2 GiB signed Int32 byte limit)
+        (10, torch.float32),  # 5.00 GiB partial_output
+    ],
+)
+def test_dense_mla_partial_output_above_2gib_matches_reference(
+    num_splits: int, partial_dtype: torch.dtype
+) -> None:
+    """Kimi prefill4096-scale split partials (> 2 GiB) must use 64-bit addressing."""
+    device = require_b12x()
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes < 16 * (1024**3):
+        pytest.skip("requires at least 16 GiB free VRAM for >2 GiB partial_output test")
+
+    from b12x.attention.dense_mla._tuning import DenseMlaConfig
+
+    torch.manual_seed(20261129)
+    total_q = 4096
+    heads = 64
+    page_size = 64
+    cache_tokens = 4096
+    pages = cache_tokens // page_size
+
+    caps = dense_mla.Caps(
+        device=device,
+        mode="extend",
+        kv_dtype=torch.bfloat16,
+        num_q_heads=heads,
+        page_size=page_size,
+        max_total_q=total_q,
+        max_batch=1,
+        max_cache_tokens=cache_tokens,
+        max_page_table_width=pages,
+        num_cache_pages=pages,
+        causal=True,
+        partial_dtype=partial_dtype,
+    )
+    decl = dense_mla.plan(caps, override=DenseMlaConfig(max_splits=num_splits))
+    q = torch.randn((total_q, heads, QK_DIM), dtype=torch.bfloat16, device=device) * 0.1
+    kv = (
+        torch.randn((pages, page_size, QK_DIM), dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    page_table = torch.arange(pages, dtype=torch.int32, device=device).unsqueeze(0)
+    cache_seqlens = torch.tensor([cache_tokens], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, total_q], dtype=torch.int32, device=device)
+    output = torch.empty(
+        (total_q, heads, VALUE_DIM), dtype=torch.bfloat16, device=device
+    )
+    binding = _bind(
+        decl,
+        q=q,
+        kv_cache=kv,
+        output=output,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+    )
+    partial_bytes = (
+        binding.scratch.partial_output.numel()
+        * binding.scratch.partial_output.element_size()
+    )
+    assert partial_bytes > (1 << 31)
+    actual, lse = dense_mla.run(binding=binding)
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(actual).all()
+    assert torch.isfinite(lse).all()
+
+    kv_flat = kv.reshape(cache_tokens, QK_DIM).float()
+    v_flat = kv_flat[:, :VALUE_DIM]
+    for row in (0, 2048, 4094, 4095):
+        scores = (q[row].float() @ kv_flat[: row + 1].T) * binding.sm_scale
+        ref_y = torch.softmax(scores, dim=-1) @ v_flat[: row + 1]
+        ref_lse = torch.logsumexp(scores, dim=-1)
+        assert (actual[row].float() - ref_y).abs().max().item() < 2e-2
+        assert (lse[row].float() - ref_lse).abs().max().item() < 2e-2

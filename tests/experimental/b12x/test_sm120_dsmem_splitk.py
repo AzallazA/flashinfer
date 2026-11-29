@@ -48,6 +48,7 @@ from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     compile_mxfp8_tc_gemv,
     compile_mxfp8_tc_gemv_rope,
     mxfp8_tc_gemv_flags_bytes,
+    mxfp8_tc_gemv_partials_bytes,
     mxfp8_tc_gemv_workspace_bytes,
 )
 from b12x.gemm.wo_projection import _tc_gemv as woa_tc_mod
@@ -616,7 +617,7 @@ def test_l2_splitk_requires_scratch_and_flags_value_error() -> None:
     wm, sm = _make_mxfp8_weight(128, k, device, seed=901)
     mx_out = torch.empty((m, 128), dtype=torch.bfloat16, device=device)
     mx_sc = torch.empty(
-        mxfp8_tc_gemv_workspace_bytes(m, 128, split_k) // 4,
+        mxfp8_tc_gemv_partials_bytes(m, 128, split_k) // 4,
         dtype=torch.float32,
         device=device,
     )
@@ -1101,10 +1102,10 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
     out_ds = state_ds.run(x_bf, w_bf)
     torch.cuda.synchronize(device)
 
-    assert len(mem_l2.persistent) == 1 and mem_l2.persistent[0].required_nbytes > 0
+    assert mem_l2.scratch_nbytes > 0 and len(mem_l2.persistent) == 0
     assert len(mem_ds.persistent) == 0 and mem_ds.scratch_nbytes == 0
-    assert state_l2.tc_scratch is not None and state_l2.tc_flags is not None
-    assert state_ds.tc_scratch is None and state_ds.tc_flags is None
+    assert state_l2.required_workspace > 0
+    assert state_ds.required_workspace == 0
     assert getattr(state_ds.launcher, "use_dsmem", False) is True
     assert torch.equal(out_ds.view(torch.uint32), out_l2.view(torch.uint32))
 
@@ -1156,7 +1157,7 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
     with _plan_scope(bs_plan):
         bs_state_ds = bs_plan._materialize(bs_sel, detected)
 
-    assert bs_state_l2.workspace is not None and bs_state_l2.tc_flags is not None
+    assert bs_state_l2.workspace is not None and bs_state_l2.tc_flags is None
     assert bs_state_ds.workspace is None and bs_state_ds.tc_flags is None
     assert getattr(bs_state_ds.programs["gemm"], "use_dsmem", False) is True
     assert sum(p.required_nbytes for p in bs_mem_ds.persistent) < sum(
@@ -1199,8 +1200,11 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
     assert wo_mem_l2.scratch_nbytes == wo_a16_tc_gemv_scratch_bytes(8, 2, 512, 4)
     assert wo_mem_ds.scratch_nbytes == wo_a16_tc_gemv_tmp_bytes(8, 2, 512)
     assert wo_mem_ds.scratch_nbytes < wo_mem_l2.scratch_nbytes
-    assert len(wo_mem_l2.persistent) == 1 and len(wo_mem_ds.persistent) == 0
-    assert wo_state_l2.a16_woa_flags is not None and wo_state_ds.a16_woa_flags is None
+    assert len(wo_mem_l2.persistent) == 0 and len(wo_mem_ds.persistent) == 0
+    assert (
+        wo_state_l2._scratch_state.use_dsmem is False
+        and wo_state_ds._scratch_state.use_dsmem is True
+    )
     assert getattr(wo_state_ds.a16_wo_a, "use_dsmem", False) is True
 
 

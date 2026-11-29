@@ -10,7 +10,7 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.dsmem import sm120_dsmem_context_key
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
-from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
+from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ._tuning import TUNING, GemvConfig, GemvQuery
@@ -135,15 +135,25 @@ def _torch_projection(x, weight, out, bias, *, alpha=1.0):
         out.add_(bias)
 
 
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    a_start = a.data_ptr()
+    a_end = a_start + a.numel() * a.element_size()
+    b_start = b.data_ptr()
+    b_end = b_start + b.numel() * b.element_size()
+    return a_start < b_end and b_start < a_end
+
+
 @dataclass(frozen=True)
 class _GemvExecutionState:
     query: GemvQuery
     device: torch.device
     launcher: object
-    tc_scratch: torch.Tensor | tuple[torch.Tensor, ...] | None = None
-    tc_flags: torch.Tensor | tuple[torch.Tensor, ...] | None = None
+    tc_split_k: int = 1
+    required_workspace: int = 0
 
-    def run(self, x, weight, *, out=None, bias=None, alpha=None):
+    def run(self, x, weight, *, out=None, bias=None, alpha=None, workspace=None):
         from ._kernel import _validate
 
         query = self.query
@@ -181,16 +191,47 @@ class _GemvExecutionState:
                 raise ValueError(f"projection {name} must retain contiguous layout")
             if getattr(query, f"{name}_aligned") and not _is_aligned(tensor):
                 raise ValueError(f"projection {name} must retain 16-byte alignment")
+        if workspace is not None:
+            if (
+                workspace.dtype != torch.uint8
+                or workspace.device != self.device
+                or not workspace.is_contiguous()
+            ):
+                raise ValueError(
+                    "projection workspace must be contiguous uint8 storage on the prepared device"
+                )
+            if self.required_workspace:
+                if workspace.numel() < self.required_workspace:
+                    raise ValueError(
+                        f"projection workspace requires at least {self.required_workspace} bytes, "
+                        f"got {workspace.numel()}"
+                    )
+                if not _is_aligned(workspace):
+                    raise ValueError("projection workspace must be 16-byte aligned")
+                if _tensors_overlap(workspace, out):
+                    raise ValueError("projection workspace must not overlap output")
         _validate(x, weight, out, bias)
         if x.shape[0]:
-            if self.tc_scratch is not None:
+            if self.required_workspace:
+                # Callers wired through ScratchArena pass a disjoint workspace;
+                # callers without a workspace allocate stream-local temporary
+                # storage so concurrent streams never alias split-K buffers.
+                scratch = (
+                    workspace
+                    if workspace is not None
+                    else torch.empty(
+                        self.required_workspace,
+                        dtype=torch.uint8,
+                        device=self.device,
+                    )
+                )
                 self.launcher(
                     x,
                     weight,
                     out,
                     bias,
-                    scratch=self.tc_scratch,
-                    flags=self.tc_flags,
+                    scratch=scratch,
+                    flags=None,
                     alpha=query.alpha,
                 )
             else:
@@ -221,7 +262,8 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
     def memory(config, device):
         TUNING.validate_config(query, config, device)
         if config.backend == "tc" and config.split_k > 1:
-            from ._tensor_core import tc_gemv_auto_dsmem, tc_splitk_pool_memory
+            from b12x._lib.scratch import scratch_buffer_spec
+            from ._tensor_core import tc_gemv_auto_dsmem, tc_splitk_workspace_bytes
 
             if tc_gemv_auto_dsmem(
                 device.ordinal,
@@ -231,16 +273,18 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
                 query.in_features,
             ):
                 return MemoryRequirements()
-            entries = tuple(
-                PersistentMemory(owner, required, resident)
-                for owner, required, resident in tc_splitk_pool_memory(
-                    device.ordinal,
-                    query.max_rows,
-                    query.out_features,
-                    config.split_k,
-                )
+            total = tc_splitk_workspace_bytes(
+                query.max_rows, query.out_features, config.split_k
             )
-            return MemoryRequirements((), entries)
+            return MemoryRequirements(
+                scratch=(
+                    scratch_buffer_spec(
+                        "bf16_gemv.tc_splitk",
+                        nbytes=total,
+                        device=torch.device("cuda", device.ordinal),
+                    ),
+                ),
+            )
         return MemoryRequirements()
 
     def materialize(selection, device):
@@ -255,24 +299,26 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         )
         load_programs(programs)
         resolved = torch.device("cuda", device.ordinal)
-        tc_scratch = tc_flags = None
+        tc_split_k = 1
+        required_workspace = 0
         if (
             selection.config.backend == "tc"
             and selection.config.split_k > 1
             and not getattr(programs["gemv"], "use_dsmem", False)
         ):
-            from ._tensor_core import tc_splitk_buffers
+            from ._tensor_core import tc_splitk_workspace_bytes
 
-            tc_scratch, tc_flags = tc_splitk_buffers(
-                resolved,
-                query.max_rows,
-                query.out_features,
-                query.in_features,
-                selection.config.split_k,
+            tc_split_k = int(selection.config.split_k)
+            required_workspace = tc_splitk_workspace_bytes(
+                query.max_rows, query.out_features, tc_split_k
             )
         return attach_programs(
             _GemvExecutionState(
-                query, resolved, programs["gemv"], tc_scratch, tc_flags
+                query,
+                resolved,
+                programs["gemv"],
+                tc_split_k=tc_split_k,
+                required_workspace=required_workspace,
             ),
             programs,
         )
@@ -337,6 +383,68 @@ def _bf16_gemv_small_n_out_fake(
     x: torch.Tensor,
     weight: torch.Tensor,
     out: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+) -> None:
+    return None
+
+
+@torch.library.custom_op(
+    "b12x::bf16_gemv_small_n_workspace", mutates_args=("workspace",)
+)
+def bf16_gemv_small_n_workspace(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    workspace: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    state = require_prepared(plan_from_handle(plan_handle), "gemm.bf16_gemv", x.device)
+    if output_dtype is not None and output_dtype != getattr(
+        torch, state.query.output_dtype
+    ):
+        raise ValueError("output_dtype differs from preparation")
+    return state.run(x, weight, bias=bias, workspace=workspace)
+
+
+@bf16_gemv_small_n_workspace.register_fake
+def _bf16_gemv_small_n_workspace_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    workspace: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    return x.new_empty(
+        (x.shape[0], weight.shape[0]),
+        dtype=x.dtype if output_dtype is None else output_dtype,
+    )
+
+
+@torch.library.custom_op(
+    "b12x::bf16_gemv_small_n_out_workspace", mutates_args=("out", "workspace")
+)
+def bf16_gemv_small_n_out_workspace(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    workspace: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+) -> None:
+    require_prepared(plan_from_handle(plan_handle), "gemm.bf16_gemv", x.device).run(
+        x, weight, out=out, bias=bias, workspace=workspace
+    )
+
+
+@bf16_gemv_small_n_out_workspace.register_fake
+def _bf16_gemv_small_n_out_workspace_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    workspace: torch.Tensor,
     plan_handle: int,
     bias: torch.Tensor | None = None,
 ) -> None:

@@ -565,6 +565,9 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_PREFILL_PDL", default=True
+        ),
     )
 
 

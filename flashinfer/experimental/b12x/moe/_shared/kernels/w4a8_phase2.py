@@ -89,11 +89,13 @@ class W4A8MaterializedPhase2Kernel:
         n256_tma_b: bool | None = None,
         direct_routes: bool = False,
         fused_topk: int = 0,
+        use_pdl: bool = False,
     ):
         self.n64_repacked = bool(n64_repacked)
         self.n64_tail = bool(n64_tail)
         self.direct_routes = bool(direct_routes)
         self.fused_topk = int(fused_topk)
+        self.use_pdl = bool(use_pdl)
         self.fused_groups = 2 if self.fused_topk else 1
         self._route_buffer_slots = self.fused_groups
         if self.direct_routes and self.fused_topk <= 0:
@@ -243,6 +245,7 @@ class W4A8MaterializedPhase2Kernel:
             block=[self.threads_per_cta * self.fused_groups, 1, 1],
             min_blocks_per_mp=self.launch_cta_budget,
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -1706,9 +1709,6 @@ class W4A8MaterializedPhase2Kernel:
         _, _, gdimz = cute.arch.grid_dim()
         tid = Int32(tidx)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        if cutlass.const_expr(p1_task_head is not None):
-            if Int32(bidz) == Int32(0) and tid == Int32(0):
-                p1_task_head[Int32(0)] = Int32(0)
 
         smem = cutlass.utils.SmemAllocator()
 
@@ -1740,6 +1740,11 @@ class W4A8MaterializedPhase2Kernel:
         output_tiles = packed_output_tiles * Int32(256 // self.tile_n)
         route_sum = cute.make_rmem_tensor((self.tile_n // 32, 2), cutlass.Float32)
         if cutlass.const_expr(self.fused_topk > 0):
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(p1_task_head is not None):
+                if Int32(bidz) == Int32(0) and tid == Int32(0):
+                    p1_task_head[Int32(0)] = Int32(0)
             route_shared = smem.allocate_tensor(
                 cutlass.BFloat16,
                 cute.make_layout(self._route_buffer_slots * self.tile_n),
@@ -1890,9 +1895,6 @@ class W4A8MaterializedPhase2Kernel:
                 task_slot += Int32(gdimz)
             return
         num_experts = Int32(expert_tile_base.shape[0] - 1)
-        source_m_tiles = expert_tile_base[num_experts].to(Int32)
-        total_source_halves = source_m_tiles * Int32(self.source_halves)
-        task_tail = total_source_halves * output_tiles
         use_dyn = (
             self.tile_m == 128 and self.fused_groups == 1 and task_head is not None
         )
@@ -1903,6 +1905,14 @@ class W4A8MaterializedPhase2Kernel:
                 cute.make_layout((1,)),
                 byte_alignment=16,
             )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(p1_task_head is not None):
+            if Int32(bidz) == Int32(0) and tid == Int32(0):
+                p1_task_head[Int32(0)] = Int32(0)
+        source_m_tiles = expert_tile_base[num_experts].to(Int32)
+        total_source_halves = source_m_tiles * Int32(self.source_halves)
+        task_tail = total_source_halves * output_tiles
         task_slot = Int32(bidz)
         if cutlass.const_expr(use_dyn):
             if task_tail > Int32(0):
@@ -2005,6 +2015,9 @@ class W4A8MaterializedPhase2Kernel:
                 task_slot = slot_shared[Int32(0)]
             else:
                 task_slot += Int32(gdimz)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 __all__ = ["W4A8MaterializedPhase2Kernel"]

@@ -38,11 +38,13 @@ from ._dcp_cute_common import (
 )
 from ._cute_intrinsics import (
     float_order_key,
+    graph_epoch_arrive_serialized,
     redux_max_u32,
     ld_generic_f32,
     ld_relaxed_gpu_u32,
     pack_f32x2_to_bf16x2,
     pack_f32x2_to_f16x2,
+    sync_threads_after_u32,
     unpack_bf16x2,
     unpack_f16x2,
 )
@@ -93,59 +95,6 @@ _PREPARED_LSE_LAUNCHERS: set[tuple[object, ...]] = set()
 _PREPARED_GATHER_LAUNCHERS: set[tuple[object, ...]] = set()
 _PREPARED_PAIR_LAUNCHERS: set[tuple[object, ...]] = set()
 _PREPARED_KIMI_TOPK_LAUNCHERS: set[int] = set()
-
-
-@dsl_user_op
-def _a2a_graph_epoch_arrive(
-    epoch_addr: Int64,
-    arrived_addr: Int64,
-    blocks: Uint32,
-    *,
-    loc=None,
-    ip=None,
-) -> None:
-    """Retire one A2A graph generation on its serialized local stream.
-
-    Every CTA calls this once after all of its threads have loaded the current
-    epoch.  The final CTA is the only epoch writer.  A subsequent A2A kernel
-    using this channel cannot start until this kernel completes, so kernel
-    ordering makes the reset and plain epoch store visible without another
-    GPU fence or an atomic epoch update.  A one-CTA grid needs no arrival
-    accounting at all.
-    """
-
-    llvm.inline_asm(
-        None,
-        [
-            Int64(epoch_addr).ir_value(loc=loc, ip=ip),
-            Int64(arrived_addr).ir_value(loc=loc, ip=ip),
-            Uint32(blocks).ir_value(loc=loc, ip=ip),
-        ],
-        """
-        {
-            .reg .pred single_block, not_last;
-            .reg .b32 prior, last, generation;
-            setp.eq.u32 single_block, $2, 1;
-            @single_block bra a2a_epoch_advance;
-            sub.u32 last, $2, 1;
-            atom.global.add.u32 prior, [$1], 1;
-            setp.ne.u32 not_last, prior, last;
-            @not_last bra a2a_epoch_arrive_done;
-            st.global.u32 [$1], 0;
-        a2a_epoch_advance:
-            ld.global.u32 generation, [$0];
-            add.u32 generation, generation, 1;
-            st.global.u32 [$0], generation;
-        a2a_epoch_arrive_done:
-        }
-        """,
-        "l,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
 
 
 @cute.jit
@@ -1297,6 +1246,7 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
             generation = ld_relaxed_gpu_u32(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
             )
+            generation = sync_threads_after_u32(generation)
             slot = generation % Uint32(2)
             slot_offset = Int64(slot) * Int64(slot_delta_256b) * Int64(_SLOT_ALIGNMENT)
         lane = Int32(tidx) % Int32(32)
@@ -1378,9 +1328,10 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
             )
 
         if cutlass.const_expr(self._device_slot_selection):
+            cute.arch.sync_threads()
             if Int32(tidx) == Int32(0):
                 self_signal = signals[self._rank]
-                _a2a_graph_epoch_arrive(
+                graph_epoch_arrive_serialized(
                     (self_signal + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                     (self_signal + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                     Uint32(gdim),
@@ -1857,6 +1808,7 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             generation = ld_relaxed_gpu_u32(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
             )
+            generation = sync_threads_after_u32(generation)
             slot = generation % Uint32(2)
             slot_offset = Int64(slot) * Int64(slot_delta_256b) * Int64(_SLOT_ALIGNMENT)
             staging = (
@@ -1976,9 +1928,10 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             )
 
         if cutlass.const_expr(self._device_slot_selection):
+            cute.arch.sync_threads()
             if Int32(tidx) == Int32(0):
                 self_signal = signals[self._rank]
-                _a2a_graph_epoch_arrive(
+                graph_epoch_arrive_serialized(
                     (self_signal + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                     (self_signal + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                     Uint32(gdim),
@@ -2442,6 +2395,7 @@ class _AllGatherPairLaunch(_DCPA2ABase):
             generation = ld_relaxed_gpu_u32(
                 (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
             )
+            generation = sync_threads_after_u32(generation)
             slot = generation % Uint32(2)
             slot_offset = Int64(slot) * Int64(slot_delta_256b) * Int64(_SLOT_ALIGNMENT)
         combined_packs = first_packs + second_packs
@@ -2851,9 +2805,10 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                     )
 
         if cutlass.const_expr(self._device_slot_selection):
+            cute.arch.sync_threads()
             if Int32(tidx) == Int32(0):
                 self_signal = signals[self._rank]
-                _a2a_graph_epoch_arrive(
+                graph_epoch_arrive_serialized(
                     (self_signal + Int64(_GRAPH_EPOCH_INDEX)).toint(),
                     (self_signal + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
                     Uint32(grid),
@@ -3155,7 +3110,7 @@ def _get_compiled_lse_reduce_scatter(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            41,
+            42,
             cache_key,
             labels=(
                 "world_size",
@@ -3302,7 +3257,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            15,
+            16,
             key,
             labels=(
                 "world_size",
@@ -3460,7 +3415,7 @@ def _get_compiled_all_gather_pair(
                 if kimi_topk
                 else "comm.pcie.dcp_a2a.all_gather_pair"
             ),
-            1,
+            2,
             key,
             labels=(
                 "world_size",

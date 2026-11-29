@@ -7,6 +7,7 @@ from cutlass.cutlass_dsl import Int64
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import cutlass
+from b12x.moe._shared.kernels.routing_ids import local_expert_id
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _covering_count,
     _materialize_w4a16_topk_route_f32,
@@ -99,7 +100,9 @@ class W4A16TopKSumKernel:
         self.vec8_threads = (
             64
             if self.vec8_packs_per_tile <= 64
-            else 128 if self.vec8_packs_per_tile <= 128 else 256
+            else 128
+            if self.vec8_packs_per_tile <= 128
+            else 256
         )
 
     @cute.jit
@@ -184,9 +187,7 @@ class W4A16TopKSumKernel:
         else:
             total = active_m * Int32(self.hidden_size)
             grid = (_covering_count(total, self.cta_threads), 1, 1)
-        launch_threads = (
-            self.vec8_threads if self.vec8_fast_path else self.cta_threads
-        )
+        launch_threads = self.vec8_threads if self.vec8_fast_path else self.cta_threads
         self.kernel(
             fc2_flat,
             output_flat,
@@ -249,15 +250,17 @@ class W4A16TopKSumKernel:
                     acc3 = cutlass.Float32(0.0)
                     for route in cutlass.range_constexpr(self.topk):
                         row = token * Int32(self.topk) + Int32(route)
-                        raw_expert = route_expert_ids_flat[row].to(Int32)
-                        expert = raw_expert
+                        raw_expert = route_expert_ids_flat[row]
                         if cutlass.const_expr(self.use_expert_map):
                             expert = Int32(-1)
-                            if raw_expert >= Int32(0) and raw_expert < Int32(
-                                route_num_experts
-                            ):
-                                expert = expert_map_flat[raw_expert].to(Int32)
-                        if expert >= Int32(0) and expert < Int32(weight_num_experts):
+                            mapped_src = local_expert_id(raw_expert, route_num_experts)
+                            if mapped_src >= Int32(0):
+                                expert = local_expert_id(
+                                    expert_map_flat[mapped_src], weight_num_experts
+                                )
+                        else:
+                            expert = local_expert_id(raw_expert, weight_num_experts)
+                        if expert >= Int32(0):
                             weight = topk_weights_flat[row].to(cutlass.Float32)
                             base = row * Int32(self.hidden_size) + col0
                             acc0 += (
@@ -340,15 +343,17 @@ class W4A16TopKSumKernel:
                     expert = Int32(-1)
                     row = token * Int32(self.topk) + route
                     if route < Int32(self.topk):
-                        raw_expert = route_expert_ids_flat[row].to(Int32)
-                        expert = raw_expert
+                        raw_expert = route_expert_ids_flat[row]
                         if cutlass.const_expr(self.use_expert_map):
                             expert = Int32(-1)
-                            if raw_expert >= Int32(0) and raw_expert < Int32(
-                                route_num_experts
-                            ):
-                                expert = expert_map_flat[raw_expert].to(Int32)
-                        if expert >= Int32(0) and expert < Int32(weight_num_experts):
+                            mapped_src = local_expert_id(raw_expert, route_num_experts)
+                            if mapped_src >= Int32(0):
+                                expert = local_expert_id(
+                                    expert_map_flat[mapped_src], weight_num_experts
+                                )
+                        else:
+                            expert = local_expert_id(raw_expert, weight_num_experts)
+                        if expert >= Int32(0):
                             valid_route = Int32(1)
 
                     hs0 = cutlass.Float32(0.0)
@@ -457,15 +462,17 @@ class W4A16TopKSumKernel:
                     expert = Int32(-1)
                     row = token * Int32(self.topk) + route
                     if route < Int32(self.topk):
-                        raw_expert = route_expert_ids_flat[row].to(Int32)
-                        expert = raw_expert
+                        raw_expert = route_expert_ids_flat[row]
                         if cutlass.const_expr(self.use_expert_map):
                             expert = Int32(-1)
-                            if raw_expert >= Int32(0) and raw_expert < Int32(
-                                route_num_experts
-                            ):
-                                expert = expert_map_flat[raw_expert].to(Int32)
-                        if expert >= Int32(0) and expert < Int32(weight_num_experts):
+                            mapped_src = local_expert_id(raw_expert, route_num_experts)
+                            if mapped_src >= Int32(0):
+                                expert = local_expert_id(
+                                    expert_map_flat[mapped_src], weight_num_experts
+                                )
+                        else:
+                            expert = local_expert_id(raw_expert, weight_num_experts)
+                        if expert >= Int32(0):
                             valid_route = Int32(1)
 
                     hs0 = cutlass.Float32(0.0)
@@ -532,7 +539,9 @@ class W4A16TopKSumKernel:
             @cute.struct
             class RouteShm:
                 active_rows: cute.struct.Align[cute.struct.MemRange[Int32, 32], 16]
-                active_w: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 32], 16]
+                active_w: cute.struct.Align[
+                    cute.struct.MemRange[cutlass.Float32, 32], 16
+                ]
                 count: cute.struct.Align[cute.struct.MemRange[Int32, 4], 16]
 
             st = smem.allocate(RouteShm)
@@ -545,17 +554,20 @@ class W4A16TopKSumKernel:
                 for route in cutlass.range_constexpr(self.topk):
                     row = tok * Int32(self.topk) + Int32(route)
                     valid_route = Int32(1)
-                    raw_expert = route_expert_ids_flat[row].to(Int32)
+                    raw_expert = route_expert_ids_flat[row]
                     if cutlass.const_expr(self.use_expert_map):
                         expert = Int32(-1)
-                        if raw_expert >= Int32(0) and raw_expert < route_num_experts:
-                            expert = expert_map_flat[raw_expert].to(Int32)
-                        if expert < Int32(0) or expert >= weight_num_experts:
+                        mapped_src = local_expert_id(raw_expert, route_num_experts)
+                        if mapped_src >= Int32(0):
+                            expert = local_expert_id(
+                                expert_map_flat[mapped_src], weight_num_experts
+                            )
+                        if expert < Int32(0):
                             valid_route = Int32(0)
-                    elif raw_expert < Int32(0):
+                    elif raw_expert < 0:
                         valid_route = Int32(0)
                     elif weight_num_experts > Int32(0):
-                        if route_expert_ids_flat[row] >= weight_num_experts:
+                        if raw_expert >= weight_num_experts:
                             valid_route = Int32(0)
                     if valid_route != Int32(0):
                         arows[cnt] = row
@@ -568,9 +580,7 @@ class W4A16TopKSumKernel:
             n_act = cnt_t[0]
             packs = Int32(self.hidden_size // 8)
             tile_start = Int32(bidy) * Int32(self.vec8_packs_per_tile)
-            tile_end = cutlass.min(
-                tile_start + Int32(self.vec8_packs_per_tile), packs
-            )
+            tile_end = cutlass.min(tile_start + Int32(self.vec8_packs_per_tile), packs)
             fc2_base_addr = Int64(fc2_flat.iterator.toint())
             out_base_addr = Int64(output_flat.iterator.toint())
             out_aligned16 = (out_base_addr & Int64(15)) == Int64(0)
@@ -582,25 +592,38 @@ class W4A16TopKSumKernel:
                 i = Int32(0)
                 while i < n_act:
                     row = arows[i]
-                    addr = fc2_base_addr + (Int64(row) * Int64(packs) + Int64(pack)) * Int64(16)
+                    addr = fc2_base_addr + (
+                        Int64(row) * Int64(packs) + Int64(pack)
+                    ) * Int64(16)
                     words = ld_global_v4_u32(addr)
                     if cutlass.const_expr(self.apply_topk_weights):
                         wt = aw[i]
                         for p in cutlass.range_constexpr(4):
                             lo, hi = self._unpack_pair(words[p])
-                            acc[p * 2] = acc[p * 2] + _materialize_w4a16_topk_route_f32(lo) * wt
-                            acc[p * 2 + 1] = acc[p * 2 + 1] + _materialize_w4a16_topk_route_f32(hi) * wt
+                            acc[p * 2] = (
+                                acc[p * 2] + _materialize_w4a16_topk_route_f32(lo) * wt
+                            )
+                            acc[p * 2 + 1] = (
+                                acc[p * 2 + 1]
+                                + _materialize_w4a16_topk_route_f32(hi) * wt
+                            )
                     else:
                         for p in cutlass.range_constexpr(4):
                             lo, hi = self._unpack_pair(words[p])
-                            acc[p * 2] = acc[p * 2] + _materialize_w4a16_topk_route_f32(lo)
-                            acc[p * 2 + 1] = acc[p * 2 + 1] + _materialize_w4a16_topk_route_f32(hi)
+                            acc[p * 2] = acc[p * 2] + _materialize_w4a16_topk_route_f32(
+                                lo
+                            )
+                            acc[p * 2 + 1] = acc[
+                                p * 2 + 1
+                            ] + _materialize_w4a16_topk_route_f32(hi)
                     i += Int32(1)
                 w0 = self._pack_pair(acc[0], acc[1])
                 w1 = self._pack_pair(acc[2], acc[3])
                 w2 = self._pack_pair(acc[4], acc[5])
                 w3 = self._pack_pair(acc[6], acc[7])
-                out_addr = out_base_addr + (Int64(tok) * Int64(packs) + Int64(pack)) * Int64(16)
+                out_addr = out_base_addr + (
+                    Int64(tok) * Int64(packs) + Int64(pack)
+                ) * Int64(16)
                 if out_aligned16:
                     st_global_v4_u32(out_addr, w0, w1, w2, w3)
                 else:
@@ -619,17 +642,20 @@ class W4A16TopKSumKernel:
             for route in cutlass.range_constexpr(self.topk):
                 row = token * Int32(self.topk) + Int32(route)
                 valid_route = Int32(1)
-                raw_expert = route_expert_ids_flat[row].to(Int32)
+                raw_expert = route_expert_ids_flat[row]
                 if cutlass.const_expr(self.use_expert_map):
                     expert = Int32(-1)
-                    if raw_expert >= Int32(0) and raw_expert < route_num_experts:
-                        expert = expert_map_flat[raw_expert].to(Int32)
-                    if expert < Int32(0) or expert >= weight_num_experts:
+                    mapped_src = local_expert_id(raw_expert, route_num_experts)
+                    if mapped_src >= Int32(0):
+                        expert = local_expert_id(
+                            expert_map_flat[mapped_src], weight_num_experts
+                        )
+                    if expert < Int32(0):
                         valid_route = Int32(0)
-                elif raw_expert < Int32(0):
+                elif raw_expert < 0:
                     valid_route = Int32(0)
                 elif weight_num_experts > Int32(0):
-                    if route_expert_ids_flat[row] >= weight_num_experts:
+                    if raw_expert >= weight_num_experts:
                         valid_route = Int32(0)
                 if valid_route != Int32(0):
                     route_value = fc2_flat[

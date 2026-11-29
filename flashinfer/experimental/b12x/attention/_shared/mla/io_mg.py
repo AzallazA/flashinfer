@@ -16,6 +16,7 @@ from b12x._lib.intrinsics.memory import (
     cp_async_bulk_g2s_mbar,
     get_ptr_as_int64,
     ld_global_nc_v2_u32,
+    ld_global_v2_u32,
     shared_ptr_to_u32,
 )
 from b12x._lib.intrinsics.atomics import st_shared_u32
@@ -60,6 +61,7 @@ def io_issue_gather_dsv4_nope(
     kv_smem_stride: cutlass.Constexpr,
     io_threads: cutlass.Constexpr = _IO_THREADS,
     dsv41_swa: cutlass.Constexpr = True,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Gather one BI=64 DSV4 prefill tile into MG smem.
 
@@ -85,6 +87,7 @@ def io_issue_gather_dsv4_nope(
             has_rope=False,
             dsv41=True,
             dsv41_swa=dsv41_swa,
+            coherent_loads=coherent_loads,
         )
         return
     _ios = Int64(_DSV4_IO_STRIDE)
@@ -110,9 +113,14 @@ def io_issue_gather_dsv4_nope(
                     + Int64(page_block_size) * _ios
                     + Int64(local_idx) * Int64(_foot)
                 )
-                f0, f1 = ld_global_nc_v2_u32(
-                    get_ptr_as_int64(kv_cache_u8, scale_base_off)
-                )
+                if cutlass.const_expr(coherent_loads):
+                    f0, f1 = ld_global_v2_u32(
+                        get_ptr_as_int64(kv_cache_u8, scale_base_off)
+                    )
+                else:
+                    f0, f1 = ld_global_nc_v2_u32(
+                        get_ptr_as_int64(kv_cache_u8, scale_base_off)
+                    )
             s_byte = entry * _foot
             st_shared_u32(kv_sc_dst_addr + s_byte, f0)
             st_shared_u32(kv_sc_dst_addr + s_byte + Int32(4), f1)
@@ -174,6 +182,7 @@ def io_issue_gather_glm_mg(
     dsv41_fp8: cutlass.Constexpr = False,
     ratio_dst_addr: Int32 = Int32(0),
     ratio_stride: cutlass.Constexpr = 0,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Gather one BI=64 GLM prefill tile into MG smem.
 
@@ -219,6 +228,7 @@ def io_issue_gather_glm_mg(
                         kv_sc_dst_addr + entry * Int32(8),
                         idx_raw >= Int32(0),
                         swa=dsv41_swa,
+                        coherent_loads=coherent_loads,
                     )
             eo += Int32(io_threads)
         cute.arch.fence_acq_rel_cta()
@@ -257,9 +267,14 @@ def io_issue_gather_glm_mg(
                         + Int64(local_idx) * _ios
                         + Int64(288)
                     )
-                    _, f1 = ld_global_nc_v2_u32(
-                        get_ptr_as_int64(kv_cache_u8, scale_base_off)
-                    )
+                    if cutlass.const_expr(coherent_loads):
+                        _, f1 = ld_global_v2_u32(
+                            get_ptr_as_int64(kv_cache_u8, scale_base_off)
+                        )
+                    else:
+                        _, f1 = ld_global_nc_v2_u32(
+                            get_ptr_as_int64(kv_cache_u8, scale_base_off)
+                        )
                 st_shared_u32(kv_sc_dst_addr + entry * Int32(4), f1)
             eo += Int32(io_threads)
         cute.arch.fence_acq_rel_cta()

@@ -32,6 +32,7 @@ from b12x._lib.compiler import (
 )
 from b12x._lib.compiler import launch as b12x_launch, run_compiled
 from b12x._lib.compile_plan import compile_only_launches_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.intrinsics.atomics import (
     atomic_max_shared_f32_offset,
     ld_shared_f32_offset,
@@ -137,19 +138,62 @@ _NVFP4_SCALE_OFFSET = 256
 _NVFP4_SCALE_GROUP = 16
 
 
+@dsl_user_op
+def _ld_global_u32(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Load 32 bits from coherent global memory (for SM120 consumer PDL)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
-def _ld_global_index_i32(index_base_ptr: Int64, entry: Int32) -> Int32:
+def _ld_global_u32_opt(
+    base_ptr: Int64, *, coherent_loads: cutlass.Constexpr = False
+) -> Uint32:
+    if cutlass.const_expr(coherent_loads):
+        return _ld_global_u32(base_ptr)
+    return ld_global_nc_u32(base_ptr)
+
+
+@cute.jit
+def _ld_global_index_i32(
+    index_base_ptr: Int64,
+    entry: Int32,
+    *,
+    coherent_loads: cutlass.Constexpr = False,
+) -> Int32:
     """Load one selected-token index directly from the tile's global row."""
-    return Int32(ld_global_nc_u32(index_base_ptr + entry.to(Int64) * Int64(4)))
+    return Int32(
+        _ld_global_u32_opt(
+            index_base_ptr + entry.to(Int64) * Int64(4),
+            coherent_loads=coherent_loads,
+        )
+    )
 
 
 @cute.jit
 def _ld_valid_global_index_i32(
-    index_base_ptr: Int64, entry: Int32, valid_count: Int32
+    index_base_ptr: Int64,
+    entry: Int32,
+    valid_count: Int32,
+    *,
+    coherent_loads: cutlass.Constexpr = False,
 ) -> Int32:
     index = Int32(-1)
     if entry < valid_count:
-        index = _ld_global_index_i32(index_base_ptr, entry)
+        index = _ld_global_index_i32(
+            index_base_ptr, entry, coherent_loads=coherent_loads
+        )
     return index
 
 
@@ -163,6 +207,8 @@ def s3_mask_and_scale_global(
     section_len: Int32,
     sm_scale_log2: Float32,
     lane: Int32,
+    *,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """FI-shaped S3: validate candidates from the global selected-index row."""
     tid = lane & Int32(3)
@@ -173,10 +219,10 @@ def s3_mask_and_scale_global(
 
     idx0 = Int32(-1)
     if abs_c0 < section_len:
-        idx0 = _ld_global_index_i32(index_base_ptr, c0)
+        idx0 = _ld_global_index_i32(index_base_ptr, c0, coherent_loads=coherent_loads)
     idx1 = Int32(-1)
     if abs_c1 < section_len:
-        idx1 = _ld_global_index_i32(index_base_ptr, c1)
+        idx1 = _ld_global_index_i32(index_base_ptr, c1, coherent_loads=coherent_loads)
 
     if abs_c0 >= split_cand_end or idx0 < Int32(0):
         qk[0] = Float32(-1.0e30)
@@ -209,6 +255,7 @@ def s3_mask_and_scale_global_mg2(
     n_hg: cutlass.Constexpr = 2,
     valid_hpb: cutlass.Constexpr = 16,
     skip_scale: cutlass.Constexpr = False,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Fused MG2 S3: loads each candidate index once, masks/scales both head groups,
     and zeroes any invalid candidate's kv_fp8 smem row in-place before S4's barrier."""
@@ -223,10 +270,10 @@ def s3_mask_and_scale_global_mg2(
 
     idx0 = Int32(-1)
     if abs_c0 < section_len:
-        idx0 = _ld_global_index_i32(index_base_ptr, c0)
+        idx0 = _ld_global_index_i32(index_base_ptr, c0, coherent_loads=coherent_loads)
     idx1 = Int32(-1)
     if abs_c1 < section_len:
-        idx1 = _ld_global_index_i32(index_base_ptr, c1)
+        idx1 = _ld_global_index_i32(index_base_ptr, c1, coherent_loads=coherent_loads)
 
     words_per_row = kv_smem_stride // 4
     # Ensure all lanes of this warp finished S1 LDSM reads of kv_fp8_b before
@@ -444,29 +491,32 @@ def s2_qk_rope_global_dsv4(
     stride_kv_block: Int64,
     *,
     d_rope: cutlass.Constexpr,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
     a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
     a_col = (lane >> Int32(4)) * Int32(8)
     entry = warp_first_cand + gid
-    idx = _ld_global_index_i32(index_base_ptr, entry)
+    idx = _ld_global_index_i32(index_base_ptr, entry, coherent_loads=coherent_loads)
     rope_base = _dsv4_rope_base_off(idx, page_block_size, stride_kv_block)
 
     for ks in cutlass.range_constexpr(d_rope // 16):
         ko = Int32(ks) * Int32(16)
         a_byte = a_row * Int32(d_rope * 2) + (ko + a_col) * Int32(2)
         a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(_smem_byte(q_rope_base_addr, a_byte))
-        b0 = ld_global_nc_u32(
+        b0 = _ld_global_u32_opt(
             get_ptr_as_int64(
                 kv_cache_u8, rope_base + Int64(ko + tid * Int32(2)) * Int64(2)
-            )
+            ),
+            coherent_loads=coherent_loads,
         )
-        b1 = ld_global_nc_u32(
+        b1 = _ld_global_u32_opt(
             get_ptr_as_int64(
                 kv_cache_u8,
                 rope_base + Int64(ko + Int32(8) + tid * Int32(2)) * Int64(2),
-            )
+            ),
+            coherent_loads=coherent_loads,
         )
         qk[0], qk[1], qk[2], qk[3] = mma_m16n8k16_f32_bf16(
             qk[0], qk[1], qk[2], qk[3], a0, a1, a2, a3, b0, b1
@@ -493,6 +543,7 @@ def s2_qk_rope_global_mg_dsv4(
     q_rope_stride: cutlass.Constexpr,
     n_hg: cutlass.Constexpr = 2,
     valid_hpb: cutlass.Constexpr = 16,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Fused DSV4 QK-RoPE.
 
@@ -510,22 +561,26 @@ def s2_qk_rope_global_mg_dsv4(
     a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
     a_col = (lane >> Int32(4)) * Int32(8)
     entry = warp_first_cand + gid
-    idx = _ld_valid_global_index_i32(index_base_ptr, entry, valid_count)
+    idx = _ld_valid_global_index_i32(
+        index_base_ptr, entry, valid_count, coherent_loads=coherent_loads
+    )
     rope_base = _dsv4_rope_base_off(idx, page_block_size, stride_kv_block) + base_delta
 
     for ks in cutlass.range_constexpr(d_rope // 16):
         ko = Int32(ks) * Int32(16)
         # KV-RoPE B operand: loaded once, shared across both head groups.
-        b0 = ld_global_nc_u32(
+        b0 = _ld_global_u32_opt(
             get_ptr_as_int64(
                 kv_cache_u8, rope_base + Int64(ko + tid * Int32(2)) * Int64(2)
-            )
+            ),
+            coherent_loads=coherent_loads,
         )
-        b1 = ld_global_nc_u32(
+        b1 = _ld_global_u32_opt(
             get_ptr_as_int64(
                 kv_cache_u8,
                 rope_base + Int64(ko + Int32(8) + tid * Int32(2)) * Int64(2),
-            )
+            ),
+            coherent_loads=coherent_loads,
         )
         a_byte = (a_row * Int32(q_rope_stride) + (ko + a_col)) * Int32(2)
         a00, a01, a02, a03 = ldmatrix_m8n8x4_b16(_smem_byte(q_rope_g0_addr, a_byte))
@@ -593,11 +648,14 @@ def _ld_global_glm_rope_u32(
     kv_cache_u8: cute.Tensor,
     rope_base: Int64,
     elem: Int32,
+    *,
+    coherent_loads: cutlass.Constexpr = False,
 ) -> Uint32:
     """Load two consecutive bf16 rope elems (one u32) from global at rope_base +
     elem*2 bytes. ``elem`` is even (the lane reads bf16 pairs)."""
-    return ld_global_nc_u32(
-        get_ptr_as_int64(kv_cache_u8, rope_base + Int64(elem) * Int64(2))
+    return _ld_global_u32_opt(
+        get_ptr_as_int64(kv_cache_u8, rope_base + Int64(elem) * Int64(2)),
+        coherent_loads=coherent_loads,
     )
 
 
@@ -633,6 +691,7 @@ def s2_qk_rope_regs_mg_glm(
     valid_hpb: cutlass.Constexpr = 16,
     scale_format: cutlass.Constexpr = 1,
     fp8_rope: cutlass.Constexpr = False,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """GLM MG QK-RoPE. Mirrors ``s2_qk_rope_regs_mg_dsv4`` (registerized Q-rope A,
     KV-rope B from global) but with the GLM record geometry and the GLM B-operand
@@ -648,7 +707,7 @@ def s2_qk_rope_regs_mg_glm(
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
     entry = warp_first_cand + gid
-    idx = _ld_global_index_i32(index_base_ptr, entry)
+    idx = _ld_global_index_i32(index_base_ptr, entry, coherent_loads=coherent_loads)
     if cutlass.const_expr(scale_format == 2):
         rope_base = _nvfp4_rope_base_off(
             idx,
@@ -686,9 +745,17 @@ def s2_qk_rope_regs_mg_glm(
                 rope_scale,
             )
         else:
-            b0 = _ld_global_glm_rope_u32(kv_cache_u8, rope_base, ko + tid * Int32(2))
+            b0 = _ld_global_glm_rope_u32(
+                kv_cache_u8,
+                rope_base,
+                ko + tid * Int32(2),
+                coherent_loads=coherent_loads,
+            )
             b1 = _ld_global_glm_rope_u32(
-                kv_cache_u8, rope_base, ko + tid * Int32(2) + Int32(8)
+                kv_cache_u8,
+                rope_base,
+                ko + tid * Int32(2) + Int32(8),
+                coherent_loads=coherent_loads,
             )
         base = Int32(ks) * Int32(4)
         d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
@@ -3228,6 +3295,7 @@ def prefetch_kv_rope_regs_dsv4(
     lane: Int32,
     *,
     d_rope: cutlass.Constexpr,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Prefetch one candidate's KV-RoPE B operands before the NoPE MMAs."""
     tid = lane & Int32(3)
@@ -3235,11 +3303,13 @@ def prefetch_kv_rope_regs_dsv4(
     for ks in cutlass.range_constexpr(d_rope // 16):
         ko = Int32(ks) * Int32(16)
         base = ks * 2
-        regs[base + 0] = ld_global_nc_u32(
-            rope_base_ptr + Int64(ko + tid * Int32(2)) * Int64(2)
+        regs[base + 0] = _ld_global_u32_opt(
+            rope_base_ptr + Int64(ko + tid * Int32(2)) * Int64(2),
+            coherent_loads=coherent_loads,
         )
-        regs[base + 1] = ld_global_nc_u32(
-            rope_base_ptr + Int64(ko + Int32(8) + tid * Int32(2)) * Int64(2)
+        regs[base + 1] = _ld_global_u32_opt(
+            rope_base_ptr + Int64(ko + Int32(8) + tid * Int32(2)) * Int64(2),
+            coherent_loads=coherent_loads,
         )
     return regs
 
@@ -3458,27 +3528,30 @@ def s2_qk_rope_regs_mg_dsv4(
     *,
     d_rope: cutlass.Constexpr,
     n_hg: cutlass.Constexpr = 2,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Fused BF16 QK-RoPE with interleaved B loads for non-dual SWA."""
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
     entry = warp_first_cand + gid
-    idx = _ld_global_index_i32(index_base_ptr, entry)
+    idx = _ld_global_index_i32(index_base_ptr, entry, coherent_loads=coherent_loads)
     rope_base = _dsv4_rope_base_off(idx, page_block_size, stride_kv_block)
 
     for ks in cutlass.range_constexpr(d_rope // 16):
         ko = Int32(ks) * Int32(16)
-        b0 = ld_global_nc_u32(
+        b0 = _ld_global_u32_opt(
             get_ptr_as_int64(
                 kv_cache_u8,
                 rope_base + Int64(ko + tid * Int32(2)) * Int64(2),
-            )
+            ),
+            coherent_loads=coherent_loads,
         )
-        b1 = ld_global_nc_u32(
+        b1 = _ld_global_u32_opt(
             get_ptr_as_int64(
                 kv_cache_u8,
                 rope_base + Int64(ko + Int32(8) + tid * Int32(2)) * Int64(2),
-            )
+            ),
+            coherent_loads=coherent_loads,
         )
         base = Int32(ks) * Int32(4)
         qk0[0], qk0[1], qk0[2], qk0[3] = mma_m16n8k16_f32_bf16(
@@ -3523,6 +3596,7 @@ def s6b_xv_rope_global_dsv4(
     bi: cutlass.Constexpr,
     d_rope: cutlass.Constexpr,
     n_warps: cutlass.Constexpr,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
@@ -3542,10 +3616,18 @@ def s6b_xv_rope_global_dsv4(
         a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(sm_p_full_addr + a_byte)
 
         ent0 = k_base + tid * Int32(2)
-        idx0 = _ld_global_index_i32(index_base_ptr, ent0)
-        idx1 = _ld_global_index_i32(index_base_ptr, ent0 + Int32(1))
-        idx8 = _ld_global_index_i32(index_base_ptr, ent0 + Int32(8))
-        idx9 = _ld_global_index_i32(index_base_ptr, ent0 + Int32(9))
+        idx0 = _ld_global_index_i32(
+            index_base_ptr, ent0, coherent_loads=coherent_loads
+        )
+        idx1 = _ld_global_index_i32(
+            index_base_ptr, ent0 + Int32(1), coherent_loads=coherent_loads
+        )
+        idx8 = _ld_global_index_i32(
+            index_base_ptr, ent0 + Int32(8), coherent_loads=coherent_loads
+        )
+        idx9 = _ld_global_index_i32(
+            index_base_ptr, ent0 + Int32(9), coherent_loads=coherent_loads
+        )
         v0 = _ld_global_dsv4_rope_b16(
             rope_dim_ptr, idx0, page_block_size, stride_kv_block
         )
@@ -3589,6 +3671,7 @@ def s6b_xv_rope_global_mg_dsv4(
     num_threads: cutlass.Constexpr,
     barrier_id: cutlass.Constexpr,
     n_hg: cutlass.Constexpr = 2,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     two = cutlass.const_expr(n_hg == 2)
     gid = lane >> Int32(2)
@@ -3649,10 +3732,18 @@ def s6b_xv_rope_global_mg_dsv4(
     for ks in cutlass.range_constexpr(bi // 16):
         k_base = Int32(ks) * Int32(16)
         ent0 = k_base + tid * Int32(2)
-        idx0 = _ld_valid_global_index_i32(index_base_ptr, ent0, valid_count)
-        idx1 = _ld_valid_global_index_i32(index_base_ptr, ent0 + Int32(1), valid_count)
-        idx8 = _ld_valid_global_index_i32(index_base_ptr, ent0 + Int32(8), valid_count)
-        idx9 = _ld_valid_global_index_i32(index_base_ptr, ent0 + Int32(9), valid_count)
+        idx0 = _ld_valid_global_index_i32(
+            index_base_ptr, ent0, valid_count, coherent_loads=coherent_loads
+        )
+        idx1 = _ld_valid_global_index_i32(
+            index_base_ptr, ent0 + Int32(1), valid_count, coherent_loads=coherent_loads
+        )
+        idx8 = _ld_valid_global_index_i32(
+            index_base_ptr, ent0 + Int32(8), valid_count, coherent_loads=coherent_loads
+        )
+        idx9 = _ld_valid_global_index_i32(
+            index_base_ptr, ent0 + Int32(9), valid_count, coherent_loads=coherent_loads
+        )
         v0 = _ld_global_dsv4_rope_b16(
             rope_dim_ptr, idx0, page_block_size, stride_kv_block
         )
@@ -4100,6 +4191,7 @@ def s6_xv_nope_mg_dsv4(
     barrier_id: cutlass.Constexpr,
     n_hg: cutlass.Constexpr = 2,
     row_xor: cutlass.Constexpr = False,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """FlashInfer-shaped DSV4 MG XV-NoPE for ``n_hg`` HPB head groups.
 
@@ -4127,7 +4219,10 @@ def s6_xv_nope_mg_dsv4(
     if entry < Int32(bi):
         index = Int32(-1)
         if entry < tile_length:
-            index = ld_global_nc_u32(index_base_ptr + Int64(entry) * Int64(4)).to(Int32)
+            index = _ld_global_u32_opt(
+                index_base_ptr + Int64(entry) * Int64(4),
+                coherent_loads=coherent_loads,
+            ).to(Int32)
         if index < Int32(0):
             for chunk in cutlass.range_constexpr(448 // 16):
                 offset = (tid_flat % Int32(4)) * Int32(4) + Int32(chunk * 16)
@@ -5366,6 +5461,7 @@ def s3_mask_and_scale_global_glm_mg2(
     lane: Int32,
     *,
     n_hg: cutlass.Constexpr = 2,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Fused S3 mask/scale for 1 or 2 head groups; loads idx0/idx1 once and zeros
     hoisted ks0/ks1 scales for masked candidates so invalid rows never inject NaN.
@@ -5379,10 +5475,10 @@ def s3_mask_and_scale_global_glm_mg2(
 
     idx0 = Int32(-1)
     if abs_c0 < section_len:
-        idx0 = _ld_global_index_i32(index_base_ptr, c0)
+        idx0 = _ld_global_index_i32(index_base_ptr, c0, coherent_loads=coherent_loads)
     idx1 = Int32(-1)
     if abs_c1 < section_len:
-        idx1 = _ld_global_index_i32(index_base_ptr, c1)
+        idx1 = _ld_global_index_i32(index_base_ptr, c1, coherent_loads=coherent_loads)
 
     m0 = Uint32(0xFFFFFFFF)
     if abs_c0 >= split_cand_end or idx0 < Int32(0):
@@ -5673,6 +5769,7 @@ class UnifiedPrefillMGKernel:
         valid_hpb=None,
         pack_hilo_rows=False,
         swa_pipe=False,
+        use_pdl=False,
     ):
         self.traits = traits
         self.layout = layout
@@ -5708,6 +5805,7 @@ class UnifiedPrefillMGKernel:
         self.valid_hpb = int(traits.hpb if valid_hpb is None else valid_hpb)
         self.pack_hilo_rows = bool(pack_hilo_rows)
         self.swa_pipe = bool(swa_pipe)
+        self.use_pdl = bool(use_pdl)
         # MG head-group count (1 for heads==16, 2 for heads % 32 == 0). Derived
         # from the layout (heads_per_cta // hpb) and threaded as a compile-time
         # const so every group-1 op const_expr-elides for n_hg==1.
@@ -5788,6 +5886,7 @@ class UnifiedPrefillMGKernel:
             # graph capture or replay state.
             min_blocks_per_mp=1,
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -5837,6 +5936,7 @@ class UnifiedPrefillMGKernel:
             block=[self.block_threads, 1, 1],
             min_blocks_per_mp=1,
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -6119,6 +6219,12 @@ class UnifiedPrefillMGKernel:
                         )
         cute.arch.barrier()
 
+        # Consumer-side SM120 PDL wait: SMEM allocation, pointer setup, and
+        # mbarrier initialization above overlap with the prior grid; synchronize
+        # before reading any dependent global tensors (lengths, Q, indices, KV).
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
         section_len = Int32(topk_length[token_idx])
         if section_len < Int32(0):
             section_len = Int32(0)
@@ -6216,6 +6322,7 @@ class UnifiedPrefillMGKernel:
                                 dsv41_fp8=dsv41_fp8_pv,
                                 ratio_dst_addr=kv_ratio_addr,
                                 ratio_stride=L.kv_ratio_stride,
+                                coherent_loads=self.use_pdl,
                             )
                         else:
                             io_issue_gather_dsv4_nope(
@@ -6232,6 +6339,7 @@ class UnifiedPrefillMGKernel:
                                 bi=t.bi,
                                 kv_smem_stride=L.kv_smem_stride,
                                 io_threads=_PREFILL_IO_THREADS,
+                                coherent_loads=self.use_pdl,
                             )
                     else:
                         g_end0 = Int32(_CAND_WINDOW)
@@ -6260,6 +6368,7 @@ class UnifiedPrefillMGKernel:
                                 dsv41_fp8=dsv41_fp8_pv,
                                 ratio_dst_addr=kv_ratio_addr,
                                 ratio_stride=L.kv_ratio_stride,
+                                coherent_loads=self.use_pdl,
                             )
                         else:
                             io_issue_gather_dsv4_nope(
@@ -6276,6 +6385,7 @@ class UnifiedPrefillMGKernel:
                                 bi=t.bi,
                                 kv_smem_stride=L.kv_smem_stride,
                                 io_threads=_PREFILL_IO_THREADS,
+                                coherent_loads=self.use_pdl,
                             )
 
             if cutlass.const_expr(is_glm_next_fp8):
@@ -6309,6 +6419,7 @@ class UnifiedPrefillMGKernel:
                         dsv41_fp8=False,
                         ratio_dst_addr=kv_ratio_addr,
                         ratio_stride=L.kv_ratio_stride,
+                        coherent_loads=self.use_pdl,
                     )
                 for lc in cutlass.range(loop_tiles, unroll=1):
                     ci_done = Int32(lc)
@@ -6345,6 +6456,7 @@ class UnifiedPrefillMGKernel:
                             dsv41_fp8=False,
                             ratio_dst_addr=kv_ratio_addr,
                             ratio_stride=L.kv_ratio_stride,
+                            coherent_loads=self.use_pdl,
                         )
             elif cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
                 idx_slot_bytes = Int32(t.bi * 304)
@@ -6381,6 +6493,7 @@ class UnifiedPrefillMGKernel:
                         dsv41=True,
                         dsv41_swa=True,
                         dsv41_fp8=False,
+                        coherent_loads=self.use_pdl,
                     )
                     if cutlass.const_expr(hybrid_dsv41_kv):
                         for lc_io_swa in cutlass.range(active_main_tiles, unroll=1):
@@ -6703,6 +6816,7 @@ class UnifiedPrefillMGKernel:
                                         ratio_dst_addr=kv_ratio_addr
                                         + buf * kv_ratio_buf,
                                         ratio_stride=L.kv_ratio_stride,
+                                        coherent_loads=self.use_pdl,
                                     )
                                 else:
                                     io_issue_gather_dsv4_nope(
@@ -6719,6 +6833,7 @@ class UnifiedPrefillMGKernel:
                                         bi=t.bi,
                                         kv_smem_stride=L.kv_smem_stride,
                                         io_threads=_PREFILL_IO_THREADS,
+                                        coherent_loads=self.use_pdl,
                                     )
                             else:
                                 g_start = next_lc * Int32(_CAND_WINDOW)
@@ -6749,6 +6864,7 @@ class UnifiedPrefillMGKernel:
                                         ratio_dst_addr=kv_ratio_addr
                                         + buf * kv_ratio_buf,
                                         ratio_stride=L.kv_ratio_stride,
+                                        coherent_loads=self.use_pdl,
                                     )
                                 else:
                                     io_issue_gather_dsv4_nope(
@@ -6765,6 +6881,7 @@ class UnifiedPrefillMGKernel:
                                         bi=t.bi,
                                         kv_smem_stride=L.kv_smem_stride,
                                         io_threads=_PREFILL_IO_THREADS,
+                                        coherent_loads=self.use_pdl,
                                     )
                         else:
                             g_start = next_lc * Int32(_CAND_WINDOW)
@@ -6796,6 +6913,7 @@ class UnifiedPrefillMGKernel:
                                     dsv41_fp8=dsv41_fp8_pv,
                                     ratio_dst_addr=kv_ratio_addr + buf * kv_ratio_buf,
                                     ratio_stride=L.kv_ratio_stride,
+                                    coherent_loads=self.use_pdl,
                                 )
                             else:
                                 io_issue_gather_dsv4_nope(
@@ -6812,6 +6930,7 @@ class UnifiedPrefillMGKernel:
                                     bi=t.bi,
                                     kv_smem_stride=L.kv_smem_stride,
                                     io_threads=_PREFILL_IO_THREADS,
+                                    coherent_loads=self.use_pdl,
                                 )
                     cute.arch.barrier(
                         barrier_id=1, number_of_threads=self.block_threads
@@ -6998,6 +7117,7 @@ class UnifiedPrefillMGKernel:
                         num_threads=self.math_threads,
                         barrier_id=2,
                         fused_subgroup_quant=fast_glm_arb,
+                        coherent_q_loads=self.use_pdl,
                     )
                     if cutlass.const_expr(n_hg == 2):
                         s0_quantize_q_to_smem(
@@ -7020,6 +7140,7 @@ class UnifiedPrefillMGKernel:
                             num_threads=self.math_threads,
                             barrier_id=2,
                             fused_subgroup_quant=fast_glm_arb,
+                            coherent_q_loads=self.use_pdl,
                         )
                 if cutlass.const_expr(is_glm and has_rope):
                     # GLM FP8 registerizes Q-rope (the smem scratch aliases W_FP8,
@@ -7659,7 +7780,10 @@ class UnifiedPrefillMGKernel:
                         entry = tid // Int32(4)
                         if entry < Int32(t.bi):
                             index = _ld_valid_global_index_i32(
-                                index_base_ptr, entry, zero_end - split_cand_start
+                                index_base_ptr,
+                                entry,
+                                zero_end - split_cand_start,
+                                coherent_loads=self.use_pdl,
                             )
                             if index < Int32(0):
                                 for chunk in cutlass.range_constexpr(
@@ -7780,6 +7904,7 @@ class UnifiedPrefillMGKernel:
                                 valid_hpb=self.valid_hpb,
                                 scale_format=t.scale_format,
                                 fp8_rope=t.fp8_rope,
+                                coherent_loads=self.use_pdl,
                             )
                     elif cutlass.const_expr(bf16_qk):
                         if cutlass.const_expr(reload_bf16_qrope):
@@ -7804,6 +7929,7 @@ class UnifiedPrefillMGKernel:
                             index_base_ptr,
                             rope_entry,
                             split_cand_end - split_cand_start,
+                            coherent_loads=self.use_pdl,
                         )
                         rope_base = _dsv4_rope_base_off(
                             rope_idx, Int32(self.page_block_size), stride_kv_block
@@ -7820,7 +7946,10 @@ class UnifiedPrefillMGKernel:
                                     extra_kv_cache_u8, rope_base
                                 )
                         kv_rope_regs = prefetch_kv_rope_regs_dsv4(
-                            rope_base_ptr, lane, d_rope=t.d_rope
+                            rope_base_ptr,
+                            lane,
+                            d_rope=t.d_rope,
+                            coherent_loads=self.use_pdl,
                         )
                         qk0, qk1 = s1_qk_nope_bf16_mg2(
                             qk0,
@@ -7947,6 +8076,7 @@ class UnifiedPrefillMGKernel:
                                 valid_hpb=self.valid_hpb,
                                 scale_format=t.scale_format,
                                 fp8_rope=t.fp8_rope,
+                                coherent_loads=self.use_pdl,
                             )
                     else:
                         qk0 = s1_qk_nope_block_scaled(
@@ -8001,6 +8131,7 @@ class UnifiedPrefillMGKernel:
                                 valid_hpb=self.valid_hpb,
                                 scale_format=t.scale_format,
                                 fp8_rope=t.fp8_rope,
+                                coherent_loads=self.use_pdl,
                             )
                         elif cutlass.const_expr(not is_glm):
                             qk0, qk1 = s2_qk_rope_global_mg_dsv4(
@@ -8020,6 +8151,7 @@ class UnifiedPrefillMGKernel:
                                 q_rope_stride=L.q_rope_stride,
                                 n_hg=n_hg,
                                 valid_hpb=self.valid_hpb,
+                                coherent_loads=self.use_pdl,
                             )
                     if cutlass.const_expr(is_glm_next_fp8):
                         qk0, qk1 = s3_mask_and_scale_global_mg2(
@@ -8039,6 +8171,7 @@ class UnifiedPrefillMGKernel:
                             skip_scale=cutlass.const_expr(
                                 self.q_stride_dim == 1 and self.q_stride_head % 8 == 0
                             ),
+                            coherent_loads=self.use_pdl,
                         )
                     elif cutlass.const_expr(fast_glm_arb):
                         qk0, qk1, glm_ks0, glm_ks1 = s3_mask_and_scale_global_glm_mg2(
@@ -8054,6 +8187,7 @@ class UnifiedPrefillMGKernel:
                             sm_scale_log2,
                             lane,
                             n_hg=n_hg,
+                            coherent_loads=self.use_pdl,
                         )
                         if tid < Int32(n_hg * t.n_v_chunks * t.hpb):
                             w_head_sc_view_all[tid] = Float32(0.0)
@@ -8063,7 +8197,10 @@ class UnifiedPrefillMGKernel:
                         entry = tid // Int32(4)
                         if entry < Int32(t.bi):
                             index = _ld_valid_global_index_i32(
-                                index_base_ptr, entry, split_cand_end - split_cand_start
+                                index_base_ptr,
+                                entry,
+                                split_cand_end - split_cand_start,
+                                coherent_loads=self.use_pdl,
                             )
                             if index < Int32(0):
                                 for chunk in cutlass.range_constexpr(
@@ -8088,6 +8225,7 @@ class UnifiedPrefillMGKernel:
                             sec_len_now,
                             sm_scale_log2,
                             lane,
+                            coherent_loads=self.use_pdl,
                         )
                         if cutlass.const_expr(n_hg == 2):
                             qk1 = s3_mask_and_scale_global(
@@ -8099,6 +8237,7 @@ class UnifiedPrefillMGKernel:
                                 sec_len_now,
                                 sm_scale_log2,
                                 lane,
+                                coherent_loads=self.use_pdl,
                             )
                     p0 = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
                     p1 = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
@@ -8170,6 +8309,7 @@ class UnifiedPrefillMGKernel:
                             barrier_id=3,
                             n_hg=n_hg,
                             row_xor=False,
+                            coherent_loads=self.use_pdl,
                         )
                     elif cutlass.const_expr(is_nvfp4):
                         s5_fill_sm_p_full_mg2_nvfp4(
@@ -8393,6 +8533,7 @@ class UnifiedPrefillMGKernel:
                             barrier_id=3,
                             n_hg=n_hg,
                             row_xor=cutlass.const_expr(row_xor),
+                            coherent_loads=self.use_pdl,
                         )
                         if cutlass.const_expr(has_extra):
                             if ci >= active_main_tiles:
@@ -8417,6 +8558,7 @@ class UnifiedPrefillMGKernel:
                                     num_threads=self.math_threads,
                                     barrier_id=3,
                                     n_hg=n_hg,
+                                    coherent_loads=self.use_pdl,
                                 )
                             else:
                                 rope0, rope1 = s6b_xv_rope_global_mg_dsv4(
@@ -8440,6 +8582,7 @@ class UnifiedPrefillMGKernel:
                                     num_threads=self.math_threads,
                                     barrier_id=3,
                                     n_hg=n_hg,
+                                    coherent_loads=self.use_pdl,
                                 )
                         else:
                             rope0, rope1 = s6b_xv_rope_global_mg_dsv4(
@@ -8463,6 +8606,7 @@ class UnifiedPrefillMGKernel:
                                 num_threads=self.math_threads,
                                 barrier_id=3,
                                 n_hg=n_hg,
+                                coherent_loads=self.use_pdl,
                             )
                     for at in cutlass.range_constexpr(n_acc_tiles):
                         acc0_frag[at * 4 + 0] = acc0[at][0]
@@ -8562,6 +8706,11 @@ class UnifiedPrefillMGKernel:
                 + head_base.to(Int64) * Int64(self.out_lse_stride_head),
                 cute.make_layout((self.valid_hpb,), stride=(self.out_lse_stride_head,)),
             )
+            # Hoist PDL dependent-grid launch right before epilogue global stores
+            # so the next grid can launch and run its prologue in parallel while
+            # stalling at its griddepcontrol_wait() until our stores complete.
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
             s7_epilogue(
                 fin0,
                 rope0,
@@ -8701,6 +8850,7 @@ def _sparse_mla_prefill_mg_flat_launch(
     latent_scale_per_token: bool = False,
     fp8_internal: bool = False,
     prepared: object | None = None,
+    use_pdl_override: bool | None = None,
 ) -> None:
     traits = make_unified_traits(
         int(model_type),
@@ -8761,6 +8911,13 @@ def _sparse_mla_prefill_mg_flat_launch(
             "SM120 sparse MLA MG dual-cache prefill requires num_main_tiles>=1 "
             f"(topk>=1); got num_main_tiles={num_main_tiles}"
         )
+    use_pdl = (
+        bool(use_pdl_override)
+        if use_pdl_override is not None
+        else sm120_consumer_pdl_enabled(
+            q.device, env_var="B12X_MLA_PREFILL_PDL", default=True
+        )
+    )
     kernel = UnifiedPrefillMGKernel(
         traits,
         layout,
@@ -8784,6 +8941,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         valid_hpb=valid_hpb,
         pack_hilo_rows=pack_hilo_rows,
         swa_pipe=swa_pipe,
+        use_pdl=use_pdl,
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     base_args = (
@@ -8824,6 +8982,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         key_field("valid_hpb", int(valid_hpb)),
         key_field("pack_hilo_rows", int(pack_hilo_rows)),
         key_field("swa_pipe", int(swa_pipe)),
+        key_field("use_pdl", int(use_pdl)),
         key_field("num_tiles", int(num_tiles)),
         key_field("page_block_size", int(page_block_size)),
         key_field("topk_bucket", _topk_bucket(topk)),
@@ -8892,7 +9051,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         # PV, register-only ballot S3 masking, and deferred quad row-sum.
         # Version 8: extend register-recycled interleaved PV(t)+QK(t+1) + mid-PV
         # mbarrier_wait to 2-buffer SWA MXFP8 tiles (gated by B12X_MLA_PREFILL_SWA_PIPE).
-        8,
+        # Version 9: SM120 PDL (use_pdl + griddepcontrol_wait/launch_dependents +
+        # coherent global loads, gated by B12X_MLA_PREFILL_PDL).
+        9,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

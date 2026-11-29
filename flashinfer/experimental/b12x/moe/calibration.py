@@ -94,8 +94,9 @@ def _route_stats_kernel(
     slots = tl.arange(0, BLOCK_TOPK)
     routes = token * topk + slots
     live_token = tl.load(enabled).to(tl.int1) & ~tl.load(is_padding + token)
-    expert = tl.load(topk_ids + routes, mask=slots < topk, other=-1).to(tl.int32)
-    live = live_token & (slots < topk) & (expert >= 0) & (expert < num_experts)
+    raw_expert = tl.load(topk_ids + routes, mask=slots < topk, other=-1)
+    live = live_token & (slots < topk) & (raw_expert >= 0) & (raw_expert < num_experts)
+    expert = tl.where(live, raw_expert, 0).to(tl.int32)
     if collect_routing:
         weight = tl.load(topk_weights + routes, mask=live, other=0.0).to(tl.float64)
         tl.atomic_add(tokens_routed + expert, 1, mask=live)
@@ -137,9 +138,14 @@ def _input_moment_kernel(
     values_sq = values * values
     for route_slot in tl.static_range(0, topk):
         route = token * topk + route_slot
-        expert = tl.load(topk_ids + route).to(tl.int32)
-        live = live_token & selected & (expert >= expert_begin) & (expert < expert_end)
-        local_expert = expert - expert_begin
+        raw_expert = tl.load(topk_ids + route)
+        live = (
+            live_token
+            & selected
+            & (raw_expert >= expert_begin)
+            & (raw_expert < expert_end)
+        )
+        local_expert = tl.where(live, raw_expert - expert_begin, 0).to(tl.int32)
         weight = tl.load(topk_weights + route, mask=live, other=0.0).to(tl.float32)
         out = local_expert * width + offsets
         tl.atomic_add(
@@ -170,6 +176,7 @@ def _input_sample_meta_kernel(
     sample_split,
     num_tokens: tl.constexpr,
     topk: tl.constexpr,
+    num_experts: tl.constexpr,
     capacity: tl.constexpr,
     sample_rate: tl.constexpr,
     validation_modulus: tl.constexpr,
@@ -189,7 +196,9 @@ def _input_sample_meta_kernel(
     if accepted:
         route_offsets = token * topk + tl.arange(0, 32)
         mask = tl.arange(0, 32) < topk
-        experts = tl.load(topk_ids + route_offsets, mask=mask, other=-1).to(tl.int32)
+        raw_experts = tl.load(topk_ids + route_offsets, mask=mask, other=-1)
+        valid_experts = mask & (raw_experts >= 0) & (raw_experts < num_experts)
+        experts = tl.where(valid_experts, raw_experts, -1).to(tl.int32)
         weights = tl.load(topk_weights + route_offsets, mask=mask, other=0.0).to(
             tl.float32
         )
@@ -264,8 +273,9 @@ def _unscale_route_rows_kernel(
     block = tl.program_id(1)
     if route >= num_routes:
         return
-    expert = tl.load(topk_ids + route).to(tl.int32)
-    live = (expert >= 0) & (expert < num_experts)
+    raw_expert = tl.load(topk_ids + route)
+    live = (raw_expert >= 0) & (raw_expert < num_experts)
+    expert = tl.where(live, raw_expert, 0).to(tl.int32)
     local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(tl.int32)
     live &= local_expert >= 0
     offsets = block * BLOCK + tl.arange(0, BLOCK)
@@ -312,8 +322,9 @@ def _mid_moment_kernel(
     offsets = block * BLOCK + tl.arange(0, BLOCK)
     for route_slot in tl.static_range(0, topk):
         route = token * topk + route_slot
-        expert = tl.load(topk_ids + route).to(tl.int32)
-        live = live_token & selected & (expert >= 0) & (expert < num_experts)
+        raw_expert = tl.load(topk_ids + route)
+        live = live_token & selected & (raw_expert >= 0) & (raw_expert < num_experts)
+        expert = tl.where(live, raw_expert, 0).to(tl.int32)
         if has_expert_map:
             local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(
                 tl.int32
@@ -361,8 +372,9 @@ def _mid_sample_meta_kernel(
     token = route // topk
     route_slot = route - token * topk
     live = tl.load(enabled).to(tl.int1) & ~tl.load(is_padding + token)
-    expert = tl.load(topk_ids + route).to(tl.int32)
-    live &= (expert >= 0) & (expert < num_experts)
+    raw_expert = tl.load(topk_ids + route)
+    live &= (raw_expert >= 0) & (raw_expert < num_experts)
+    expert = tl.where(live, raw_expert, 0).to(tl.int32)
     if has_expert_map:
         local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(tl.int32)
         live &= local_expert >= 0
@@ -475,6 +487,7 @@ def collect_route_input(
             buffers.sample_split,
             num_tokens=m,
             topk=topk,
+            num_experts=int(num_experts),
             capacity=capacity,
             sample_rate=max(int(hessian_sample_rate), 1),
             validation_modulus=max(int(validation_modulus), 1),

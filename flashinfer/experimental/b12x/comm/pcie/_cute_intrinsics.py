@@ -556,54 +556,6 @@ def atomic_add_global_u32(addr: Int64, value: Uint32, *, loc=None, ip=None) -> U
 
 
 @dsl_user_op
-def graph_epoch_arrive(
-    epoch_addr: Int64,
-    arrived_addr: Int64,
-    blocks: Uint32,
-    *,
-    loc=None,
-    ip=None,
-) -> None:
-    """Advance a graph slot epoch after every CTA has observed it.
-
-    Call this exactly once per CTA, after every thread that uses the current
-    epoch has loaded it.  Unlike a software grid barrier, non-final CTAs do
-    not spin: the final arrival resets the counter and advances the epoch.
-    Same-stream kernel ordering then guarantees that the following collective
-    cannot observe a partially completed transition.  The scheme is safe for
-    grids larger than the resident CTA capacity and for changing grid sizes.
-    """
-    llvm.inline_asm(
-        None,
-        [
-            Int64(epoch_addr).ir_value(loc=loc, ip=ip),
-            Int64(arrived_addr).ir_value(loc=loc, ip=ip),
-            Uint32(blocks).ir_value(loc=loc, ip=ip),
-        ],
-        """
-        {
-            .reg .pred not_last;
-            .reg .b32 prior, last, discarded;
-            sub.u32 last, $2, 1;
-            atom.global.add.u32 prior, [$1], 1;
-            setp.ne.u32 not_last, prior, last;
-            @not_last bra epoch_arrive_done;
-            st.global.u32 [$1], 0;
-            fence.sc.gpu;
-            atom.global.add.u32 discarded, [$0], 1;
-        epoch_arrive_done:
-        }
-        """,
-        "l,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def sync_threads_after_u32(val: Uint32, *, loc=None, ip=None) -> Uint32:
     """CTA barrier with a hardware data dependency on ``val``.
 
