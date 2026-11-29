@@ -1533,11 +1533,9 @@ class MultiQueryHierarchicalMXFP4:
                     block_values_u16[Int64(r_b) * block_row_stride + Int64(blk_id)] = (
                         Uint16(blk_smem[tx])
                     )
-            any_trimmed = Int32(0)
             for ql in cutlass.range(self.q_tile, unroll=1):
                 cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
                 if cnt > Int32(carry_cap - 512):
-                    any_trimmed = Int32(1)
                     new_cnt, new_cut = _trim_smem_u16_512(
                         carry_val,
                         carry_idx,
@@ -1554,7 +1552,8 @@ class MultiQueryHierarchicalMXFP4:
                         _smem_st_i32(
                             scalars_addr, Int32(4 + self.q_tile) + ql, Int32(new_cut)
                         )
-            if (any_trimmed != Int32(0)) | (tile + Int32(512) < end):
+                    cute.arch.sync_threads()
+            if tile + Int32(512) < end:
                 cute.arch.sync_threads()
             tile += Int32(512)
 

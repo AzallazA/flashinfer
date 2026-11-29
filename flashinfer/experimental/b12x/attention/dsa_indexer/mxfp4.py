@@ -2660,11 +2660,9 @@ class MultiQueryFusedMXFP4:
                             carry_idx[cbase + slot] = col1
 
             cute.arch.sync_threads()
-            any_trimmed = Int32(0)
             for ql in cutlass.range(self.q_tile, unroll=1):
                 cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
                 if cnt > Int32(carry_cap - 512):
-                    any_trimmed = Int32(1)
                     new_cnt, new_cut = _trim_smem_u16_512(
                         carry_val,
                         carry_idx,
@@ -2681,7 +2679,8 @@ class MultiQueryFusedMXFP4:
                         _smem_st_i32(
                             scalars_addr, Int32(4 + self.q_tile) + ql, Int32(new_cut)
                         )
-            if (any_trimmed != Int32(0)) | (tile + Int32(512) < end):
+                    cute.arch.sync_threads()
+            if tile + Int32(512) < end:
                 cute.arch.sync_threads()
             tile += Int32(512)
 
