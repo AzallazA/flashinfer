@@ -409,6 +409,17 @@ def _dense_gemm_policy_for(
         and not direct_one_m_tile_scheduler
         and not use_m1_non_tma
     )
+    high_sm_bk64_unroll = (
+        generalize_mxfp8_split_k
+        and not _use_low_sm_dense_tactics(sm_count)
+        and mma_tiler_mn == (128, 128)
+        and tile_k == 64
+        and expected_m is not None
+        and expected_m >= 1024
+        and k >= 2048
+    )
+    if high_sm_bk64_unroll:
+        use_large_m_unroll = True
     if (
         generalize_mxfp8_split_k
         and _use_low_sm_dense_tactics(sm_count)
@@ -445,7 +456,9 @@ def _dense_gemm_policy_for(
         split_k_slices=split_k_slices,
         split_k_atomic_bf16=(_B12X_DENSE_SPLITK_TURBO and allow_bf16_atomic_reduction),
         large_m_unroll=(
-            ab_dtype == cutlass.Float8E4M3FN and use_large_m_unroll and l == 1
+            ab_dtype == cutlass.Float8E4M3FN
+            and use_large_m_unroll
+            and (l == 1 or high_sm_bk64_unroll)
         ),
         preserve_raster=(
             generalize_mxfp8_split_k

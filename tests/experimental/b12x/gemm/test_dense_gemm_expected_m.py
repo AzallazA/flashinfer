@@ -1588,6 +1588,40 @@ def test_wave16_1_bk64_prefill_wo_a_and_wo_b_at_m1280():
     assert lowering.mma_tiler_mn == (128, 128)
     assert lowering.tile_k == 64
     assert lowering.quantize_c is True
+    assert lowering.policy.large_m_unroll is True
+
+    # Wave 16.3 P5: high-SM BK64 wo_b (l=1) and wo_a (l=4) enable large_m_unroll=True at M>=1024.
+    policy_wob_1024 = _dense_gemm_policy_for(
+        m=1024,
+        n=5120,
+        k=8192,
+        l=1,
+        ab_dtype=cutlass.Float8E4M3FN,
+        c_dtype=cutlass.BFloat16,
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=(1, 1),
+        sm_count=HIGH_SM,
+        tile_k=64,
+        expected_m=1024,
+        generalize_mxfp8_split_k=True,
+    )
+    assert policy_wob_1024.large_m_unroll is True
+
+    policy_woa_1024 = _dense_gemm_policy_for(
+        m=1024,
+        n=2048,
+        k=4096,
+        l=4,
+        ab_dtype=cutlass.Float8E4M3FN,
+        c_dtype=cutlass.BFloat16,
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=(1, 1),
+        sm_count=HIGH_SM,
+        tile_k=64,
+        expected_m=1024,
+        generalize_mxfp8_split_k=True,
+    )
+    assert policy_woa_1024.large_m_unroll is True
 
 
 def test_short_k_no_hint_does_not_cross_bk64_cache_boundary():
