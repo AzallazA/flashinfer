@@ -50,6 +50,7 @@ from b12x._lib.intrinsics.packed import f32_to_raw_bits, f32_to_tf32_bits
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
+    cuda_stream_to_int,
     current_cuda_stream,
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
@@ -84,7 +85,9 @@ SPLIT_LAGGED_MAX_TOKENS = 128
 SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
 CLUSTER_AR_MHC_MAX_TOKENS = 128
 CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS = 1
+_MAX_CLUSTER_ALLREDUCE_SIZE = 4
 CLUSTER_AR_MHC_WORLD_SIZES = (2, 3, 4, 6, 8)
+CLUSTER_AR_MHC_CLUSTER_SIZES = (1, 2, 4, 8)
 _CLUSTER_AR_MHC_TRANSPORTS = ("oneshot", "rsag")
 _PARTIAL_STRIDE = 32
 
@@ -97,7 +100,7 @@ def cluster_allreduce_cluster_size(tokens: int) -> int:
     barriers and keeps every warp full-width (32 lanes = 512B coalesced PCIe TLP
     bursts) for ``M >= 5``.
     """
-    return 4 if int(tokens) <= 4 else 1
+    return _MAX_CLUSTER_ALLREDUCE_SIZE if int(tokens) <= 4 else 1
 
 
 def _is_legal_cluster_allreduce_size(packs: int, cluster_size: int) -> bool:
@@ -123,6 +126,80 @@ def _device_sm_count(device_or_ordinal: torch.device | int | None) -> int | None
     except Exception:
         return None
     return sm_count if sm_count > 0 else None
+
+
+def _stream_green_ctx_sm_count(
+    device_or_ordinal: torch.device | int | None,
+    stream: object | None = None,
+) -> int | None:
+    """Return the SM count of the active CUDA Green Context for ``stream``, if any.
+
+    Queries ``cuStreamGetGreenCtx`` + ``cuGreenCtxGetDevResource`` for
+    ``CU_DEV_RESOURCE_TYPE_SM``. Returns ``None`` when the stream is not bound to
+    a green context or when the CUDA driver API is unavailable.
+    """
+    try:
+        from b12x._lib import compiler
+
+        if compiler._OFFLINE_COMPILE_DEVICE_ORDINAL is not None:
+            return None
+    except Exception:
+        pass
+    if not hasattr(cuda, "cuStreamGetGreenCtx") or not hasattr(
+        cuda, "cuGreenCtxGetDevResource"
+    ):
+        return None
+    raw_stream = cuda_stream_to_int(stream)
+    if raw_stream is None:
+        if device_or_ordinal is None or (
+            isinstance(device_or_ordinal, torch.device)
+            and device_or_ordinal.type != "cuda"
+        ):
+            return None
+        try:
+            raw_stream = int(torch.cuda.current_stream(device_or_ordinal).cuda_stream)
+        except Exception:
+            return None
+    if int(raw_stream) == 0:
+        return None
+    try:
+        err, green_ctx = cuda.cuStreamGetGreenCtx(cuda.CUstream(int(raw_stream)))
+        if (
+            err != cuda.CUresult.CUDA_SUCCESS
+            or green_ctx is None
+            or int(green_ctx) == 0
+        ):
+            return None
+        err, res = cuda.cuGreenCtxGetDevResource(
+            green_ctx,
+            cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM,
+        )
+        if err != cuda.CUresult.CUDA_SUCCESS:
+            return None
+        sm_count = int(res.sm.smCount)
+    except Exception:
+        return None
+    return sm_count if sm_count > 0 else None
+
+
+def _available_sm_count(
+    device_or_ordinal: torch.device | int | None,
+    *,
+    stream: object | None = None,
+    available_sms: int | None = None,
+) -> int | None:
+    """Return the runtime SM count available to launches on ``device_or_ordinal``.
+
+    Prefers an explicit ``available_sms`` bound, then the CUDA Green Context SM
+    resource attached to ``stream`` (or the current stream on ``device_or_ordinal``),
+    falling back to the physical device SM count.
+    """
+    if available_sms is not None:
+        return int(available_sms)
+    green_sms = _stream_green_ctx_sm_count(device_or_ordinal, stream=stream)
+    if green_sms is not None:
+        return green_sms
+    return _device_sm_count(device_or_ordinal)
 
 
 def _safe_cluster_allreduce_size(
@@ -161,7 +238,7 @@ def _safe_cluster_allreduce_size(
         if tokens_i * cs > sm_count_i:
             raise ValueError(
                 f"ClusterMhcAllReducePostYNorm requires tokens * cluster_size "
-                f"({tokens_i} * {cs} = {tokens_i * cs}) <= device SM count "
+                f"({tokens_i} * {cs} = {tokens_i * cs}) <= available SM count "
                 f"({sm_count_i}) for full-grid Lamport co-residency"
             )
     return cs
@@ -1606,16 +1683,20 @@ def supports_cluster_allreduce_post_y_norm(
     cluster_size: int | None = None,
     *,
     compiled_kernel=None,
+    available_sms: int | None = None,
+    stream=None,
 ) -> bool:
     """Return True when fused Lamport-sentinel AllReduce + ClusterMhcPostYNorm is supported.
 
     Verifies SM120+ architecture, geometry, world size, and full-grid cooperative/cluster
-    residency so peer-waiting Lamport CTAs can never deadlock from partial grid
-    scheduling. When ``compiled_kernel`` is supplied (a runner returned by
-    ``compile_cluster_allreduce_post_y_norm`` or a compiled program), actual CUDA
-    cluster/block occupancy is queried via ``cuOccupancyMaxActiveClusters`` /
-    ``cuOccupancyMaxActiveBlocksPerMultiprocessor``; without a compiled kernel,
-    a conservative 1-CTA/SM static bound (``cs * rows <= sm_count``) is enforced.
+    residency (respecting CUDA Green Context SM partitions on ``stream`` or the current
+    stream, or an explicit ``available_sms`` bound) so peer-waiting Lamport CTAs can
+    never deadlock from partial grid scheduling. When ``compiled_kernel`` is supplied
+    (a runner returned by ``compile_cluster_allreduce_post_y_norm`` or a compiled
+    program), actual CUDA cluster/block occupancy is queried via
+    ``cuOccupancyMaxActiveClusters`` / ``cuOccupancyMaxActiveBlocksPerMultiprocessor``;
+    without a compiled kernel, a conservative 1-CTA/SM static bound
+    (``cs * rows <= sm_count``) is enforced.
     """
     max_tokens_i = int(max_tokens)
     hidden_i = int(hidden_size)
@@ -1633,11 +1714,20 @@ def supports_cluster_allreduce_post_y_norm(
         if threads is None:
             return False
         threads_by_cs[cs] = threads
-    sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
-    if sm_count < 36:
+    sm_count = _available_sm_count(device, stream=stream, available_sms=available_sms)
+    if sm_count is None or sm_count < 36:
         return False
+    phys_sm_count = _device_sm_count(device)
+    use_cached_rows = (
+        available_sms is None
+        and (phys_sm_count is None or sm_count == phys_sm_count)
+    )
     if compiled_kernel is not None:
-        cached_rows = getattr(compiled_kernel, "_b12x_max_resident_rows", None)
+        cached_rows = (
+            getattr(compiled_kernel, "_b12x_max_resident_rows", None)
+            if use_cached_rows
+            else None
+        )
         compiled_by_spec = getattr(compiled_kernel, "_b12x_compiled_by_spec", None)
         for cs, rows in regimes:
             resident_rows: int | None = None
@@ -2389,38 +2479,34 @@ def compile_cluster_allreduce_post_y_norm(
         )
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
     packs = hidden // 8
-    if cluster_size is None:
-        cluster_sizes = (4, 1)
-    else:
+    if cluster_size is not None:
         requested_cs_init = int(cluster_size)
         if requested_cs_init < 1:
             raise ValueError(f"cluster_size must be >= 1, got {requested_cs_init}")
-        stepdowns = tuple(
-            candidate
-            for candidate in (4, 1)
-            if candidate < requested_cs_init
-            and _is_legal_cluster_allreduce_size(packs, candidate)
-        )
-        cluster_sizes = (requested_cs_init, *stepdowns)
-
-    compile_sm_count = _device_sm_count(ordinal)
+        if not _is_legal_cluster_allreduce_size(packs, requested_cs_init):
+            raise ValueError(
+                f"cluster_size={requested_cs_init} is not legal for hidden={hidden} "
+                f"(packs={packs}); expected one of {CLUSTER_AR_MHC_CLUSTER_SIZES}"
+            )
     specs: list[tuple[int, str]] = []
-    if transport != "auto":
-        for cs in cluster_sizes:
-            specs.append((cs, transport))
-    elif world_size <= 2:
-        for cs in cluster_sizes:
-            specs.append((cs, "oneshot"))
-    else:
-        m1_req = 4 if cluster_size is None else int(cluster_size)
-        m1_cs = (
-            _safe_cluster_allreduce_size(1, m1_req, compile_sm_count, hidden=hidden)
-            if _is_legal_cluster_allreduce_size(packs, m1_req)
-            else m1_req
+    # Compile exactly the reachable (cluster_size, transport) pairs across the
+    # three token regimes: M=1 (oneshot), M=2..4 (rsag/oneshot), M>=5 (cs=1).
+    # Runtime dispatch clamps requested_cs <= cluster_allreduce_cluster_size(tokens) <= 4,
+    # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE (e.g. legacy cluster_size=8)
+    # never compiles unreachable cs=8 cubins.
+    for sample_tokens in (1, 2, 5):
+        req_cs = (
+            int(cluster_size)
+            if cluster_size is not None
+            else cluster_allreduce_cluster_size(sample_tokens)
         )
-        specs.append((m1_cs, "oneshot"))
-        for cs in cluster_sizes:
-            specs.append((cs, "rsag"))
+        cs = _safe_cluster_allreduce_size(sample_tokens, req_cs, None, hidden=hidden)
+        resolved_t = (
+            cluster_allreduce_transport(sample_tokens, world_size)
+            if transport == "auto"
+            else transport
+        )
+        specs.append((cs, resolved_t))
     specs = list(dict.fromkeys(specs))
 
     fake = (
@@ -2483,15 +2569,14 @@ def compile_cluster_allreduce_post_y_norm(
             )
             compiled_by_spec[(cs, resolved_t)] = compiled
             if getattr(compiled, "_executable", None) is not None:
-                if compile_sm_count is None:
-                    compile_sm_count = _device_sm_count(torch.device("cuda", ordinal))
-                if compile_sm_count is not None:
+                phys_sm_count = _device_sm_count(torch.device("cuda", ordinal))
+                if phys_sm_count is not None:
                     max_resident_rows_by_spec[(cs, resolved_t)] = (
                         _query_cluster_allreduce_max_resident_rows(
                             compiled,
                             threads=kernel.threads,
                             cluster_size=cs,
-                            sm_count=compile_sm_count,
+                            sm_count=phys_sm_count,
                         )
                     )
                 else:
@@ -2517,6 +2602,7 @@ def compile_cluster_allreduce_post_y_norm(
         a_values=None,
         a_scales=None,
         stream=None,
+        available_sms: int | None = None,
     ):
         tokens = int(residual.shape[0])
         if tokens == 0:
@@ -2539,15 +2625,24 @@ def compile_cluster_allreduce_post_y_norm(
             raise ValueError(
                 f"shard_packs ({shard_packs}) must cover payload packs ({tokens * (hidden // 8)})"
             )
+        stream_int = cuda_stream_to_int(stream)
+        launch_stream = cuda_stream_from_int_or_current(stream_int)
         requested_cs = (
             int(cluster_size)
             if cluster_size is not None
             else cluster_allreduce_cluster_size(tokens)
         )
-        eff_sm_count = (
-            compile_sm_count
-            if compile_sm_count is not None
-            else _device_sm_count(getattr(residual, "device", None))
+        residual_device = getattr(residual, "device", None)
+        sm_device = (
+            residual_device
+            if isinstance(residual_device, torch.device)
+            and residual_device.type == "cuda"
+            else ordinal
+        )
+        eff_sm_count = _available_sm_count(
+            sm_device,
+            stream=launch_stream if launch_stream is not None else stream_int,
+            available_sms=available_sms,
         )
         cs = _safe_cluster_allreduce_size(
             tokens, requested_cs, eff_sm_count, hidden=hidden
@@ -2575,7 +2670,6 @@ def compile_cluster_allreduce_post_y_norm(
             if device_slot_selection
             else int(peer_table_address)
         )
-        stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
         run_compiled(
             raw,
             (
@@ -2642,7 +2736,7 @@ def compile_cluster_allreduce_post_y_norm(
                 Int64(int(shard_packs)),
                 Int64(int(payload_ready_region_packs)),
                 Int32(tokens),
-                cuda_stream_from_int_or_current(stream_int),
+                launch_stream,
             ),
         )
 
