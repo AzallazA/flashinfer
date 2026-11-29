@@ -92,16 +92,14 @@ def w4a8_pdl_enabled(device=None) -> bool:
 def w4a8_p1_n128_enabled(device=None) -> bool:
     """Return whether M128xN128 (8-warp) W4A8 Phase 1 is enabled on SM120.
 
-    Guarded by ``B12X_MOE_W4A8_P1_N128`` (default ``"1"`` on SM120 when
-    ``tile_m == 128`` and ``N % 128 == 0``).
+    Guarded by ``B12X_MOE_W4A8_P1_N128`` (default ``"0"`` — SM120 450W CUPTI
+    showed M128xN64 3-stage/2-CTA/SM beats M128xN128 2-stage/1-CTA/SM by 90 us/call
+    when 23 MiB A fits in 128 MiB L2).
     """
     raw = os.environ.get("B12X_MOE_W4A8_P1_N128")
     if raw is not None and raw.strip() != "":
         return raw.strip().lower() not in ("0", "false", "no", "off")
-    try:
-        return get_sm_version(device) == 120
-    except Exception:
-        return False
+    return False
 
 
 class W4A8MaterializedPhase1Kernel:

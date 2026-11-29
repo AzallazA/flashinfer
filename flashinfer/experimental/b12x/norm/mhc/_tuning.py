@@ -339,7 +339,7 @@ def _fused_k_splits_candidates(query):
     total_steps = query.hidden_size // 32
     if query.max_tokens < 512:
         return (total_steps,)
-    cands = tuple(ks for ks in (8, 10, 16, 20) if total_steps % ks == 0)
+    cands = tuple(ks for ks in (8, 10, 16, 20, 40, 80) if total_steps % ks == 0)
     if query.max_tokens < 1024:
         return (*cands, total_steps) if cands else (total_steps,)
     return cands if cands else (total_steps,)
@@ -667,7 +667,7 @@ TUNING = TuningContract(
     default_config=_default_config,
     validate_query=_validate_query,
     validate_config=_validate,
-    candidate_contract_version=35,
+    candidate_contract_version=36,
     knobs=(
         Knob(
             name="backend",

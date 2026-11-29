@@ -8139,6 +8139,7 @@ def plan_tp_moe_execution(
     deterministic_output: bool | None = None,
     decode_config: MoeDecodeConfig,
     reserve_sms: int | None = None,
+    skip_zero_scatter: bool = False,
 ) -> TPMoEPlan:
     """Lower one recipe from an authoritative weight-preparation plan.
 
@@ -8346,6 +8347,7 @@ def plan_tp_moe_execution(
         dynamic_task_capacity=dynamic_task_capacity,
         decode_config=decode_config,
         reserve_sms=reserve_sms,
+        skip_zero_scatter=bool(skip_zero_scatter),
     )
 
 

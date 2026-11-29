@@ -104,6 +104,9 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         csf_inline_scales: bool = False,
         materialized_fc1_cta_budget: int = 2,
         split_phase_launch: int = 0,
+        skip_zero_scatter: bool = False,
+        w4a8_pdl: bool = False,
+        w4a8_p1_n128: bool | None = None,
     ):
         super().__init__(
             sf_vec_size,
@@ -140,6 +143,9 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             csf_inline_scales=csf_inline_scales,
             materialized_fc1_cta_budget=materialized_fc1_cta_budget,
             split_phase_launch=split_phase_launch,
+            skip_zero_scatter=skip_zero_scatter,
+            w4a8_pdl=w4a8_pdl,
+            w4a8_p1_n128=w4a8_p1_n128,
         )
 
 
