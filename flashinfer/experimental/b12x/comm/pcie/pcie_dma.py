@@ -52,6 +52,8 @@ _A2A_DATA_FLAG_BASE = 144
 _A2A_READY_FLAG_BASE = 224
 _A2A_DONE_FLAG_BASE = 240
 _MEMOP_DONE_TP4_FLAG_BASE = 256
+PCIE_DMA_AG_SUPPORTS_1HOP = True
+PCIE_DMA_AG_SUPPORTS_ASYMMETRIC_SHARDS = True
 
 
 def _create_high_priority_stream(device: torch.device) -> torch.cuda.ExternalStream:
@@ -235,6 +237,49 @@ def _env_memop_sync(device_ordinal: int) -> bool:
     return supports_stream_mem_ops(device_ordinal)
 
 
+def _env_ag_1hop() -> bool:
+    """Return True when 1-hop direct dual-peer push is enabled for world_size=3 all_gather.
+
+    Defaults to on (``B12X_PCIE_DMA_AG_1HOP=1``); set to ``0`` to revert to the 2-hop
+    ring path for A/B comparison.
+    """
+    raw = os.getenv("B12X_PCIE_DMA_AG_1HOP", "1").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"unrecognized B12X_PCIE_DMA_AG_1HOP value: {raw!r}")
+
+
+def _normalize_shard_bytes_per_rank(
+    shard_bytes_per_rank: Optional[Sequence[int]],
+    *,
+    world_size: int,
+    shard_bytes: int,
+) -> tuple[int, ...]:
+    if shard_bytes_per_rank is None:
+        return (shard_bytes,) * world_size
+    if len(shard_bytes_per_rank) != world_size:
+        raise ValueError(
+            f"shard_bytes_per_rank must have length {world_size}, "
+            f"got {len(shard_bytes_per_rank)}"
+        )
+    normalized = tuple(int(v) for v in shard_bytes_per_rank)
+    for r, nbytes in enumerate(normalized):
+        if nbytes < 0 or nbytes > shard_bytes or (nbytes & 15) != 0:
+            raise ValueError(
+                f"shard_bytes_per_rank[{r}]={nbytes} must be 16-byte aligned and in [0, {shard_bytes}]"
+            )
+    return normalized
+
+
+def _piece_span(active_bytes: int, piece: int, piece_bytes: int) -> tuple[int, int]:
+    off = piece * piece_bytes
+    if off >= active_bytes:
+        return off, 0
+    return off, min(piece_bytes, active_bytes - off)
+
+
 class PCIeDmaAllReduce:
     """Single-channel ring allreduce over IPC scratch buffers.
 
@@ -360,6 +405,7 @@ class PCIeDmaAllReduce:
         self._use_memop_sync = _env_memop_sync(
             self.device.index or 0
         ) and self._fp8 not in ("a2a", "i8_a2a", "mx_a2a")
+        self._use_ag_1hop = _env_ag_1hop()
         self._pieces_override = int(os.getenv("B12X_PCIE_DMA_PIECES", "0"))
         self._a2a_chunks_override = int(os.getenv("B12X_PCIE_DMA_A2A_CHUNKS", "0"))
         self.min_bytes = 0
@@ -604,8 +650,9 @@ class PCIeDmaAllReduce:
         *,
         plan: Plan,
         out: Optional[torch.Tensor] = None,
+        shard_bytes_per_rank: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
-        """Experimental pure Copy-Engine ring all-gather `[shape] -> [world_size, *shape]`.
+        """Experimental Copy-Engine all-gather `[shape] -> [world_size, *shape]`.
 
         Experimental API: opt in by preparing a DMA plan for this channel via
         ``b12x.comm.pcie.plan(query, runtime=channel)`` and passing the
@@ -618,6 +665,9 @@ class PCIeDmaAllReduce:
             - ``inp.nbytes`` must not exceed ``self.shard_capacity``.
             - ``out`` must have shape ``(world_size, *inp.shape)`` and storage
               strictly disjoint from ``inp`` (in-place / aliased outputs are rejected).
+            - Optional ``shard_bytes_per_rank`` specifies per-rank live prefix byte
+              lengths (each 16-byte aligned and ``<= inp.nbytes``) so asymmetric
+              shards avoid transferring and copying zero-padded tails.
             - Channel submissions must be serialized across invocations and graphs.
         """
 
@@ -636,7 +686,11 @@ class PCIeDmaAllReduce:
             out = torch.empty(
                 (self.world_size, *inp.shape), dtype=inp.dtype, device=inp.device
             )
-        return state.run_all_gather(inp, out=out)
+        if shard_bytes_per_rank is None:
+            return state.run_all_gather(inp, out=out)
+        return state.run_all_gather(
+            inp, out=out, shard_bytes_per_rank=shard_bytes_per_rank
+        )
 
     def reduce_scatter(
         self,
@@ -1055,7 +1109,12 @@ class PCIeDmaAllReduce:
         return out
 
     def _run_prepared_all_gather(
-        self, inp: torch.Tensor, *, out: Optional[torch.Tensor], state
+        self,
+        inp: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor],
+        state,
+        shard_bytes_per_rank: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         state.require_runtime(self)
         torch.cuda.set_device(self.device)
@@ -1087,10 +1146,13 @@ class PCIeDmaAllReduce:
         world = self.world_size
         rank = self.rank
         nxt = (rank + 1) % world
-        prv = (rank - 1) % world
         elem = inp.element_size()
         shard_elems = inp.numel()
         shard_bytes = shard_elems * elem
+        active_bytes = _normalize_shard_bytes_per_rank(
+            shard_bytes_per_rank, world_size=world, shard_bytes=shard_bytes
+        )
+        local_bytes = active_bytes[rank]
         pieces = self._pick_pieces(shard_elems, shard_bytes)
         piece_elems = shard_elems // pieces
         piece_bytes = piece_elems * elem
@@ -1119,24 +1181,161 @@ class PCIeDmaAllReduce:
 
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
+        use_1hop = world == 3 and getattr(self, "_use_ag_1hop", _env_ag_1hop())
         self._input_ready.record(main)
+        local_stream.wait_event(self._input_ready)
+        # Copy local shard into output[rank] on local_stream via SM copy so
+        # local D2D traffic never competes with PCIe Copy Engine transfers.
+        if local_bytes > 0:
+            with torch.cuda.stream(local_stream):
+                kernels.dma_sm_copy(base + rank * shard_bytes, in_base, local_bytes)
+
+        if use_1hop:
+            ag_ready = getattr(self, "_ag_ready", self._input_ready)
+
+            def slot_1hop(step: int, piece: int) -> int:
+                return (
+                    step * pieces + piece
+                    if use_memop
+                    else _A2A_DATA_FLAG_BASE + step * MAX_PIECES + piece
+                )
+
+            # All-peer entry handshake protects peer scratch/flags from any
+            # preceding ring collective (which only synchronizes ring neighbors)
+            # while overlapping with local_stream's own-shard SM copy.
+            if use_memop:
+                kernels.dma_memop_barrier_sys()
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    rslot = _MEMOP_DONE_TP4_FLAG_BASE + k
+                    kernels.dma_copy(self._flag_ptr(src_peer, rslot), const_one, 4)
+                kernels.dma_memop_wait_reset(
+                    [
+                        self._flag_ptr(rank, _MEMOP_DONE_TP4_FLAG_BASE + k)
+                        for k in range(steps)
+                    ]
+                )
+            else:
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    rslot = _A2A_READY_FLAG_BASE + k
+                    kernels.dma_set_flag(
+                        self._flag_ptr(src_peer, rslot),
+                        self._counter_ptr(self._send_counters, rslot),
+                    )
+                for k in range(steps):
+                    rslot = _A2A_READY_FLAG_BASE + k
+                    kernels.dma_wait_flag(
+                        self._flag_ptr(rank, rslot),
+                        self._counter_ptr(self._wait_counters, rslot),
+                    )
+
+            ag_ready.record(main)
+            copy_stream.wait_event(ag_ready)
+            if not use_memop:
+                flag_stream.wait_event(ag_ready)
+
+            # Push local shard directly in 1 hop to both peers (k=0: +1, k=1: +2).
+            # Every rank sends in the same step order so k=0 and k=1 are disjoint
+            # permutations (zero 2-to-1 incast), reading inp directly with zero
+            # store-and-forward wait or intermediate scratch HBM reads.
+            for k in range(steps):
+                dst_peer = (rank + 1 + k) % world
+                for p in range(pieces):
+                    p_off, p_len = _piece_span(local_bytes, p, piece_bytes)
+                    fslot = slot_1hop(k, p)
+                    ev = copied[k * pieces + p]
+                    with torch.cuda.stream(copy_stream):
+                        if p_len > 0:
+                            kernels.dma_copy(
+                                self._scratch_ptr(dst_peer, k) + p_off,
+                                in_base + p_off,
+                                p_len,
+                            )
+                        if use_memop:
+                            kernels.dma_copy(
+                                self._flag_ptr(dst_peer, fslot), const_one, 4
+                            )
+                        else:
+                            ev.record(copy_stream)
+                    if not use_memop:
+                        with torch.cuda.stream(flag_stream):
+                            flag_stream.wait_event(ev)
+                            kernels.dma_set_flag(
+                                self._flag_ptr(dst_peer, fslot),
+                                self._counter_ptr(self._send_counters, fslot),
+                            )
+
+            for k in range(steps):
+                src_peer = (rank - 1 - k) % world
+                src_bytes = active_bytes[src_peer]
+                for p in range(pieces):
+                    p_off, p_len = _piece_span(src_bytes, p, piece_bytes)
+                    fslot = slot_1hop(k, p)
+                    self._wait_flags((fslot,), use_memop)
+                    add_done[p].record(main)
+                    if p_len > 0:
+                        with torch.cuda.stream(local_stream):
+                            local_stream.wait_event(add_done[p])
+                            kernels.dma_sm_copy(
+                                base + src_peer * shard_bytes + p_off,
+                                self._scratch_ptr(rank, k) + p_off,
+                                p_len,
+                            )
+
+            # All-peer exit barrier guarantees both peers finished reading their
+            # scratch slots and resetting data flags before any rank enters a
+            # subsequent collective or graph replay.
+            main.wait_stream(copy_stream)
+            main.wait_stream(local_stream)
+            if use_memop:
+                kernels.dma_memop_barrier_sys()
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    dslot = _MEMOP_DONE_TP4_FLAG_BASE + 2 + k
+                    kernels.dma_copy(self._flag_ptr(src_peer, dslot), const_one, 4)
+                kernels.dma_memop_wait_reset(
+                    [
+                        self._flag_ptr(rank, _MEMOP_DONE_TP4_FLAG_BASE + 2 + k)
+                        for k in range(steps)
+                    ]
+                )
+            else:
+                main.wait_stream(flag_stream)
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    dslot = _A2A_DONE_FLAG_BASE + k
+                    kernels.dma_set_flag(
+                        self._flag_ptr(src_peer, dslot),
+                        self._counter_ptr(self._send_counters, dslot),
+                    )
+                for k in range(steps):
+                    dslot = _A2A_DONE_FLAG_BASE + k
+                    kernels.dma_wait_flag(
+                        self._flag_ptr(rank, dslot),
+                        self._counter_ptr(self._wait_counters, dslot),
+                    )
+            return out
+
         copy_stream.wait_event(self._input_ready)
         if not use_memop:
             flag_stream.wait_event(self._input_ready)
-        local_stream.wait_event(self._input_ready)
-        # Copy local shard into output[rank] on local_stream while hop 0 P2P runs on CE.
-        with torch.cuda.stream(local_stream):
-            kernels.dma_copy(base + rank * shard_bytes, in_base, shard_bytes)
 
         for k in range(steps):
+            send_chunk = (rank - k) % world
             recv_chunk = (rank - k - 1) % world
+            send_chunk_bytes = active_bytes[send_chunk]
+            recv_chunk_bytes = active_bytes[recv_chunk]
             for p in range(pieces):
+                _, send_len = _piece_span(send_chunk_bytes, p, piece_bytes)
+                _, recv_len = _piece_span(recv_chunk_bytes, p, piece_bytes)
                 send_src = in_piece_ptr(p) if k == 0 else scratch_piece(rank, k - 1, p)
                 send_dst = scratch_piece(nxt, k, p)
                 with torch.cuda.stream(copy_stream):
                     if k > 0:
                         copy_stream.wait_event(add_done[p])
-                    kernels.dma_copy(send_dst, send_src, piece_bytes)
+                    if send_len > 0:
+                        kernels.dma_copy(send_dst, send_src, send_len)
                     if use_memop:
                         kernels.dma_copy(
                             self._flag_ptr(nxt, slot(k, p)), const_one, 4
@@ -1154,13 +1353,14 @@ class PCIeDmaAllReduce:
                 # Forwarding reads the received scratch piece verbatim, so hop k + 1
                 # depends only on the receive flag, not on local D2D output placement.
                 add_done[p].record(main)
-                with torch.cuda.stream(local_stream):
-                    local_stream.wait_event(add_done[p])
-                    kernels.dma_copy(
-                        piece_ptr(recv_chunk, p),
-                        scratch_piece(rank, k, p),
-                        piece_bytes,
-                    )
+                if recv_len > 0:
+                    with torch.cuda.stream(local_stream):
+                        local_stream.wait_event(add_done[p])
+                        kernels.dma_sm_copy(
+                            piece_ptr(recv_chunk, p),
+                            scratch_piece(rank, k, p),
+                            recv_len,
+                        )
 
         self._finish_done_barrier(
             main, use_memop=use_memop, extra_streams=(local_stream,)
@@ -1792,4 +1992,8 @@ class PCIeDmaAllReduce:
         self._destroy_owned_streams()
 
 
-__all__ = ["PCIeDmaAllReduce"]
+__all__ = [
+    "PCIE_DMA_AG_SUPPORTS_1HOP",
+    "PCIE_DMA_AG_SUPPORTS_ASYMMETRIC_SHARDS",
+    "PCIeDmaAllReduce",
+]
