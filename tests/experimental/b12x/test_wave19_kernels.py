@@ -667,14 +667,29 @@ def test_dense_gemm_strided_a_m6144_k5120_n1536_stride5312_bitexact_gpu():
     x_bf16 = (torch.randn((M, K), device=device, dtype=torch.bfloat16) * 0.25).contiguous()
     w_bf16 = (torch.randn((N, K), device=device, dtype=torch.bfloat16) * 0.25).contiguous()
 
-    a_rows = mxfp8.quantize_dense_rows(x_bf16)
-    b_rows = mxfp8.quantize_dense_rows(w_bf16)
+    a_shapes = mxfp8.dense_rows_storage_shapes(M, K)
+    a_vals = torch.empty(a_shapes[0], device=device, dtype=torch.float8_e4m3fn)
+    a_srows = torch.empty(a_shapes[1], device=device, dtype=torch.uint8)
+    a_smma = torch.full(a_shapes[2], 127, device=device, dtype=torch.uint8)
+    a_rows = mxfp8.dense_rows_from_bases(a_vals, a_srows, a_smma)
+
+    b_shapes = mxfp8.dense_rows_storage_shapes(N, K)
+    b_vals = torch.empty(b_shapes[0], device=device, dtype=torch.float8_e4m3fn)
+    b_srows = torch.empty(b_shapes[1], device=device, dtype=torch.uint8)
+    b_smma = torch.full(b_shapes[2], 127, device=device, dtype=torch.uint8)
+    b_rows = mxfp8.dense_rows_from_bases(b_vals, b_srows, b_smma)
+
+    q_a_plan = mxfp8.plan(
+        mxfp8.query_from_call(x_bf16, a_rows.values, a_rows.scale_rows, a_rows.scale_mma)
+    )
+    q_b_plan = mxfp8.plan(
+        mxfp8.query_from_call(w_bf16, b_rows.values, b_rows.scale_rows, b_rows.scale_mma)
+    )
 
     # Create a padded (M, STRIDE_K) buffer and take strided [M, K] view (stride=(5312, 1)).
     padded_a = torch.full(
         (M, STRIDE_K), 0.0, device=device, dtype=torch.bfloat16
     ).to(torch.float8_e4m3fn)
-    padded_a[:, :K].copy_(a_rows.values)
     # Fill padding tail with non-zero sentinel bytes to catch any misaddressed TMA reads!
     padded_a[:, K:].fill_(1.5)
     a_strided = padded_a[:, :K]
@@ -718,65 +733,91 @@ def test_dense_gemm_strided_a_m6144_k5120_n1536_stride5312_bitexact_gpu():
     p_contig = gemm.plan(q_contig)
     p_strided = gemm.plan(q_strided)
 
-    with PreparationSession(device=device) as session:
-        session.declare(
-            p_contig.request(
-                name="wave19.contig",
-                prepare_call=lambda st: PreparedCall(
-                    run=lambda: st.run(
-                        a_rows.values.view(M, K, 1),
-                        a_rows.scale_mma,
-                        b_rows.values.view(N, K, 1),
-                        b_rows.scale_mma,
-                        None,
-                        out_contig.view(M, N, 1),
-                        workspace.view(torch.float32),
-                        torch.bfloat16,
-                        None,
-                    )
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as session:
+        session.prepare(
+            (
+                q_a_plan.request(
+                    name="wave19.quant_a",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(x_bf16, a_rows.values, a_rows.scale_rows, a_rows.scale_mma),
+                        owners=(a_vals, a_srows, a_smma),
+                    ),
                 ),
-            ),
-            p_strided.request(
-                name="wave19.strided",
-                prepare_call=lambda st: PreparedCall(
-                    run=lambda: st.run(
-                        a_strided.unsqueeze(-1),
-                        a_rows.scale_mma,
-                        b_rows.values.view(N, K, 1),
-                        b_rows.scale_mma,
-                        None,
-                        out_strided.view(M, N, 1),
-                        workspace.view(torch.float32),
-                        torch.bfloat16,
-                        None,
-                    )
+                q_b_plan.request(
+                    name="wave19.quant_b",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(w_bf16, b_rows.values, b_rows.scale_rows, b_rows.scale_mma),
+                        owners=(b_vals, b_srows, b_smma),
+                    ),
                 ),
-            ),
+                p_contig.request(
+                    name="wave19.contig",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(
+                            a_vals.view(M, K, 1),
+                            a_rows.scale_mma,
+                            b_vals.view(N, K, 1),
+                            b_rows.scale_mma,
+                            None,
+                            out_contig.view(M, N, 1),
+                            workspace.view(torch.float32),
+                            torch.bfloat16,
+                            None,
+                        ),
+                        owners=(a_vals, a_smma, b_vals, b_smma, out_contig, workspace),
+                    ),
+                ),
+                p_strided.request(
+                    name="wave19.strided",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(
+                            a_strided.unsqueeze(-1),
+                            a_rows.scale_mma,
+                            b_vals.view(N, K, 1),
+                            b_rows.scale_mma,
+                            None,
+                            out_strided.view(M, N, 1),
+                            workspace.view(torch.float32),
+                            torch.bfloat16,
+                            None,
+                        ),
+                        owners=(padded_a, a_smma, b_vals, b_smma, out_strided, workspace),
+                    ),
+                ),
+            )
         )
 
-    out_contig.zero_()
-    out_strided.zero_()
-    gemm.mxfp8_mm_bases(
-        a_rows.values, a_scale_mma, b_rows.values, b_scale_mma, out_contig, workspace, plan=p_contig
-    )
-    gemm.mxfp8_mm_bases(
-        a_strided, a_scale_mma, b_rows.values, b_scale_mma, out_strided, workspace, plan=p_strided
-    )
-    torch.cuda.synchronize()
-    max_abs = (out_strided.float() - out_contig.float()).abs().max().item()
-    assert max_abs == 0.0
-    assert torch.equal(out_strided, out_contig)
+        mxfp8.quantize_dense_rows(x_bf16, a_vals, a_srows, a_smma, plan=q_a_plan)
+        mxfp8.quantize_dense_rows(w_bf16, b_vals, b_srows, b_smma, plan=q_b_plan)
+        padded_a[:, :K].copy_(a_vals)
+        padded_a[:, K:].fill_(1.5)
 
-    # Also verify strided_a=True under CUDA graph capture + replay (no frozen resolution error).
-    out_graph = torch.zeros_like(out_strided)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+        out_contig.zero_()
+        out_strided.zero_()
         gemm.mxfp8_mm_bases(
-            a_strided, a_scale_mma, b_rows.values, b_scale_mma, out_graph, workspace, plan=p_strided
+            a_vals, a_scale_mma, b_vals, b_scale_mma, out_contig, workspace, plan=p_contig
         )
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out_graph, out_contig)
+        gemm.mxfp8_mm_bases(
+            a_strided, a_scale_mma, b_vals, b_scale_mma, out_strided, workspace, plan=p_strided
+        )
+        torch.cuda.synchronize()
+        max_abs = (out_strided.float() - out_contig.float()).abs().max().item()
+        assert max_abs == 0.0
+        assert torch.equal(out_strided, out_contig)
+
+        # Also verify strided_a=True under CUDA graph capture + replay + frozen session.
+        out_graph = torch.zeros_like(out_strided)
+        graph = torch.cuda.CUDAGraph()
+        with session.capture():
+            with torch.cuda.graph(graph):
+                gemm.mxfp8_mm_bases(
+                    a_strided, a_scale_mma, b_vals, b_scale_mma, out_graph, workspace, plan=p_strided
+                )
+        session.freeze()
+        out_graph.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_graph, out_contig)
 
 
 # ---------------------------------------------------------------------------
@@ -905,7 +946,7 @@ def test_multiquery_mxfp4_1024t_merge_and_actual_q_gpu(ctas: int):
             )
         return out_idx, out_val
 
-    ref_idx, ref_val = _run(q_tile=1, n_ctas=1)
+    ref_idx, ref_val = _run(q_tile=2, n_ctas=1)
     got_idx, got_val = _run(q_tile=6, n_ctas=ctas)
     torch.cuda.synchronize()
     assert torch.equal(
@@ -1007,7 +1048,7 @@ def test_multiquery_hierarchical_actual_q_tail_gpu():
         )
         return out_idx, out_val, cand_out, cand_lens
 
-    r_idx, r_val, r_cand, r_clen = _run(q_tile=1, ctas=1)
+    r_idx, r_val, r_cand, r_clen = _run(q_tile=2, ctas=1)
     g_idx, g_val, g_cand, g_clen = _run(q_tile=11, ctas=3)
     torch.cuda.synchronize()
     assert torch.equal(
