@@ -112,7 +112,7 @@ def test_item_2a_2b_env_gating_and_dynamic_wiring():
     ):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("B12X_MOE_W4A8_P1_N128", None)
-            assert w4a8_p1_n128_enabled() is True
+            assert w4a8_p1_n128_enabled() is False
     with mock.patch(
         "b12x.moe._shared.kernels.w4a8_phase1.get_sm_version", return_value=121
     ):

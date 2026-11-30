@@ -1122,13 +1122,16 @@ class TPMoEScratchPlan:
                     "prequantized MoE input a must be 16B-aligned float8_e4m3fn "
                     "with stride(1) == 1, stride(0) >= K, and stride(0) % 16 == 0"
                 )
-            if (
-                not a.is_contiguous()
-                and self.launch_plan.implementation != "dynamic"
-            ):
-                raise ValueError(
-                    "strided prequantized MoE input a is only supported by the dynamic W4A8 path"
-                )
+            if not a.is_contiguous():
+                from ._preparation import _plan_uses_split_materialized_dynamic
+
+                if not _plan_uses_split_materialized_dynamic(
+                    self.launch_plan, self.caps
+                ):
+                    raise ValueError(
+                        "strided prequantized MoE input a is only supported by the "
+                        "split-materialized dynamic W4A8 path"
+                    )
             scales_strided_ok = (
                 a_scales.ndim in (2, 3)
                 and a_scales.stride(-1) == 1
@@ -1152,13 +1155,16 @@ class TPMoEScratchPlan:
                     "prequantized MoE a_scales must be contiguous 16B-aligned or "
                     "strided 4B-aligned [M, K//32] UE8M0"
                 )
-            if (
-                not a_scales.is_contiguous()
-                and self.launch_plan.implementation != "dynamic"
-            ):
-                raise ValueError(
-                    "strided prequantized MoE a_scales is only supported by the dynamic W4A8 path"
-                )
+            if not a_scales.is_contiguous():
+                from ._preparation import _plan_uses_split_materialized_dynamic
+
+                if not _plan_uses_split_materialized_dynamic(
+                    self.launch_plan, self.caps
+                ):
+                    raise ValueError(
+                        "strided prequantized MoE a_scales is only supported by the "
+                        "split-materialized dynamic W4A8 path"
+                    )
         elif self.caps.prequantized_input:
             raise ValueError("prequantized_input TP MoE scratch plan requires a_scales")
         scratch_storage = scratch_tensor(scratch, self._scratch_specs, owner="TP MoE")
