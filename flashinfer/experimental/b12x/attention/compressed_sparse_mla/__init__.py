@@ -20,6 +20,7 @@ META = OpMeta(
         "Plan",
         "Binding",
         "Scratch",
+        "MLA_PREFILL_MG_SUPPORTS_Q_ANGLES",
         "SparseMlaConfig",
         "SparseMlaQuery",
         "CacheWriterQuery",
@@ -54,6 +55,7 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
     from .api import (  # noqa: F401
         Binding,
         Caps,
+        MLA_PREFILL_MG_SUPPORTS_Q_ANGLES,
         Plan,
         Scratch,
         SparseMlaConfig,

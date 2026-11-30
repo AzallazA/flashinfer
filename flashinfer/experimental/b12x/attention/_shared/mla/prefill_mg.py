@@ -52,7 +52,9 @@ from b12x._lib.intrinsics.memory import (
     ld_global_b16,
     ld_global_cs_v4_u32,
     ld_global_nc_u32,
+    ld_global_nc_v4_u32,
     ld_global_v4_f32,
+    ld_global_v4_u32,
     ld_shared_u16_offset,
     ld_shared_u8_offset,
     ld_shared_v4_u32,
@@ -63,6 +65,7 @@ from b12x._lib.intrinsics.memory import (
     shared_ptr_to_u32,
     st_shared_u8,
     st_shared_v4_u32,
+    u32_as_f32,
 )
 from b12x._lib.intrinsics.conversion import (
     cvt_e4m3_to_f32_via_f16,
@@ -109,6 +112,8 @@ from .traits import (
     resolve_unplanned_traits,
 )
 
+
+MLA_PREFILL_MG_SUPPORTS_Q_ANGLES = True
 
 _CAND_WINDOW = 64
 _DSV4_HEAD_DIM = 512
@@ -854,6 +859,45 @@ def _s0_load_q_vec_one(
     st_shared_v4_u32(dst + (h * Int32(dst_stride) + d) * Int32(2), v0, v1, v2, v3)
 
 
+@dsl_user_op
+def _rotate_bf16x2(
+    pair_u32: Uint32, c: Float32, s: Float32, *, loc=None, ip=None
+) -> Uint32:
+    """Rotate one packed bf16x2 interleaved pair (a, b) in FP32 and repack to bf16x2."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(pair_u32).ir_value(loc=loc, ip=ip),
+                Float32(c).ir_value(loc=loc, ip=ip),
+                Float32(s).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .b32 lo, hi;
+                .reg .f32 a, b, t0, t1, oa, ob;
+                shl.b32 lo, $1, 16;
+                and.b32 hi, $1, 0xFFFF0000;
+                mov.b32 a, lo;
+                mov.b32 b, hi;
+                mul.f32 t0, b, $3;
+                mul.f32 t1, b, $2;
+                neg.f32 t0, t0;
+                fma.rn.f32 oa, a, $2, t0;
+                fma.rn.f32 ob, a, $3, t1;
+                cvt.rn.bf16x2.f32 $0, ob, oa;
+            }
+            """,
+            "=r,r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def s0_load_q_bf16_to_smem_mg(
     q_token: cute.Tensor,  # (NUM_HEADS, D_QK) bf16 view for this token
@@ -863,6 +907,7 @@ def s0_load_q_bf16_to_smem_mg(
     q_rope_g1_addr: Int32,  # smem addr of group-1 Q-rope bf16 scratch
     head_base: Int32,  # first head index of this CTA (h_start)
     tid: Int32,
+    q_angles_row=None,
     *,
     d_nope: cutlass.Constexpr,  # 448 or 512
     d_rope: cutlass.Constexpr,  # 64 or 0
@@ -875,13 +920,23 @@ def s0_load_q_bf16_to_smem_mg(
     valid_hpb: cutlass.Constexpr = 16,
     vec_q: cutlass.Constexpr = False,
     q_stride_head: cutlass.Constexpr = 0,
+    fuse_rope: cutlass.Constexpr = False,
+    coherent_angles: cutlass.Constexpr = False,
 ):
     """S0 (BF16): cooperative gmem->smem BF16 copy of Q-NoPE + Q-rope for the
     ``n_hg`` head groups. Uses streaming (.cs / evict-first) 128-bit vector
     loads when Q is 16-byte aligned and contiguous along the head dimension so
     one-shot Q streams do not evict L2-resident compressed KV pages, falling
-    back to the scalar path on misaligned/strided layouts."""
+    back to the scalar path on misaligned/strided layouts.
+
+    When ``fuse_rope=True`` (split-half FP32 ``q_angles_row`` of length 64:
+    ``[cos0..31, sin0..31]``), rotates dims ``[448, 512)`` (or ``q_rope`` when
+    ``d_rope == 64``) in registers before writing to shared memory."""
     bar_kw = dict(barrier_id=barrier_id, number_of_threads=num_threads)
+    fuse_nope_rope = cutlass.const_expr(
+        bool(fuse_rope) and int(d_nope) == 512 and int(d_rope) == 0
+    )
+    fuse_split_rope = cutlass.const_expr(bool(fuse_rope) and int(d_rope) == 64)
 
     if cutlass.const_expr(vec_q):
         q_base_ptr = get_ptr_as_int64(q_token, Int64(0))
@@ -890,6 +945,39 @@ def s0_load_q_bf16_to_smem_mg(
             total_nope = n_hg * hpb * vecs_nope
             steps_nope = (total_nope + num_threads - 1) // num_threads
             if cutlass.const_expr(total_nope % num_threads == 0):
+                if cutlass.const_expr(fuse_nope_rope):
+                    pack = tid & Int32(63)
+                    is_rope = pack >= Int32(56)
+                    c0 = Float32(0.0)
+                    c1 = Float32(0.0)
+                    c2 = Float32(0.0)
+                    c3 = Float32(0.0)
+                    s0 = Float32(0.0)
+                    s1 = Float32(0.0)
+                    s2 = Float32(0.0)
+                    s3 = Float32(0.0)
+                    if is_rope:
+                        pair0 = (pack - Int32(56)) * Int32(4)
+                        c_ptr = get_ptr_as_int64(q_angles_row, pair0)
+                        s_ptr = get_ptr_as_int64(q_angles_row, pair0 + Int32(32))
+                        if cutlass.const_expr(coherent_angles):
+                            cu0, cu1, cu2, cu3 = ld_global_v4_u32(c_ptr)
+                            su0, su1, su2, su3 = ld_global_v4_u32(s_ptr)
+                        else:
+                            cu0, cu1, cu2, cu3 = ld_global_nc_v4_u32(c_ptr)
+                            su0, su1, su2, su3 = ld_global_nc_v4_u32(s_ptr)
+                        c0, c1, c2, c3 = (
+                            u32_as_f32(cu0),
+                            u32_as_f32(cu1),
+                            u32_as_f32(cu2),
+                            u32_as_f32(cu3),
+                        )
+                        s0, s1, s2, s3 = (
+                            u32_as_f32(su0),
+                            u32_as_f32(su1),
+                            u32_as_f32(su2),
+                            u32_as_f32(su3),
+                        )
                 loaded_nope = []
                 dsts_nope = []
                 for step in cutlass.range_constexpr(steps_nope):
@@ -934,6 +1022,12 @@ def s0_load_q_bf16_to_smem_mg(
                     )
                 for step in cutlass.range_constexpr(steps_nope):
                     v0, v1, v2, v3 = loaded_nope[step]
+                    if cutlass.const_expr(fuse_nope_rope):
+                        if is_rope:
+                            v0 = _rotate_bf16x2(v0, c0, s0)
+                            v1 = _rotate_bf16x2(v1, c1, s1)
+                            v2 = _rotate_bf16x2(v2, c2, s2)
+                            v3 = _rotate_bf16x2(v3, c3, s3)
                     st_shared_v4_u32(dsts_nope[step], v0, v1, v2, v3)
             else:
                 for step in cutlass.range_constexpr(steps_nope):
@@ -958,7 +1052,78 @@ def s0_load_q_bf16_to_smem_mg(
                 vecs_rope = d_rope // 8
                 total_rope = n_hg * hpb * vecs_rope
                 steps_rope = (total_rope + num_threads - 1) // num_threads
-                if cutlass.const_expr(total_rope % num_threads == 0):
+                if cutlass.const_expr(fuse_split_rope):
+                    pack_r = tid & Int32(7)
+                    pair0_r = pack_r * Int32(4)
+                    c_ptr_r = get_ptr_as_int64(q_angles_row, pair0_r)
+                    s_ptr_r = get_ptr_as_int64(q_angles_row, pair0_r + Int32(32))
+                    if cutlass.const_expr(coherent_angles):
+                        cu0, cu1, cu2, cu3 = ld_global_v4_u32(c_ptr_r)
+                        su0, su1, su2, su3 = ld_global_v4_u32(s_ptr_r)
+                    else:
+                        cu0, cu1, cu2, cu3 = ld_global_nc_v4_u32(c_ptr_r)
+                        su0, su1, su2, su3 = ld_global_nc_v4_u32(s_ptr_r)
+                    cr0, cr1, cr2, cr3 = (
+                        u32_as_f32(cu0),
+                        u32_as_f32(cu1),
+                        u32_as_f32(cu2),
+                        u32_as_f32(cu3),
+                    )
+                    sr0, sr1, sr2, sr3 = (
+                        u32_as_f32(su0),
+                        u32_as_f32(su1),
+                        u32_as_f32(su2),
+                        u32_as_f32(su3),
+                    )
+                    for step in cutlass.range_constexpr(steps_rope):
+                        i = Int32(step * num_threads) + tid
+                        if i < Int32(total_rope):
+                            if cutlass.const_expr(n_hg == 2):
+                                g = i // Int32(hpb * vecs_rope)
+                                rem = i - g * Int32(hpb * vecs_rope)
+                            else:
+                                g = Int32(0)
+                                rem = i
+                            h = rem // Int32(vecs_rope)
+                            d = (rem - h * Int32(vecs_rope)) * Int32(8)
+                            dst = q_rope_g0_addr
+                            if cutlass.const_expr(n_hg == 2):
+                                if g != Int32(0):
+                                    dst = q_rope_g1_addr
+                            v0, v1, v2, v3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                            if cutlass.const_expr(valid_hpb == hpb):
+                                v0, v1, v2, v3 = ld_global_cs_v4_u32(
+                                    q_base_ptr
+                                    + (
+                                        (head_base + g * Int32(hpb) + h).to(Int64)
+                                        * Int64(q_stride_head)
+                                        + (Int32(d_nope) + d).to(Int64)
+                                    )
+                                    * Int64(2)
+                                )
+                            else:
+                                if h < Int32(valid_hpb):
+                                    v0, v1, v2, v3 = ld_global_cs_v4_u32(
+                                        q_base_ptr
+                                        + (
+                                            (head_base + g * Int32(hpb) + h).to(Int64)
+                                            * Int64(q_stride_head)
+                                            + (Int32(d_nope) + d).to(Int64)
+                                        )
+                                        * Int64(2)
+                                    )
+                            v0 = _rotate_bf16x2(v0, cr0, sr0)
+                            v1 = _rotate_bf16x2(v1, cr1, sr1)
+                            v2 = _rotate_bf16x2(v2, cr2, sr2)
+                            v3 = _rotate_bf16x2(v3, cr3, sr3)
+                            st_shared_v4_u32(
+                                dst + (h * Int32(q_rope_stride) + d) * Int32(2),
+                                v0,
+                                v1,
+                                v2,
+                                v3,
+                            )
+                elif cutlass.const_expr(total_rope % num_threads == 0):
                     for step in cutlass.range_constexpr(steps_rope):
                         i = Int32(step * num_threads) + tid
                         _s0_load_q_vec_one(
@@ -1004,12 +1169,32 @@ def s0_load_q_bf16_to_smem_mg(
                 if cutlass.const_expr(n_hg == 2):
                     if g != Int32(0):
                         dst = q_nope_bf16_g1_addr
+                gh = head_base + g * Int32(hpb) + h
                 if cutlass.const_expr(valid_hpb == hpb):
-                    val = Float32(q_token[head_base + g * Int32(hpb) + h, d])
+                    val = Float32(q_token[gh, d])
                 else:
                     val = Float32(0.0)
                     if h < valid_hpb:
-                        val = Float32(q_token[head_base + g * Int32(hpb) + h, d])
+                        val = Float32(q_token[gh, d])
+                if cutlass.const_expr(fuse_nope_rope):
+                    if d >= Int32(448):
+                        pair = (d - Int32(448)) >> Int32(1)
+                        c_val = Float32(q_angles_row[pair])
+                        s_val = Float32(q_angles_row[pair + Int32(32)])
+                        if (d & Int32(1)) == Int32(0):
+                            b_val = Float32(0.0)
+                            if cutlass.const_expr(valid_hpb == hpb):
+                                b_val = Float32(q_token[gh, d + Int32(1)])
+                            elif h < valid_hpb:
+                                b_val = Float32(q_token[gh, d + Int32(1)])
+                            val = val * c_val - b_val * s_val
+                        else:
+                            a_val = Float32(0.0)
+                            if cutlass.const_expr(valid_hpb == hpb):
+                                a_val = Float32(q_token[gh, d - Int32(1)])
+                            elif h < valid_hpb:
+                                a_val = Float32(q_token[gh, d - Int32(1)])
+                            val = a_val * s_val + val * c_val
                 st_shared_bf16_from_f32(
                     dst + (h * Int32(q_nope_bf16_stride) + d) * Int32(2), val
                 )
@@ -1026,18 +1211,39 @@ def s0_load_q_bf16_to_smem_mg(
                     if cutlass.const_expr(n_hg == 2):
                         if g != Int32(0):
                             dst = q_rope_g1_addr
+                    gh = head_base + g * Int32(hpb) + h
                     if cutlass.const_expr(valid_hpb == hpb):
-                        val = Float32(
-                            q_token[head_base + g * Int32(hpb) + h, Int32(d_nope) + d]
-                        )
+                        val = Float32(q_token[gh, Int32(d_nope) + d])
                     else:
                         val = Float32(0.0)
                         if h < valid_hpb:
-                            val = Float32(
-                                q_token[
-                                    head_base + g * Int32(hpb) + h, Int32(d_nope) + d
-                                ]
-                            )
+                            val = Float32(q_token[gh, Int32(d_nope) + d])
+                    if cutlass.const_expr(fuse_split_rope):
+                        pair = d >> Int32(1)
+                        c_val = Float32(q_angles_row[pair])
+                        s_val = Float32(q_angles_row[pair + Int32(32)])
+                        if (d & Int32(1)) == Int32(0):
+                            b_val = Float32(0.0)
+                            if cutlass.const_expr(valid_hpb == hpb):
+                                b_val = Float32(
+                                    q_token[gh, Int32(d_nope) + d + Int32(1)]
+                                )
+                            elif h < valid_hpb:
+                                b_val = Float32(
+                                    q_token[gh, Int32(d_nope) + d + Int32(1)]
+                                )
+                            val = val * c_val - b_val * s_val
+                        else:
+                            a_val = Float32(0.0)
+                            if cutlass.const_expr(valid_hpb == hpb):
+                                a_val = Float32(
+                                    q_token[gh, Int32(d_nope) + d - Int32(1)]
+                                )
+                            elif h < valid_hpb:
+                                a_val = Float32(
+                                    q_token[gh, Int32(d_nope) + d - Int32(1)]
+                                )
+                            val = a_val * s_val + val * c_val
                     st_shared_bf16_from_f32(
                         dst + (h * Int32(q_rope_stride) + d) * Int32(2), val
                     )
@@ -1054,12 +1260,32 @@ def s0_load_q_bf16_to_smem_mg(
             if cutlass.const_expr(n_hg == 2):
                 if g != Int32(0):
                     dst = q_nope_bf16_g1_addr
+            gh = head_base + g * Int32(hpb) + h
             if cutlass.const_expr(valid_hpb == hpb):
-                val = Float32(q_token[head_base + g * Int32(hpb) + h, d])
+                val = Float32(q_token[gh, d])
             else:
                 val = Float32(0.0)
                 if h < valid_hpb:
-                    val = Float32(q_token[head_base + g * Int32(hpb) + h, d])
+                    val = Float32(q_token[gh, d])
+            if cutlass.const_expr(fuse_nope_rope):
+                if d >= Int32(448):
+                    pair = (d - Int32(448)) >> Int32(1)
+                    c_val = Float32(q_angles_row[pair])
+                    s_val = Float32(q_angles_row[pair + Int32(32)])
+                    if (d & Int32(1)) == Int32(0):
+                        b_val = Float32(0.0)
+                        if cutlass.const_expr(valid_hpb == hpb):
+                            b_val = Float32(q_token[gh, d + Int32(1)])
+                        elif h < valid_hpb:
+                            b_val = Float32(q_token[gh, d + Int32(1)])
+                        val = val * c_val - b_val * s_val
+                    else:
+                        a_val = Float32(0.0)
+                        if cutlass.const_expr(valid_hpb == hpb):
+                            a_val = Float32(q_token[gh, d - Int32(1)])
+                        elif h < valid_hpb:
+                            a_val = Float32(q_token[gh, d - Int32(1)])
+                        val = a_val * s_val + val * c_val
             st_shared_bf16_from_f32(
                 dst + (h * Int32(q_nope_bf16_stride) + d) * Int32(2), val
             )
@@ -1077,16 +1303,31 @@ def s0_load_q_bf16_to_smem_mg(
                 if cutlass.const_expr(n_hg == 2):
                     if g != Int32(0):
                         dst = q_rope_g1_addr
+                gh = head_base + g * Int32(hpb) + h
                 if cutlass.const_expr(valid_hpb == hpb):
-                    val = Float32(
-                        q_token[head_base + g * Int32(hpb) + h, Int32(d_nope) + d]
-                    )
+                    val = Float32(q_token[gh, Int32(d_nope) + d])
                 else:
                     val = Float32(0.0)
                     if h < valid_hpb:
-                        val = Float32(
-                            q_token[head_base + g * Int32(hpb) + h, Int32(d_nope) + d]
-                        )
+                        val = Float32(q_token[gh, Int32(d_nope) + d])
+                if cutlass.const_expr(fuse_split_rope):
+                    pair = d >> Int32(1)
+                    c_val = Float32(q_angles_row[pair])
+                    s_val = Float32(q_angles_row[pair + Int32(32)])
+                    if (d & Int32(1)) == Int32(0):
+                        b_val = Float32(0.0)
+                        if cutlass.const_expr(valid_hpb == hpb):
+                            b_val = Float32(q_token[gh, Int32(d_nope) + d + Int32(1)])
+                        elif h < valid_hpb:
+                            b_val = Float32(q_token[gh, Int32(d_nope) + d + Int32(1)])
+                        val = val * c_val - b_val * s_val
+                    else:
+                        a_val = Float32(0.0)
+                        if cutlass.const_expr(valid_hpb == hpb):
+                            a_val = Float32(q_token[gh, Int32(d_nope) + d - Int32(1)])
+                        elif h < valid_hpb:
+                            a_val = Float32(q_token[gh, Int32(d_nope) + d - Int32(1)])
+                        val = a_val * s_val + val * c_val
                 st_shared_bf16_from_f32(
                     dst + (h * Int32(q_rope_stride) + d) * Int32(2), val
                 )
@@ -5770,6 +6011,8 @@ class UnifiedPrefillMGKernel:
         pack_hilo_rows=False,
         swa_pipe=False,
         use_pdl=False,
+        fuse_q_rope=False,
+        q_angles_stride0=64,
     ):
         self.traits = traits
         self.layout = layout
@@ -5806,6 +6049,8 @@ class UnifiedPrefillMGKernel:
         self.pack_hilo_rows = bool(pack_hilo_rows)
         self.swa_pipe = bool(swa_pipe)
         self.use_pdl = bool(use_pdl)
+        self.fuse_q_rope = bool(fuse_q_rope)
+        self.q_angles_stride_row = int(q_angles_stride0)
         # MG head-group count (1 for heads==16, 2 for heads % 32 == 0). Derived
         # from the layout (heads_per_cta // hpb) and threaded as a compile-time
         # const so every group-1 op const_expr-elides for n_hg==1.
@@ -5939,6 +6184,88 @@ class UnifiedPrefillMGKernel:
             use_pdl=self.use_pdl,
         )
 
+    @cute.jit
+    def call_single_rope(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        output: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        q_angles: cute.Tensor,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel_single_rope(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            output,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            q_angles,
+        ).launch(
+            grid=(num_tokens * Int32(self.replicate_h), 1, 1),
+            block=[self.block_threads, 1, 1],
+            min_blocks_per_mp=1,
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.jit
+    def call_dual_rope(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        output: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        extra_kv_cache_u8: cute.Tensor,
+        extra_indices: cute.Tensor,
+        extra_topk_length: cute.Tensor,
+        stride_extra_kv_block: Int64,
+        q_angles: cute.Tensor,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel_dual_rope(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            output,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            extra_kv_cache_u8,
+            extra_indices,
+            extra_topk_length,
+            stride_extra_kv_block,
+            q_angles,
+        ).launch(
+            grid=(num_tokens * Int32(self.replicate_h), 1, 1),
+            block=[self.block_threads, 1, 1],
+            min_blocks_per_mp=1,
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
     @cute.kernel
     def kernel(
         self,
@@ -5972,8 +6299,46 @@ class UnifiedPrefillMGKernel:
             indices,
             topk_length,
             stride_kv_block,
+            attn_sink,
             has_extra=False,
             row_xor=False,
+            fuse_q_rope=False,
+        )
+
+    @cute.kernel
+    def kernel_single_rope(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        output: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        q_angles: cute.Tensor,
+    ):
+        self._body(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            output,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            stride_kv_block,
+            q_angles,
+            has_extra=False,
+            row_xor=False,
+            fuse_q_rope=True,
         )
 
     @cute.kernel
@@ -6011,8 +6376,50 @@ class UnifiedPrefillMGKernel:
             extra_indices,
             extra_topk_length,
             stride_extra_kv_block,
+            attn_sink,
             has_extra=True,
             row_xor=cutlass.const_expr(self.row_xor),
+            fuse_q_rope=False,
+        )
+
+    @cute.kernel
+    def kernel_dual_rope(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        output: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        extra_kv_cache_u8: cute.Tensor,
+        extra_indices: cute.Tensor,
+        extra_topk_length: cute.Tensor,
+        stride_extra_kv_block: Int64,
+        q_angles: cute.Tensor,
+    ):
+        self._body(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            output,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            extra_kv_cache_u8,
+            extra_indices,
+            extra_topk_length,
+            stride_extra_kv_block,
+            q_angles,
+            has_extra=True,
+            row_xor=cutlass.const_expr(self.row_xor),
+            fuse_q_rope=True,
         )
 
     @cute.jit
@@ -6032,9 +6439,11 @@ class UnifiedPrefillMGKernel:
         extra_indices: cute.Tensor,
         extra_topk_length: cute.Tensor,
         stride_extra_kv_block: Int64,
+        q_angles: cute.Tensor,
         *,
         has_extra: cutlass.Constexpr = False,
         row_xor: cutlass.Constexpr = False,
+        fuse_q_rope: cutlass.Constexpr = False,
     ):
         t = self.traits
         L = self.layout
@@ -6280,6 +6689,14 @@ class UnifiedPrefillMGKernel:
                 stride=(self.q_stride_head, self.q_stride_dim),
             ),
         )
+        if cutlass.const_expr(fuse_q_rope):
+            q_angles_row = cute.make_tensor(
+                q_angles.iterator
+                + token_idx.to(Int64) * Int64(self.q_angles_stride_row),
+                cute.make_layout(64),
+            )
+        else:
+            q_angles_row = None
         warp_first_cand = warp_id * Int32(8)
 
         if is_io:
@@ -6528,6 +6945,7 @@ class UnifiedPrefillMGKernel:
                                         dsv41=True,
                                         dsv41_swa=False,
                                         dsv41_fp8=False,
+                                        coherent_loads=self.use_pdl,
                                     )
                             cute.arch.barrier(
                                 barrier_id=1, number_of_threads=self.block_threads
@@ -6557,6 +6975,7 @@ class UnifiedPrefillMGKernel:
                                     dsv41=True,
                                     dsv41_swa=True,
                                     dsv41_fp8=False,
+                                    coherent_loads=self.use_pdl,
                                 )
                     else:
                         if active_main_tiles > Int32(1):
@@ -6583,6 +7002,7 @@ class UnifiedPrefillMGKernel:
                                 dsv41=True,
                                 dsv41_swa=True,
                                 dsv41_fp8=False,
+                                coherent_loads=self.use_pdl,
                             )
                         if active_main_tiles > Int32(2):
                             for lc_io_swa_rem in cutlass.range(
@@ -6618,6 +7038,7 @@ class UnifiedPrefillMGKernel:
                                     dsv41=True,
                                     dsv41_swa=True,
                                     dsv41_fp8=False,
+                                    coherent_loads=self.use_pdl,
                                 )
                         if cutlass.const_expr(has_extra):
                             if num_extra_tiles > Int32(0):
@@ -6650,6 +7071,7 @@ class UnifiedPrefillMGKernel:
                                     dsv41=True,
                                     dsv41_swa=False,
                                     dsv41_fp8=False,
+                                    coherent_loads=self.use_pdl,
                                 )
                                 cute.arch.barrier(
                                     barrier_id=1, number_of_threads=self.block_threads
@@ -6680,6 +7102,7 @@ class UnifiedPrefillMGKernel:
                                 dsv41=True,
                                 dsv41_swa=False,
                                 dsv41_fp8=False,
+                                coherent_loads=self.use_pdl,
                             )
                         if num_extra_tiles > Int32(1):
                             phys1 = Int32(1) + idx_phys_offset
@@ -6708,6 +7131,7 @@ class UnifiedPrefillMGKernel:
                                 dsv41=True,
                                 dsv41_swa=False,
                                 dsv41_fp8=False,
+                                coherent_loads=self.use_pdl,
                             )
                         if num_extra_tiles > Int32(2):
                             phys2 = Int32(2) + idx_phys_offset
@@ -6736,6 +7160,7 @@ class UnifiedPrefillMGKernel:
                                 dsv41=True,
                                 dsv41_swa=False,
                                 dsv41_fp8=False,
+                                coherent_loads=self.use_pdl,
                             )
                         if num_extra_tiles > Int32(3):
                             io_slot = Int32(0)
@@ -6773,6 +7198,7 @@ class UnifiedPrefillMGKernel:
                                     dsv41=True,
                                     dsv41_swa=False,
                                     dsv41_fp8=False,
+                                    coherent_loads=self.use_pdl,
                                 )
                                 io_slot = io_slot + Int32(1)
                                 if io_slot == Int32(3):
@@ -6962,6 +7388,7 @@ class UnifiedPrefillMGKernel:
                             q_rope_g1,
                             head_base,
                             tid,
+                            q_angles_row,
                             d_nope=t.d_nope,
                             d_rope=t.d_rope,
                             hpb=t.hpb,
@@ -6973,6 +7400,8 @@ class UnifiedPrefillMGKernel:
                             valid_hpb=self.valid_hpb,
                             vec_q=vec_q,
                             q_stride_head=self.q_stride_head,
+                            fuse_rope=fuse_q_rope,
+                            coherent_angles=self.use_pdl,
                         )
                 else:
                     s0_load_q_bf16_to_smem_mg(
@@ -6983,6 +7412,7 @@ class UnifiedPrefillMGKernel:
                         q_rope_g1,
                         head_base,
                         tid,
+                        q_angles_row,
                         d_nope=t.d_nope,
                         d_rope=t.d_rope,
                         hpb=t.hpb,
@@ -6994,6 +7424,8 @@ class UnifiedPrefillMGKernel:
                         valid_hpb=self.valid_hpb,
                         vec_q=vec_q,
                         q_stride_head=self.q_stride_head,
+                        fuse_rope=fuse_q_rope,
+                        coherent_angles=self.use_pdl,
                     )
                 if cutlass.const_expr(is_nvfp4 and has_rope):
                     # NVFP4 QK-RoPE uses the GLM B-operand packing, so keep the
@@ -8815,6 +9247,32 @@ class UnifiedPrefillMGKernel:
                 )
 
 
+def _normalize_q_angles(
+    q_angles: torch.Tensor, *, num_tokens: int, device: torch.device
+) -> torch.Tensor:
+    if q_angles.ndim == 3 and tuple(q_angles.shape[1:]) == (2, 32):
+        q_angles = q_angles.reshape(int(q_angles.shape[0]), 64)
+    if q_angles.ndim != 2 or int(q_angles.shape[1]) != 64:
+        raise ValueError(
+            f"SM120 sparse MLA MG q_angles must have shape (T, 64) or (T, 2, 32), got {tuple(q_angles.shape)}"
+        )
+    if int(q_angles.shape[0]) != int(num_tokens):
+        raise ValueError(
+            f"SM120 sparse MLA MG q_angles rows ({int(q_angles.shape[0])}) != num_tokens ({int(num_tokens)})"
+        )
+    if q_angles.dtype != torch.float32:
+        raise TypeError(
+            f"SM120 sparse MLA MG q_angles must be float32, got {q_angles.dtype}"
+        )
+    if q_angles.device != device:
+        raise ValueError(
+            f"SM120 sparse MLA MG q_angles device {q_angles.device} != q device {device}"
+        )
+    if int(q_angles.stride(1)) != 1 or int(q_angles.stride(0)) % 4 != 0:
+        q_angles = q_angles.contiguous()
+    return q_angles
+
+
 def _sparse_mla_prefill_mg_flat_launch(
     q: torch.Tensor,
     kv_flat: torch.Tensor,
@@ -8851,6 +9309,7 @@ def _sparse_mla_prefill_mg_flat_launch(
     fp8_internal: bool = False,
     prepared: object | None = None,
     use_pdl_override: bool | None = None,
+    q_angles: torch.Tensor | None = None,
 ) -> None:
     traits = make_unified_traits(
         int(model_type),
@@ -8911,6 +9370,26 @@ def _sparse_mla_prefill_mg_flat_launch(
             "SM120 sparse MLA MG dual-cache prefill requires num_main_tiles>=1 "
             f"(topk>=1); got num_main_tiles={num_main_tiles}"
         )
+    fuse_q_rope = q_angles is not None
+    q_angles_2d: torch.Tensor | None = None
+    if fuse_q_rope:
+        if int(traits.compute_mode) != int(ComputeMode.BF16) or bool(
+            traits.fp8_internal
+        ):
+            raise ValueError(
+                "SM120 sparse MLA MG fused Q-RoPE (q_angles) requires BF16 compute mode"
+            )
+        if not (
+            (int(traits.d_nope) == 512 and int(traits.d_rope) == 0)
+            or int(traits.d_rope) == 64
+        ):
+            raise ValueError(
+                "SM120 sparse MLA MG fused Q-RoPE requires 64 RoPE dims "
+                f"(got d_nope={traits.d_nope}, d_rope={traits.d_rope})"
+            )
+        q_angles_2d = _normalize_q_angles(
+            q_angles, num_tokens=int(q.shape[0]), device=q.device
+        )
     use_pdl = (
         bool(use_pdl_override)
         if use_pdl_override is not None
@@ -8942,6 +9421,8 @@ def _sparse_mla_prefill_mg_flat_launch(
         pack_hilo_rows=pack_hilo_rows,
         swa_pipe=swa_pipe,
         use_pdl=use_pdl,
+        fuse_q_rope=fuse_q_rope,
+        q_angles_stride0=int(q_angles_2d.stride(0)) if fuse_q_rope else 64,
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     base_args = (
@@ -8957,18 +9438,22 @@ def _sparse_mla_prefill_mg_flat_launch(
         Int64(stride_kv_block),
     )
     if has_extra:
-        # call_dual signature: ... stride_kv_block, extra_kv, extra_indices,
-        # extra_topk_length, stride_extra_kv_block, num_tokens, stream.
+        # call_dual / call_dual_rope signature: ... stride_kv_block, extra_kv,
+        # extra_indices, extra_topk_length, stride_extra_kv_block, [q_angles],
+        # num_tokens, stream.
         args = base_args + (
             _to_cute(extra_kv_flat, cutlass.Uint8, align=16),
             _to_cute(extra_indices_t, cutlass.Int32, align=4, dynamic_layout=True),
             _to_cute(extra_len_t, cutlass.Int32, align=4, dynamic_layout=True),
             Int64(stride_extra_kv_block),
-            Int32(int(q.shape[0])),
-            stream,
         )
     else:
-        args = base_args + (Int32(int(q.shape[0])), stream)
+        args = base_args
+    if fuse_q_rope:
+        args = args + (
+            _to_cute(q_angles_2d, cutlass.Float32, align=16, dynamic_layout=True),
+        )
+    args = args + (Int32(int(q.shape[0])), stream)
     spec_fields = [
         key_field("model_type", int(model_type)),
         key_field("compute_mode", int(compute_mode)),
@@ -9033,6 +9518,17 @@ def _sparse_mla_prefill_mg_flat_launch(
                 ),
             ]
         )
+    if fuse_q_rope:
+        spec_fields.extend(
+            [
+                key_field("fuse_q_rope", 1),
+                tensor_key(
+                    "q_angles",
+                    q_angles_2d,
+                    dims=(DimKey.dynamic(), DimKey.exact(64)),
+                ),
+            ]
+        )
     compile_spec = KernelCompileSpec.from_fields(
         "attention.mla.sm120.prefill_mg",
         # v4: latent_scale == 1.0 is folded out at trace time, producing a
@@ -9053,14 +9549,19 @@ def _sparse_mla_prefill_mg_flat_launch(
         # mbarrier_wait to 2-buffer SWA MXFP8 tiles (gated by B12X_MLA_PREFILL_SWA_PIPE).
         # Version 9: SM120 PDL (use_pdl + griddepcontrol_wait/launch_dependents +
         # coherent global loads, gated by B12X_MLA_PREFILL_PDL).
-        9,
+        # Version 10: fused Q-RoPE (q_angles) in s0_load_q_bf16_to_smem_mg +
+        # coherent_loads=self.use_pdl on all DSV4.1 BF16 IO gather paths.
+        10,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
         ),
         *spec_fields,
     )
-    entry = kernel.call_dual if has_extra else kernel
+    if fuse_q_rope:
+        entry = kernel.call_dual_rope if has_extra else kernel.call_single_rope
+    else:
+        entry = kernel.call_dual if has_extra else kernel
     if prepared is not None:
         return run_compiled(prepared, args)
     return b12x_launch(
@@ -9283,6 +9784,7 @@ def run_unified_prefill_mg(
     head_offset: int = 0,
     traits_override: UnifiedMLATraits | None = None,
     prepared: object | None = None,
+    q_angles: torch.Tensor | None = None,
 ):
     if traits_override is not None:
         model_type = int(traits_override.model_type)
@@ -9444,6 +9946,7 @@ def run_unified_prefill_mg(
             and active_heads == total_heads
             and head_offset == 0
             and not traits.fp8_internal
+            and q_angles is None
             and prepared is None
             and not compile_only_launches_enabled()
         ):
@@ -9509,6 +10012,7 @@ def run_unified_prefill_mg(
                 head_offset=head_offset,
                 fp8_internal=bool(traits.fp8_internal),
                 prepared=prepared,
+                q_angles=q_angles,
             )
             if compile_only_launches_enabled():
                 return result
@@ -9519,6 +10023,7 @@ def run_unified_prefill_mg(
         and active_heads == total_heads
         and head_offset == 0
         and not traits.fp8_internal
+        and q_angles is None
         and prepared is None
         and not compile_only_launches_enabled()
     ):
@@ -9579,6 +10084,7 @@ def run_unified_prefill_mg(
             latent_scale_per_token=bool(latent_scale_per_token),
             fp8_internal=bool(traits.fp8_internal),
             prepared=prepared,
+            q_angles=q_angles,
         )
         if compile_only_launches_enabled():
             return result

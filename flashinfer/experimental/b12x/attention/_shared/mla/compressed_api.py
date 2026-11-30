@@ -77,6 +77,7 @@ def compressed_sparse_mla_decode_forward(
     cache_format: Literal["deepseek_v4", "deepseek_v41"] | None = None,
     mapper_launcher: object | None = None,
     prepared=None,
+    q_angles: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run compressed sparse MLA decode directly from compressed KV pages.
 
@@ -122,6 +123,26 @@ def compressed_sparse_mla_decode_forward(
     indexed_topk_lengths = getattr(binding, "indexed_lengths", None)
     indexed_page_table = getattr(binding, "indexed_page_table", None)
     indexed_request_ids = getattr(binding, "indexed_request_ids", None)
+    binding_q_angles = getattr(binding, "q_angles", None)
+    if q_angles is None:
+        q_angles = binding_q_angles
+    elif binding_q_angles is not None and binding_q_angles is not q_angles:
+        q_angles_view = (
+            q_angles.reshape(int(q_angles.shape[0]), 64)
+            if q_angles.ndim == 3 and tuple(q_angles.shape[1:]) == (2, 32)
+            else q_angles
+        )
+        same_tensor = (
+            binding_q_angles.shape == q_angles_view.shape
+            and binding_q_angles.dtype == q_angles_view.dtype
+            and binding_q_angles.device == q_angles_view.device
+            and binding_q_angles.stride() == q_angles_view.stride()
+            and binding_q_angles.storage_offset() == q_angles_view.storage_offset()
+            and binding_q_angles.untyped_storage() == q_angles_view.untyped_storage()
+        )
+        if not same_tensor:
+            raise ValueError("q_angles passed directly conflicts with binding.q_angles")
+        q_angles = binding_q_angles
 
     q3 = _normalize_compressed_q(q_all)
     rows, heads, _ = q3.shape
@@ -321,6 +342,7 @@ def compressed_sparse_mla_decode_forward(
             lse_scale=lse_scale,
             out=out,
             prepared=prepared,
+            q_angles=q_angles,
         )
 
     if prepared is None:
@@ -394,6 +416,7 @@ def _run_sm120_compressed_prefill(
     lse_scale: Literal["base2", "natural"],
     out: torch.Tensor | None = None,
     prepared: object | None = None,
+    q_angles: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Route a DSV4 prefill-like (extend/verify/draft_extend) compressed call to the
     active SM120 single-pass prefill.
@@ -458,6 +481,7 @@ def _run_sm120_compressed_prefill(
         lse_out=workspace.final_lse[: int(q3.shape[0])],
         traits_override=traits,
         prepared=prepared,
+        q_angles=q_angles,
         # Compressed DSV4's single-pass route is always the selected MG route.
         # Runtime must not reread the legacy environment control.
         mg_enabled=True,

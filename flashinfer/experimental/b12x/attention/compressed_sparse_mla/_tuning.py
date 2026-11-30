@@ -62,6 +62,7 @@ class SparseMlaQuery:
     lse_scale: str
     output_mode: str
     compute_mode: str = "auto"
+    q_angles_present: bool = False
     autotune_effort: AutotuneEffort = field(default_factory=capture_autotune_effort)
 
     def to_dict(self) -> dict[str, object]:
@@ -69,6 +70,8 @@ class SparseMlaQuery:
         if self.compute_mode == "auto":
             # Unconstrained declarations retain their query codec and cache identity.
             del payload["compute_mode"]
+        if not self.q_angles_present:
+            del payload["q_angles_present"]
         return payload
 
 

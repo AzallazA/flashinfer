@@ -152,6 +152,7 @@ def run_unified_prefill(
     traits_override: UnifiedMLATraits | None = None,
     prepared: object | None = None,
     mg_enabled: bool | None = None,
+    q_angles: torch.Tensor | None = None,
 ):
     """Unified SM120 sparse-MLA single-pass prefill -> BF16 O + base-2 LSE.
 
@@ -360,6 +361,8 @@ def run_unified_prefill(
                     extra_page_block_size=extra_page_block_size,
                     stride_extra_kv_block=stride_extra_kv_block,
                 )
+            if q_angles is not None:
+                kwargs["q_angles"] = q_angles
             if len(partitions) > 1 or active_heads != heads or head_offset != 0:
                 kwargs.update(active_heads=active_heads, head_offset=head_offset)
             launch = run_unified_prefill_mg(**kwargs)

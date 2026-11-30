@@ -6,6 +6,7 @@ from b12x._lib.gating import default_is_supported
 from b12x.preparation import Plan
 
 from .._shared.mla.api import clear_mla_caches as clear_caches
+from .._shared.mla.prefill_mg import MLA_PREFILL_MG_SUPPORTS_Q_ANGLES
 from .._shared.mla.compressed_config import (
     compressed_sparse_mla_split_chunks_for_contract as split_chunks_for_contract,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "CacheWriterQuery",
     "Binding",
     "Caps",
+    "MLA_PREFILL_MG_SUPPORTS_Q_ANGLES",
     "Plan",
     "Scratch",
     "SparseMlaConfig",

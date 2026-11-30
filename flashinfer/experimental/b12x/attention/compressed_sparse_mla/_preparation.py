@@ -51,6 +51,7 @@ def invocation_from_descriptors(
     return_lse: bool = False,
     lse_scale: str = "base2",
     output_mode: str = "internal",
+    q_angles_present: bool = False,
 ) -> FrozenMapping:
     """Freeze the complete caller-owned storage ABI without allocating tensors."""
     if lse_scale not in ("base2", "natural"):
@@ -79,21 +80,22 @@ def invocation_from_descriptors(
             raise TypeError(f"compressed MLA {name} descriptor has invalid metadata")
         return value
 
-    return FrozenMapping(
-        {
-            "q": descriptor(q, "q"),
-            "swa_k_cache": descriptor(swa_cache, "swa_cache"),
-            "indexed_k_cache": (
-                None
-                if indexed_cache is None
-                else descriptor(indexed_cache, "indexed_cache")
-            ),
-            "attn_sink_present": bool(attn_sink_present),
-            "return_lse": bool(return_lse),
-            "lse_scale": lse_scale,
-            "output_mode": output_mode,
-        }
-    )
+    payload = {
+        "q": descriptor(q, "q"),
+        "swa_k_cache": descriptor(swa_cache, "swa_cache"),
+        "indexed_k_cache": (
+            None
+            if indexed_cache is None
+            else descriptor(indexed_cache, "indexed_cache")
+        ),
+        "attn_sink_present": bool(attn_sink_present),
+        "return_lse": bool(return_lse),
+        "lse_scale": lse_scale,
+        "output_mode": output_mode,
+    }
+    if q_angles_present:
+        payload["q_angles_present"] = True
+    return FrozenMapping(payload)
 
 
 def invocation_from_tensors(
@@ -105,6 +107,7 @@ def invocation_from_tensors(
     out: torch.Tensor | None = None,
     return_lse: bool = False,
     lse_scale: str = "base2",
+    q_angles_present: bool = False,
 ) -> FrozenMapping:
     """Capture storage ABI from the actual caller-owned tensor owners."""
     return invocation_from_descriptors(
@@ -119,6 +122,7 @@ def invocation_from_tensors(
         return_lse=return_lse,
         lse_scale=lse_scale,
         output_mode="provided" if out is not None else "internal",
+        q_angles_present=bool(q_angles_present),
     )
 
 
@@ -148,7 +152,9 @@ def _query(
         "lse_scale",
         "output_mode",
     }
-    if set(invocation) != expected:
+    optional = {"q_angles_present"}
+    keys = set(invocation)
+    if not expected.issubset(keys) or not keys.issubset(expected | optional):
         raise ValueError(
             "compressed MLA plan requires invocation_from_descriptors metadata"
         )
@@ -217,6 +223,7 @@ def _query(
         lse_scale=str(invocation["lse_scale"]),
         output_mode=str(invocation["output_mode"]),
         compute_mode=caps.compute_mode,
+        q_angles_present=bool(invocation.get("q_angles_present", False)),
     )
 
 
@@ -459,6 +466,11 @@ def _lower_prefill_launch(
             if query.output_mode == "provided"
             else None
         )
+        q_angles = (
+            _fake((query.query_rows, 64), dtype=torch.float32, device=device)
+            if query.q_angles_present
+            else None
+        )
         retained = run_unified_prefill(
             q=binding.q,
             kv_cache=swa,
@@ -476,6 +488,7 @@ def _lower_prefill_launch(
             ),
             mg_enabled=True,
             traits_override=traits,
+            q_angles=q_angles,
         )
     if not isinstance(retained, tuple) or any(
         isinstance(value, torch.Tensor) for value in retained
@@ -595,6 +608,10 @@ class _PreparedCompressedSparseMla:
     launch: object
     mapper: object | None
 
+    @property
+    def uses_q_angles(self) -> bool:
+        return bool(self.query.q_angles_present and self.config.single_pass)
+
     def scratch_specs(self):
         return self.scratch_plan.scratch_specs()
 
@@ -657,11 +674,26 @@ class _PreparedCompressedSparseMla:
             raise ValueError(
                 "compressed MLA indexed page size differs from the prepared plan"
             )
+        q_angles = kwargs.pop("q_angles", None)
+        if q_angles is None:
+            q_angles = getattr(binding, "q_angles", None)
+        if self.uses_q_angles:
+            if q_angles is None:
+                raise ValueError(
+                    "compressed MLA fused Q-RoPE plan requires q_angles at run time"
+                )
+        else:
+            # Non-RoPE prepared plans (and external H24 hooks that consume
+            # angles via contextvar) must not pass extra args to non-RoPE MG.
+            q_angles = None
+            if getattr(binding, "q_angles", None) is not None:
+                binding = replace(binding, q_angles=None)
         return compressed_sparse_mla_decode_forward(
             binding=binding,
             prepared=self.launch,
             mapper_launcher=self.mapper,
             cache_format=self.query.cache_format,
+            q_angles=q_angles,
             **kwargs,
         )
 

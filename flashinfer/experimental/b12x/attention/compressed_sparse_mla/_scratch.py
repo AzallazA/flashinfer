@@ -255,6 +255,7 @@ class B12XCompressedSparseMLAScratch:
         indexed_lengths: torch.Tensor | None = None,
         indexed_page_table: torch.Tensor | None = None,
         indexed_request_ids: torch.Tensor | None = None,
+        q_angles: torch.Tensor | None = None,
     ) -> "B12XCompressedSparseMLABinding":
         return build_compressed_sparse_mla_binding(
             scratch=self,
@@ -265,6 +266,7 @@ class B12XCompressedSparseMLAScratch:
             indexed_lengths=indexed_lengths,
             indexed_page_table=indexed_page_table,
             indexed_request_ids=indexed_request_ids,
+            q_angles=q_angles,
         )
 
 
@@ -280,6 +282,7 @@ class B12XCompressedSparseMLABinding:
     indexed_lengths: torch.Tensor | None = None
     indexed_page_table: torch.Tensor | None = None
     indexed_request_ids: torch.Tensor | None = None
+    q_angles: torch.Tensor | None = None
     plan: Plan | None = None
 
 
@@ -654,6 +657,7 @@ def build_compressed_sparse_mla_binding(
     indexed_lengths: torch.Tensor | None = None,
     indexed_page_table: torch.Tensor | None = None,
     indexed_request_ids: torch.Tensor | None = None,
+    q_angles: torch.Tensor | None = None,
 ) -> B12XCompressedSparseMLABinding:
     q = _normalize_q(q, scratch=scratch)
     rows = int(q.shape[0])
@@ -752,6 +756,23 @@ def build_compressed_sparse_mla_binding(
         raise ValueError(
             f"compressed MLA width {total_width} exceeds scratch topk {scratch.topk}"
         )
+    if q_angles is not None:
+        if q_angles.ndim == 3 and tuple(q_angles.shape[1:]) == (2, 32):
+            q_angles = q_angles.reshape(int(q_angles.shape[0]), 64)
+        if q_angles.ndim != 2 or int(q_angles.shape[1]) != 64:
+            raise ValueError(
+                f"q_angles must have shape [rows, 64] or [rows, 2, 32], got {tuple(q_angles.shape)}"
+            )
+        if int(q_angles.shape[0]) != rows:
+            raise ValueError(
+                f"q_angles rows {int(q_angles.shape[0])} do not match q rows {rows}"
+            )
+        if q_angles.dtype != torch.float32:
+            raise TypeError(
+                f"q_angles must have dtype torch.float32, got {q_angles.dtype}"
+            )
+        _validate_device(q_angles, scratch=scratch, name="q_angles")
+        q_angles = q_angles.detach()
     return B12XCompressedSparseMLABinding(
         scratch=scratch,
         q=q,
@@ -761,6 +782,7 @@ def build_compressed_sparse_mla_binding(
         indexed_lengths=indexed_lengths,
         indexed_page_table=indexed_page_table,
         indexed_request_ids=indexed_request_ids,
+        q_angles=q_angles,
     )
 
 
@@ -804,6 +826,7 @@ class B12XCompressedSparseMLAScratchPlan:
         indexed_lengths: torch.Tensor | None = None,
         indexed_page_table: torch.Tensor | None = None,
         indexed_request_ids: torch.Tensor | None = None,
+        q_angles: torch.Tensor | None = None,
     ) -> B12XCompressedSparseMLABinding:
         scratch_storage = scratch_tensor(
             scratch,
@@ -825,6 +848,7 @@ class B12XCompressedSparseMLAScratchPlan:
             indexed_lengths=indexed_lengths,
             indexed_page_table=indexed_page_table,
             indexed_request_ids=indexed_request_ids,
+            q_angles=q_angles,
         )
 
 
