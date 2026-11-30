@@ -1217,38 +1217,35 @@ class MultiQueryHierarchicalMXFP4:
         row_base = group_start
         while row_base < group_end:
             row_end = cutlass.min(row_base + Int32(self.q_tile), group_end)
-            if tx < Int32(self.q_tile):
+            actual_q = row_end - row_base
+            if tx < actual_q:
                 r = row_base + tx
-                ext = Int32(0)
-                newest = Int32(-1)
-                prow = Int32(0)
-                if r < row_end:
-                    vis = cutlass.min(
-                        cutlass.max(Int32(lengths[r]), Int32(0)), active_val
-                    )
-                    ext = cutlass.min(vis, width)
-                    newest = (
-                        (vis - Int32(1)) // Int32(8) if vis > Int32(0) else Int32(-1)
-                    )
-                    if cutlass.const_expr(self.q_tile <= 6):
-                        prow = (
-                            group
-                            if use_req_aligned
-                            else _resolve_request_row(
-                                r, request_meta, request_mode, num_requests
-                            )
-                        )
-                    else:
-                        prow = _resolve_request_row(
+                vis = cutlass.min(
+                    cutlass.max(Int32(lengths[r]), Int32(0)), active_val
+                )
+                ext = cutlass.min(vis, width)
+                newest = (
+                    (vis - Int32(1)) // Int32(8) if vis > Int32(0) else Int32(-1)
+                )
+                if cutlass.const_expr(self.q_tile <= 6):
+                    prow = (
+                        group
+                        if use_req_aligned
+                        else _resolve_request_row(
                             r, request_meta, request_mode, num_requests
                         )
+                    )
+                else:
+                    prow = _resolve_request_row(
+                        r, request_meta, request_mode, num_requests
+                    )
                 q_extents[tx] = ext
                 q_newest[tx] = newest
                 q_page_rows[tx] = prow
                 _smem_st_i32(scalars_addr, Int32(4) + tx, Int32(0))
                 _smem_st_i32(scalars_addr, Int32(4 + self.q_tile) + tx, Int32(0x007F))
 
-            total_q_words = Int32(self.q_tile * num_ht * 128)
+            total_q_words = actual_q * Int32(num_ht * 128)
             idx = tx
             while idx < total_q_words:
                 ql = idx // Int32(num_ht * 128)
@@ -1261,7 +1258,7 @@ class MultiQueryHierarchicalMXFP4:
                 w_in_h = kchunk * Int32(4) + (l_idx % Int32(4))
                 r = row_base + ql
                 word = Uint32(0)
-                if (r < row_end) & (h < Int32(self.heads)):
+                if h < Int32(self.heads):
                     bbase = (Int64(r) * Int64(self.heads) + Int64(h)) * Int64(
                         64
                     ) + Int64(w_in_h) * Int64(4)
@@ -1277,14 +1274,14 @@ class MultiQueryHierarchicalMXFP4:
                 q_smem[idx] = word
                 idx += Int32(1024)
 
-            total_qs_words = Int32(self.q_tile * num_ht * 8)
+            total_qs_words = actual_q * Int32(num_ht * 8)
             idx = tx
             while idx < total_qs_words:
                 ql = idx // Int32(num_ht * 8)
                 h = idx - ql * Int32(num_ht * 8)
                 r = row_base + ql
                 word = Uint32(0x7F7F7F7F)
-                if (r < row_end) & (h < Int32(self.heads)):
+                if h < Int32(self.heads):
                     sbase = (Int64(r) * Int64(self.heads) + Int64(h)) * Int64(4)
                     if qs_aligned4:
                         word = ld_global_nc_u32(qs_base_ptr + sbase)
@@ -1298,29 +1295,26 @@ class MultiQueryHierarchicalMXFP4:
                 qs_smem[idx] = word
                 idx += Int32(1024)
 
-            total_w_words = Int32(self.q_tile * weight_pairs_per_row)
+            total_w_words = actual_q * Int32(weight_pairs_per_row)
             idx = tx
             while idx < total_w_words:
                 ql = idx // Int32(weight_pairs_per_row)
                 pair = idx - ql * Int32(weight_pairs_per_row)
                 r = row_base + ql
-                word = Uint32(0)
-                if r < row_end:
-                    w0 = weights[Int64(r) * Int64(self.heads) + Int64(pair * Int32(2))]
-                    w1 = BFloat16(0)
-                    if cutlass.const_expr(self.heads != 1):
-                        w1 = weights[
-                            Int64(r) * Int64(self.heads)
-                            + Int64(pair * Int32(2) + Int32(1))
-                        ]
-                    word = _fused_bf16_pack_weights(w0, w1)
-                w_smem[idx] = word
+                w0 = weights[Int64(r) * Int64(self.heads) + Int64(pair * Int32(2))]
+                w1 = BFloat16(0)
+                if cutlass.const_expr(self.heads != 1):
+                    w1 = weights[
+                        Int64(r) * Int64(self.heads)
+                        + Int64(pair * Int32(2) + Int32(1))
+                    ]
+                w_smem[idx] = _fused_bf16_pack_weights(w0, w1)
                 idx += Int32(1024)
 
             cute.arch.sync_threads()
 
             max_extent = Int32(0)
-            for ql in cutlass.range_constexpr(self.q_tile):
+            for ql in cutlass.range(actual_q, unroll=1):
                 max_extent = cutlass.max(max_extent, Int32(q_extents[ql]))
             total_tiles16 = (max_extent + Int32(15)) // Int32(16)
             begin = Int32(
@@ -1366,7 +1360,7 @@ class MultiQueryHierarchicalMXFP4:
                 a3_1 = Uint32(0)
                 sfa = Uint32(0x7F7F7F7F)
 
-                for ql in cutlass.range(self.q_tile, unroll=1):
+                for ql in cutlass.range(actual_q, unroll=1):
                     ext_q = Int32(q_extents[ql])
                     if (base_col < ext_q) & (base_col < end):
                         prow_idx = Int32(q_page_rows[ql])
@@ -1661,7 +1655,7 @@ class MultiQueryHierarchicalMXFP4:
                                 ] = Uint16(f32_to_raw_bits(bm1) >> Uint32(16))
 
                 cute.arch.sync_threads()
-                if tx < Int32(self.q_tile * 64):
+                if tx < actual_q * Int32(64):
                     ql_b = tx >> Int32(6)
                     b_off = tx & Int32(63)
                     blk_id = (tile >> Int32(3)) + b_off
@@ -1671,7 +1665,7 @@ class MultiQueryHierarchicalMXFP4:
                         block_values_u16[
                             Int64(r_b) * block_row_stride + Int64(blk_id)
                         ] = Uint16(blk_smem[tx])
-                for ql in cutlass.range(self.q_tile, unroll=1):
+                for ql in cutlass.range(actual_q, unroll=1):
                     cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
                     if cnt > Int32(carry_cap - 512):
                         new_cnt, new_cut = _trim_smem_u16_512(
@@ -1697,49 +1691,48 @@ class MultiQueryHierarchicalMXFP4:
                     cute.arch.sync_threads()
                 tile += Int32(512)
 
-            for ql in cutlass.range(self.q_tile, unroll=1):
+            for ql in cutlass.range(actual_q, unroll=1):
                 r = row_base + ql
-                if r < row_end:
-                    cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
-                    if cnt > Int32(512):
-                        cnt, _ = _trim_smem_u16_512(
-                            carry_val,
-                            carry_idx,
-                            ql * Int32(carry_cap),
-                            cnt,
-                            tx,
-                            hist,
-                            out_slots,
-                            scalars,
-                            threads=1024,
+                cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
+                if cnt > Int32(512):
+                    cnt, _ = _trim_smem_u16_512(
+                        carry_val,
+                        carry_idx,
+                        ql * Int32(carry_cap),
+                        cnt,
+                        tx,
+                        hist,
+                        out_slots,
+                        scalars,
+                        threads=1024,
+                    )
+                if cutlass.const_expr(self.ctas > 1):
+                    pbase = (
+                        Int64(r) * Int64(self.ctas) + Int64(partition)
+                    ) * Int64(512)
+                    if tx < cnt:
+                        partial_values[pbase + Int64(tx)] = Uint16(
+                            carry_val[ql * Int32(carry_cap) + tx]
                         )
-                    if cutlass.const_expr(self.ctas > 1):
-                        pbase = (
+                        partial_indices[pbase + Int64(tx)] = Int32(
+                            carry_idx[ql * Int32(carry_cap) + tx]
+                        )
+                    if tx == Int32(0):
+                        partial_counts[
                             Int64(r) * Int64(self.ctas) + Int64(partition)
-                        ) * Int64(512)
-                        if tx < cnt:
-                            partial_values[pbase + Int64(tx)] = Uint16(
-                                carry_val[ql * Int32(carry_cap) + tx]
-                            )
-                            partial_indices[pbase + Int64(tx)] = Int32(
-                                carry_idx[ql * Int32(carry_cap) + tx]
-                            )
-                        if tx == Int32(0):
-                            partial_counts[
-                                Int64(r) * Int64(self.ctas) + Int64(partition)
-                            ] = cnt
-                    else:
-                        _bitonic_sort_512_u16_to_out(
-                            out_indices,
-                            out_values,
-                            r,
-                            carry_idx,
-                            carry_val,
-                            ql * Int32(carry_cap),
-                            cnt,
-                            tx,
-                        )
-                        cute.arch.sync_threads()
+                        ] = cnt
+                else:
+                    _bitonic_sort_512_u16_to_out(
+                        out_indices,
+                        out_values,
+                        r,
+                        carry_idx,
+                        carry_val,
+                        ql * Int32(carry_cap),
+                        cnt,
+                        tx,
+                    )
+                    cute.arch.sync_threads()
 
             row_base += Int32(self.q_tile)
             if cutlass.const_expr(self.q_tile <= 6):
