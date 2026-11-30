@@ -2015,9 +2015,6 @@ class W4A8MaterializedPhase2Kernel:
                 task_slot = slot_shared[Int32(0)]
             else:
                 task_slot += Int32(gdimz)
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
 
 
 __all__ = ["W4A8MaterializedPhase2Kernel"]

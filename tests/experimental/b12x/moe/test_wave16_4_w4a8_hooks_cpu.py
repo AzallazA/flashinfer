@@ -126,6 +126,7 @@ def test_item_2a_2b_env_gating_and_dynamic_wiring():
         with mock.patch.dict(os.environ, {"B12X_MOE_W4A8_PDL": "1"}):
             assert w4a8_pdl_enabled() is True
 
+    # Clean single-stream external-full-route-plan Phase1->Phase2 enables w4a8_pdl.
     dyn = MoEDynamicKernelBackend(
         sf_vec_size=32,
         mma_tiler_mn=(128, 128),
@@ -134,20 +135,108 @@ def test_item_2a_2b_env_gating_and_dynamic_wiring():
         materialize_intermediate=True,
         share_input_across_experts=True,
         prequantized_input=True,
+        external_route_plan=True,
         w4a8_p1_n128=True,
         w4a8_pdl=True,
-        skip_zero_scatter=True,
+        skip_zero_scatter=False,
         num_topk=6,
     )
     assert dyn.w4a8_p1_n128 is True
     assert dyn.w4a8_pdl is True
-    assert dyn.skip_zero_scatter is True
+    assert dyn.skip_zero_scatter is False
     assert dyn.materialized_phase1_kernel.tile_n == 128
     assert dyn.materialized_phase1_kernel.use_pdl is True
     assert dyn.materialized_phase2_kernel.use_pdl is True
 
+    # PDL must be disabled under cooperative frontend (non-external-route-plan),
+    # split_phase_launch != 0 (split_for_pre_phase2), or skip_zero_scatter=True.
+    for extra in (
+        {"external_route_plan": False},
+        {"external_route_plan": False, "prequantized_input": False},
+        {"split_phase_launch": 1},
+        {"split_phase_launch": 2},
+        {"skip_zero_scatter": True},
+    ):
+        kwargs = dict(
+            sf_vec_size=32,
+            mma_tiler_mn=(128, 128),
+            quant_recipe="w4a8_mx",
+            w4a8_repacked=True,
+            materialize_intermediate=True,
+            share_input_across_experts=True,
+            prequantized_input=True,
+            external_route_plan=True,
+            w4a8_pdl=True,
+            skip_zero_scatter=False,
+            split_phase_launch=0,
+            num_topk=6,
+        )
+        kwargs.update(extra)
+        gated = MoEDynamicKernelBackend(**kwargs)
+        assert gated.w4a8_pdl is False, f"w4a8_pdl should be False for {extra}"
+        assert gated.materialized_phase1_kernel.use_pdl is False
+        assert gated.materialized_phase2_kernel.use_pdl is False
+
     p2 = W4A8MaterializedPhase2Kernel(source_tile_m=128, use_pdl=True)
     assert p2.use_pdl is True
+
+
+def test_wave17_w4a8_pdl_no_cooperative_or_phase2_launch_dependents():
+    import inspect
+    from b12x.moe._shared.kernels.dynamic import kernel as dyn_mod
+    from b12x.moe._shared.kernels import w4a8_phase1 as p1_mod
+    from b12x.moe._shared.kernels import w4a8_phase2 as p2_mod
+
+    # Phase 2 is the final MoE kernel: must wait on Phase 1 but never launch_dependents.
+    p2_src = inspect.getsource(p2_mod)
+    assert "griddepcontrol_wait()" in p2_src
+    assert "griddepcontrol_launch_dependents" not in p2_src
+
+    # Cooperative front-end in dynamic/kernel.py must never emit griddepcontrol_launch_dependents.
+    dyn_src = inspect.getsource(dyn_mod)
+    assert "griddepcontrol_launch_dependents" not in dyn_src
+
+    # Phase 1 retains wait + launch_dependents to hand off to Phase 2.
+    p1_src = inspect.getsource(p1_mod)
+    assert "griddepcontrol_wait()" in p1_src
+    assert "griddepcontrol_launch_dependents()" in p1_src
+
+    # PR #168: _dynamic_route_plan_kernel zeroes both task_head and p2_task_head.
+    route_plan_src = inspect.getsource(impl._dynamic_route_plan_kernel.fn)
+    assert "tl.store(task_head, 0)" in route_plan_src
+    assert "tl.store(p2_task_head, 0)" in route_plan_src
+
+
+def test_wave17_pr171_a4_prefill_terms_and_core_arena_satisfies():
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import a4_prefill_scratch_bytes
+
+    b1 = a4_prefill_scratch_bytes(
+        tokens=512, topk=8, hidden_size=4096, intermediate_size=512, num_experts=128, terms=1
+    )
+    b2 = a4_prefill_scratch_bytes(
+        tokens=512, topk=8, hidden_size=4096, intermediate_size=512, num_experts=128, terms=2
+    )
+    assert b2 > b1
+    assert b2 > 512 * 8 * 512 * 2
+
+    snap = prep._control_snapshot(True, a4_prefill_terms_override=2)
+    assert snap["w4a16_a4_prefill_enabled"] is True
+    assert snap["w4a16_a4_prefill_terms"] == 2
+
+    spec_small = impl._TensorAllocSpec("intermediate_cache2", (100,), torch.bfloat16)
+    spec_large = impl._TensorAllocSpec("intermediate_cache2", (200,), torch.bfloat16)
+    arena = impl._TPCoreArena(
+        plan=None,  # type: ignore[arg-type]
+        shared_arena=torch.empty(200, dtype=torch.uint8),
+        tensors={"intermediate_cache2": torch.empty(100, dtype=torch.bfloat16)},
+    )
+    from types import SimpleNamespace
+
+    plan_small = SimpleNamespace(tensor_specs=(spec_small,))
+    plan_large = SimpleNamespace(tensor_specs=(spec_large,))
+    assert impl._core_arena_satisfies(arena, plan_small) is True  # type: ignore[arg-type]
+    assert impl._core_arena_satisfies(arena, plan_large) is False  # type: ignore[arg-type]
+    assert impl._core_arena_satisfies(None, plan_small) is False  # type: ignore[arg-type]
 
 
 def test_item_1a_skip_zero_scatter_policy_and_event_slot_hooks():

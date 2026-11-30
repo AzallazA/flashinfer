@@ -507,6 +507,11 @@ class MoEDynamicKernelBackend:
             and self.w4a8_split_materialized
             and mma_tiler_mn[0] == 128
             and not self.w4a8_trellis
+            and external_route_plan
+            and prequantized_input
+            and not direct_routing
+            and self.split_phase_launch == 0
+            and not self.skip_zero_scatter
         )
         materialized_source_tile_m = (
             mma_tiler_mn[0]
@@ -9847,7 +9852,4 @@ class MoEDynamicKernelBackend:
                     )
                     cute.arch.sync_threads()
                     phase2_slot += Int32(gdim_z)
-        if cutlass.const_expr(self.w4a8_pdl and self.external_materialized_fc1):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
         return

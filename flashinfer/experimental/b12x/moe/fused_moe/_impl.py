@@ -2218,6 +2218,8 @@ def _dynamic_route_plan_kernel(
     expert_tile_base,
     barrier_count,
     barrier_epoch,
+    task_head,
+    p2_task_head,
     live_routes,
     NUM_EXPERTS: tl.constexpr,
     TILE_M: tl.constexpr,
@@ -2227,6 +2229,8 @@ def _dynamic_route_plan_kernel(
     """Initialize grouped routing and its resident-grid barrier in one CTA."""
     tl.store(barrier_count, 0)
     tl.store(barrier_epoch, 0)
+    tl.store(task_head, 0)
+    tl.store(p2_task_head, 0)
     experts = tl.arange(0, BLOCK_E)
     expert_mask = experts < NUM_EXPERTS
     tl.store(row_counts + experts, 0, mask=expert_mask)
@@ -3967,6 +3971,7 @@ def _plan_core_workspace(
     route_num_experts: int | None = None,
     w4a16_block_size_m: int | None = None,
     w4a16_prefill_fused_sum: bool | None = None,
+    w4a16_a4_prefill_terms: int | None = None,
     trellis_bits: int = 3,
     trellis_tile_config: tuple[int, int, int, int] | None = None,
     trellis_pair_kinds: frozenset[str] | None = None,
@@ -4363,6 +4368,47 @@ def _plan_core_workspace(
             if use_prefill_fused_sum
             else routed_capacity * max(fc1_cols, int(k))
         )
+        if (
+            w4a16_a4_prefill_terms is not None
+            and not full_rotation
+            and route_E == weight_E
+            and not apply_router_weight_on_input
+            and not collect_activation_amax
+        ):
+            from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+                A4_PREFILL_ROUTE_BLOCK,
+                a4_prefill_scratch_bytes,
+                a4_prefill_supported,
+            )
+
+            # Keep small decode variants lean; A4 prefill scratch sizing applies at prefill route capacities.
+            if routed_capacity >= A4_PREFILL_ROUTE_BLOCK and a4_prefill_supported(
+                prepared_layout=weight_layout,
+                scale_format=scale_format,
+                activation=activation,
+                is_gated=activation == "silu",
+                swiglu_limit=swiglu_limit,
+                dtype=dtype,
+                hidden_size=int(k),
+                intermediate_size=int(n),
+            ):
+                a4_cache2_nbytes = a4_prefill_scratch_bytes(
+                    tokens=token_capacity,
+                    topk=topk,
+                    hidden_size=int(k),
+                    intermediate_size=int(n),
+                    num_experts=route_E,
+                    terms=int(w4a16_a4_prefill_terms),
+                )
+                intermediate_cache2_elements = max(
+                    intermediate_cache2_elements,
+                    align_up(a4_cache2_nbytes, _dtype_nbytes(cache_dtype))
+                    // _dtype_nbytes(cache_dtype),
+                )
+                intermediate_cache13_elements = max(
+                    intermediate_cache13_elements,
+                    routed_capacity * int(k),
+                )
         tensor_specs = [
             _TensorAllocSpec(
                 "intermediate_cache13",
@@ -4904,6 +4950,23 @@ def _allocate_core_arena(plan: _TPCoreWorkspacePlan) -> _TPCoreArena:
         required_nbytes=arena_nbytes,
     )
     return arena
+
+
+def _core_arena_satisfies(
+    arena: _TPCoreArena | None, plan: _TPCoreWorkspacePlan
+) -> bool:
+    """Return True when every buffer in ``plan.tensor_specs`` fits in ``arena``."""
+    if arena is None:
+        return False
+    for spec in plan.tensor_specs:
+        tensor = arena.tensors.get(spec.name)
+        if (
+            tensor is None
+            or tensor.dtype != spec.dtype
+            or tensor.numel() < _tensor_numel(spec.shape)
+        ):
+            return False
+    return True
 
 
 def _materialize_workspace_from_core_arena(
@@ -9050,6 +9113,7 @@ def plan_tp_moe_arena_layout(
     raw_routes: bool = False,
     w4a16_block_size_m: int | None = None,
     w4a16_prefill_fused_sum: bool | None = None,
+    w4a16_a4_prefill_terms: int | None = None,
     prequantized_input: bool = False,
     decode_config: MoeDecodeConfig,
 ) -> TPMoEArenaLayout:
@@ -9154,6 +9218,7 @@ def plan_tp_moe_arena_layout(
             route_num_experts=route_num_experts,
             w4a16_block_size_m=w4a16_block_size_m,
             w4a16_prefill_fused_sum=w4a16_prefill_fused_sum,
+            w4a16_a4_prefill_terms=w4a16_a4_prefill_terms,
             trellis_bits=weight_plan.trellis_bits or 3,
             trellis_tile_config=weight_plan.trellis_tile_config,
             trellis_pair_kinds=weight_plan.trellis_pair_kinds,
@@ -9786,6 +9851,9 @@ def _plan_tp_moe_arena_layout_from_caps(
         raw_routes=caps.output_layout == "routes",
         w4a16_block_size_m=_resolve_trellis_route_block_size(caps),
         w4a16_prefill_fused_sum=caps.w4a16_prefill_fused_sum,
+        w4a16_a4_prefill_terms=(
+            caps.w4a16_a4_prefill_terms if caps.w4a16_a4_prefill_enabled else None
+        ),
         prequantized_input=caps.prequantized_input,
         decode_config=caps.decode_config,
     )
@@ -9853,6 +9921,9 @@ def plan_tp_moe_scratch(
         route_num_experts=caps.route_num_experts,
         w4a16_block_size_m=resolved_block_size_m,
         w4a16_prefill_fused_sum=caps.w4a16_prefill_fused_sum,
+        w4a16_a4_prefill_terms=(
+            caps.w4a16_a4_prefill_terms if caps.w4a16_a4_prefill_enabled else None
+        ),
         trellis_bits=caps.weight_plan.trellis_bits or 3,
         trellis_tile_config=caps.weight_plan.trellis_tile_config,
         trellis_pair_kinds=caps.weight_plan.trellis_pair_kinds,
@@ -10484,6 +10555,9 @@ def materialize_tp_moe_arena_workspaces(
             route_num_experts=caps.route_num_experts,
             w4a16_block_size_m=resolved_block_size_m,
             w4a16_prefill_fused_sum=caps.w4a16_prefill_fused_sum,
+            w4a16_a4_prefill_terms=(
+                caps.w4a16_a4_prefill_terms if caps.w4a16_a4_prefill_enabled else None
+            ),
             trellis_bits=weight_plan.trellis_bits or 3,
             trellis_tile_config=weight_plan.trellis_tile_config,
             trellis_pair_kinds=weight_plan.trellis_pair_kinds,
@@ -10524,7 +10598,9 @@ def materialize_tp_moe_arena_workspaces(
     prewarm_ms = 0.0
     for key, (plan, core_plan, required_nbytes) in selected.items():
         existing = pool.workspaces.get(key)
-        if existing is not None:
+        if existing is not None and _core_arena_satisfies(
+            pool.core_arenas.get(key), core_plan
+        ):
             with suppress(TypeError, ValueError):
                 _validate_workspace(
                     existing,
@@ -12100,6 +12176,7 @@ def _get_dynamic_kernel(
     planned_tile_m: int | None = None,
     planned_num_tokens: int | None = None,
     split_phase_launch: int = 0,
+    skip_zero_scatter: bool = False,
 ):
     """Resolve, compile, and cache the dynamic MoE kernel specialization for this
     launch geometry.
@@ -12235,6 +12312,11 @@ def _get_dynamic_kernel(
         and materialize_intermediate
         and int(mma_tiler_mn[0]) == 128
         and activation_spec.activation in ("silu", SITU)
+        and external_route_plan
+        and prequantized_input
+        and not direct_routing
+        and split_phase_launch == 0
+        and not skip_zero_scatter
         and w4a8_pdl_enabled()
     )
 
@@ -12638,7 +12720,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            28,
+            29,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -12975,6 +13057,7 @@ def _launch_dynamic_flat(
         planned_tile_m=planned_tile_m,
         planned_num_tokens=planned_num_tokens,
         split_phase_launch=split_phase_launch,
+        skip_zero_scatter=bool(skip_zero_scatter),
     )
     if volatile_launch_state and not external_route_plan and split_phase_launch != 2:
         # _resident_grid_barrier reads barrier_epoch[0] as an arbitrary initial
@@ -13081,6 +13164,8 @@ def _launch_dynamic_flat(
                 expert_tile_base,
                 barrier_count,
                 barrier_epoch,
+                task_head,
+                producers_done_count,
                 routed_rows,
                 NUM_EXPERTS=E,
                 TILE_M=selected_tile_m,

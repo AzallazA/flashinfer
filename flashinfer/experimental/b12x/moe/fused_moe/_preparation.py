@@ -130,7 +130,11 @@ def _quant_mode(experts: PreparedExperts, config: MoeDecodeConfig) -> str:
     return non_a16[0]
 
 
-def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
+def _control_snapshot(
+    a4_prefill: bool | None = None,
+    *,
+    a4_prefill_terms_override: int | None = None,
+) -> FrozenMapping:
     """Capture host controls once while declaring the immutable query."""
     from . import _impl
     from b12x.moe._shared.kernels.w4a16.host import (
@@ -156,15 +160,18 @@ def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
     tile = _impl._dynamic_tile_mn_override()
     raw_materialized = _impl.os.environ.get(_impl._DYNAMIC_NVFP4_MATERIALIZED_ENV)
     a4_enabled = a4_prefill_enabled() if a4_prefill is None else a4_prefill
+    resolved_a4_terms = (
+        int(a4_prefill_terms_override)
+        if a4_enabled and a4_prefill_terms_override is not None
+        else (a4_prefill_terms() if a4_enabled and a4_prefill is None else 1)
+    )
     return FrozenMapping(
         {
             "trellis_decode_table": trellis_decode_table(),
             "w4a16_small_m_occupancy": _w4a16_small_m_occupancy(),
             "w4a16_fp32_topk_weights": _FP32_TOPK_WEIGHTS,
             "w4a16_a4_prefill_enabled": a4_enabled,
-            "w4a16_a4_prefill_terms": (
-                a4_prefill_terms() if a4_enabled and a4_prefill is None else 1
-            ),
+            "w4a16_a4_prefill_terms": resolved_a4_terms,
             "w4a16_a4_prefill_warps": (
                 a4_prefill_warps() if a4_enabled and a4_prefill is None else 8
             ),
@@ -1214,6 +1221,7 @@ def _program_carriers(
                 planned_tile_m=dynamic["planned_tile_m"],
                 mma_warps=dynamic["mma_warps"],
                 materialized_fc1_cta_budget=dynamic["materialized_fc1_cta_budget"],
+                skip_zero_scatter=caps.skip_zero_scatter,
             )
             launches.append(launch)
         if caps.output_layout == "routes":
@@ -1419,6 +1427,7 @@ def compile_fused_moe_split_phases(
                 mma_warps=dynamic["mma_warps"],
                 materialized_fc1_cta_budget=dynamic["materialized_fc1_cta_budget"],
                 split_phase_launch=split_phase,
+                skip_zero_scatter=caps.skip_zero_scatter,
             )
             launches.append(launch)
     return tuple(launches)
@@ -1747,13 +1756,27 @@ def plan(
         and type(invocation["a4_prefill"]) is not bool
     ):
         raise TypeError("a4_prefill must be a boolean or None")
+    a4_terms_override = invocation.get("a4_prefill_terms")
+    if a4_terms_override is not None:
+        if type(a4_terms_override) is not int:
+            raise TypeError("a4_prefill_terms must be an integer (1 or 2)")
+        if a4_terms_override not in (1, 2):
+            raise ValueError("a4_prefill_terms must be 1 or 2")
     if activation_mode is not None:
-        if invocation.get("a4_prefill") is True:
+        if invocation.get("a4_prefill") is True or a4_terms_override is not None:
             raise ValueError(
                 "execution activation_mode cannot be combined with a4_prefill=True"
             )
         invocation = FrozenMapping({**invocation.to_dict(), "a4_prefill": False})
-    controls = _control_snapshot(experts.plan.activation.a4_prefill)
+    controls = _control_snapshot(
+        experts.plan.activation.a4_prefill,
+        a4_prefill_terms_override=a4_terms_override,
+    )
+    if a4_terms_override is not None and (
+        invocation.get("a4_prefill") is False
+        or not controls["w4a16_a4_prefill_enabled"]
+    ):
+        raise ValueError("a4_prefill_terms requires A4 prefill capability")
     cutoff = (
         min(experts.plan.activation.a16_max_tokens, capacity.max_tokens)
         if activation_mode is None
@@ -2319,6 +2342,8 @@ def compile_dynamic_route_plan(payload, ordinal):
             MockTensor(ids_dtype, (rows,)),
             MockTensor(torch.int32, (num_experts,)),
             MockTensor(torch.int32, (num_experts + 1,)),
+            MockTensor(torch.int32, (1,)),
+            MockTensor(torch.int32, (1,)),
             MockTensor(torch.int32, (1,)),
             MockTensor(torch.int32, (1,)),
             rows,
