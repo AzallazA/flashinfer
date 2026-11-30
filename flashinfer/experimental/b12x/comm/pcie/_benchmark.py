@@ -119,6 +119,7 @@ def _reduction_reference(query, shape, dtype, device, fused):
 def _dcp_reference(query, shape, dtype, device, lse_reduce):
     call = query.call
     out_shape = tuple(call["out_shape"])
+    rank_major_out = bool(call.get("rank_major_out", False))
     key = (
         "dcp",
         query.world_size,
@@ -129,6 +130,7 @@ def _dcp_reference(query, shape, dtype, device, lse_reduce):
         device,
         lse_reduce,
         call.get("natural_log"),
+        rank_major_out,
     )
     reference = _REFERENCES.get(key)
     if reference is not None:
@@ -151,7 +153,7 @@ def _dcp_reference(query, shape, dtype, device, lse_reduce):
                 value[query.rank].to(device).view(dtype).view(shape) for value in values
             ),
             tuple(
-                value.permute(1, 0, 2)
+                (value if rank_major_out else value.permute(1, 0, 2))
                 .contiguous()
                 .view(dtype)
                 .view(out_shape)
