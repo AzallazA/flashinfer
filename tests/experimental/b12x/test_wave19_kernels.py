@@ -91,9 +91,13 @@ def test_pr176_189_188_contracts_cpu(monkeypatch):
     p_wide = split_lagged.ReadOnlyFnPartial(5120, use_pdl=True)
     fin = split_lagged._SplitFinalize(5120, 1e-6, 1e-6, 20, use_pdl=True)
     assert p_m8.use_pdl and p_wide.use_pdl and fin.use_pdl
+    for cls in (split_lagged.ReadOnlyFnPartialM8, split_lagged.ReadOnlyFnPartial):
+        ksrc = inspect.getsource(cls.kernel)
+        assert "griddepcontrol_wait()" in ksrc
+        assert ksrc.index("griddepcontrol_wait()") < ksrc.index("residual_out[")
     split_compile_src = inspect.getsource(split_lagged.compile_readonly_fn_sinkhorn)
-    assert '"norm.mhc.readonly_fn_partial_m8", 2' in split_compile_src
-    assert '"norm.mhc.readonly_fn_partial", 2' in split_compile_src
+    assert '"norm.mhc.readonly_fn_partial_m8", 3' in split_compile_src
+    assert '"norm.mhc.readonly_fn_partial", 3' in split_compile_src
     assert '"norm.mhc.split_finalize",\n                2,' in split_compile_src
 
     # #188 SM120 hunks: decoupled .cs weight loads, NVFP4 evict_first >= 16384, WO chunks=64

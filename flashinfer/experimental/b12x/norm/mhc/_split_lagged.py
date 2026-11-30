@@ -869,6 +869,10 @@ class ReadOnlyFnPartialM8:
                     cp_async_u32_shared_global(
                         dst + part * 4, address + Int64(part * 4)
                     )
+        if cutlass.const_expr(self.use_pdl):
+            # Wait for the preceding PDL producer (e.g. BRRR / post_y_norm) to finish
+            # writing residual_out before loading it, while immutable fn_ptr prefetch runs.
+            cute.arch.griddepcontrol_wait()
         row = warp
         h = hbase + lane
         r0, r1, r2, r3 = Float32(0), Float32(0), Float32(0), Float32(0)
@@ -1021,6 +1025,10 @@ class ReadOnlyFnPartial:
                         dst + part * 4, address + Int64(part * 4)
                     )
         cute.arch.cp_async_commit_group()
+        if cutlass.const_expr(self.use_pdl):
+            # Wait for the preceding PDL producer (e.g. BRRR / post_y_norm) to finish
+            # writing residual_out before loading it, while immutable fn_ptr prefetch runs.
+            cute.arch.griddepcontrol_wait()
 
         m_base = tile * Int32(32)
         h = hbase + lane
@@ -1511,7 +1519,7 @@ def compile_readonly_fn_sinkhorn(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.readonly_fn_partial_m8", 2, (hidden, use_pdl)
+                    "norm.mhc.readonly_fn_partial_m8", 3, (hidden, use_pdl)
                 ),
             )
             programs.append(raw_partial_m8)
@@ -1522,7 +1530,7 @@ def compile_readonly_fn_sinkhorn(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.readonly_fn_partial", 2, (hidden, use_pdl)
+                    "norm.mhc.readonly_fn_partial", 3, (hidden, use_pdl)
                 ),
             )
             programs.append(raw_partial_wide)
