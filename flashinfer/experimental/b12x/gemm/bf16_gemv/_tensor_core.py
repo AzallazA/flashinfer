@@ -26,6 +26,7 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_c
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
@@ -313,16 +314,10 @@ class TensorCoreGemvKernel:
                 offset = Int64(chunk * 128 + quad * 32)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                if cutlass.const_expr(self.use_pdl):
-                    wa0, wa1, wa2, wa3 = ld_global_v4_u32(pa)
-                    wa4, wa5, wa6, wa7 = ld_global_v4_u32(pa + Int64(16))
-                    wb0, wb1, wb2, wb3 = ld_global_v4_u32(pb)
-                    wb4, wb5, wb6, wb7 = ld_global_v4_u32(pb + Int64(16))
-                else:
-                    wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                    wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-                    wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                    wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
+                wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(pa)
+                wa4, wa5, wa6, wa7 = ld_global_cs_v4_u32(pa + Int64(16))
+                wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(pb)
+                wb4, wb5, wb6, wb7 = ld_global_cs_v4_u32(pb + Int64(16))
                 wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
                 wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -354,12 +349,8 @@ class TensorCoreGemvKernel:
                 offset = Int64(chunk * 64 + quad * 16)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                if cutlass.const_expr(self.use_pdl):
-                    wa0, wa1, wa2, wa3 = ld_global_v4_u32(pa)
-                    wb0, wb1, wb2, wb3 = ld_global_v4_u32(pb)
-                else:
-                    wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                    wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
+                wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(pa)
+                wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(pb)
                 wa = (wa0, wa1, wa2, wa3)
                 wb = (wb0, wb1, wb2, wb3)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -577,6 +568,9 @@ class TensorCoreGemvKernel:
                 cute.arch.sync_threads()
                 if Int32(thread) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 @program_cache
@@ -637,7 +631,7 @@ def _compile_tc_projection_cached(
             Float32(1.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.tc_multirow", 6, key
+                "gemm.bf16_projection.tc_multirow", 7, key
             ),
         )
 

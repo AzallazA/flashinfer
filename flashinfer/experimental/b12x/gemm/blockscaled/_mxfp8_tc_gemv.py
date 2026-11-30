@@ -27,6 +27,7 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_c
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
@@ -544,11 +545,11 @@ class MXFP8MultiRowTCGemvKernel:
                 g = chunk * Int32(2) + (quad >> Int32(1))
                 w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3 = _load_v4_u32(
-                    w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
+                pa0, pa1, pa2, pa3 = ld_global_cs_v4_u32(
+                    w_base + Int64(row_a) * Int64(self.k) + w_off
                 )
-                pb0, pb1, pb2, pb3 = _load_v4_u32(
-                    w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
+                pb0, pb1, pb2, pb3 = ld_global_cs_v4_u32(
+                    w_base + Int64(row_b) * Int64(self.k) + w_off
                 )
                 sa = _ue8m0_to_bf16x2_sm120(
                     _load_u8(
@@ -629,17 +630,17 @@ class MXFP8MultiRowTCGemvKernel:
                 g = chunk * Int32(2) + (quad >> Int32(1))
                 w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3 = _load_v4_u32(
-                    w_base + Int64(row_a0) * Int64(self.k) + w_off, self.use_pdl
+                pa0, pa1, pa2, pa3 = ld_global_cs_v4_u32(
+                    w_base + Int64(row_a0) * Int64(self.k) + w_off
                 )
-                pb0, pb1, pb2, pb3 = _load_v4_u32(
-                    w_base + Int64(row_b0) * Int64(self.k) + w_off, self.use_pdl
+                pb0, pb1, pb2, pb3 = ld_global_cs_v4_u32(
+                    w_base + Int64(row_b0) * Int64(self.k) + w_off
                 )
-                pc0, pc1, pc2, pc3 = _load_v4_u32(
-                    w_base + Int64(row_a1) * Int64(self.k) + w_off, self.use_pdl
+                pc0, pc1, pc2, pc3 = ld_global_cs_v4_u32(
+                    w_base + Int64(row_a1) * Int64(self.k) + w_off
                 )
-                pd0, pd1, pd2, pd3 = _load_v4_u32(
-                    w_base + Int64(row_b1) * Int64(self.k) + w_off, self.use_pdl
+                pd0, pd1, pd2, pd3 = ld_global_cs_v4_u32(
+                    w_base + Int64(row_b1) * Int64(self.k) + w_off
                 )
                 sa0 = _ue8m0_to_bf16x2_sm120(
                     _load_u8(
@@ -1084,7 +1085,7 @@ def _compile_mxfp8_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv", 9, key
+                "gemm.blockscaled.mxfp8_tc_gemv", 10, key
             ),
         )
 
@@ -1353,7 +1354,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv_rope", 5, key
+                "gemm.blockscaled.mxfp8_tc_gemv_rope", 6, key
             ),
         )
 

@@ -214,7 +214,7 @@ def test_off_returns_lowerable_assignment_for_materialized_default():
     assert _tuning.TUNING.lower(q, None, choice) == config
 
 
-@pytest.mark.parametrize("tokens", [256, 511, 512, 768, 1024])
+@pytest.mark.parametrize("tokens", [128, 255, 256, 512, 1024])
 @pytest.mark.parametrize("operation", ["pre", "post_pre"])
 @pytest.mark.parametrize("with_norm", [False, True])
 def test_lagged_search_uses_fused_until_tma_prefill(tokens, operation, with_norm):

@@ -3931,8 +3931,10 @@ class MHCFinalizeGramKernel:
                             term = Float32(2.0) * p2_w * p3_w * gval
                     sy2 = _warp_allreduce_sum(term)
                     if lane == Int32(0):
+                        sy2_clamped = sy2 if sy2 > Float32(0.0) else Float32(0.0)
                         s_post[0] = cute.math.rsqrt(
-                            sy2 / Float32(self.hidden_size) + Float32(self.norm_eps),
+                            sy2_clamped / Float32(self.hidden_size)
+                            + Float32(self.norm_eps),
                             fastmath=True,
                         )
         elif const_expr(self.source_warps == 1):
@@ -4165,8 +4167,10 @@ class MHCFinalizeGramKernel:
                         )
                     sy2 = _warp_allreduce_sum(term)
                     if lane == Int32(0):
+                        sy2_clamped = sy2 if sy2 > Float32(0.0) else Float32(0.0)
                         s_post[0] = cute.math.rsqrt(
-                            sy2 / Float32(self.hidden_size) + Float32(self.norm_eps),
+                            sy2_clamped / Float32(self.hidden_size)
+                            + Float32(self.norm_eps),
                             fastmath=True,
                         )
 
@@ -4447,8 +4451,9 @@ class MHCFinalizeGramKernel:
                         + pre2 * pre3 * Float32(gram[9])
                     )
                 )
+                sy2_clamped = sy2 if sy2 > Float32(0.0) else Float32(0.0)
                 s_post[0] = cute.math.rsqrt(
-                    sy2 / Float32(self.hidden_size) + Float32(self.norm_eps),
+                    sy2_clamped / Float32(self.hidden_size) + Float32(self.norm_eps),
                     fastmath=True,
                 )
             elif const_expr(self.lagged_prepared and self.lagged_norm):
@@ -6559,7 +6564,7 @@ def _run_mhc_finalize_gram_launch(
         )
     return _compile_mhc_entry(
         kernel,
-        compile_spec=KernelCompileSpec.from_key(compile_name, 9, compile_key),
+        compile_spec=KernelCompileSpec.from_key(compile_name, 10, compile_key),
         compile_args=args,
         runtime_args=args,
     )

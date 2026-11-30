@@ -45,9 +45,9 @@ WO_A_INPUT_QUANT_GROUP_SIZE = MXFP8_SCALE_VEC_SIZE
 _WO_QUANT_CHUNKS_PER_PROGRAM = int(
     os.environ.get("B12X_WO_QUANT_CHUNKS_PER_PROGRAM", "16")
 )
-if _WO_QUANT_CHUNKS_PER_PROGRAM not in (1, 2, 4, 8, 16, 32):
+if _WO_QUANT_CHUNKS_PER_PROGRAM not in (1, 2, 4, 8, 16, 32, 64):
     raise ValueError(
-        "B12X_WO_QUANT_CHUNKS_PER_PROGRAM must be one of 1, 2, 4, 8, 16, or 32, got "
+        "B12X_WO_QUANT_CHUNKS_PER_PROGRAM must be one of 1, 2, 4, 8, 16, 32, or 64, got "
         f"{_WO_QUANT_CHUNKS_PER_PROGRAM}"
     )
 _ALPHA_ONE_CACHE: dict[tuple[str, int | None], torch.Tensor] = {}
@@ -462,7 +462,7 @@ def _check_mxfp8_k(k: int) -> None:
 def _wo_quant_chunks_per_program(
     k: int, *, maximum: int = _WO_QUANT_CHUNKS_PER_PROGRAM
 ) -> int:
-    if maximum not in (1, 2, 4, 8, 16, 32):
+    if maximum not in (1, 2, 4, 8, 16, 32, 64):
         raise ValueError("WO quantization chunk limit must be a supported power of two")
     chunks = k // MXFP8_SCALE_VEC_SIZE
     # tl.arange requires a power-of-two extent. K is only required to be a
@@ -1062,6 +1062,8 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
         int(query[name]) for name in ("max_tokens", "groups", "group_width")
     )
     maximum = int(dict(query["codegen"])["quant_chunks_per_program"])
+    if dynamic_tokens or tokens > 32:
+        maximum = max(maximum, 64)
     chunks = _wo_quant_chunks_per_program(group_width, maximum=maximum)
     fast_b16_scale = True
     scale_shape = _wo_mxfp8_scale_physical_shape(
@@ -1110,7 +1112,7 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
             CHUNKS_PER_PROGRAM=chunks,
             FAST_B16_SCALE=fast_b16_scale,
             WRITE_SCALE_ROWS=True,
-            num_warps=4,
+            num_warps=8 if chunks >= 32 else 4,
             grid=(tokens, groups, group_width // 32 // chunks),
         )
         grouped_no_scale_rows = grouped_kernel.warmup(
@@ -1118,7 +1120,7 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
             CHUNKS_PER_PROGRAM=chunks,
             FAST_B16_SCALE=fast_b16_scale,
             WRITE_SCALE_ROWS=False,
-            num_warps=4,
+            num_warps=8 if chunks >= 32 else 4,
             grid=(tokens, groups, group_width // 32 // chunks),
         )
         group_major_width = int(query["rank"]) * groups
@@ -1150,7 +1152,7 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
             CHUNKS_PER_PROGRAM=b_chunks,
             FAST_B16_SCALE=fast_b16_scale,
             WRITE_SCALE_ROWS=True,
-            num_warps=4,
+            num_warps=8 if b_chunks >= 32 else 4,
             grid=(tokens, group_major_width // 32 // b_chunks, 1),
         )
         group_major_no_scale_rows = group_major_kernel.warmup(
@@ -1158,7 +1160,7 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
             CHUNKS_PER_PROGRAM=b_chunks,
             FAST_B16_SCALE=fast_b16_scale,
             WRITE_SCALE_ROWS=False,
-            num_warps=4,
+            num_warps=8 if b_chunks >= 32 else 4,
             grid=(tokens, group_major_width // 32 // b_chunks, 1),
         )
         inv_rope = None
@@ -1198,7 +1200,11 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
                 CLEAR_OUTPUT=False,
                 CLEAR_HIDDEN=0,
                 CLEAR_BLOCK_SIZE=1,
-                num_warps=2 if tokens == 16 and not dynamic_tokens else 4,
+                num_warps=(
+                    2
+                    if tokens == 16 and not dynamic_tokens
+                    else (8 if chunks >= 32 else 4)
+                ),
                 grid=(tokens, groups, group_width // 32 // chunks),
             )
             inv_rope = inv_rope_kernel.warmup(
@@ -1920,7 +1926,12 @@ def quantize_wo_a_input_mxfp8(
     # per-32-group dense quantizer, it is already tiled and bandwidth-bound.
     # quantize_wo_grouped_rows_cute stays available but is not routed.
     values_stride_g = out.values.stride(2) if out.values.ndim == 3 else 0
-    chunks_per_program = _wo_quant_chunks_per_program(group_width)
+    chunks_per_program = _wo_quant_chunks_per_program(
+        group_width,
+        maximum=max(_WO_QUANT_CHUNKS_PER_PROGRAM, 64)
+        if tokens > 32
+        else _WO_QUANT_CHUNKS_PER_PROGRAM,
+    )
     _quantize_grouped_tgd_to_tdg_kernel[
         (
             tokens,
@@ -1948,7 +1959,7 @@ def quantize_wo_a_input_mxfp8(
         out.scale_mma.stride(4),
         out.scale_mma.stride(5),
         CHUNKS_PER_PROGRAM=chunks_per_program,
-        num_warps=4,
+        num_warps=8 if chunks_per_program >= 32 else 4,
     )
     return out
 
@@ -1976,7 +1987,12 @@ def _run_wo_a_quant_kernel(
     # not routed.
     out_scale_mma_u8 = out_scale_mma.view(torch.uint8)
     values_stride_g = out_values.stride(2) if out_values.ndim == 3 else 0
-    chunks_per_program = _wo_quant_chunks_per_program(group_width)
+    chunks_per_program = _wo_quant_chunks_per_program(
+        group_width,
+        maximum=max(_WO_QUANT_CHUNKS_PER_PROGRAM, 64)
+        if tokens > 32
+        else _WO_QUANT_CHUNKS_PER_PROGRAM,
+    )
     fast_b16_scale = True
     clear_programs = groups * group_width // MXFP8_SCALE_VEC_SIZE // chunks_per_program
     if clear_output is None:
@@ -2044,7 +2060,7 @@ def _run_wo_a_quant_kernel(
         CLEAR_OUTPUT=clear_output is not None,
         CLEAR_HIDDEN=clear_hidden,
         CLEAR_BLOCK_SIZE=clear_block_size,
-        num_warps=2 if tokens == 16 else 4,
+        num_warps=2 if tokens == 16 else (8 if chunks_per_program >= 32 else 4),
     )
 
 
@@ -2288,7 +2304,12 @@ def _run_wo_b_quant_kernel(
     # group-major port wins isolated (37us vs 41us) but loses inside the live
     # WO chain (62.5us vs 46.6us right after the WO-A GEMM), so this stays on
     # Triton. quantize_wo_group_major_rows_cute remains available unrouted.
-    chunks_per_program = _wo_quant_chunks_per_program(width)
+    chunks_per_program = _wo_quant_chunks_per_program(
+        width,
+        maximum=max(_WO_QUANT_CHUNKS_PER_PROGRAM, 64)
+        if tokens > 32
+        else _WO_QUANT_CHUNKS_PER_PROGRAM,
+    )
     _quantize_group_major_trg_to_tk_kernel[
         (
             tokens,
@@ -2312,7 +2333,7 @@ def _run_wo_b_quant_kernel(
         out_scale_mma.stride(4),
         out_scale_mma.stride(5),
         CHUNKS_PER_PROGRAM=chunks_per_program,
-        num_warps=4,
+        num_warps=8 if chunks_per_program >= 32 else 4,
     )
 
 
