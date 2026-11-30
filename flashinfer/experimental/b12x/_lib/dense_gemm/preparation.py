@@ -831,45 +831,17 @@ def _compile_dense_lowering(payload, device_ordinal):
         return programs
 
 
-def _require_dense_value(
-    tensor, shape, dtype, device, name, *, allow_row_stride: bool = False
-):
+def _require_dense_value(tensor, shape, dtype, device, name):
     if tensor.shape != shape or tensor.dtype != dtype or tensor.device != device:
         raise ValueError(f"{name} differs from prepared dense shape, dtype, or device")
     # Pointer-based launchers use physical [L,M,K] / [L,M,N], ignoring strides
-    # on singleton axes. Reject padded rows rather than silently misaddress them
-    # unless the caller accepts a 16-byte-aligned row stride.
-    if allow_row_stride:
-        row_stride = int(tensor.stride(0))
-        elem_bytes = tensor.element_size()
-        if shape[1] > 1 and tensor.stride(1) != 1:
-            raise ValueError(f"{name} must be contiguous along the inner dimension")
-        if shape[0] > 1 and (
-            row_stride < shape[1] or (row_stride * elem_bytes) % 16 != 0
-        ):
-            raise ValueError(
-                f"{name} row stride must be >= {shape[1]} and 16-byte aligned, "
-                f"got {row_stride}"
-            )
-        if shape[2] > 1:
-            expected_batch_stride = (
-                shape[0] * row_stride if shape[0] > 1 else int(tensor.stride(2))
-            )
-            if (
-                expected_batch_stride < shape[0] * shape[1]
-                or (expected_batch_stride * elem_bytes) % 16 != 0
-                or tensor.stride(2) != expected_batch_stride
-            ):
-                raise ValueError(
-                    f"{name} must retain the prepared group-major layout"
-                )
-    else:
-        strides = (shape[1], 1, shape[0] * shape[1])
-        if any(
-            size > 1 and actual != expected
-            for size, actual, expected in zip(shape, tensor.stride(), strides)
-        ):
-            raise ValueError(f"{name} must retain the prepared group-major layout")
+    # on singleton axes. Reject padded rows rather than silently misaddress them.
+    strides = (shape[1], 1, shape[0] * shape[1])
+    if any(
+        size > 1 and actual != expected
+        for size, actual, expected in zip(shape, tensor.stride(), strides)
+    ):
+        raise ValueError(f"{name} must retain the prepared group-major layout")
     if tensor.numel() and tensor.data_ptr() % 16:
         raise ValueError(f"{name} must be 16-byte aligned")
 
@@ -907,14 +879,7 @@ class _DenseExecutionState:
             torch.uint8 if p.ab_dtype != "float8_e4m3fn" else torch.float8_e4m3fn
         )
         a_dtype = torch.float8_e4m3fn if p.mxfp6_fmt_a == "e4m3" else value_dtype
-        _require_dense_value(
-            a,
-            (m, p.a_storage_k, p.l),
-            a_dtype,
-            self.device,
-            "A",
-            allow_row_stride=not p.is_mxfp6,
-        )
+        _require_dense_value(a, (m, p.a_storage_k, p.l), a_dtype, self.device, "A")
         _require_dense_value(
             b, (p.n, p.b_storage_k, p.l), value_dtype, self.device, "B"
         )

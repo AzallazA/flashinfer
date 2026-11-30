@@ -2,11 +2,10 @@
 
 Covers:
 1. B12X_PCIE_DMA_MEMOP_SYNC default ("0") regression fix.
-2. Native TMA strided-A in DenseGemmKernel + MXFP8_MM_BASES_SUPPORTS_STRIDED_A.
-3. Layer 20 merge_expand_kernel expanded 64 KiB bvals_smem (up to 256K ctx + fallback).
-4. MultiQueryFusedMXFP4 / MultiQueryHierarchicalMXFP4 q_tile up to 11, barrier reduction,
+2. Layer 20 merge_expand_kernel expanded 64 KiB bvals_smem (up to 256K ctx + fallback).
+3. MultiQueryFusedMXFP4 / MultiQueryHierarchicalMXFP4 q_tile up to 11, barrier reduction,
    vectorized K/Q loads, and request-aligned request_mode=2 decode grouping.
-5. UnifiedPrefillMGKernel + compressed_sparse_mla fused q_angles Q-RoPE + PDL coherent_loads fix.
+4. UnifiedPrefillMGKernel + compressed_sparse_mla fused q_angles Q-RoPE + PDL coherent_loads fix.
 """
 
 from __future__ import annotations
@@ -22,98 +21,6 @@ def test_pcie_dma_memop_sync_default_disabled(monkeypatch):
     from b12x.comm.pcie import pcie_dma
 
     assert pcie_dma._env_memop_sync(0) is False
-
-
-@torch.inference_mode()
-def test_dense_gemm_mxfp8_strided_a_bit_exact():
-    device = require_b12x()
-    from b12x import gemm
-    from b12x.preparation import PreparationSession, PreparedCall
-    from b12x.quantization import mxfp8
-
-    assert gemm.MXFP8_MM_BASES_SUPPORTS_STRIDED_A is True
-
-    torch.manual_seed(7)
-    m, k, n = 6144, 5120, 1536
-    stride_a = 5312  # DS41 ConcurrentSharedExpert 16B-aligned padded FP8 row stride
-
-    a_padded = torch.full((m, stride_a), 0x7E, dtype=torch.uint8, device=device)
-    a_vals_u8 = torch.randint(0, 120, (m, k), dtype=torch.uint8, device=device)
-    a_padded[:, :k] = a_vals_u8
-    a_contig = a_vals_u8.view(torch.float8_e4m3fn)
-    a_strided = a_padded[:, :k].view(torch.float8_e4m3fn)
-    assert a_strided.stride() == (stride_a, 1)
-
-    a_shapes = mxfp8.dense_rows_storage_shapes(m, k)
-    a_scale_rows = torch.full(a_shapes[1], 127, dtype=torch.uint8, device=device)
-    a_scale_mma = torch.full(a_shapes[2], 127, dtype=torch.uint8, device=device)
-    a_encoded = mxfp8.dense_rows_from_bases(a_contig, a_scale_rows, a_scale_mma)
-
-    b_vals = torch.randint(0, 120, (n, k), dtype=torch.uint8, device=device).view(
-        torch.float8_e4m3fn
-    )
-    b_shapes = mxfp8.dense_rows_storage_shapes(n, k)
-    b_scale_rows = torch.full(b_shapes[1], 127, dtype=torch.uint8, device=device)
-    b_scale_mma = torch.full(b_shapes[2], 127, dtype=torch.uint8, device=device)
-    b_packed = mxfp8.dense_rows_from_bases(b_vals, b_scale_rows, b_scale_mma)
-    b_scale_base = mxfp8.dense_scale_storage(b_packed.scale_mma)
-
-    out_contig = torch.empty((m, n), dtype=torch.bfloat16, device=device)
-    out_strided = torch.empty((m, n), dtype=torch.bfloat16, device=device)
-    workspace = torch.empty((0,), dtype=torch.uint8, device=device)
-
-    dense_plan = gemm.plan(
-        gemm.DenseGemmQuery(
-            recipe="mxfp8",
-            entry_point="gemm.mm",
-            weight_storage="native",
-            output_dtype="bfloat16",
-            batch=1,
-            max_rows=m,
-            in_features=k,
-            out_features=n,
-            output_mode="provided",
-            alpha_mode="unit",
-            workspace_form="provided",
-            workspace_nbytes=0,
-        )
-    )
-
-    def _dense_call(state):
-        return PreparedCall(
-            run=lambda: state.run(
-                a_contig.unsqueeze(-1),
-                a_encoded.scale_mma,
-                b_vals.unsqueeze(-1),
-                b_packed.scale_mma,
-                None,
-                out_contig.unsqueeze(-1),
-                workspace.view(torch.float32),
-                torch.bfloat16,
-                None,
-            )
-        )
-
-    with PreparationSession(device=device, autotune=False, compile_workers=1) as session:
-        session.prepare((dense_plan.request(name="mxfp8-strided", prepare_call=_dense_call),))
-        session.freeze()
-
-        gemm.mxfp8_mm_bases(
-            a_contig, a_scale_mma, b_vals, b_scale_base, out_contig, workspace, plan=dense_plan
-        )
-        gemm.mxfp8_mm_bases(
-            a_strided, a_scale_mma, b_vals, b_scale_base, out_strided, workspace, plan=dense_plan
-        )
-        assert torch.equal(out_contig, out_strided)
-
-        # Unaligned row stride (not multiple of 16B) must be rejected cleanly
-        a_bad = torch.empty((m, k + 8), dtype=torch.uint8, device=device)[:, :k].view(
-            torch.float8_e4m3fn
-        )
-        with pytest.raises(ValueError):
-            gemm.mxfp8_mm_bases(
-                a_bad, a_scale_mma, b_vals, b_scale_base, out_strided, workspace, plan=dense_plan
-            )
 
 
 @pytest.mark.parametrize("extent", [131077, 200000, 262144, 262161])
