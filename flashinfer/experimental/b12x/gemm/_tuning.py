@@ -63,6 +63,9 @@ class DenseGemmQuery:
     # When false, split-K accumulates FP32 partials and rounds to BF16 once.
     # The available non-atomic reducers accept two or four slices.
     allow_bf16_atomic_reduction: bool = True
+    # Strictly scoped strided-A MXFP8 dense GEMM variant (gemm.dense spec v8).
+    # Defaults to False so all contiguous GEMMs retain exact static-layout spec v6.
+    strided_a: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self):
@@ -141,6 +144,10 @@ def validate_query(query):
         raise TypeError("RHS prefetch readiness must be a boolean")
     if type(query.allow_bf16_atomic_reduction) is not bool:
         raise TypeError("BF16 atomic reduction policy must be a boolean")
+    if type(query.strided_a) is not bool:
+        raise TypeError("dense GEMM strided_a must be a boolean")
+    if query.strided_a and (query.recipe != "mxfp8" or query.batch != 1):
+        raise ValueError("dense GEMM strided_a=True requires batch==1 MXFP8")
     if not query.allow_bf16_atomic_reduction and query.recipe != "mxfp8":
         raise ValueError("FP32 split-K reduction is qualified for MXFP8 only")
     if query.sfb_k_replicated and query.recipe != "mxfp8":
@@ -363,6 +370,18 @@ def query_from_call(lhs, rhs, out=None, *, entry_point, options):
         raise ValueError(
             "dense workspace must be aligned contiguous FP32 storage on the operand device"
         )
+    a_is_strided = m > 1 and int(a.stride(0)) != packed_k
+    strided_a = bool(options.get("strided_a", a_is_strided))
+    if a_is_strided and not strided_a:
+        raise ValueError("strided A operand requires strided_a=True")
+    if strided_a and m > 1 and (
+        int(a.stride(0)) < packed_k
+        or (int(a.stride(0)) * a.element_size()) % 16 != 0
+    ):
+        raise ValueError(
+            f"strided A row stride must be >= {packed_k} and 16-byte aligned, "
+            f"got {a.stride(0)}"
+        )
     query = DenseGemmQuery(
         recipe=recipe,
         entry_point=entry_point,
@@ -379,6 +398,7 @@ def query_from_call(lhs, rhs, out=None, *, entry_point, options):
         sfb_k_replicated=options.get("sfb_k_replicated", False),
         rhs_prefetch_ready=options.get("rhs_prefetch_ready", False),
         allow_bf16_atomic_reduction=options.get("allow_bf16_atomic_reduction", True),
+        strided_a=strided_a,
         workspace_nbytes=None
         if workspace is None
         else workspace.numel() * workspace.element_size(),
@@ -454,15 +474,21 @@ def knob_values(query):
         if query.recipe in ("mxfp8", "tensor_fp8")
         else (128,),
         load_path=("tma", "cpasync") if query.recipe == "nvfp4" else ("tma",),
-        swap_ab=(False, True)
-        if query.recipe in ("nvfp4", "mxfp8", "tensor_fp8")
-        else (False,),
+        swap_ab=(
+            (False,)
+            if query.strided_a
+            else (False, True)
+            if query.recipe in ("nvfp4", "mxfp8", "tensor_fp8")
+            else (False,)
+        ),
         split_k_slices=(1, 2, 4) if query.recipe in ("mxfp8", "block_fp8") else (None,),
         large_m_unroll=(False, True) if fp8 and query.batch == 1 else (None,),
         target_occupancy=(1, 2, 3, 4)
         if fp4 and query.output_mode == "provided"
         else (None,),
-        programmatic_serialization=(False, True) if ready_small_mxfp8 else (False,),
+        programmatic_serialization=(
+            (False, True) if (ready_small_mxfp8 and not query.strided_a) else (False,)
+        ),
         evict_first=(False,),
     )
 
@@ -773,7 +799,7 @@ def _validate_query(query, device):
 
 TUNING = TuningContract(
     component_id="gemm.mm",
-    query_schema_version=24,
+    query_schema_version=25,
     config_schema_version=23,
     query_fields=frozenset(field.name for field in fields(DenseGemmQuery)),
     config_fields=frozenset(field.name for field in fields(DenseGemmConfig)),
@@ -785,7 +811,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=40,
+    candidate_contract_version=41,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

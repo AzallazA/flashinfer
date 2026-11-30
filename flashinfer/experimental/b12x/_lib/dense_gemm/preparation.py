@@ -116,6 +116,7 @@ class _DenseLowering:
     direct_m1_wo_a_inputs: bool
     programmatic_serialization: bool
     evict_first: bool
+    strided_a: bool = False
 
     def to_dict(self):
         from dataclasses import asdict
@@ -170,6 +171,7 @@ def _lower_dense_gemm(
     allow_bf16_atomic_reduction: bool = True,
     _programmatic_serialization: bool = False,
     _evict_first: bool = False,
+    strided_a: bool = False,
 ) -> _DenseLowering:
     """Lower the existing joint host rules without allocating or launching."""
     a_torch, sfa_torch = lhs
@@ -442,6 +444,23 @@ def _lower_dense_gemm(
             if mxfp6_fmt_a == "e4m3":
                 raise ValueError("e4m3 activations require a_preexpanded=True")
     c_cutlass_dtype = get_cutlass_dtype(c_dtype)
+    strided_a = bool(strided_a)
+    if strided_a:
+        if (
+            l != 1
+            or ab_dtype != "float8_e4m3fn"
+            or plain_fp8
+            or block_fp8
+            or is_mxfp6
+            or _quantized_c is not None
+            or _programmatic_serialization
+            or swap_ab is True
+        ):
+            raise ValueError(
+                "strided_a=True is only supported for l==1, unswapped, non-PDL, "
+                "non-quantized-C, dense MXFP8 GEMMs"
+            )
+        swap_ab = False
     c_row_stride_bytes = n * c_cutlass_dtype.width // 8
     output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
     use_default_mma_tiler = mma_tiler_mn is None
@@ -744,6 +763,7 @@ def _lower_dense_gemm(
         direct_m1_wo_a_inputs=_use_direct_m1_wo_a_inputs(**common),
         programmatic_serialization=_programmatic_serialization,
         evict_first=_evict_first,
+        strided_a=strided_a,
     )
 
 
@@ -805,6 +825,7 @@ def _compile_dense_lowering(payload, device_ordinal):
                 target_occupancy_override=p.target_occupancy_override,
                 programmatic_serialization=p.programmatic_serialization,
                 evict_first=p.evict_first,
+                strided_a=p.strided_a,
             )
         programs = {"gemm": gemm}
         if split and not atomic:
@@ -831,17 +852,35 @@ def _compile_dense_lowering(payload, device_ordinal):
         return programs
 
 
-def _require_dense_value(tensor, shape, dtype, device, name):
+def _require_dense_value(
+    tensor, shape, dtype, device, name, *, allow_row_stride: bool = False
+):
     if tensor.shape != shape or tensor.dtype != dtype or tensor.device != device:
         raise ValueError(f"{name} differs from prepared dense shape, dtype, or device")
     # Pointer-based launchers use physical [L,M,K] / [L,M,N], ignoring strides
-    # on singleton axes. Reject padded rows rather than silently misaddress them.
-    strides = (shape[1], 1, shape[0] * shape[1])
-    if any(
-        size > 1 and actual != expected
-        for size, actual, expected in zip(shape, tensor.stride(), strides)
-    ):
-        raise ValueError(f"{name} must retain the prepared group-major layout")
+    # on singleton axes. Reject padded rows rather than silently misaddress them
+    # unless the caller prepared the strictly scoped strided_a=True variant.
+    if allow_row_stride:
+        if shape[2] != 1:
+            raise ValueError(f"{name} strided row layout requires L == 1")
+        if shape[1] > 1 and tensor.stride(1) != 1:
+            raise ValueError(f"{name} must be contiguous along the inner dimension")
+        row_stride = int(tensor.stride(0))
+        elem_bytes = tensor.element_size()
+        if shape[0] > 1 and (
+            row_stride < shape[1] or (row_stride * elem_bytes) % 16 != 0
+        ):
+            raise ValueError(
+                f"{name} row stride must be >= {shape[1]} and 16-byte aligned, "
+                f"got {row_stride}"
+            )
+    else:
+        strides = (shape[1], 1, shape[0] * shape[1])
+        if any(
+            size > 1 and actual != expected
+            for size, actual, expected in zip(shape, tensor.stride(), strides)
+        ):
+            raise ValueError(f"{name} must retain the prepared group-major layout")
     if tensor.numel() and tensor.data_ptr() % 16:
         raise ValueError(f"{name} must be 16-byte aligned")
 
@@ -879,7 +918,14 @@ class _DenseExecutionState:
             torch.uint8 if p.ab_dtype != "float8_e4m3fn" else torch.float8_e4m3fn
         )
         a_dtype = torch.float8_e4m3fn if p.mxfp6_fmt_a == "e4m3" else value_dtype
-        _require_dense_value(a, (m, p.a_storage_k, p.l), a_dtype, self.device, "A")
+        _require_dense_value(
+            a,
+            (m, p.a_storage_k, p.l),
+            a_dtype,
+            self.device,
+            "A",
+            allow_row_stride=p.strided_a,
+        )
         _require_dense_value(
             b, (p.n, p.b_storage_k, p.l), value_dtype, self.device, "B"
         )

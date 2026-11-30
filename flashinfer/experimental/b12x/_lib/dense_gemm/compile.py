@@ -489,6 +489,212 @@ class _DenseGemmLaunch:
         )
 
 
+def _validate_strided_a(
+    *,
+    l: int,
+    a_major: str,
+    ab_dtype: Type[cutlass.Numeric],
+    swap_ab: bool,
+    programmatic_serialization: bool,
+    quantize_c: bool,
+    weight_only: Optional[str],
+    block_fp8: bool,
+    plain_fp8: bool,
+) -> None:
+    if not (
+        l == 1
+        and a_major == "k"
+        and ab_dtype == cutlass.Float8E4M3FN
+        and not swap_ab
+        and not programmatic_serialization
+        and not quantize_c
+        and weight_only is None
+        and not block_fp8
+        and not plain_fp8
+    ):
+        raise ValueError(
+            "strided_a=True is only supported for l==1, a_major=='k', "
+            "Float8E4M3FN, unswapped, non-PDL, non-quantized-C, dense MXFP8 GEMMs"
+        )
+
+
+class _StridedADenseGemmLaunch(_DenseGemmLaunch):
+    """Strictly scoped strided-A DenseGemmKernel launch (gemm.dense spec v8).
+
+    Accepts a runtime 16-byte-aligned Int32 ``a_row_stride`` with a static ``0``
+    mode-2 stride for ``l == 1`` contiguous-K MXFP8 GEMMs, leaving all
+    contiguous GEMMs on the untouched static-layout spec v6 ``_DenseGemmLaunch``.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _validate_strided_a(
+            l=self._l,
+            a_major=self._a_major,
+            ab_dtype=self._ab_dtype,
+            swap_ab=self._swap_ab,
+            programmatic_serialization=self._programmatic_serialization,
+            quantize_c=self._quantize_c,
+            weight_only=self._weight_only,
+            block_fp8=self._block_fp8,
+            plain_fp8=self._plain_fp8,
+        )
+
+    def compile_key(self):
+        return super().compile_key() + (("strided_a", True),)
+
+    @cute.jit
+    def __call__(
+        self,
+        a_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        sfa_ptr: cute.Pointer,
+        sfb_ptr: cute.Pointer,
+        c_ptr: cute.Pointer,
+        quant_c_values_ptr: cute.Pointer,
+        quant_c_scale_rows_ptr: cute.Pointer,
+        quant_c_scale_mma_ptr: cute.Pointer,
+        alpha_ptr: cute.Pointer,
+        residual_ptr: cute.Pointer,
+        rope_cos_sin_ptr: cute.Pointer,
+        m: cutlass.Int32,
+        a_row_stride: cutlass.Int32,
+        current_stream: cuda.CUstream,
+    ):
+        a_tensor = cute.make_tensor(
+            a_ptr,
+            layout=cute.make_layout(
+                (m, self._input_k, 1),
+                stride=(cute.assume(a_row_stride, divby=16), 1, 0),
+            ),
+        )
+        if cutlass.const_expr(self._b_tile_major):
+            b_layout = cute.make_layout(
+                (
+                    (self._b_tile_n, self._n // self._b_tile_n),
+                    (128, self._k // 128),
+                    1,
+                ),
+                stride=(
+                    (128, self._b_tile_n * self._k),
+                    (1, self._b_tile_n * 128),
+                    self._n * self._k,
+                ),
+            )
+        else:
+            b_layout = cute.make_ordered_layout(
+                (self._n, self._storage_k, 1),
+                order=(0, 1, 2) if self._b_major == "n" else (1, 0, 2),
+            )
+        b_tensor = cute.make_tensor(b_ptr, layout=b_layout)
+        c_tensor = cute.make_tensor(
+            c_ptr,
+            layout=cute.make_ordered_layout(
+                (cutlass.Int64(m), self._n, self._c_l),
+                order=(0, 1, 2) if self._c_major == "m" else (1, 0, 2),
+            ),
+        )
+        quant_c_values_tensor = cute.make_tensor(
+            quant_c_values_ptr,
+            layout=cute.make_ordered_layout((m, self._n), order=(1, 0)),
+        )
+        quant_c_scale_rows_tensor = cute.make_tensor(
+            quant_c_scale_rows_ptr,
+            layout=cute.make_ordered_layout((m, max(1, (self._n + 31) // 32)), order=(1, 0)),
+        )
+        quant_c_k_tiles = max(1, (self._n + 127) // 128)
+        quant_c_m_tiles = (m + Int32(127)) // Int32(128)
+        quant_c_scale_mma_tensor = cute.make_tensor(
+            quant_c_scale_mma_ptr,
+            layout=cute.make_layout(
+                (32, 4, quant_c_m_tiles, 4, quant_c_k_tiles, 1),
+                stride=(
+                    16,
+                    4,
+                    quant_c_k_tiles * 512,
+                    1,
+                    512,
+                    quant_c_m_tiles * quant_c_k_tiles * 512,
+                ),
+            ),
+        )
+        alpha_tensor = cute.make_tensor(
+            alpha_ptr,
+            layout=cute.make_ordered_layout((1,), order=(0,)),
+        )
+        residual_tensor = cute.make_tensor(
+            residual_ptr,
+            layout=cute.make_ordered_layout(
+                (cutlass.Int64(m), self._n, self._c_l),
+                order=(0, 1, 2) if self._c_major == "m" else (1, 0, 2),
+            ),
+        )
+        rope_cos_sin_tensor = cute.make_tensor(
+            rope_cos_sin_ptr,
+            layout=cute.make_layout(
+                (cutlass.Int64(m) * cutlass.Int64(max(1, self._rope_dim)),)
+            ),
+        )
+        sfa_tensor = cute.make_tensor(sfa_ptr, layout=cute.make_layout((1,)))
+        sfb_tensor = cute.make_tensor(sfb_ptr, layout=cute.make_layout((1,)))
+        policy = self._policy
+        DenseGemmKernel(
+            sf_vec_size=self._sf_vec_size,
+            mma_tiler_mn=self._mma_tiler_mn,
+            cluster_shape_mn=self._cluster_shape_mn,
+            mma_k=self._mma_k,
+            tile_k=self._tile_k,
+            single_work_tile_per_cta=policy.single_work_tile_per_cta,
+            direct_one_m_tile_scheduler=policy.direct_one_m_tile_scheduler,
+            split_k_slices=policy.split_k_slices,
+            split_k_atomic_bf16=policy.split_k_atomic_bf16,
+            large_m_unroll=policy.large_m_unroll,
+            preserve_raster=policy.preserve_raster,
+            use_m1_non_tma_a=False,
+            use_m1_non_tma_c=policy.use_m1_non_tma,
+            use_m1_non_tma_sfa=False,
+            load_path=self._load_path,
+            swap_ab=False,
+            sfb_k_reuse=self._sfb_k_reuse,
+            atom_shape_24=self._atom_shape_24,
+            b_tile_major=self._b_tile_major,
+            quantize_c=False,
+            alpha_is_one=self._alpha_is_one,
+            direct_sfa_live16=self._direct_sfa_live16,
+            direct_m1_wo_a_inputs=self._direct_m1_wo_a_inputs,
+            target_occupancy=self._target_occupancy,
+            plain_fp8=False,
+            block_fp8=False,
+            weight_only=None,
+            mma_warps=self._mma_warps,
+            alpha_reciprocal=self._alpha_reciprocal,
+            programmatic_serialization=False,
+            evict_first=self._evict_first,
+            has_residual=self._has_residual,
+            rope_head_dim=self._rope_head_dim,
+            rope_dim=self._rope_dim,
+            rope_split=self._rope_split,
+            rope_inverse=self._rope_inverse,
+        )(
+            a_tensor,
+            a_tensor,
+            alpha_tensor,
+            alpha_tensor,
+            b_tensor,
+            sfa_tensor,
+            sfb_tensor,
+            c_tensor,
+            quant_c_values_tensor,
+            quant_c_scale_rows_tensor,
+            quant_c_scale_mma_tensor,
+            alpha_tensor,
+            self._max_active_clusters,
+            current_stream,
+            residual=residual_tensor,
+            rope_cos_sin=rope_cos_sin_tensor,
+        )
+
+
 class _DenseGemmMxfp6Launch(_DenseGemmLaunch):
     """MX-FP6 (W6A6/W6A8) launch: FP6 codes in Float8E4M3FN byte-containers.
 
@@ -1717,6 +1923,7 @@ def _get_compiled_dense_gemm(
     rope_split: bool = False,
     rope_inverse: bool = False,
     device_ordinal: Optional[int] = None,
+    strided_a: bool = False,
 ) -> Callable:
     def _make_runtime_pointers(
         input_tensors: Optional[List[torch.Tensor]],
@@ -1816,7 +2023,9 @@ def _get_compiled_dense_gemm(
             ),
         ]
 
-    launch = _DenseGemmLaunch(
+    strided_a = bool(strided_a)
+    launch_cls = _StridedADenseGemmLaunch if strided_a else _DenseGemmLaunch
+    launch = launch_cls(
         n=n,
         k=k,
         l=l,
@@ -1884,13 +2093,24 @@ def _get_compiled_dense_gemm(
         target=launch,
         cache_key=compile_key,
     )
-    compiled_kernel = b12x_compile(
-        launch,
-        *_make_runtime_pointers(None),
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("gemm.dense", 6, compile_key),
-    )
+    input_k_val = k if input_k is None else input_k
+    if strided_a:
+        compiled_kernel = b12x_compile(
+            launch,
+            *_make_runtime_pointers(None),
+            1,
+            input_k_val,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key("gemm.dense", 8, compile_key),
+        )
+    else:
+        compiled_kernel = b12x_compile(
+            launch,
+            *_make_runtime_pointers(None),
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key("gemm.dense", 6, compile_key),
+        )
 
     def tensor_api(
         a_tensor_gpu: torch.Tensor,
@@ -1934,23 +2154,38 @@ def _get_compiled_dense_gemm(
             raise ValueError("rope_cos_sin tensor is required when rope_dim > 0")
 
         nonlocal compiled_kernel
-        compiled_kernel(
-            *_make_runtime_pointers(
-                [
-                    a_tensor_gpu,
-                    b_tensor_gpu,
-                    sfa_tensor_gpu,
-                    sfb_tensor_gpu,
-                    c_tensor_gpu,
-                    alpha_tensor_gpu,
-                ],
-                quant_c_tensors,
-                residual_tensor=residual_gpu,
-                rope_cos_sin_tensor=rope_cos_sin_gpu,
-            ),
-            m,
-            cuda_stream_from_int_or_current(stream_int),
+        ptrs = _make_runtime_pointers(
+            [
+                a_tensor_gpu,
+                b_tensor_gpu,
+                sfa_tensor_gpu,
+                sfb_tensor_gpu,
+                c_tensor_gpu,
+                alpha_tensor_gpu,
+            ],
+            quant_c_tensors,
+            residual_tensor=residual_gpu,
+            rope_cos_sin_tensor=rope_cos_sin_gpu,
         )
+        if strided_a:
+            a_row_stride = int(a_tensor_gpu.stride(0)) if m > 1 else input_k_val
+            if a_row_stride < input_k_val or a_row_stride % 16 != 0:
+                raise ValueError(
+                    f"strided_a row stride must be >= {input_k_val} and 16-byte aligned, "
+                    f"got {a_row_stride}"
+                )
+            compiled_kernel(
+                *ptrs,
+                m,
+                a_row_stride,
+                cuda_stream_from_int_or_current(stream_int),
+            )
+        else:
+            compiled_kernel(
+                *ptrs,
+                m,
+                cuda_stream_from_int_or_current(stream_int),
+            )
         return c_tensor_gpu
 
     return attach_programs(tensor_api, compiled_kernel)
