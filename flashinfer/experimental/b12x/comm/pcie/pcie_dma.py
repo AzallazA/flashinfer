@@ -227,7 +227,7 @@ def _align_up(value: int, alignment: int) -> int:
 
 def _env_memop_sync(device_ordinal: int) -> bool:
     """Return True when zero-SM ``cuStreamBatchMemOp`` flag sync is enabled and supported."""
-    raw = os.getenv("B12X_PCIE_DMA_MEMOP_SYNC", "1").strip().lower()
+    raw = os.getenv("B12X_PCIE_DMA_MEMOP_SYNC", "0").strip().lower()
     if raw in ("0", "false", "off", "no"):
         return False
     if raw not in ("1", "true", "on", "yes"):
