@@ -469,6 +469,9 @@ def mm(
     return out
 
 
+MXFP8_MM_BASES_SUPPORTS_STRIDED_A = True
+
+
 @torch.library.custom_op(
     "b12x::dense_mxfp8_prepared_bases",
     mutates_args=("out_base", "workspace_base"),
@@ -497,12 +500,22 @@ def _mxfp8_mm_bases_prepared(
         raise ValueError(
             "MXFP8 physical-base launch requires a prepared unit-alpha output plan"
         )
+    a_valid_layout = (
+        a_values_base.ndim == 2
+        and a_values_base.dtype == torch.float8_e4m3fn
+        and a_values_base.stride(1) == 1
+        and (
+            a_values_base.shape[0] <= 1
+            or (
+                a_values_base.stride(0) >= a_values_base.shape[1]
+                and a_values_base.stride(0) % 16 == 0
+            )
+        )
+    )
     if (
-        a_values_base.ndim != 2
+        not a_valid_layout
         or b_values_base.ndim != 2
-        or a_values_base.dtype != torch.float8_e4m3fn
         or b_values_base.dtype != torch.float8_e4m3fn
-        or not a_values_base.is_contiguous()
         or not b_values_base.is_contiguous()
         or out_base.shape != (a_values_base.shape[0], b_values_base.shape[0])
         or out_base.dtype != torch.bfloat16
@@ -522,7 +535,7 @@ def _mxfp8_mm_bases_prepared(
     sfa = dense_scale_view_from_storage(a_scale_mma_base, m, k)
     sfb = dense_scale_view_from_storage(b_scale_mma_base, n, k)
     state.run(
-        a_values_base.view(m, k, 1),
+        a_values_base.unsqueeze(-1),
         sfa,
         b_values_base.view(n, k, 1),
         sfb,

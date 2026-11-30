@@ -291,14 +291,28 @@ class _DenseGemmLaunch:
         residual_ptr: cute.Pointer,
         rope_cos_sin_ptr: cute.Pointer,
         m: cutlass.Int32,
+        a_row_stride: cutlass.Int32,
         current_stream: cuda.CUstream,
     ):
+        if cutlass.const_expr(self._a_major == "m"):
+            a_layout = cute.make_ordered_layout(
+                (m, self._input_k, self._l),
+                order=(0, 1, 2),
+            )
+        else:
+            divby = 128 // self._ab_dtype.width
+            a_row_stride_aligned = cute.assume(a_row_stride, divby=divby)
+            a_batch_stride_aligned = cute.assume(
+                cutlass.Int64(m) * cutlass.Int64(a_row_stride_aligned),
+                divby=divby,
+            )
+            a_layout = cute.make_layout(
+                (m, self._input_k, self._l),
+                stride=(a_row_stride_aligned, 1, a_batch_stride_aligned),
+            )
         a_tensor = cute.make_tensor(
             a_ptr,
-            layout=cute.make_ordered_layout(
-                (m, self._input_k, self._l),
-                order=(0, 1, 2) if self._a_major == "m" else (1, 0, 2),
-            ),
+            layout=a_layout,
         )
         if cutlass.const_expr(self._weight_only in BLOCK_CODECS):
             descriptor_tile_n = 128 if self._n % 128 == 0 else 8
@@ -1884,12 +1898,14 @@ def _get_compiled_dense_gemm(
         target=launch,
         cache_key=compile_key,
     )
+    input_k_val = k if input_k is None else input_k
     compiled_kernel = b12x_compile(
         launch,
         *_make_runtime_pointers(None),
         1,
+        input_k_val,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("gemm.dense", 6, compile_key),
+        compile_spec=KernelCompileSpec.from_key("gemm.dense", 7, compile_key),
     )
 
     def tensor_api(
@@ -1907,6 +1923,13 @@ def _get_compiled_dense_gemm(
         rope_cos_sin_gpu: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         m = a_tensor_gpu.shape[0]
+        elems_per_storage = (a_tensor_gpu.element_size() * 8) // ab_dtype.width
+        if m > 1:
+            a_row_stride = int(a_tensor_gpu.stride(0)) * elems_per_storage
+        elif l > 1:
+            a_row_stride = int(a_tensor_gpu.stride(2)) * elems_per_storage
+        else:
+            a_row_stride = input_k_val
         if c_tensor_gpu is None:
             c_tensor_gpu = torch.empty(
                 (m, n, c_l),
@@ -1949,6 +1972,7 @@ def _get_compiled_dense_gemm(
                 rope_cos_sin_tensor=rope_cos_sin_gpu,
             ),
             m,
+            a_row_stride,
             cuda_stream_from_int_or_current(stream_int),
         )
         return c_tensor_gpu

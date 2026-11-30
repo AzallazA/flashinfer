@@ -4397,7 +4397,7 @@ class DenseGemmKernel:
                         if lane == Int32(0):
                             a_offset = tile_coord_mnl[2] * Int32(
                                 directA_mkl.shape[0]
-                            ) * Int32(directA_mkl.shape[1]) + k_tile_global * Int32(
+                            ) * Int32(directA_mkl.stride[0]) + k_tile_global * Int32(
                                 self.tile_shape_mnk[2]
                             )
                             cp_async_bulk_g2s_mbar(
