@@ -157,6 +157,13 @@ def _validate_query(query: PcieQuery, device) -> None:
             raise ValueError(
                 "gated all_gather_heads requires barrier or word_exchange transport"
             )
+        rank_major_out = query.call.get("rank_major_out", False)
+        if type(rank_major_out) is not bool:
+            raise ValueError("all_gather_heads rank_major_out must be a bool")
+        if rank_major_out and transport != "barrier":
+            raise ValueError(
+                "rank_major_out all_gather_heads requires barrier transport"
+            )
         if transport in GATHER_MODES:
             validate_gather(query)
         elif transport not in ("barrier", "word_exchange"):

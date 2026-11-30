@@ -1577,9 +1577,11 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
         threads: int,
         device_slot_selection: bool,
         has_gate: bool = False,
+        rank_major_out: bool = False,
     ) -> None:
         super().__init__(world_size, rank, threads, device_slot_selection)
         self._has_gate = bool(has_gate)
+        self._rank_major_out = bool(rank_major_out)
 
     @cute.jit
     def __call__(
@@ -1963,9 +1965,14 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
             if pack < local_packs:
                 source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
-                output_pack = (
-                    Int64(batch_index) * Int64(2) + Int64(self._rank)
-                ) * Int64(local_packs) + Int64(pack)
+                if cutlass.const_expr(self._rank_major_out):
+                    output_pack = (
+                        Int64(self._rank) * Int64(batch) + Int64(batch_index)
+                    ) * Int64(local_packs) + Int64(pack)
+                else:
+                    output_pack = (
+                        Int64(batch_index) * Int64(2) + Int64(self._rank)
+                    ) * Int64(local_packs) + Int64(pack)
                 values = ld_global_v4_u32(
                     (local_input + source_pack * Int64(4)).toint()
                 )
@@ -1991,9 +1998,14 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
             if pack < local_packs:
                 source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
-                output_pack = (
-                    Int64(batch_index) * Int64(2) + Int64(1 - self._rank)
-                ) * Int64(local_packs) + Int64(pack)
+                if cutlass.const_expr(self._rank_major_out):
+                    output_pack = (
+                        Int64(1 - self._rank) * Int64(batch) + Int64(batch_index)
+                    ) * Int64(local_packs) + Int64(pack)
+                else:
+                    output_pack = (
+                        Int64(batch_index) * Int64(2) + Int64(1 - self._rank)
+                    ) * Int64(local_packs) + Int64(pack)
                 _copy_16b(
                     self._staging_words(staging[self._rank])
                     + source_pack * Int64(4),
@@ -2033,10 +2045,15 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
             if pack < local_packs:
                 source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
-                output_pack = (
-                    Int64(batch_index) * Int64(self._world_size)
-                    + Int64(self._rank)
-                ) * Int64(local_packs) + Int64(pack)
+                if cutlass.const_expr(self._rank_major_out):
+                    output_pack = (
+                        Int64(self._rank) * Int64(batch) + Int64(batch_index)
+                    ) * Int64(local_packs) + Int64(pack)
+                else:
+                    output_pack = (
+                        Int64(batch_index) * Int64(self._world_size)
+                        + Int64(self._rank)
+                    ) * Int64(local_packs) + Int64(pack)
                 values = ld_global_v4_u32(
                     (local_input + source_pack * Int64(4)).toint()
                 )
@@ -2073,9 +2090,14 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                     )
                 for peer_index in cutlass.range_constexpr(1, self._world_size):
                     peer = (self._rank + peer_index) % self._world_size
-                    output_pack = (
-                        Int64(batch_index) * Int64(self._world_size) + Int64(peer)
-                    ) * Int64(local_packs) + Int64(pack)
+                    if cutlass.const_expr(self._rank_major_out):
+                        output_pack = (
+                            Int64(peer) * Int64(batch) + Int64(batch_index)
+                        ) * Int64(local_packs) + Int64(pack)
+                    else:
+                        output_pack = (
+                            Int64(batch_index) * Int64(self._world_size) + Int64(peer)
+                        ) * Int64(local_packs) + Int64(pack)
                     st_global_v4_u32(
                         (output + output_pack * Int64(4)).toint(),
                         *fetched[peer_index - 1],
@@ -2149,10 +2171,15 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             pack = rank_tile * Int32(32) + lane
             if pack < local_packs:
                 source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
-                output_pack = (
-                    Int64(batch_index) * Int64(self._world_size)
-                    + Int64(source_rank)
-                ) * Int64(local_packs) + Int64(pack)
+                if cutlass.const_expr(self._rank_major_out):
+                    output_pack = (
+                        Int64(source_rank) * Int64(batch) + Int64(batch_index)
+                    ) * Int64(local_packs) + Int64(pack)
+                else:
+                    output_pack = (
+                        Int64(batch_index) * Int64(self._world_size)
+                        + Int64(source_rank)
+                    ) * Int64(local_packs) + Int64(pack)
                 source_address = Int64(
                     (local_input + source_pack * Int64(4)).toint()
                 )
@@ -3170,12 +3197,16 @@ def _get_compiled_lse_reduce_scatter(
     return attach_programs(run, raw)
 
 
+DCP_GATHER_PULL_SUPPORTS_RANK_MAJOR_OUT = True
+
+
 def _gather_launcher_key(
     world_size: int,
     rank: int,
     threads: int,
     device_slot_selection: bool,
     has_gate: bool = False,
+    rank_major_out: bool = False,
 ) -> tuple[object, ...]:
     """Return the cache key for an all-gather-heads launcher."""
     gather_pull = _gather_pull_enabled(world_size)
@@ -3187,6 +3218,7 @@ def _gather_launcher_key(
         bool(has_gate),
         bool(gather_pull),
         int(_gather_pull_min_bytes() if gather_pull else 0),
+        bool(rank_major_out),
     )
 
 
@@ -3196,6 +3228,7 @@ def is_all_gather_heads_prepared(
     threads: int,
     device_slot_selection: bool,
     has_gate: bool = False,
+    rank_major_out: bool = False,
 ) -> bool:
     return (
         _gather_launcher_key(
@@ -3204,6 +3237,7 @@ def is_all_gather_heads_prepared(
             threads,
             device_slot_selection,
             has_gate=has_gate,
+            rank_major_out=rank_major_out,
         )
         in _PREPARED_GATHER_LAUNCHERS
     )
@@ -3216,15 +3250,18 @@ def _get_compiled_all_gather_heads(
     threads: int,
     device_slot_selection: bool,
     has_gate: bool = False,
+    rank_major_out: bool = False,
 ) -> Callable:
     """Compile and retain one all-gather-heads launcher specialization."""
     has_gate = bool(has_gate)
+    rank_major_out = bool(rank_major_out)
     launch = _AllGatherHeadsLaunch(
         world_size,
         rank,
         threads,
         device_slot_selection,
         has_gate=has_gate,
+        rank_major_out=rank_major_out,
     )
     gather_pull = _gather_pull_enabled(world_size)
     pull_min_bytes = _gather_pull_min_bytes() if gather_pull else 0
@@ -3238,6 +3275,7 @@ def _get_compiled_all_gather_heads(
         has_gate,
         bool(gather_pull),
         int(pull_min_bytes),
+        rank_major_out,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     p_u32 = _u32_ptr(16, align=4)
@@ -3257,7 +3295,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            16,
+            17,
             key,
             labels=(
                 "world_size",
@@ -3267,6 +3305,7 @@ def _get_compiled_all_gather_heads(
                 "has_gate",
                 "gather_pull",
                 "pull_min_bytes",
+                "rank_major_out",
             ),
         ),
     )
@@ -3609,9 +3648,11 @@ def all_gather_heads(
     blocks: int,
     launcher: Callable | None = None,
     gate_ptr: int | None = None,
+    rank_major_out: bool = False,
 ) -> None:
     slot_delta_256b = _slot_delta_256b(slot_delta_bytes)
     has_gate = gate_ptr is not None
+    rank_major_out = bool(rank_major_out)
     if launcher is None:
         launcher = _get_compiled_all_gather_heads(
             world_size,
@@ -3619,6 +3660,7 @@ def all_gather_heads(
             threads,
             device_slot_selection,
             has_gate=has_gate,
+            rank_major_out=rank_major_out,
         )
         if not device_slot_selection:
             _get_compiled_all_gather_heads(
@@ -3627,6 +3669,7 @@ def all_gather_heads(
                 threads,
                 True,
                 has_gate=has_gate,
+                rank_major_out=rank_major_out,
             )
     gate_kwargs = {"gate_ptr": gate_ptr} if gate_ptr is not None else {}
     launcher(
@@ -3756,6 +3799,7 @@ def kimi_topk16(
 
 
 __all__ = [
+    "DCP_GATHER_PULL_SUPPORTS_RANK_MAJOR_OUT",
     "all_gather_heads",
     "all_gather_pair",
     "all_gather_pair_kimi_topk",

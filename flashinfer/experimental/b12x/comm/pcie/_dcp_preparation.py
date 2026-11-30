@@ -143,9 +143,14 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         )
         gather_transport = call.get("gather_transport", "barrier")
         has_gate = bool(call.get("has_gate", call.get("gate") is not None))
+        rank_major_out = bool(call.get("rank_major_out", False))
         if has_gate and gather_transport not in ("barrier", "word_exchange"):
             raise ValueError(
                 "gated all_gather_heads requires barrier or word_exchange transport"
+            )
+        if rank_major_out and gather_transport != "barrier":
+            raise ValueError(
+                "rank_major_out all_gather_heads requires barrier transport"
             )
         metadata.update(
             dtype=str(value.dtype),
@@ -160,6 +165,8 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         )
         if has_gate:
             metadata["has_gate"] = True
+        if rank_major_out:
+            metadata["rank_major_out"] = True
         if "submode" in call:
             metadata["submode"] = call["submode"]
         if "active_blocks" in call:
@@ -263,6 +270,7 @@ def compile_dcp_surface(query_payload, ordinal):
             }
         if surface.endswith("all_gather_heads"):
             has_gate = bool(call.get("has_gate", False))
+            rank_major_out = bool(call.get("rank_major_out", False))
             if call.get("gather_transport") == "word_exchange":
                 from ._word_exchange import compile_word_exchange
 
@@ -285,6 +293,7 @@ def compile_dcp_surface(query_payload, ordinal):
                     int(call["threads"]),
                     slot,
                     has_gate=has_gate,
+                    rank_major_out=rank_major_out,
                 )
                 for slot in (False, True)
             }

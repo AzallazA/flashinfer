@@ -51,6 +51,7 @@ def _selected_gather_query(query, transport, thread_counts):
     call, setup = query.call, query.setup
     if (
         call.get("has_gate", False)
+        or call.get("rank_major_out", False)
         or (
             query.world_size not in (8, 16)
             and not (
@@ -266,6 +267,7 @@ def plan(
                 alternatives[name] = (selected, runtime)
         if (
             query.surface.endswith(".all_gather_heads")
+            and not query.call.get("rank_major_out", False)
             and query.world_size in (2, 4)
             and query.setup.get("exchange_chunks", 0) > 0
             and query.call.get("word_aligned", False)
