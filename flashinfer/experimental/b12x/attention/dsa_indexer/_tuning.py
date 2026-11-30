@@ -384,16 +384,25 @@ def _parameters(query, device):
         requires_mq_dense = _requires_multiquery_dense(query)
         cta_values = configuration_values(query, device)
         if requires_mq_dense:
-            from ._mxfp4_preparation import _query_num_requests
+            from ._mxfp4_preparation import _query_num_requests, _query_request_aligned
 
+            num_req = _query_num_requests(query)
+            req_aligned = _query_request_aligned(query)
             mq_qt = multiquery_q_tile(
                 query.max_q_rows,
                 query.num_q_heads,
                 width=width,
                 sms=device.sm_count,
-                num_requests=_query_num_requests(query),
+                num_requests=num_req,
+                request_aligned=req_aligned,
             )
-            mq_cap = multiquery_ctas(query.max_q_rows, width, device.sm_count, mq_qt)
+            mq_cap = multiquery_ctas(
+                query.max_q_rows,
+                width,
+                device.sm_count,
+                mq_qt,
+                num_groups=num_req if req_aligned and mq_qt <= 6 else None,
+            )
             max_c = max(mq_cap, 4) if query.max_q_rows >= 512 else mq_cap
             cta_values = tuple(c for c in cta_values if c == def_c or c <= max_c)
         elif query.max_q_rows >= 512 and not query.max_candidates:

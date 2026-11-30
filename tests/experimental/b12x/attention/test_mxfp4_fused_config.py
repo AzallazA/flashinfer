@@ -163,8 +163,8 @@ def test_dense_multiquery_splits_2048_rows_across_two_ctas(page_columns):
     )
     config = TUNING.default_config(query, device)
     assert _multiquery_dense_spec(query, config, SimpleNamespace(identity=device)) == (
-        8,
-        2,
+        11,
+        1,
     )
 
 
@@ -648,14 +648,38 @@ def test_wave16_1_v6_d4a_p5_mxfp4_tuning_and_non_pow2_q_tiles():
         assert multiquery_q_tile(r, 32, width=1_048_576, hierarchical=True, sms=188, num_requests=1) == r
     assert multiquery_ctas(768, 1_048_576, 188, 8) == 2
 
-    # P5: single-wave non-power-of-2 q_tile for prefill on 188 SMs.
+    # P5 + Wave 18: single-wave / 2-wave non-power-of-2 q_tile (up to 11) for prefill on 188 SMs.
     assert multiquery_q_tile(768, 32, width=1_048_576, sms=188) == 5
     assert multiquery_q_tile(1024, 32, width=1_048_576, sms=188) == 6
     assert multiquery_q_tile(1280, 32, width=1_048_576, sms=188) == 7
-    assert multiquery_q_tile(2048, 32, width=1_048_576, sms=188) == 8
+    assert multiquery_q_tile(1536, 32, width=1_048_576, sms=188) == 9
+    assert multiquery_q_tile(2048, 32, width=1_048_576, sms=188) == 11
+    assert multiquery_ctas(2048, 1_048_576, 188, 11) == 1
+    assert multiquery_q_tile(2560, 32, width=1_048_576, sms=188) == 7
+    assert multiquery_ctas(2560, 1_048_576, 188, 7) == 1
 
-    # Non-power-of-2 q_tile in (2, 4, 5, 6, 7, 8) + use_pdl=True construct cleanly.
-    for qt in (2, 4, 5, 6, 7, 8):
+    # Wave 18: request-aligned multi-query grouping (1 group = 1 request, max_width <= 6).
+    assert (
+        multiquery_q_tile(
+            62, 32, width=1_048_576, hierarchical=True, sms=188, num_requests=16, request_aligned=True
+        )
+        == 6
+    )
+    assert (
+        multiquery_q_tile(
+            6, 32, width=1_048_576, hierarchical=True, sms=188, num_requests=1, request_aligned=True
+        )
+        == 6
+    )
+    assert (
+        multiquery_q_tile(
+            96, 32, width=1_048_576, hierarchical=False, sms=188, num_requests=16, request_aligned=True
+        )
+        == 6
+    )
+
+    # Non-power-of-2 q_tile in (2, 4, 5, 6, 7, 8, 9, 10, 11) + use_pdl=True construct cleanly.
+    for qt in (2, 4, 5, 6, 7, 8, 9, 10, 11):
         dense = MultiQueryFusedMXFP4(heads=32, page_size=128, ctas=2, q_tile=qt, use_pdl=True)
         hier = MultiQueryHierarchicalMXFP4(heads=32, page_size=128, ctas=2, q_tile=qt, use_pdl=True)
         assert dense.q_tile == qt and dense.use_pdl is True
@@ -832,7 +856,7 @@ def test_wave16_3_d1_c1_m6_and_c16_m64_multiquery_candidates(
     # Scratch remains tiny even at 188 CTAs (~3.5 MiB partial + block_values_u16).
     assert workspace_layout(caps_c1, query_c1, cfg_c1, device).nbytes <= 8 * 1024 * 1024
 
-    # 2. C16 speculative verify: B=16, M=64 (4 rows/req) aligns 1 req/group (q_tile=4, 16x11=176 CTAs).
+    # 2. C16 speculative verify: B=16, M=64 aligns 1 req/group with request-aligned q_tile=6 (handles variable widths 1..6 in 1 pass, 16x11=176 CTAs).
     caps_c16 = dsa_indexer.Caps(
         device="cpu",
         num_q_heads=32,
@@ -861,10 +885,10 @@ def test_wave16_3_d1_c1_m6_and_c16_m64_multiquery_candidates(
     if hierarchical:
         spec_c16 = _multiquery_hierarchical_spec(query_c16, cfg_c16, device)
         assert spec_c16 is not None
-        assert spec_c16[:2] == (4, 11)
+        assert spec_c16[:2] == (6, 11)
     else:
         spec_c16 = _multiquery_dense_spec(query_c16, cfg_c16, device)
-        assert spec_c16 == (4, 11)
+        assert spec_c16 == (6, 11)
     # Candidate generation produces valid configs on the multiquery path.
     candidates = [cfg for _, cfg in TUNING.eligible_plan(query_c16, device_id).candidates]
     assert len(candidates) >= 1

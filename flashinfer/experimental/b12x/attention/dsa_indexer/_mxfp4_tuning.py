@@ -209,12 +209,19 @@ def default_fused_config(query, device, *, ctas_per_row=None):
     )
 
 
-def _single_wave_prefill_q_tile(rows: int, sms: int) -> int:
-    """Pick the smallest q_tile in (5, 6, 7, 8) that fits in one SM wave."""
-    if sms > 0 and 4 * sms < rows <= 8 * sms:
-        for candidate in (5, 6, 7, 8):
+def _single_wave_prefill_q_tile(rows: int, sms: int, *, heads: int = 32) -> int:
+    """Pick the smallest q_tile (up to 11 for heads<=32) filling 1 or 2 full SM waves."""
+    max_q = 11 if heads <= 32 else 8
+    if sms > 0 and 4 * sms < rows <= max_q * sms:
+        for candidate in range(5, max_q + 1):
             if (rows + candidate - 1) // candidate <= sms:
                 return candidate
+    if sms > 0 and max_q * sms < rows <= max_q * 2 * sms:
+        for candidate in range(5, max_q + 1):
+            if (rows + candidate - 1) // candidate <= 2 * sms:
+                return candidate
+    if sms > 0 and rows > max_q * 2 * sms and heads <= 32:
+        return max_q
     return 8
 
 
@@ -226,8 +233,17 @@ def multiquery_q_tile(
     hierarchical: bool = False,
     sms: int = 0,
     num_requests: int = 0,
+    request_aligned: bool = False,
 ) -> int:
     """Choose grouped-query tile width balancing K reuse and SM utilization."""
+    if request_aligned and num_requests > 0 and rows <= num_requests * 6:
+        if num_requests == 1:
+            if rows <= 2:
+                return 2
+            if rows <= 4:
+                return 4
+            return min(6, rows)
+        return 2 if rows <= 2 else (4 if rows <= 4 else 6)
     if num_requests == 1 and rows <= 8:
         if rows <= 2:
             return 2
@@ -244,11 +260,11 @@ def multiquery_q_tile(
             or (num_requests > 0 and rows // num_requests < 6)
         ):
             return 4
-        return _single_wave_prefill_q_tile(rows, sms)
+        return _single_wave_prefill_q_tile(rows, sms, heads=heads)
     if rows == 64 and num_requests > 0 and rows // num_requests < 6:
         return 4
     if rows >= 64:
-        return _single_wave_prefill_q_tile(rows, sms)
+        return _single_wave_prefill_q_tile(rows, sms, heads=heads)
     return 4
 
 
@@ -259,9 +275,14 @@ def multiquery_ctas(
     q_tile: int,
     *,
     hierarchical: bool = False,
+    num_groups: int | None = None,
 ) -> int:
     """Choose K-split CTA count per query group for 1024-thread multi-query scoring."""
-    groups = (rows + q_tile - 1) // q_tile
+    groups = (
+        int(num_groups)
+        if num_groups is not None and num_groups > 0
+        else (rows + q_tile - 1) // q_tile
+    )
     tiles512 = max(1, (width + 511) // 512)
     wave = max(1, sms // max(1, groups))
     if hierarchical:
@@ -275,6 +296,12 @@ def multiquery_ctas(
             return max(1, min(tiles512, cap))
         return max(1, min(tiles512, wave))
     if groups * 2 >= sms and width <= 2048:
+        return 1
+    # Full or near-full 1-wave ([0.75*sms, sms]) or 2-wave ([1.5*sms, 2*sms]):
+    # keep ctas=1 to eliminate merge_kernel overhead and extra wave tail.
+    if (groups >= (3 * sms) // 4 and groups <= sms) or (
+        groups >= (3 * sms) // 2 and groups <= 2 * sms
+    ):
         return 1
     if groups > sms // 2 and groups < sms * 2 and tiles512 >= 2:
         return 2

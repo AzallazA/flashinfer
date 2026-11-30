@@ -173,6 +173,15 @@ def _query_num_requests(query) -> int:
     return 0
 
 
+def _query_request_aligned(query) -> bool:
+    operands = getattr(query, "operands", None) or {}
+    qsl = operands.get("query_start_loc")
+    if qsl is None:
+        return False
+    num_requests = max(0, int(qsl["shape"][0]) - 1)
+    return num_requests > 0 and query.max_q_rows <= num_requests * 6
+
+
 def _multiquery_dense_spec(query, config, device):
     """Return ``(q_tile, ctas)`` when request-grouped dense multi-query applies."""
     if query.candidate_topk_blocks or query.max_candidates:
@@ -200,18 +209,25 @@ def _multiquery_dense_spec(query, config, device):
     )
     if fused != default_cfg:
         return None
+    num_requests = _query_num_requests(query)
+    req_aligned = _query_request_aligned(query)
     q_tile = multiquery_q_tile(
         query.max_q_rows,
         query.num_q_heads,
         width=width,
         sms=device.identity.sm_count,
-        num_requests=_query_num_requests(query),
+        num_requests=num_requests,
+        request_aligned=req_aligned,
     )
     if fused.ctas_per_row == default_ctas(
         query.max_q_rows, width, device.identity.sm_count
     ):
         ctas = multiquery_ctas(
-            query.max_q_rows, width, device.identity.sm_count, q_tile
+            query.max_q_rows,
+            width,
+            device.identity.sm_count,
+            q_tile,
+            num_groups=num_requests if req_aligned and q_tile <= 6 else None,
         )
     else:
         ctas = max(1, min((width + 255) // 256, fused.ctas_per_row))
@@ -239,13 +255,16 @@ def _multiquery_hierarchical_spec(query, config, device):
         return None
     from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
 
+    num_requests = _query_num_requests(query)
+    req_aligned = _query_request_aligned(query)
     q_tile = multiquery_q_tile(
         query.max_q_rows,
         query.num_q_heads,
         width=width,
         hierarchical=True,
         sms=device.identity.sm_count,
-        num_requests=_query_num_requests(query),
+        num_requests=num_requests,
+        request_aligned=req_aligned,
     )
     fused = config.mxfp4
     if fused.ctas_per_row == default_ctas(
@@ -257,6 +276,7 @@ def _multiquery_hierarchical_spec(query, config, device):
             device.identity.sm_count,
             q_tile,
             hierarchical=True,
+            num_groups=num_requests if req_aligned and q_tile <= 6 else None,
         )
     else:
         ctas = max(1, min((width + 255) // 256, fused.ctas_per_row))
@@ -648,7 +668,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 9, spec_key
+            "attention.indexer.mxfp4_multiquery_local", 10, spec_key
         ),
     )
     merge = None
@@ -708,7 +728,7 @@ def _compile_multiquery_hierarchical(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 9, spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 10, spec_key
         ),
     )
     merge_expand = b12x_compile(
@@ -721,7 +741,7 @@ def _compile_multiquery_hierarchical(
         Int64(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_merge_expand", 7, spec_key
+            "attention.indexer.mxfp4_mq_hier_merge_expand", 8, spec_key
         ),
     )
     return local, merge_expand
