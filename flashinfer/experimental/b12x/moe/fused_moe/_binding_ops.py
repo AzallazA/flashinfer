@@ -7,7 +7,6 @@ import math
 import torch
 
 from b12x.preparation.types import plan_from_handle, require_prepared
-from ._preparation import _EXPERTS_WEIGHT_VIEWS_CACHE
 
 _PRE_PHASE2_EVENTS: dict[int, torch.cuda.Event] = {}
 
@@ -84,6 +83,9 @@ def release_weight_views(experts):
     """Evict declaration views borrowing the prepared expert weight destinations."""
     from . import _impl
 
+    cache = getattr(experts, "_weight_views_cache", None)
+    if cache is not None:
+        cache.clear()
     pointers = experts.w1_fp4.data_ptr(), experts.w2_fp4.data_ptr()
     for key in tuple(_impl._WEIGHT_CACHE):
         if len(key) >= 4 and (key[0], key[2]) == pointers:
@@ -91,10 +93,23 @@ def release_weight_views(experts):
     key = _impl._LAST_WEIGHTS[0]
     if key is not None and len(key) >= 4 and (key[0], key[2]) == pointers:
         _impl._LAST_WEIGHTS = (None, None)
-    if getattr(experts, "nvfp4_csf", None) is not None:
-        per_expert = getattr(experts, "_weight_views_cache", None)
-        if per_expert is not None:
-            per_expert.clear()
+
+
+def _weight_views_cache(state, scale_buffers):
+    """Return a per-experts view cache for immutable scales, or an ephemeral dict."""
+    if scale_buffers:
+        return {}
+    if hasattr(state, "variants"):
+        experts = next(iter(state.variants.values())).experts._impl
+    elif hasattr(state, "experts"):
+        experts = state.experts._impl
+    else:
+        return {}
+    cache = getattr(experts, "_weight_views_cache", None)
+    if cache is None:
+        cache = {}
+        object.__setattr__(experts, "_weight_views_cache", cache)
+    return cache
 
 
 def materialize_scale_templates(experts):
@@ -359,6 +374,7 @@ def prepared_moe_out(
     pre_phase2_event = (
         pop_pre_phase2_event(pre_phase2_event_slot) if pre_phase2_event_slot else None
     )
+    scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         a=a,
         topk_weights=topk_weights,
@@ -376,10 +392,10 @@ def prepared_moe_out(
         skip_zero_scatter=skip_zero_scatter,
         pre_phase2_event=pre_phase2_event,
         pre_phase2_stream=pre_phase2_stream,
-        _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache=_EXPERTS_WEIGHT_VIEWS_CACHE,
+        _scale_buffers=scale_buffers,
+        _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
-    state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
+    state.run(_bind_scale_buffers(binding, scale_buffers))
 
 
 @prepared_moe_out.register_fake
@@ -482,6 +498,7 @@ def prepared_moe_prequant_out(
             prequant_a_values=prequant_a_values,
             prequant_a_scales=prequant_a_scales,
         )
+    scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         **bind_kwargs,
         topk_weights=topk_weights,
@@ -499,10 +516,10 @@ def prepared_moe_prequant_out(
         skip_zero_scatter=skip_zero_scatter,
         pre_phase2_event=pre_phase2_event,
         pre_phase2_stream=pre_phase2_stream,
-        _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache=_EXPERTS_WEIGHT_VIEWS_CACHE,
+        _scale_buffers=scale_buffers,
+        _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
-    state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
+    state.run(_bind_scale_buffers(binding, scale_buffers))
 
 
 @prepared_moe_prequant_out.register_fake
@@ -561,6 +578,7 @@ def prepared_routed_moe_out(
     scales_expanded: bool,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
+    scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         a=a,
         router_logits=router_logits,
@@ -574,10 +592,10 @@ def prepared_routed_moe_out(
         image_mask=image_mask,
         num_valid_tokens=num_valid_tokens,
         scales_expanded=scales_expanded,
-        _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache=_EXPERTS_WEIGHT_VIEWS_CACHE,
+        _scale_buffers=scale_buffers,
+        _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
-    state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
+    state.run(_bind_scale_buffers(binding, scale_buffers))
 
 
 @prepared_routed_moe_out.register_fake
@@ -631,6 +649,7 @@ def prepared_moe_mxfp8_out(
     pre_phase2_event = (
         pop_pre_phase2_event(pre_phase2_event_slot) if pre_phase2_event_slot else None
     )
+    scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         a=a,
         a_scales=a_scales,
@@ -649,10 +668,10 @@ def prepared_moe_mxfp8_out(
         skip_zero_scatter=skip_zero_scatter,
         pre_phase2_event=pre_phase2_event,
         pre_phase2_stream=pre_phase2_stream,
-        _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache=_EXPERTS_WEIGHT_VIEWS_CACHE,
+        _scale_buffers=scale_buffers,
+        _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
-    state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
+    state.run(_bind_scale_buffers(binding, scale_buffers))
 
 
 @prepared_moe_mxfp8_out.register_fake
