@@ -29,6 +29,7 @@ from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import (
     _FLAG_STRIDE,
+    _fence_acquire_sys,
     _load_acquire_sys_u32,
     _load_relaxed_sys_u32,
     _membar_sys,
@@ -42,6 +43,7 @@ from ._cute_intrinsics import (
     redux_max_u32,
     ld_generic_f32,
     ld_relaxed_gpu_u32,
+    ld_relaxed_sys_global_v4_u32,
     pack_f32x2_to_bf16x2,
     pack_f32x2_to_f16x2,
     sync_threads_after_u32,
@@ -162,6 +164,7 @@ def _subset_pair_barrier(
             while observed != value:
                 observed = _load_acquire_sys_u32(self_signal + mine_index)
     cute.arch.sync_threads()
+    _fence_acquire_sys()
 
 
 @cute.jit
@@ -205,6 +208,7 @@ def _pair_signal_wait(
         while observed != value:
             observed = _load_acquire_sys_u32(self_signal + mine_index)
     cute.arch.sync_threads()
+    _fence_acquire_sys()
 
 
 @dsl_user_op
@@ -285,8 +289,11 @@ def _copy_16b_addr(source: Int64, destination: Int64) -> None:
     first and issuing one copy keeps a single load in flight per thread; cloning
     the copy once per peer inside a constexpr chain makes a warp that straddles
     two source ranks issue its loads in two serialised batches.
+
+    Uses system-scope ``ld.relaxed.sys.global.v4.u32`` (``LDG.E.STRONG.SYS``)
+    so peer-written/remote PCIe staging reads cannot observe stale SM120 L1 lines.
     """
-    values = ld_global_v4_u32(source)
+    values = ld_relaxed_sys_global_v4_u32(source)
     st_global_v4_u32(destination, *values)
 
 
@@ -2006,10 +2013,14 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                     output_pack = (
                         Int64(batch_index) * Int64(2) + Int64(1 - self._rank)
                     ) * Int64(local_packs) + Int64(pack)
-                _copy_16b(
-                    self._staging_words(staging[self._rank])
-                    + source_pack * Int64(4),
-                    output + output_pack * Int64(4),
+                _copy_16b_addr(
+                    Int64(
+                        (
+                            self._staging_words(staging[self._rank])
+                            + source_pack * Int64(4)
+                        ).toint()
+                    ),
+                    Int64((output + output_pack * Int64(4)).toint()),
                 )
             tile += warp_stride
 
@@ -2081,7 +2092,7 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                 for peer_index in cutlass.range_constexpr(1, self._world_size):
                     peer = (self._rank + peer_index) % self._world_size
                     fetched.append(
-                        ld_global_v4_u32(
+                        ld_relaxed_sys_global_v4_u32(
                             (
                                 self._staging_words(staging[peer])
                                 + source_pack * Int64(4)
@@ -2514,8 +2525,8 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                     destinations += (
                         Int64((output_first + output_pack * Int64(4)).toint()),
                     )
-                words0 = ld_global_v4_u32(addresses[0])
-                words1 = ld_global_v4_u32(addresses[1])
+                words0 = ld_relaxed_sys_global_v4_u32(addresses[0])
+                words1 = ld_relaxed_sys_global_v4_u32(addresses[1])
                 st_global_v4_u32(destinations[0], *words0)
                 st_global_v4_u32(destinations[1], *words1)
                 linear += Int32(2) * Int32(self._threads)
@@ -2612,8 +2623,8 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                         destinations += (
                             Int64((output_second + output_pack * Int64(4)).toint()),
                         )
-                    words0 = ld_global_v4_u32(addresses[0])
-                    words1 = ld_global_v4_u32(addresses[1])
+                    words0 = ld_relaxed_sys_global_v4_u32(addresses[0])
+                    words1 = ld_relaxed_sys_global_v4_u32(addresses[1])
                     st_global_v4_u32(destinations[0], *words0)
                     st_global_v4_u32(destinations[1], *words1)
                     linear += Int32(2) * Int32(self._threads)
@@ -2710,7 +2721,9 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                                 source_words + (source_base + Int64(pack)) * Int64(4)
                             ).toint()
                         )
-                word0, word1, word2, word3 = ld_global_v4_u32(source_address)
+                word0, word1, word2, word3 = ld_relaxed_sys_global_v4_u32(
+                    source_address
+                )
                 # router_pack counts packs in rank-major order, so multiplying
                 # it by four yields the first global expert index in the pack
                 # for every supported world size.
@@ -3137,7 +3150,7 @@ def _get_compiled_lse_reduce_scatter(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            42,
+            43,
             cache_key,
             labels=(
                 "world_size",
@@ -3295,7 +3308,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            17,
+            18,
             key,
             labels=(
                 "world_size",
@@ -3454,7 +3467,7 @@ def _get_compiled_all_gather_pair(
                 if kimi_topk
                 else "comm.pcie.dcp_a2a.all_gather_pair"
             ),
-            2,
+            3,
             key,
             labels=(
                 "world_size",

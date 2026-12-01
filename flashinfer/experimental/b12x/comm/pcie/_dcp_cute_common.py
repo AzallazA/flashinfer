@@ -52,6 +52,21 @@ def _membar_sys(*, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def _fence_acquire_sys(*, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.acquire.sys;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _store_relaxed_sys_u32(
     ptr: cute.Pointer,
     value: Uint32,
@@ -171,6 +186,9 @@ def block_pair_barrier(
                 observed = _load_relaxed_sys_u32(self_signal + mine_index)
 
     cute.arch.sync_threads()
+    # Establish formal PTX system-scope acquire semantics for every warp (including
+    # Warps 1..N that did not participate in Warp 0's ld.acquire.sys poll loop).
+    _fence_acquire_sys()
 
 
 def signal_bytes(max_blocks: int) -> int:
@@ -178,4 +196,4 @@ def signal_bytes(max_blocks: int) -> int:
     return (max_blocks * _MAX_RANKS + 2 * max_blocks * _MAX_RANKS * _FLAG_STRIDE) * 4
 
 
-__all__ = ["block_pair_barrier", "signal_bytes"]
+__all__ = ["_fence_acquire_sys", "block_pair_barrier", "signal_bytes"]
