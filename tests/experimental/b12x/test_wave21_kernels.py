@@ -221,7 +221,7 @@ def test_p1_p2_ix1_ix2_ix3_dsa_indexer_contracts_cpu(monkeypatch):
     prep_src = inspect.getsource(prep)
     assert '"attention.indexer.fused_indexer", 12' in prep_src
     assert '"attention.indexer.mxfp4_multiquery_local", 13' in prep_src
-    assert '"attention.indexer.mxfp4_mq_hier_local", 13' in prep_src
+    assert '"attention.indexer.mxfp4_mq_hier_local", 14' in prep_src
     assert '"attention.indexer.mxfp4_hierarchical_local", 5' in prep_src
 
 

@@ -730,7 +730,7 @@ def _compile_multiquery_hierarchical(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 13, spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 14, spec_key
         ),
     )
     merge_expand = b12x_compile(

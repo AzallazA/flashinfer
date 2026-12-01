@@ -1417,6 +1417,9 @@ class MultiQueryHierarchicalMXFP4:
 
                 trim_slot = Int32(0)
                 blk_buf = Int32(0)
+                tile_blk_vec_aligned = blk_vec_aligned & (
+                    (begin & Int32(63)) == Int32(0)
+                )
                 tile = begin
                 while tile < end:
                     next_trim_slot = (
@@ -1957,7 +1960,7 @@ class MultiQueryHierarchicalMXFP4:
                     cute.arch.sync_threads()
                     # IX2: Vectorized 128-bit (8 x Uint16) block-max flush from
                     # double-buffered blk_smem with safe scalar tail/unaligned fallback.
-                    if blk_vec_aligned:
+                    if tile_blk_vec_aligned:
                         if tx < actual_q * Int32(vecs_per_row):
                             ql_b = tx >> Int32(tv_shift)
                             v_off = tx & Int32(tv_mask)
