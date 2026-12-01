@@ -668,7 +668,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 11, spec_key
+            "attention.indexer.mxfp4_multiquery_local", 12, spec_key
         ),
     )
     merge = None
@@ -679,7 +679,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_multiquery_merge", 8, spec_key
+                "attention.indexer.mxfp4_multiquery_merge", 9, spec_key
             ),
         )
     return local, merge
@@ -728,7 +728,7 @@ def _compile_multiquery_hierarchical(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 11, spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 12, spec_key
         ),
     )
     merge_expand = b12x_compile(
@@ -741,7 +741,7 @@ def _compile_multiquery_hierarchical(
         Int64(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_merge_expand", 8, spec_key
+            "attention.indexer.mxfp4_mq_hier_merge_expand", 9, spec_key
         ),
     )
     return local, merge_expand

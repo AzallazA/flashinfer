@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import os
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -209,14 +210,33 @@ def default_fused_config(query, device, *, ctas_per_row=None):
     )
 
 
+def _env_q14_enabled() -> bool:
+    """Return True when the 16-warp q_tile=14 prefill variant is enabled via env."""
+    return os.environ.get("B12X_DSA_INDEXER_Q14", "0").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+
 def _single_wave_prefill_q_tile(rows: int, sms: int, *, heads: int = 32) -> int:
-    """Pick the smallest q_tile (up to 11 for heads<=32) filling 1 or 2 full SM waves."""
+    """Pick the best prefill q_tile balancing SM wave utilization and K-page reuse."""
+    if _env_q14_enabled() and heads <= 32 and sms > 0 and rows >= 14 * sms:
+        return 14
     max_q = 11 if heads <= 32 else 8
     if sms > 0 and 4 * sms < rows <= max_q * sms:
         for candidate in range(5, max_q + 1):
             if (rows + candidate - 1) // candidate <= sms:
                 return candidate
     if sms > 0 and max_q * sms < rows <= max_q * 2 * sms:
+        # When max_q (11) produces ~1.4-1.5x SM groups (e.g. rows=3072, sms=188
+        # -> 280 groups), pairing it with ctas=2 gives 560 CTAs = 2.98 waves
+        # (99.3% SM util) with maximum K-page reuse (-18% to -25% K-loads).
+        if heads <= 32:
+            g_max = (rows + max_q - 1) // max_q
+            if (11 * sms) // 4 <= g_max * 2 <= 3 * sms and g_max < (3 * sms) // 2:
+                return max_q
         for candidate in range(5, max_q + 1):
             if (rows + candidate - 1) // candidate <= 2 * sms:
                 return candidate
@@ -294,6 +314,13 @@ def multiquery_ctas(
             else:
                 cap = 48 if width >= 131072 else 32
             return max(1, min(tiles512, cap))
+        if (
+            groups > sms
+            and groups < (3 * sms) // 2
+            and width > 2048
+            and tiles512 >= 2
+        ):
+            return 2
         return max(1, min(tiles512, wave))
     if groups * 2 >= sms and width <= 2048:
         return 1
