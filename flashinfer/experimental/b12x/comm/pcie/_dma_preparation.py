@@ -57,14 +57,17 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
         raise ValueError(
             "DMA preparation crossover metadata differs from its runtime channel"
         )
+    scratch_slots = int(
+        getattr(runtime, "_scratch_slots", 2 * (int(runtime.world_size) - 1))
+    )
     setup = FrozenMapping(
         {
             "shard_capacity": int(runtime.shard_capacity),
             "flag_slots": 256,
             "flag_stride": 128,
-            "steps": 2 * (int(runtime.world_size) - 1),
+            "steps": scratch_slots,
             "slab_nbytes": 256 * 128
-            + 2 * (int(runtime.world_size) - 1) * int(runtime.shard_capacity),
+            + scratch_slots * int(runtime.shard_capacity),
             "stage_nbytes": 0
             if runtime._fp8_stage is None
             else int(runtime._fp8_stage.numel()),
@@ -179,7 +182,11 @@ class _DmaExecutionState:
                 "128-element shard alignment"
             )
         self.runtime._prime_prepared(self)
-        self.run(inp, out=out)
+        if getattr(self.runtime, "all_reduce_capable", True):
+            self.run(inp, out=out)
+        else:
+            shard_rows = inp.shape[0] // self.runtime.world_size
+            self.run_reduce_scatter(inp, out=out[:shard_rows])
 
 
 def prepared_call(state: object, *, inp, out) -> PreparedCall:

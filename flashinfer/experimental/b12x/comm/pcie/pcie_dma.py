@@ -54,6 +54,8 @@ _A2A_DONE_FLAG_BASE = 240
 _MEMOP_DONE_TP4_FLAG_BASE = 256
 PCIE_DMA_AG_SUPPORTS_1HOP = True
 PCIE_DMA_AG_SUPPORTS_ASYMMETRIC_SHARDS = True
+PCIE_DMA_RS_SUPPORTS_1HOP = True
+PCIE_DMA_SUPPORTS_RS_AG_SLOTS = True
 
 
 def _create_high_priority_stream(device: torch.device) -> torch.cuda.ExternalStream:
@@ -251,6 +253,20 @@ def _env_ag_1hop() -> bool:
     raise ValueError(f"unrecognized B12X_PCIE_DMA_AG_1HOP value: {raw!r}")
 
 
+def _env_rs_1hop() -> bool:
+    """Return True when 1-hop direct dual-peer push + fused dma_add3 is enabled for world_size=3 reduce_scatter.
+
+    Defaults to on (``B12X_PCIE_DMA_RS_1HOP=1``); set to ``0`` to revert to the 2-hop
+    ring path for A/B comparison.
+    """
+    raw = os.getenv("B12X_PCIE_DMA_RS_1HOP", "1").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"unrecognized B12X_PCIE_DMA_RS_1HOP value: {raw!r}")
+
+
 def _normalize_shard_bytes_per_rank(
     shard_bytes_per_rank: Optional[Sequence[int]],
     *,
@@ -297,6 +313,8 @@ class PCIeDmaAllReduce:
         ext_module=None,
         fp8: Optional[str] = None,
         ipc=None,
+        all_reduce_capable: bool = True,
+        scratch_slots: Optional[int] = None,
     ) -> None:
         # Kept only as a source-compatible keyword for callers that used to
         # inject the removed C++ extension.  Device work is always CuTe DSL.
@@ -330,7 +348,22 @@ class PCIeDmaAllReduce:
         self.shard_capacity = _align_up(
             (self.max_bytes + self.world_size - 1) // self.world_size, SCRATCH_ALIGN
         )
-        steps = 2 * (self.world_size - 1)
+        min_slots = self.world_size - 1
+        full_slots = 2 * min_slots
+        if scratch_slots is None:
+            steps = full_slots if all_reduce_capable else min_slots
+        else:
+            steps = int(scratch_slots)
+            if steps < min_slots:
+                raise ValueError(
+                    f"PCIe DMA scratch_slots={steps} must be at least world_size - 1 ({min_slots})"
+                )
+            if all_reduce_capable and steps < full_slots:
+                raise ValueError(
+                    f"PCIe DMA all_reduce_capable=True requires at least {full_slots} scratch_slots, got {steps}"
+                )
+        self._scratch_slots = steps
+        self.all_reduce_capable = bool(all_reduce_capable) and steps >= full_slots
         flags_bytes = FLAG_SLOTS * FLAG_STRIDE
         slab_bytes = flags_bytes + steps * self.shard_capacity
         self._slab = PCIeOneshotAllReduce._allocate_shared_buffer(
@@ -406,6 +439,7 @@ class PCIeDmaAllReduce:
             self.device.index or 0
         ) and self._fp8 not in ("a2a", "i8_a2a", "mx_a2a")
         self._use_ag_1hop = _env_ag_1hop()
+        self._use_rs_1hop = _env_rs_1hop()
         self._pieces_override = int(os.getenv("B12X_PCIE_DMA_PIECES", "0"))
         self._a2a_chunks_override = int(os.getenv("B12X_PCIE_DMA_A2A_CHUNKS", "0"))
         self.min_bytes = 0
@@ -504,7 +538,11 @@ class PCIeDmaAllReduce:
         return 1
 
     def should_allreduce(self, inp: torch.Tensor) -> bool:
-        if self._closed or inp.device != self.device:
+        if (
+            self._closed
+            or not getattr(self, "all_reduce_capable", True)
+            or inp.device != self.device
+        ):
             return False
         if inp.dtype not in SUPPORTED_DTYPES:
             return False
@@ -817,6 +855,10 @@ class PCIeDmaAllReduce:
         self, inp: torch.Tensor, *, out: Optional[torch.Tensor], state
     ) -> torch.Tensor:
         state.require_runtime(self)
+        if not getattr(self, "all_reduce_capable", True):
+            raise ValueError(
+                "PCIeDmaAllReduce channel was initialized with all_reduce_capable=False (RS/AG-only)"
+            )
         torch.cuda.set_device(self.device)
         if not self.should_allreduce(inp):
             raise ValueError(
@@ -1437,7 +1479,145 @@ class PCIeDmaAllReduce:
 
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
+        use_1hop = world == 3 and getattr(self, "_use_rs_1hop", _env_rs_1hop())
         self._input_ready.record(main)
+
+        if use_1hop:
+            rs_ready = getattr(self, "_ag_ready", self._input_ready)
+
+            def slot_1hop(step: int, piece: int) -> int:
+                return (
+                    step * pieces + piece
+                    if use_memop
+                    else _A2A_DATA_FLAG_BASE + step * MAX_PIECES + piece
+                )
+
+            # All-peer entry handshake protects peer scratch/flags from any
+            # preceding ring collective (which only synchronizes ring neighbors)
+            # before any rank overwrites peer scratch slots 0..1.
+            if use_memop:
+                kernels.dma_memop_barrier_sys()
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    rslot = _MEMOP_DONE_TP4_FLAG_BASE + k
+                    kernels.dma_copy(self._flag_ptr(src_peer, rslot), const_one, 4)
+                kernels.dma_memop_wait_reset(
+                    [
+                        self._flag_ptr(rank, _MEMOP_DONE_TP4_FLAG_BASE + k)
+                        for k in range(steps)
+                    ]
+                )
+            else:
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    rslot = _A2A_READY_FLAG_BASE + k
+                    kernels.dma_set_flag(
+                        self._flag_ptr(src_peer, rslot),
+                        self._counter_ptr(self._send_counters, rslot),
+                    )
+                for k in range(steps):
+                    rslot = _A2A_READY_FLAG_BASE + k
+                    kernels.dma_wait_flag(
+                        self._flag_ptr(rank, rslot),
+                        self._counter_ptr(self._wait_counters, rslot),
+                    )
+
+            rs_ready.record(main)
+            copy_stream.wait_event(rs_ready)
+            if not use_memop:
+                flag_stream.wait_event(rs_ready)
+
+            # Push each peer's shard directly in 1 hop (k=0: +1, k=1: +2) using
+            # disjoint permutations per step (zero 2-to-1 PCIe incast), reading
+            # inp directly with zero store-and-forward wait or intermediate
+            # accum_scratch writes. Pipelining over pieces lets dma_add3 on
+            # piece p overlap with peer DMA pushes for piece p + 1.
+            for p in range(pieces):
+                for k in range(steps):
+                    dst_peer = (rank + 1 + k) % world
+                    fslot = slot_1hop(k, p)
+                    ev = copied[k * pieces + p]
+                    with torch.cuda.stream(copy_stream):
+                        kernels.dma_copy(
+                            recv_scratch_piece(dst_peer, k, p),
+                            in_piece_ptr(dst_peer, p),
+                            piece_bytes,
+                        )
+                        if use_memop:
+                            kernels.dma_copy(
+                                self._flag_ptr(dst_peer, fslot), const_one, 4
+                            )
+                        else:
+                            ev.record(copy_stream)
+                    if not use_memop:
+                        with torch.cuda.stream(flag_stream):
+                            flag_stream.wait_event(ev)
+                            kernels.dma_set_flag(
+                                self._flag_ptr(dst_peer, fslot),
+                                self._counter_ptr(self._send_counters, fslot),
+                            )
+
+                self._wait_flags((slot_1hop(0, p), slot_1hop(1, p)), use_memop)
+                # Reduce in canonical rank order (rank 0, rank 1, rank 2) in FP32
+                # with one final rounding: slot 0 holds (rank - 1) % 3 and slot 1
+                # holds (rank - 2) % 3.
+                own_ptr = in_piece_ptr(rank, p)
+                s0_ptr = recv_scratch_piece(rank, 0, p)
+                s1_ptr = recv_scratch_piece(rank, 1, p)
+                if rank == 0:
+                    a_ptr, b_ptr, c_ptr = own_ptr, s1_ptr, s0_ptr
+                elif rank == 1:
+                    a_ptr, b_ptr, c_ptr = s0_ptr, own_ptr, s1_ptr
+                else:
+                    a_ptr, b_ptr, c_ptr = s1_ptr, s0_ptr, own_ptr
+                kernels.dma_add3(
+                    out_piece_ptr(p),
+                    a_ptr,
+                    b_ptr,
+                    c_ptr,
+                    piece_elems,
+                    dtype_code,
+                )
+
+            # All-peer exit barrier guarantees both peers finished reading their
+            # scratch slots and resetting data flags before any rank enters a
+            # subsequent collective or graph replay.
+            main.wait_stream(copy_stream)
+            if use_memop:
+                kernels.dma_memop_barrier_sys()
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    dslot = _MEMOP_DONE_TP4_FLAG_BASE + 2 + k
+                    kernels.dma_copy(self._flag_ptr(src_peer, dslot), const_one, 4)
+                kernels.dma_memop_wait_reset(
+                    [
+                        self._flag_ptr(rank, _MEMOP_DONE_TP4_FLAG_BASE + 2 + k)
+                        for k in range(steps)
+                    ]
+                )
+            else:
+                main.wait_stream(flag_stream)
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    dslot = _A2A_DONE_FLAG_BASE + k
+                    kernels.dma_set_flag(
+                        self._flag_ptr(src_peer, dslot),
+                        self._counter_ptr(self._send_counters, dslot),
+                    )
+                for k in range(steps):
+                    dslot = _A2A_DONE_FLAG_BASE + k
+                    kernels.dma_wait_flag(
+                        self._flag_ptr(rank, dslot),
+                        self._counter_ptr(self._wait_counters, dslot),
+                    )
+            return out
+
+        if world > 2 and getattr(self, "_scratch_slots", 2 * (world - 1)) < 2 * world - 3:
+            raise ValueError(
+                "ring reduce_scatter for world_size > 2 requires at least "
+                f"{2 * world - 3} scratch slots (got {self._scratch_slots}); "
+                "enable B12X_PCIE_DMA_RS_1HOP=1 or allocate with all_reduce_capable=True"
+            )
         copy_stream.wait_event(self._input_ready)
         if not use_memop:
             flag_stream.wait_event(self._input_ready)
@@ -1645,6 +1825,9 @@ class PCIeDmaAllReduce:
             self._kernels.dma_sm_copy(scratch, scratch, 16)
             for dtype_code, elems in ((0, 8), (1, 8), (2, 4)):
                 self._kernels.dma_add(scratch, scratch, scratch, elems, dtype_code)
+                self._kernels.dma_add3(
+                    scratch, scratch, scratch, scratch, elems, dtype_code
+                )
                 self._kernels.dma_set_flag(
                     flag, self._counter_ptr(self._send_counters, slot)
                 )
@@ -1995,5 +2178,7 @@ class PCIeDmaAllReduce:
 __all__ = [
     "PCIE_DMA_AG_SUPPORTS_1HOP",
     "PCIE_DMA_AG_SUPPORTS_ASYMMETRIC_SHARDS",
+    "PCIE_DMA_RS_SUPPORTS_1HOP",
+    "PCIE_DMA_SUPPORTS_RS_AG_SLOTS",
     "PCIeDmaAllReduce",
 ]
