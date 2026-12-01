@@ -56,6 +56,8 @@ PCIE_DMA_AG_SUPPORTS_1HOP = True
 PCIE_DMA_AG_SUPPORTS_ASYMMETRIC_SHARDS = True
 PCIE_DMA_RS_SUPPORTS_1HOP = True
 PCIE_DMA_SUPPORTS_RS_AG_SLOTS = True
+PCIE_DMA_A2A_SUPPORTS_MEMOP = True
+PCIE_DMA_A2A_SUPPORTS_SM_LOCAL_COPY = True
 
 
 def _create_high_priority_stream(device: torch.device) -> torch.cuda.ExternalStream:
@@ -1715,51 +1717,100 @@ class PCIeDmaAllReduce:
         flag_stream = self._flag_stream
         copied = self._copied_events
 
+        use_memop = getattr(self, "_use_memop_sync", False)
+        const_one = self._const_one.data_ptr() if use_memop else 0
+
+        # Disjoint ready/done barrier slots in zero-SM stream-memop mode:
+        # - For world <= 3 (steps <= 2), mirror 1-hop all_gather / reduce_scatter
+        #   using _MEMOP_DONE_TP4_FLAG_BASE + step (ready) and + steps + step
+        #   (done), staying disjoint from ring done (FLAG_SLOTS - 2) and data
+        #   slots while matching the 1-hop TP3 layout (256..257 / 258..259).
+        # - For world >= 4, use _A2A_READY_FLAG_BASE / _A2A_DONE_FLAG_BASE so
+        #   all_to_all never collides with TP4's 12-slot _done_slot_tp4 ring
+        #   barrier (256..267) and scales cleanly up to world=10.
+        if use_memop and world <= 3:
+            ready_base = _MEMOP_DONE_TP4_FLAG_BASE
+            done_base = _MEMOP_DONE_TP4_FLAG_BASE + steps
+        else:
+            ready_base = _A2A_READY_FLAG_BASE
+            done_base = _A2A_DONE_FLAG_BASE
+
+        def data_slot(step: int, piece: int) -> int:
+            return (
+                step * pieces + piece
+                if use_memop
+                else _A2A_DATA_FLAG_BASE + step * MAX_PIECES + piece
+            )
+
         # Entry handshake across every peer prevents overwriting peer scratch
         # slots still being read by a preceding ring collective or replay,
-        # while overlapping the local self-copy on main.
-        for step in range(steps):
-            src_peer = (rank - 1 - step) % world
-            slot = _A2A_READY_FLAG_BASE + step
-            kernels.dma_set_flag(
-                self._flag_ptr(src_peer, slot),
-                self._counter_ptr(self._send_counters, slot),
+        # while overlapping the local self-copy on main via SM copy so local
+        # D2D traffic never serializes with peer PCIe Copy Engine transfers.
+        if use_memop:
+            kernels.dma_memop_barrier_sys()
+            for step in range(steps):
+                src_peer = (rank - 1 - step) % world
+                rslot = ready_base + step
+                kernels.dma_copy(self._flag_ptr(src_peer, rslot), const_one, 4)
+            if not in_place:
+                kernels.dma_sm_copy(
+                    out_base + rank * slice_bytes,
+                    in_base + rank * slice_bytes,
+                    slice_bytes,
+                )
+            kernels.dma_memop_wait_reset(
+                [self._flag_ptr(rank, ready_base + step) for step in range(steps)]
             )
-        if not in_place:
-            kernels.dma_copy(
-                out_base + rank * slice_bytes,
-                in_base + rank * slice_bytes,
-                slice_bytes,
-            )
-        for step in range(steps):
-            slot = _A2A_READY_FLAG_BASE + step
-            kernels.dma_wait_flag(
-                self._flag_ptr(rank, slot),
-                self._counter_ptr(self._wait_counters, slot),
-            )
+        else:
+            for step in range(steps):
+                src_peer = (rank - 1 - step) % world
+                rslot = ready_base + step
+                kernels.dma_set_flag(
+                    self._flag_ptr(src_peer, rslot),
+                    self._counter_ptr(self._send_counters, rslot),
+                )
+            if not in_place:
+                kernels.dma_sm_copy(
+                    out_base + rank * slice_bytes,
+                    in_base + rank * slice_bytes,
+                    slice_bytes,
+                )
+            for step in range(steps):
+                rslot = ready_base + step
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, rslot),
+                    self._counter_ptr(self._wait_counters, rslot),
+                )
 
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
-        flag_stream.wait_event(self._input_ready)
+        if not use_memop:
+            flag_stream.wait_event(self._input_ready)
 
         for p in range(pieces):
             for step in range(steps):
                 dst_peer = (rank + 1 + step) % world
                 ev = copied[step * pieces + p]
-                fslot = _A2A_DATA_FLAG_BASE + step * MAX_PIECES + p
+                fslot = data_slot(step, p)
                 with torch.cuda.stream(copy_stream):
                     kernels.dma_copy(
                         self._scratch_ptr(dst_peer, step) + p * piece_bytes,
                         in_base + dst_peer * slice_bytes + p * piece_bytes,
                         piece_bytes,
                     )
-                    ev.record(copy_stream)
-                with torch.cuda.stream(flag_stream):
-                    flag_stream.wait_event(ev)
-                    kernels.dma_set_flag(
-                        self._flag_ptr(dst_peer, fslot),
-                        self._counter_ptr(self._send_counters, fslot),
-                    )
+                    if use_memop:
+                        kernels.dma_copy(
+                            self._flag_ptr(dst_peer, fslot), const_one, 4
+                        )
+                    else:
+                        ev.record(copy_stream)
+                if not use_memop:
+                    with torch.cuda.stream(flag_stream):
+                        flag_stream.wait_event(ev)
+                        kernels.dma_set_flag(
+                            self._flag_ptr(dst_peer, fslot),
+                            self._counter_ptr(self._send_counters, fslot),
+                        )
 
         if in_place:
             # All outgoing reads from inp must finish before main overwrites out.
@@ -1768,32 +1819,39 @@ class PCIeDmaAllReduce:
         for p in range(pieces):
             for step in range(steps):
                 src_peer = (rank - 1 - step) % world
-                fslot = _A2A_DATA_FLAG_BASE + step * MAX_PIECES + p
-                kernels.dma_wait_flag(
-                    self._flag_ptr(rank, fslot),
-                    self._counter_ptr(self._wait_counters, fslot),
-                )
-                kernels.dma_copy(
+                fslot = data_slot(step, p)
+                self._wait_flags((fslot,), use_memop)
+                kernels.dma_sm_copy(
                     out_base + src_peer * slice_bytes + p * piece_bytes,
                     self._scratch_ptr(rank, step) + p * piece_bytes,
                     piece_bytes,
                 )
 
         main.wait_stream(copy_stream)
-        main.wait_stream(flag_stream)
-        for step in range(steps):
-            src_peer = (rank - 1 - step) % world
-            slot = _A2A_DONE_FLAG_BASE + step
-            kernels.dma_set_flag(
-                self._flag_ptr(src_peer, slot),
-                self._counter_ptr(self._send_counters, slot),
+        if use_memop:
+            kernels.dma_memop_barrier_sys()
+            for step in range(steps):
+                src_peer = (rank - 1 - step) % world
+                dslot = done_base + step
+                kernels.dma_copy(self._flag_ptr(src_peer, dslot), const_one, 4)
+            kernels.dma_memop_wait_reset(
+                [self._flag_ptr(rank, done_base + step) for step in range(steps)]
             )
-        for step in range(steps):
-            slot = _A2A_DONE_FLAG_BASE + step
-            kernels.dma_wait_flag(
-                self._flag_ptr(rank, slot),
-                self._counter_ptr(self._wait_counters, slot),
-            )
+        else:
+            main.wait_stream(flag_stream)
+            for step in range(steps):
+                src_peer = (rank - 1 - step) % world
+                dslot = done_base + step
+                kernels.dma_set_flag(
+                    self._flag_ptr(src_peer, dslot),
+                    self._counter_ptr(self._send_counters, dslot),
+                )
+            for step in range(steps):
+                dslot = done_base + step
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, dslot),
+                    self._counter_ptr(self._wait_counters, dslot),
+                )
         return out
 
     def _prime_prepared(self, state) -> None:

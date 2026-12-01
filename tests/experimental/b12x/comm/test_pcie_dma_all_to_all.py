@@ -276,6 +276,9 @@ class _RecordedDmaKernels:
     def dma_copy(self, dst: int, src: int, nbytes: int) -> None:
         self._ops.append(("copy", self._current_stream().name, dst, src, nbytes))
 
+    def dma_sm_copy(self, dst: int, src: int, nbytes: int) -> None:
+        self._ops.append(("sm_copy", self._current_stream().name, dst, src, nbytes))
+
     def dma_set_flag(self, flag_ptr: int, counter_ptr: int) -> None:
         self._ops.append(
             ("set_flag", self._current_stream().name, flag_ptr, counter_ptr)
@@ -284,6 +287,18 @@ class _RecordedDmaKernels:
     def dma_wait_flag(self, flag_ptr: int, counter_ptr: int) -> None:
         self._ops.append(
             ("wait_flag", self._current_stream().name, flag_ptr, counter_ptr)
+        )
+
+    def dma_memop_barrier_sys(self) -> None:
+        self._ops.append(("memop_barrier_sys", self._current_stream().name))
+
+    def dma_memop_wait_reset(self, flag_ptrs) -> None:
+        self._ops.append(
+            (
+                "memop_wait_reset",
+                self._current_stream().name,
+                tuple(int(p) for p in flag_ptrs),
+            )
         )
 
 
@@ -295,15 +310,17 @@ def _execute_simulated_all_to_all(
     pieces_override: int,
     iterations: int,
     monkeypatch: pytest.MonkeyPatch,
+    use_memop: bool = False,
 ) -> tuple[
     list[torch.Tensor], list[PCIeDmaAllReduce], list[list[tuple]], list[list[tuple]]
 ]:
     """Run all `world_size` ranks' `_run_prepared_all_to_all` over real CPU buffers.
 
-    Records each rank's emitted stream ops (`copy`, `set_flag`, `wait_flag`) and
-    executes them in valid cross-rank dependency order (ready -> send -> receive
-    -> done) so protocol bijections, slot uniqueness, in-place ordering, wire
-    bytes, and monotonic counters are verified end to end without CUDA hardware.
+    Records each rank's emitted stream ops (`copy`, `sm_copy`, `set_flag`,
+    `wait_flag`, `memop_barrier_sys`, `memop_wait_reset`) and executes them in
+    valid cross-rank dependency order (ready -> send -> receive -> done) so
+    protocol bijections, slot uniqueness, in-place ordering, wire bytes, and
+    monotonic/memop flags are verified end to end without CUDA hardware.
     """
     slice_bytes = inputs[0].numel() * inputs[0].element_size() // world_size
     shard_capacity = max(slice_bytes, 256)
@@ -315,6 +332,7 @@ def _execute_simulated_all_to_all(
     ]
     flags_base = [slab.data_ptr() for slab in slabs]
     scratch_base = [slab.data_ptr() + flags_bytes for slab in slabs]
+    const_ones = [torch.ones(1, dtype=torch.int32) for _ in range(world_size)]
 
     channels: list[PCIeDmaAllReduce] = []
     states: list[_DmaExecutionState] = []
@@ -333,6 +351,8 @@ def _execute_simulated_all_to_all(
         ch._pieces_override = pieces_override
         ch._closed = False
         ch._capture_context_depth = 0
+        ch._use_memop_sync = use_memop
+        ch._const_one = const_ones[r]
         ch._flags_base = list(flags_base)
         ch._scratch_base = list(scratch_base)
         ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
@@ -381,6 +401,14 @@ def _execute_simulated_all_to_all(
             f"flag mismatch at 0x{flag_ptr:x}: observed={flag.value}, expected={counter.value}"
         )
 
+    def _run_memop_wait_reset(flag_ptrs: tuple[int, ...]) -> None:
+        for flag_ptr in flag_ptrs:
+            flag = ctypes.c_uint32.from_address(flag_ptr)
+            assert flag.value == 1, (
+                f"memop flag mismatch at 0x{flag_ptr:x}: observed={flag.value}, expected=1"
+            )
+            flag.value = 0
+
     outputs: list[torch.Tensor] = []
     for iteration in range(iterations):
         iter_in = [inp.clone() for inp in inputs]
@@ -393,34 +421,51 @@ def _execute_simulated_all_to_all(
             ret = states[r].run_all_to_all(iter_in[r], out=iter_out[r])
             assert ret is iter_out[r]
 
-        # Phase 1: ready set_flags + local self-copy on main, then ready wait_flags.
-        # Split each rank's op stream at its natural phase boundaries and verify order.
+        # Phase 1: ready flags + local self-copy (SM copy) on main, then ready waits.
         peer_steps = world_size - 1
+        ready_flag_ptrs: set[int] = set()
         for r in range(world_size):
             ops = per_rank_ops[r]
             idx = 0
-            for _ in range(peer_steps):
-                op, stream_name, flag_ptr, counter_ptr = ops[idx]
-                assert op == "set_flag" and stream_name == "main"
-                _run_u32_publish(flag_ptr, counter_ptr)
+            if use_memop:
+                assert ops[idx] == ("memop_barrier_sys", "main")
                 idx += 1
+                for _ in range(peer_steps):
+                    op, stream_name, dst, src, nbytes = ops[idx]
+                    assert op == "copy" and stream_name == "main" and nbytes == 4
+                    assert dst not in ready_flag_ptrs
+                    ready_flag_ptrs.add(dst)
+                    ctypes.memmove(dst, src, nbytes)
+                    idx += 1
+            else:
+                for _ in range(peer_steps):
+                    op, stream_name, flag_ptr, counter_ptr = ops[idx]
+                    assert op == "set_flag" and stream_name == "main"
+                    _run_u32_publish(flag_ptr, counter_ptr)
+                    idx += 1
             if not in_place:
                 op, stream_name, dst, src, nbytes = ops[idx]
-                assert op == "copy" and stream_name == "main" and nbytes == slice_bytes
+                assert op == "sm_copy" and stream_name == "main" and nbytes == slice_bytes
                 ctypes.memmove(dst, src, nbytes)
                 idx += 1
 
         # Phase 2: ready waits across all ranks.
-        ready_end = peer_steps + (0 if in_place else 1)
+        ready_end = (1 if use_memop else 0) + peer_steps + (0 if in_place else 1)
         for r in range(world_size):
             ops = per_rank_ops[r]
-            for offset in range(peer_steps):
-                op, stream_name, flag_ptr, counter_ptr = ops[ready_end + offset]
-                assert op == "wait_flag" and stream_name == "main"
-                _run_u32_wait(flag_ptr, counter_ptr)
+            if use_memop:
+                op, stream_name, ptrs = ops[ready_end]
+                assert op == "memop_wait_reset" and stream_name == "main"
+                assert len(ptrs) == peer_steps
+                _run_memop_wait_reset(ptrs)
+            else:
+                for offset in range(peer_steps):
+                    op, stream_name, flag_ptr, counter_ptr = ops[ready_end + offset]
+                    assert op == "wait_flag" and stream_name == "main"
+                    _run_u32_wait(flag_ptr, counter_ptr)
 
-        # Phase 3: all outgoing peer copies on copy_stream + data flags on flag_stream.
-        send_start = ready_end + peer_steps
+        # Phase 3: all outgoing peer copies on copy_stream + data flags.
+        send_start = ready_end + (1 if use_memop else peer_steps)
         send_end = send_start
         while send_end < len(per_rank_ops[0]) and per_rank_ops[0][send_end][1] in (
             "copy",
@@ -435,10 +480,21 @@ def _execute_simulated_all_to_all(
                 if op_tuple[0] == "copy":
                     _, stream_name, dst, src, nbytes = op_tuple
                     assert stream_name == "copy"
-                    written_dst_ranges.append((dst, dst + nbytes))
-                    ctypes.memmove(dst, src, nbytes)
-                    peer_wire_bytes += nbytes
+                    if use_memop and nbytes == 4 and src == const_ones[r].data_ptr():
+                        assert dst not in written_flag_ptrs, (
+                            "duplicate memop data flag write"
+                        )
+                        assert dst not in ready_flag_ptrs, (
+                            "data flag aliases ready flag"
+                        )
+                        written_flag_ptrs.add(dst)
+                        ctypes.memmove(dst, src, nbytes)
+                    else:
+                        written_dst_ranges.append((dst, dst + nbytes))
+                        ctypes.memmove(dst, src, nbytes)
+                        peer_wire_bytes += nbytes
                 else:
+                    assert not use_memop
                     op, stream_name, flag_ptr, counter_ptr = op_tuple
                     assert op == "set_flag" and stream_name == "flag"
                     assert flag_ptr not in written_flag_ptrs, (
@@ -456,33 +512,64 @@ def _execute_simulated_all_to_all(
         ):
             assert prev_end <= next_start
 
-        # Phase 4: receive waits + scratch->out copies on main.
+        # Phase 4: receive waits + scratch->out SM copies on main.
         recv_start = send_end
-        done_start = len(per_rank_ops[0]) - 2 * peer_steps
+        done_ops = (peer_steps + 2) if use_memop else (2 * peer_steps)
+        done_start = len(per_rank_ops[0]) - done_ops
         for r in range(world_size):
             ops = per_rank_ops[r][recv_start:done_start]
             assert len(ops) == (send_end - send_start)
             for k in range(0, len(ops), 2):
-                w_op, w_stream, flag_ptr, counter_ptr = ops[k]
-                c_op, c_stream, dst, src, nbytes = ops[k + 1]
-                assert w_op == "wait_flag" and w_stream == "main"
-                assert c_op == "copy" and c_stream == "main"
-                _run_u32_wait(flag_ptr, counter_ptr)
-                ctypes.memmove(dst, src, nbytes)
+                if use_memop:
+                    w_op, w_stream, ptrs = ops[k]
+                    c_op, c_stream, dst, src, nbytes = ops[k + 1]
+                    assert w_op == "memop_wait_reset" and w_stream == "main"
+                    assert len(ptrs) == 1
+                    assert c_op == "sm_copy" and c_stream == "main"
+                    _run_memop_wait_reset(ptrs)
+                    ctypes.memmove(dst, src, nbytes)
+                else:
+                    w_op, w_stream, flag_ptr, counter_ptr = ops[k]
+                    c_op, c_stream, dst, src, nbytes = ops[k + 1]
+                    assert w_op == "wait_flag" and w_stream == "main"
+                    assert c_op == "sm_copy" and c_stream == "main"
+                    _run_u32_wait(flag_ptr, counter_ptr)
+                    ctypes.memmove(dst, src, nbytes)
 
         # Phase 5: exit done barrier across all ranks.
-        for r in range(world_size):
-            for op, stream_name, flag_ptr, counter_ptr in per_rank_ops[r][
-                done_start : done_start + peer_steps
-            ]:
-                assert op == "set_flag" and stream_name == "main"
-                _run_u32_publish(flag_ptr, counter_ptr)
-        for r in range(world_size):
-            for op, stream_name, flag_ptr, counter_ptr in per_rank_ops[r][
-                done_start + peer_steps :
-            ]:
-                assert op == "wait_flag" and stream_name == "main"
-                _run_u32_wait(flag_ptr, counter_ptr)
+        done_flag_ptrs: set[int] = set()
+        if use_memop:
+            for r in range(world_size):
+                ops = per_rank_ops[r][done_start:]
+                assert ops[0] == ("memop_barrier_sys", "main")
+                for op, stream_name, dst, src, nbytes in ops[1 : 1 + peer_steps]:
+                    assert op == "copy" and stream_name == "main" and nbytes == 4
+                    assert dst not in done_flag_ptrs
+                    assert dst not in ready_flag_ptrs, "done flag aliases ready flag"
+                    assert dst not in written_flag_ptrs, "done flag aliases data flag"
+                    done_flag_ptrs.add(dst)
+                    ctypes.memmove(dst, src, nbytes)
+            for r in range(world_size):
+                op, stream_name, ptrs = per_rank_ops[r][-1]
+                assert op == "memop_wait_reset" and stream_name == "main"
+                assert len(ptrs) == peer_steps
+                _run_memop_wait_reset(ptrs)
+            # Every memop flag slot on every rank must be reset to 0 after exit!
+            for r in range(world_size):
+                assert int(slabs[r][:flags_bytes].sum().item()) == 0
+        else:
+            for r in range(world_size):
+                for op, stream_name, flag_ptr, counter_ptr in per_rank_ops[r][
+                    done_start : done_start + peer_steps
+                ]:
+                    assert op == "set_flag" and stream_name == "main"
+                    _run_u32_publish(flag_ptr, counter_ptr)
+            for r in range(world_size):
+                for op, stream_name, flag_ptr, counter_ptr in per_rank_ops[r][
+                    done_start + peer_steps :
+                ]:
+                    assert op == "wait_flag" and stream_name == "main"
+                    _run_u32_wait(flag_ptr, counter_ptr)
 
         # Verify bit-exact output on every rank and iteration.
         for dst_rank in range(world_size):
@@ -499,12 +586,14 @@ def _execute_simulated_all_to_all(
 @pytest.mark.parametrize("in_place", [False, True])
 @pytest.mark.parametrize("pieces_override", [1, 2])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.uint8])
+@pytest.mark.parametrize("use_memop", [False, True])
 def test_all_to_all_multi_rank_protocol_simulation(
     monkeypatch: pytest.MonkeyPatch,
     world_size: int,
     in_place: bool,
     pieces_override: int,
     dtype: torch.dtype,
+    use_memop: bool,
 ) -> None:
     # Use 1 MiB slices when pieces_override == 2 so _pick_a2a_pieces chooses 2 pieces.
     slice_bytes = (1 << 20) if pieces_override == 2 else 256
@@ -522,17 +611,27 @@ def test_all_to_all_multi_rank_protocol_simulation(
         pieces_override=pieces_override,
         iterations=3,
         monkeypatch=monkeypatch,
+        use_memop=use_memop,
     )
 
     for ch, ev_log in zip(channels, events, strict=True):
-        # Monotonic counters stayed in lockstep across all 3 iterations.
-        assert torch.equal(ch._send_counters, ch._wait_counters)
-        assert int(ch._send_counters.max().item()) == 3
-        # Auxiliary streams forked from input_ready and joined back to main.
-        assert ("wait_event", "copy", "input_ready") in ev_log
-        assert ("wait_event", "flag", "input_ready") in ev_log
-        assert ("wait_stream", "main", "copy") in ev_log
-        assert ("wait_stream", "main", "flag") in ev_log
+        if use_memop:
+            # Zero-SM memop mode never touches monotonic SM counters or flag_stream.
+            assert int(ch._send_counters.max().item()) == 0
+            assert int(ch._wait_counters.max().item()) == 0
+            assert ("wait_event", "copy", "input_ready") in ev_log
+            assert ("wait_event", "flag", "input_ready") not in ev_log
+            assert ("wait_stream", "main", "copy") in ev_log
+            assert ("wait_stream", "main", "flag") not in ev_log
+        else:
+            # Monotonic counters stayed in lockstep across all 3 iterations.
+            assert torch.equal(ch._send_counters, ch._wait_counters)
+            assert int(ch._send_counters.max().item()) == 3
+            # Auxiliary streams forked from input_ready and joined back to main.
+            assert ("wait_event", "copy", "input_ready") in ev_log
+            assert ("wait_event", "flag", "input_ready") in ev_log
+            assert ("wait_stream", "main", "copy") in ev_log
+            assert ("wait_stream", "main", "flag") in ev_log
         if in_place:
             # In-place waits on copy_stream twice: once before receive copies and once at drain.
             assert ev_log.count(("wait_stream", "main", "copy")) == 2
