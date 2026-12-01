@@ -449,9 +449,9 @@ def test_dcp_gather_rank_major_out_contracts_cpu():
     ):
         assert "self._rank_major_out" in inspect.getsource(fn)
 
-    # Compile spec bumped cleanly to v17 with rank_major_out label.
+    # Compile spec bumped cleanly to v18 (Wave 21 FIX-1 coherence) with rank_major_out label.
     comp_src = inspect.getsource(dcp_cute._get_compiled_all_gather_heads)
-    assert '"comm.pcie.dcp_a2a.all_gather_heads",\n            17,' in comp_src
+    assert '"comm.pcie.dcp_a2a.all_gather_heads",\n            18,' in comp_src
     assert '"rank_major_out"' in comp_src
 
     # Preparation query_from_runtime + validation + selected/word_exchange guard.
@@ -858,9 +858,9 @@ def test_multiquery_mxfp4_1024t_merge_and_actual_q_contracts_cpu():
         assert "for ql in cutlass.range(self.q_tile, unroll=1):" not in local_src
 
     prep_src = inspect.getsource(prep)
-    assert '"attention.indexer.mxfp4_multiquery_local", 12' in prep_src
+    assert '"attention.indexer.mxfp4_multiquery_local", 13' in prep_src
     assert '"attention.indexer.mxfp4_multiquery_merge", 9' in prep_src
-    assert '"attention.indexer.mxfp4_mq_hier_local", 12' in prep_src
+    assert '"attention.indexer.mxfp4_mq_hier_local", 13' in prep_src
 
 
 @pytest.mark.parametrize("ctas", [1, 2, 3, 4, 8, 16])

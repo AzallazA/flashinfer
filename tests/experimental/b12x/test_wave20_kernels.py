@@ -88,11 +88,11 @@ def test_u1_pr191_csf_inline_zero_sts_and_local_guards_cpu():
     assert "skip_zero_scatter" in dyn_src
     assert "reserve_sms" in dyn_src
 
-    # Compile spec and tuning contract bumps for #191.
+    # Compile spec and tuning contract bumps (#191 + Wave 21 P4/#197).
     import re
 
-    assert re.search(r'"moe\.w4a8_compact_micro[^"]*",\s*42', inspect.getsource(w4a8_compact_micro)) or "42" in inspect.getsource(w4a8_compact_micro)
-    assert re.search(r'"integration\.tp_moe\.dynamic",\s*30', inspect.getsource(moe_impl))
+    assert re.search(r'"moe\.w4a8\.compact_micro[^"]*",\s*43', inspect.getsource(w4a8_compact_micro)) or "43" in inspect.getsource(w4a8_compact_micro)
+    assert re.search(r'"integration\.tp_moe\.dynamic",\s*31', inspect.getsource(moe_impl))
     assert moe_tuning.TUNING.candidate_contract_version == 76
 
 
@@ -167,10 +167,11 @@ def test_u5_pr194_defect_fixes_pr196_cache_and_15945f89_guard_cpu():
     assert "ContextVar" in cp_src
     assert "_TRITON_HOOK" in cp_src
 
-    # #196: per-experts immutable weight view cache exists and is reused in binding ops
-    assert hasattr(moe_prep, "_EXPERTS_WEIGHT_VIEWS_CACHE")
-    assert "_EXPERTS_WEIGHT_VIEWS_CACHE" in inspect.getsource(moe_binding)
-    assert "_EXPERTS_WEIGHT_VIEWS_CACHE" in inspect.getsource(moe_prep)
+    # #196 (final upstream a739c4cf): per-experts immutable _weight_views_cache
+    # when scale_buffers is empty, cleared in release_weight_views, and capture guard.
+    assert "_weight_views_cache" in inspect.getsource(moe_binding)
+    assert "release_weight_views" in inspect.getsource(moe_binding)
+    assert "is_current_stream_capturing" in inspect.getsource(moe_impl)
 
     # 15945f89 guard: ReadOnlyFnPartialM8 & ReadOnlyFnPartial keep griddepcontrol_wait()
     # before residual_out load, spec v3 untouched.
@@ -307,8 +308,8 @@ def test_v5_p6_dense_gemm_vectorized_sc_and_wo_autotuning_cpu(monkeypatch):
     wo_src = inspect.getsource(wo_mxfp8)
     assert "include_scale_rows" in wo_src or "inv_rope_no_scale_rows" in wo_src
 
-    # SM120 dense autotuning search space (B12X_WO_DENSE_AUTOTUNE default=1)
-    assert wo_tuning.TUNING.candidate_contract_version == 11
+    # SM120 dense autotuning search space (B12X_WO_DENSE_AUTOTUNE default=1, Wave 21 v12)
+    assert wo_tuning.TUNING.candidate_contract_version == 12
     device = SimpleNamespace(compute_capability=(12, 0), sm_count=188)
 
     monkeypatch.delenv("B12X_WO_DENSE_AUTOTUNE", raising=False)
@@ -574,14 +575,14 @@ def test_p5_d5_dsa_indexer_tuning_smem_and_eff_ctas_cpu(monkeypatch):
         assert sh <= hierarchical_fused._MULTIQUERY_MAX_SMEM_BYTES
         assert qt * h.tile_blocks <= h.threads
 
-    # Kernel source contracts: dynamic eff_ctas, evict_first K loads > 16384,
+    # Kernel source contracts: dynamic eff_ctas, L2-aware evict_k (Wave 21 P1),
     # reverse LPT group dispatch, Uint16 hist/out_slots, head_tile unrolling.
     for cls in (mxfp4.MultiQueryFusedMXFP4, hierarchical_fused.MultiQueryHierarchicalMXFP4):
         lsrc = inspect.getsource(cls.local_kernel)
         assert "group = num_groups - Int32(1) - (block // Int32(self.ctas))" in lsrc
         assert "eff_ctas = cutlass.max(" in lsrc
         assert "if partition >= eff_ctas:" in lsrc
-        assert "evict_k = max_extent > Int32(16384)" in lsrc
+        assert "evict_k =" in lsrc and "num_groups <= Int32(2)" in lsrc
         assert "for head_tile in cutlass.range_constexpr(num_ht):" in lsrc
         assert "Uint16, cute.make_layout((1025,))" in lsrc
         assert "Uint16, cute.make_layout((512,))" in lsrc
@@ -599,11 +600,11 @@ def test_p5_d5_dsa_indexer_tuning_smem_and_eff_ctas_cpu(monkeypatch):
     # _load_k_token_v4 uses ld_global_cs_v4_u32
     assert "ld_global_cs_v4_u32" in inspect.getsource(mxfp4._load_k_token_v4)
 
-    # Compile spec bumps: local 11->12, merge/merge_expand 8->9
+    # Compile spec bumps: local 12->13 (Wave 21), merge/merge_expand 9
     psrc = inspect.getsource(prep)
-    assert '"attention.indexer.mxfp4_multiquery_local", 12' in psrc
+    assert '"attention.indexer.mxfp4_multiquery_local", 13' in psrc
     assert '"attention.indexer.mxfp4_multiquery_merge", 9' in psrc
-    assert '"attention.indexer.mxfp4_mq_hier_local", 12' in psrc
+    assert '"attention.indexer.mxfp4_mq_hier_local", 13' in psrc
     assert '"attention.indexer.mxfp4_mq_hier_merge_expand", 9' in psrc
 
     # Exhaustive eff_ctas partition tiling & packed red.shared.add.u32 arithmetic
