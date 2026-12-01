@@ -7772,6 +7772,8 @@ class UnifiedPrefillMGKernel:
                                     n_hg=n_hg,
                                 )
                                 # Release cur_swa_buf immediately for IO tile t+2 / indexed handoff.
+                                # #198 WAR fence: ensure generic SMEM reads complete before async TMA reuse.
+                                cute.arch.fence_view_async_shared()
                                 cute.arch.mbarrier_arrive(
                                     mbar_base + Int32(8) + cur_swa_buf
                                 )
@@ -7871,6 +7873,7 @@ class UnifiedPrefillMGKernel:
                                 acc1_frag[at * 4 + 1] = acc1_swa_ep[at][1]
                                 acc1_frag[at * 4 + 2] = acc1_swa_ep[at][2]
                                 acc1_frag[at * 4 + 3] = acc1_swa_ep[at][3]
+                        cute.arch.fence_view_async_shared()
                         cute.arch.mbarrier_arrive(
                             mbar_base + Int32(8) + last_swa_buf_ep
                         )
@@ -7924,6 +7927,7 @@ class UnifiedPrefillMGKernel:
                                     barrier_id=1, number_of_threads=self.block_threads
                                 )
                             else:
+                                cute.arch.fence_view_async_shared()
                                 cute.arch.mbarrier_arrive(
                                     mbar_base + Int32(8) + buf_swa
                                 )
@@ -8072,6 +8076,8 @@ class UnifiedPrefillMGKernel:
                                     n_hg=n_hg,
                                 )
                                 # Release cur_slot immediately for IO tile t+3.
+                                # #198 WAR fence: ensure generic SMEM reads complete before async TMA reuse.
+                                cute.arch.fence_view_async_shared()
                                 cute.arch.mbarrier_arrive(
                                     mbar_base + Int32(5) + cur_slot
                                 )
