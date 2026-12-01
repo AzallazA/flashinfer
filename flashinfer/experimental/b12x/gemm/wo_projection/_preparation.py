@@ -208,8 +208,12 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     def ordinary_states(config, device):
         key = (
             device.identity,
+            config.wo_a_mma_tiler_mn,
+            config.wo_b_mma_tiler_mn,
             config.wo_a_tile_k,
             config.wo_b_tile_k,
+            config.wo_a_swap_ab,
+            config.wo_b_swap_ab,
             config.wo_a_evict_first,
             config.wo_b_evict_first,
             config.wo_a_large_m_unroll,
@@ -222,13 +226,17 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             from .._shared.wo_mxfp8 import _wo_a_mma_tiler
 
             a_tile = (
-                None
-                if query.dynamic_tokens
-                else _wo_a_mma_tiler(
-                    caps.max_tokens,
-                    rank=caps.rank,
-                    group_width=caps.group_width,
-                    groups=caps.groups,
+                config.wo_a_mma_tiler_mn
+                if config.wo_a_mma_tiler_mn is not None
+                else (
+                    None
+                    if query.dynamic_tokens
+                    else _wo_a_mma_tiler(
+                        caps.max_tokens,
+                        rank=caps.rank,
+                        group_width=caps.group_width,
+                        groups=caps.groups,
+                    )
                 )
             )
             a_query = DenseGemmQuery(
@@ -268,6 +276,8 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 )
             if config.wo_a_tile_k is not None:
                 a_options["_tile_k_override"] = config.wo_a_tile_k
+            if config.wo_a_swap_ab:
+                a_options["swap_ab"] = True
             if config.wo_a_large_m_unroll is not None:
                 a_options["_large_m_unroll_override"] = config.wo_a_large_m_unroll
             if config.wo_a_evict_first:
@@ -310,8 +320,12 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 )
                 a_lowering = _lower_query(a_query, device.identity, a_quant_options)
             b_options = {}
+            if config.wo_b_mma_tiler_mn is not None:
+                b_options["mma_tiler_mn"] = config.wo_b_mma_tiler_mn
             if config.wo_b_tile_k is not None:
                 b_options["_tile_k_override"] = config.wo_b_tile_k
+            if config.wo_b_swap_ab:
+                b_options["swap_ab"] = True
             if config.wo_b_large_m_unroll is not None:
                 b_options["_large_m_unroll_override"] = config.wo_b_large_m_unroll
             if config.wo_b_evict_first:
