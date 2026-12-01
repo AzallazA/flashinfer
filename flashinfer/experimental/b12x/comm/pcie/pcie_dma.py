@@ -366,6 +366,7 @@ class PCIeDmaAllReduce:
         self.all_reduce_capable = bool(all_reduce_capable) and steps >= full_slots
         flags_bytes = FLAG_SLOTS * FLAG_STRIDE
         slab_bytes = flags_bytes + steps * self.shard_capacity
+        self.slab_bytes = slab_bytes
         self._slab = PCIeOneshotAllReduce._allocate_shared_buffer(
             exchange_group, slab_bytes, zero_fill=True, ipc=self._ipc
         )
