@@ -100,20 +100,20 @@ def test_pr176_189_188_contracts_cpu(monkeypatch):
     assert '"norm.mhc.readonly_fn_partial", 3' in split_compile_src
     assert '"norm.mhc.split_finalize",\n                2,' in split_compile_src
 
-    # #188 SM120 hunks: decoupled .cs weight loads, NVFP4 evict_first >= 16384, WO chunks=64
+    # #188 + #193 SM120 hunks: decoupled .cs / 256-bit v8 weight loads, NVFP4 evict_first >= 16 MiB, WO chunks=64
     assert "ld_global_cs_v4_u32(" in inspect.getsource(
         _mxfp8_tc_gemv.MXFP8MultiRowTCGemvKernel.kernel
     )
-    assert '"gemm.blockscaled.mxfp8_tc_gemv", 10' in inspect.getsource(
+    assert '"gemm.blockscaled.mxfp8_tc_gemv", 14' in inspect.getsource(
         _mxfp8_tc_gemv._compile_mxfp8_tc_gemv_cached
     )
-    assert '"gemm.blockscaled.mxfp8_tc_gemv_rope", 6' in inspect.getsource(
+    assert '"gemm.blockscaled.mxfp8_tc_gemv_rope", 8' in inspect.getsource(
         _mxfp8_tc_gemv._compile_mxfp8_tc_gemv_rope_cached
     )
     assert "ld_global_cs_v4_u32(" in inspect.getsource(
         wo_tc.GroupedWoaTCGemvKernel.kernel
     )
-    assert '"gemm.wo_projection.grouped_woa_tc_gemv", 6' in inspect.getsource(
+    assert '"gemm.wo_projection.grouped_woa_tc_gemv", 10' in inspect.getsource(
         wo_tc._compile_grouped_woa_tc_gemv_cached
     )
 
@@ -121,11 +121,11 @@ def test_pr176_189_188_contracts_cpu(monkeypatch):
         n=32320, in_features=5120, padded_k=5120, max_m_tiles=1, split_k=1, warps=4, n_per_cta=64
     )
     narrow = _nvfp4_tc_gemv.NVFP4MultiRowTCGemvKernel(
-        n=8192, in_features=5120, padded_k=5120, max_m_tiles=1, split_k=1, warps=4, n_per_cta=64
+        n=4096, in_features=5120, padded_k=5120, max_m_tiles=1, split_k=1, warps=4, n_per_cta=64
     )
     assert wide.evict_first is True
     assert narrow.evict_first is False
-    assert '"gemm.blockscaled.nvfp4_tc_gemv", 7' in inspect.getsource(
+    assert '"gemm.blockscaled.nvfp4_tc_gemv", 8' in inspect.getsource(
         _nvfp4_tc_gemv._compile_nvfp4_tc_gemv_cached
     )
 
@@ -840,7 +840,7 @@ def test_multiquery_mxfp4_1024t_merge_and_actual_q_contracts_cpu():
     assert "block=(1024, 1, 1)" in merge_launch_src
 
     merge_kernel_src = inspect.getsource(mxfp4.MultiQueryFusedMXFP4.merge_kernel)
-    assert "(self.ctas + 1) // 2" in merge_kernel_src
+    assert "(eff_ctas + Int32(1)) // Int32(2)" in merge_kernel_src
     assert "half = tx >> Int32(9)" in merge_kernel_src
     assert "threads=1024" in merge_kernel_src
     assert "threads=512" not in merge_kernel_src
@@ -858,9 +858,9 @@ def test_multiquery_mxfp4_1024t_merge_and_actual_q_contracts_cpu():
         assert "for ql in cutlass.range(self.q_tile, unroll=1):" not in local_src
 
     prep_src = inspect.getsource(prep)
-    assert '"attention.indexer.mxfp4_multiquery_local", 11' in prep_src
-    assert '"attention.indexer.mxfp4_multiquery_merge", 8' in prep_src
-    assert '"attention.indexer.mxfp4_mq_hier_local", 11' in prep_src
+    assert '"attention.indexer.mxfp4_multiquery_local", 12' in prep_src
+    assert '"attention.indexer.mxfp4_multiquery_merge", 9' in prep_src
+    assert '"attention.indexer.mxfp4_mq_hier_local", 12' in prep_src
 
 
 @pytest.mark.parametrize("ctas", [1, 2, 3, 4, 8, 16])
