@@ -509,7 +509,7 @@ def pcie_arrive_and_wait(
 {sleep_line}            @!done bra wait_again;
         }}
         """,
-        "l,l,l,l",
+        "l,l,l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

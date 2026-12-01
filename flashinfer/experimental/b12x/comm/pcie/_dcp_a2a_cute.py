@@ -46,6 +46,7 @@ from ._cute_intrinsics import (
     ld_relaxed_sys_global_v4_u32,
     pack_f32x2_to_bf16x2,
     pack_f32x2_to_f16x2,
+    st_relaxed_sys_global_v4_u32,
     sync_threads_after_u32,
     unpack_bf16x2,
     unpack_f16x2,
@@ -102,7 +103,7 @@ _PREPARED_KIMI_TOPK_LAUNCHERS: set[int] = set()
 @cute.jit
 def _copy_16b(source: cute.Pointer, destination: cute.Pointer) -> None:
     values = ld_global_v4_u32(source.toint())
-    st_global_v4_u32(destination.toint(), *values)
+    st_relaxed_sys_global_v4_u32(destination.toint(), *values)
 
 
 @dsl_user_op
@@ -130,7 +131,8 @@ def _subset_pair_barrier(
     peers: tuple[int, ...],
     max_blocks: int,
 ) -> None:
-    """Per-block double-buffered barrier over a fixed rank subset (single-leader fence + acquire)."""
+    """Per-block double-buffered barrier over a fixed rank subset (all-warp release + acquire)."""
+    _membar_sys()
     cute.arch.sync_threads()
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -172,6 +174,7 @@ def _pair_signal_arrive(
     signals, self_signal: cute.Pointer, rank: int, partner: int, max_blocks: int
 ) -> Uint32:
     """Post per-block arrival to one cross-switch partner without waiting yet."""
+    _membar_sys()
     cute.arch.sync_threads()
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -1983,7 +1986,7 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                 values = ld_global_v4_u32(
                     (local_input + source_pack * Int64(4)).toint()
                 )
-                st_global_v4_u32(
+                st_relaxed_sys_global_v4_u32(
                     (
                         self._staging_words(staging[1 - self._rank])
                         + source_pack * Int64(4)
@@ -2068,7 +2071,9 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                 values = ld_global_v4_u32(
                     (local_input + source_pack * Int64(4)).toint()
                 )
-                st_global_v4_u32((own_stage + source_pack * Int64(4)).toint(), *values)
+                st_relaxed_sys_global_v4_u32(
+                    (own_stage + source_pack * Int64(4)).toint(), *values
+                )
                 st_global_v4_u32((output + output_pack * Int64(4)).toint(), *values)
             tile += warp_stride
 
@@ -3150,7 +3155,7 @@ def _get_compiled_lse_reduce_scatter(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            43,
+            44,
             cache_key,
             labels=(
                 "world_size",
@@ -3308,7 +3313,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            18,
+            19,
             key,
             labels=(
                 "world_size",
@@ -3467,7 +3472,7 @@ def _get_compiled_all_gather_pair(
                 if kimi_topk
                 else "comm.pcie.dcp_a2a.all_gather_pair"
             ),
-            3,
+            4,
             key,
             labels=(
                 "world_size",

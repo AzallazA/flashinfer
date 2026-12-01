@@ -33,6 +33,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
+from ._dcp_cute_common import _fence_acquire_sys
 from ._cute_intrinsics import (
     graph_epoch_arrive_serialized,
     ld_generic_f32,
@@ -96,7 +97,7 @@ def _ld_relaxed_sys_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
             T.i32(),
             [Int64(address).ir_value(loc=loc, ip=ip)],
             "ld.acquire.sys.global.u32 $0, [$1];",
-            "=r,l",
+            "=r,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -117,7 +118,7 @@ def _st_relaxed_sys_u32(address: Int64, value: Uint32, *, loc=None, ip=None) -> 
             Uint32(value).ir_value(loc=loc, ip=ip),
         ],
         "st.relaxed.sys.global.u32 [$0], $1;",
-        "l,r",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -134,7 +135,7 @@ def _fence_sc_sys(*, loc=None, ip=None) -> None:
         None,
         [],
         "fence.sc.sys;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -352,6 +353,7 @@ class _TwoShotLaunch:
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        _fence_sc_sys()
         cute.arch.barrier()
         if tidx < Int32(self._world_size):
             _fence_sc_sys()
@@ -392,6 +394,7 @@ class _TwoShotLaunch:
             while observed != value:
                 observed = _ld_relaxed_sys_u32(self_counter_address)
         cute.arch.barrier()
+        _fence_acquire_sys()
 
     @cute.jit
     def _load_accumulate_pack_global_nc(
@@ -788,7 +791,7 @@ def get_twoshot_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             f"comm.pcie.twoshot.{operation}",
-            2,
+            3,
             cache_key,
         ),
     )

@@ -37,12 +37,14 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
-from ._dcp_cute_common import _threadfence_sys
+from ._dcp_cute_common import _fence_acquire_sys, _threadfence_sys
 from ._cute_intrinsics import (
     add_bf16x2,
     graph_epoch_arrive_serialized,
     ld_relaxed_gpu_u32,
+    ld_relaxed_sys_global_v4_u32,
     pack_f32x2_to_bf16x2,
+    st_relaxed_sys_global_v4_u32,
     sync_threads_after_u32,
     unpack_bf16x2,
 )
@@ -74,7 +76,7 @@ def _ld_acquire_sys_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
             T.i32(),
             [Int64(address).ir_value(loc=loc, ip=ip)],
             "ld.acquire.sys.global.u32 $0, [$1];",
-            "=r,l",
+            "=r,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -251,6 +253,10 @@ class _TwoShotBf16Launch:
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        # Producer side: every warp drains its staging/peer stores to system
+        # scope before the CTA barrier so Warp 0's flag publish cannot overtake
+        # Warps 1..N on SM120.
+        _fence_sc_sys()
         cute.arch.barrier()
         if tidx < Int32(self._world_size):
             _fence_sc_sys()
@@ -289,12 +295,13 @@ class _TwoShotBf16Launch:
             _st_relaxed_sys_u32(peer_counter_address, value)
             # A relaxed load followed by the CTA barrier would not order this
             # block's later peer-data loads after the peer's release; the
-            # system-scope acquire does, and the CTA barrier extends it to
-            # every thread.
+            # system-scope acquire does, and the all-warp fence extends it to
+            # every warp on SM120.
             observed = _ld_acquire_sys_u32(self_counter_address)
             while observed != value:
                 observed = _ld_acquire_sys_u32(self_counter_address)
         cute.arch.barrier()
+        _fence_acquire_sys()
 
     @cute.jit
     def _accumulate_words(
@@ -323,12 +330,22 @@ class _TwoShotBf16Launch:
         accumulator: cute.Tensor,
         address: Int64,
     ) -> None:
-        words = _ld_generic_v4_u32(address)
+        words = ld_relaxed_sys_global_v4_u32(address)
         self._accumulate_words(accumulator, words)
 
     @cute.jit
     def _store_pack(self, output_address: Int64, accumulator: cute.Tensor) -> None:
         st_global_v4_u32(
+            output_address,
+            pack_f32x2_to_bf16x2(accumulator[0], accumulator[1]),
+            pack_f32x2_to_bf16x2(accumulator[2], accumulator[3]),
+            pack_f32x2_to_bf16x2(accumulator[4], accumulator[5]),
+            pack_f32x2_to_bf16x2(accumulator[6], accumulator[7]),
+        )
+
+    @cute.jit
+    def _store_pack_sys(self, output_address: Int64, accumulator: cute.Tensor) -> None:
+        st_relaxed_sys_global_v4_u32(
             output_address,
             pack_f32x2_to_bf16x2(accumulator[0], accumulator[1]),
             pack_f32x2_to_bf16x2(accumulator[2], accumulator[3]),
@@ -480,7 +497,7 @@ class _TwoShotBf16Launch:
                         addend_address,
                         (source_pack + index) * Int64(16),
                     )
-                    _st_generic_v4_u32(
+                    st_relaxed_sys_global_v4_u32(
                         destination_payload + index * Int64(16),
                         words[0],
                         words[1],
@@ -563,9 +580,8 @@ class _TwoShotBf16Launch:
                 ):
                     index = first_index + Int64(iteration) * Int64(self._threads)
                     if Int64(source_rank) * shard_packs + index < total_packs:
-                        # Generic addressing serves both the local payload and the
-                        # IPC-mapped peer slabs.
-                        words = _ld_generic_v4_u32(
+                        # System-scope load prevents stale L1 lines on IPC slabs.
+                        words = ld_relaxed_sys_global_v4_u32(
                             source_payload_base + index * Int64(16)
                         )
                         st_global_v4_u32(
@@ -697,7 +713,7 @@ def get_twoshot_bf16_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             f"comm.pcie.twoshot_bf16.{operation}",
-            4,
+            5,
             cache_key,
         ),
     )
@@ -937,7 +953,7 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
         accumulator: cute.Tensor,
         address: Int64,
     ) -> None:
-        words = ld_global_v4_u32(address)
+        words = ld_relaxed_sys_global_v4_u32(address)
         self._accumulate_words(accumulator, words)
 
     @cute.kernel
@@ -1070,7 +1086,7 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
                         words = self._load_payload_pack(
                             payload_address, addend_address, pack * Int64(16)
                         )
-                        st_global_v4_u32(
+                        st_relaxed_sys_global_v4_u32(
                             self_base + pack * Int64(16),
                             words[0],
                             words[1],
@@ -1112,14 +1128,16 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
                             self._select_address(staging, Int32(source_rank))
                             + staging_slot_offset
                         )
-                        peer_words.append(ld_global_v4_u32(peer_base + pack_offset))
+                        peer_words.append(
+                            ld_relaxed_sys_global_v4_u32(peer_base + pack_offset)
+                        )
                     self._accumulate_words(accumulator, local_words)
                     for peer_index in cutlass.range_constexpr(self._world_size - 1):
                         self._accumulate_words(accumulator, peer_words[peer_index])
                     self._store_pack(
                         output_address + (shard_base + index) * Int64(16), accumulator
                     )
-                    self._store_pack(
+                    self._store_pack_sys(
                         self_base + reduced_offset + index * Int64(16), accumulator
                     )
                 index += grid_threads
@@ -1151,7 +1169,7 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
                             + staging_slot_offset
                             + reduced_offset
                         )
-                        w0, w1, w2, w3 = ld_global_v4_u32(
+                        w0, w1, w2, w3 = ld_relaxed_sys_global_v4_u32(
                             peer_reduced + index * Int64(16)
                         )
                     peer_words.append((w0, w1, w2, w3))
@@ -1280,7 +1298,7 @@ def _get_twoshot_bf16_allreduce_launcher_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.twoshot_bf16.all_reduce_pull",
-            8,
+            9,
             cache_key,
         ),
     )

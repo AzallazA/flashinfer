@@ -27,7 +27,7 @@ def _threadfence_sys(*, loc=None, ip=None):
         None,
         [],
         "fence.sc.sys;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -42,7 +42,7 @@ def _membar_sys(*, loc=None, ip=None) -> None:
         None,
         [],
         "membar.sys;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -57,7 +57,7 @@ def _fence_acquire_sys(*, loc=None, ip=None) -> None:
         None,
         [],
         "fence.acquire.sys;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -81,7 +81,7 @@ def _store_relaxed_sys_u32(
             ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
         ],
         "st.relaxed.sys.global.u32 [$1], $0;",
-        "r,l",
+        "r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -102,7 +102,7 @@ def _load_relaxed_sys_u32(
             T.i32(),
             [ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
             "ld.acquire.sys.global.u32 $0, [$1];",
-            "=r,l",
+            "=r,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -124,7 +124,7 @@ def _load_acquire_sys_u32(
             T.i32(),
             [ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
             "ld.acquire.sys.global.u32 $0, [$1];",
-            "=r,l",
+            "=r,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -144,6 +144,10 @@ def block_pair_barrier(
     max_blocks: int,
 ) -> None:
     """Match the native per-block, per-peer double-buffered barrier."""
+    # Producer side: every warp flushes its own global/PCIe staging stores to
+    # system scope BEFORE the CTA barrier so Warp 0's peer flag publish cannot
+    # overtake Warps 1..N's remote/local writes on SM120.
+    _membar_sys()
     cute.arch.sync_threads()
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()

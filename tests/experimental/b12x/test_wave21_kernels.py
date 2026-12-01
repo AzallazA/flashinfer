@@ -51,33 +51,64 @@ import torch
 
 def test_fix1_dcp_a2a_sm120_coherence_contracts_cpu():
     from b12x.comm.pcie import (
+        _cute_intrinsics as pcie_intr,
         _dcp_a2a_cute as dcp_a2a,
         _dcp_cute_common as dcp_common,
         _dcp_topk_cute as dcp_topk,
+        _oneshot_cute as oneshot,
         _runtime_gather_cute as rt_gather,
+        _twoshot_bf16_cute as twoshot_bf16,
+        _twoshot_cute as twoshot_fp8,
     )
 
-    # block_pair_barrier must emit _fence_acquire_sys() immediately after sync_threads()
+    # Producer + consumer system-scope fences on all warps in block_pair_barrier
     bpb_src = inspect.getsource(dcp_common.block_pair_barrier)
+    assert "_membar_sys()" in bpb_src
     assert "cute.arch.sync_threads()" in bpb_src
     assert "_fence_acquire_sys()" in bpb_src
-    assert bpb_src.index("cute.arch.sync_threads()") < bpb_src.index(
+    assert bpb_src.index("_membar_sys()") < bpb_src.index("cute.arch.sync_threads()")
+    assert bpb_src.rindex("cute.arch.sync_threads()") < bpb_src.index(
         "_fence_acquire_sys()"
     )
 
-    # _subset_pair_barrier and _pair_signal_wait must also emit _fence_acquire_sys()
+    # Compiler memory clobbers on all system-scope primitives
+    for fn in (
+        dcp_common._threadfence_sys,
+        dcp_common._membar_sys,
+        dcp_common._fence_acquire_sys,
+        dcp_common._store_relaxed_sys_u32,
+        dcp_common._load_relaxed_sys_u32,
+        dcp_common._load_acquire_sys_u32,
+        pcie_intr.pcie_arrive_and_wait,
+        twoshot_fp8._fence_sc_sys,
+        twoshot_fp8._ld_relaxed_sys_u32,
+        twoshot_fp8._st_relaxed_sys_u32,
+        twoshot_bf16._ld_acquire_sys_u32,
+    ):
+        assert "~{memory}" in inspect.getsource(fn)
+
+    # _subset_pair_barrier, _pair_signal_arrive, _pair_signal_wait symmetry
+    assert "_membar_sys()" in inspect.getsource(dcp_a2a._subset_pair_barrier)
+    assert "_membar_sys()" in inspect.getsource(dcp_a2a._pair_signal_arrive)
     for fn in (dcp_a2a._subset_pair_barrier, dcp_a2a._pair_signal_wait):
         assert "_fence_acquire_sys()" in inspect.getsource(fn)
 
-    # All peer/staging gather/push/pair data planes use ld_relaxed_sys_global_v4_u32
-    # directly or via _copy_16b_addr (local_input reads stay normal global loads).
+    # Staging stores use st_relaxed_sys_global_v4_u32 and peer/staging reads use
+    # ld_relaxed_sys_global_v4_u32 across DCP, TwoShot BF16, and OneShot.
+    assert "st_relaxed_sys_global_v4_u32" in inspect.getsource(dcp_a2a._copy_16b)
     assert "ld_relaxed_sys_global_v4_u32" in inspect.getsource(dcp_a2a._copy_16b_addr)
     assert "ld_global_v4_u32(" not in inspect.getsource(dcp_a2a._copy_16b_addr)
+    assert "st_relaxed_sys_global_v4_u32(" in inspect.getsource(
+        dcp_a2a._AllGatherHeadsLaunch._gather_push_tp2
+    )
     assert "_copy_16b_addr(" in inspect.getsource(
         dcp_a2a._AllGatherHeadsLaunch._gather_push_tp2
     )
     assert "_copy_16b_addr(" in inspect.getsource(
         dcp_a2a._AllGatherHeadsLaunch._gather_push_generic
+    )
+    assert "st_relaxed_sys_global_v4_u32(" in inspect.getsource(
+        dcp_a2a._AllGatherHeadsLaunch._gather_pull_generic
     )
     for fn in (
         dcp_a2a._AllGatherHeadsLaunch._gather_pull_generic,
@@ -89,20 +120,47 @@ def test_fix1_dcp_a2a_sm120_coherence_contracts_cpu():
         dcp_a2a._AllGatherPairLaunch.kernel
     )
 
-    # Compile spec bumps across all coherence-affected DCP kernels
+    # Sibling barriers in TwoShot and OneShot enforce all-warp producer + consumer fences
+    for bar_fn, prod_sym in (
+        (twoshot_bf16._TwoShotBf16Launch._barrier, "_fence_sc_sys()"),
+        (twoshot_fp8._TwoShotLaunch._barrier, "_fence_sc_sys()"),
+        (oneshot._OneshotLaunch._multi_gpu_barrier, "_membar_sys()"),
+        (oneshot._FusedOneshotLaunch._multi_gpu_barrier, "_membar_sys()"),
+        (oneshot._FusedOneshotLaunch._tp8_island_barrier, "_membar_sys()"),
+        (oneshot._FusedOneshotLaunch._tp8_owner_pair_barrier, "_membar_sys()"),
+    ):
+        src = inspect.getsource(bar_fn)
+        assert prod_sym in src
+        assert "_fence_acquire_sys()" in src
+        sync_tok = "cute.arch.barrier()" if "cute.arch.barrier()" in src else "cute.arch.sync_threads()"
+        assert src.index(prod_sym) < src.index(sync_tok)
+        assert src.rindex(sync_tok) < src.index("_fence_acquire_sys()")
+
+    # Compile spec bumps across all coherence-affected PCIe comm kernels
     a2a_src = inspect.getsource(dcp_a2a)
-    assert '"comm.pcie.dcp_a2a.lse_reduce_scatter",\n            43,' in a2a_src
-    assert '"comm.pcie.dcp_a2a.all_gather_heads",\n            18,' in a2a_src
+    assert '"comm.pcie.dcp_a2a.lse_reduce_scatter",\n            44,' in a2a_src
+    assert '"comm.pcie.dcp_a2a.all_gather_heads",\n            19,' in a2a_src
     pair_src = inspect.getsource(dcp_a2a._get_compiled_all_gather_pair)
     assert '"comm.pcie.dcp_a2a.all_gather_pair_kimi_topk"' in pair_src
     assert '"comm.pcie.dcp_a2a.all_gather_pair"' in pair_src
-    assert re.search(r"else \"comm\.pcie\.dcp_a2a\.all_gather_pair\"\s*\),\s*3,", pair_src)
-    assert '"comm.pcie.dcp_topk.owner_stage",\n            9,' in inspect.getsource(
+    assert re.search(r"else \"comm\.pcie\.dcp_a2a\.all_gather_pair\"\s*\),\s*4,", pair_src)
+    assert '"comm.pcie.dcp_topk.owner_stage",\n            10,' in inspect.getsource(
         dcp_topk
     )
-    assert '"comm.pcie.selected_gather",\n            23,' in inspect.getsource(
+    assert '"comm.pcie.selected_gather",\n            24,' in inspect.getsource(
         rt_gather
     )
+    assert 'f"comm.pcie.twoshot_bf16.{operation}",\n            5,' in inspect.getsource(
+        twoshot_bf16
+    )
+    assert '"comm.pcie.twoshot_bf16.all_reduce_pull",\n            9,' in inspect.getsource(
+        twoshot_bf16
+    )
+    assert 'f"comm.pcie.twoshot.{operation}",\n            3,' in inspect.getsource(
+        twoshot_fp8
+    )
+    assert '"comm.pcie.oneshot", 10,' in inspect.getsource(oneshot)
+    assert '"comm.pcie.oneshot_fused_rmsnorm", 13,' in inspect.getsource(oneshot)
 
 
 # ---------------------------------------------------------------------------

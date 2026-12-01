@@ -32,6 +32,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
+from ._dcp_cute_common import _fence_acquire_sys, _membar_sys
 from ._cute_intrinsics import (
     add_bf16x2,
     add_rn_f32,
@@ -287,7 +288,7 @@ class _PackedMath:
         address: Int64,
         initialize: cutlass.Constexpr[bool],
     ) -> None:
-        words = ld_global_v4_u32(address)
+        words = ld_relaxed_sys_global_v4_u32(address)
         self._accumulate_words(
             accumulator,
             words[0],
@@ -308,7 +309,7 @@ class _PackedMath:
         words = cute.make_rmem_tensor((self._world_size * 4,), cutlass.Uint32)
         for peer_index in cutlass.range_constexpr(self._world_size):
             peer_rank = (self._rank + peer_index) % self._world_size
-            loaded = ld_global_v4_u32(Int64(peer_ptrs[peer_rank]) + offset)
+            loaded = ld_relaxed_sys_global_v4_u32(Int64(peer_ptrs[peer_rank]) + offset)
             for word in cutlass.range_constexpr(4):
                 words[peer_rank * 4 + word] = loaded[word]
         for source_rank in cutlass.range_constexpr(self._world_size):
@@ -348,7 +349,9 @@ class _PackedMath:
     @cute.jit
     def _copy_pack(self, source: Int64, destination: Int64) -> None:
         words = ld_global_v4_u32(source)
-        st_global_v4_u32(destination, words[0], words[1], words[2], words[3])
+        st_relaxed_sys_global_v4_u32(
+            destination, words[0], words[1], words[2], words[3]
+        )
 
     @cute.jit
     def _warp_reduce_down(self, value: Float32) -> Float32:
@@ -554,8 +557,8 @@ class _OneshotLaunch(_PackedMath):
     def _multi_gpu_barrier(self, signal_ptrs: cute.Pointer) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        if cutlass.const_expr(self._stage_input):
-            cute.arch.sync_threads()
+        _membar_sys()
+        cute.arch.sync_threads()
         if tidx < Int32(self._world_size):
             self_signal = Int64(signal_ptrs[self._rank])
             peer_signal = Int64(signal_ptrs[tidx])
@@ -588,6 +591,7 @@ class _OneshotLaunch(_PackedMath):
                 nanosleep_ns=self._wait_nanosleep_ns,
             )
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
     @cute.jit
     def _clear_plain_graph_slots(
@@ -724,7 +728,7 @@ class _OneshotLaunch(_PackedMath):
                         words = self._load_pack(
                             input_base, addend_base, Int64(stage_index) * Int64(16)
                         )
-                        st_global_v4_u32(
+                        st_relaxed_sys_global_v4_u32(
                             staging_base + Int64(stage_index) * Int64(16),
                             words[0],
                             words[1],
@@ -1654,11 +1658,12 @@ class _FusedOneshotLaunch(_PackedMath):
     @cute.jit
     def _multi_gpu_barrier(self, signal_ptrs: cute.Pointer) -> None:
         tidx, _, _ = cute.arch.thread_idx()
-        if cutlass.const_expr(self._mode != "registered"):
-            cute.arch.sync_threads()
+        _membar_sys()
+        cute.arch.sync_threads()
         if tidx < Int32(self._world_size):
             self._pair_arrive_and_wait(signal_ptrs, Int32(tidx))
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
     @cute.jit
     def _tp8_island_barrier(self, signal_ptrs: cute.Pointer) -> None:
@@ -1666,12 +1671,14 @@ class _FusedOneshotLaunch(_PackedMath):
 
         tidx, _, _ = cute.arch.thread_idx()
         island_base = Int32(0 if self._rank < 4 else 4)
+        _membar_sys()
         cute.arch.sync_threads()
         if tidx < Int32(4):
             peer_rank = island_base + Int32(tidx)
             if peer_rank != Int32(self._rank):
                 self._pair_arrive_and_wait(signal_ptrs, peer_rank)
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
     @cute.jit
     def _tp8_owner_pair_barrier(self, signal_ptrs: cute.Pointer) -> None:
@@ -1684,10 +1691,12 @@ class _FusedOneshotLaunch(_PackedMath):
         """
 
         tidx, _, _ = cute.arch.thread_idx()
+        _membar_sys()
         cute.arch.sync_threads()
         if Int32(tidx) == Int32(0):
             self._pair_arrive_and_wait(signal_ptrs, Int32(self._rank ^ 4))
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
     @cute.jit
     def _pack_input_values(self, values: cute.Tensor):
@@ -1800,7 +1809,7 @@ class _FusedOneshotLaunch(_PackedMath):
                 group_ids_base,
                 hidden_packs,
             )
-            st_global_v4_u32(
+            st_relaxed_sys_global_v4_u32(
                 Int64(peer_ptrs[self._rank]) + index * Int64(16),
                 words[0],
                 words[1],
@@ -1820,7 +1829,9 @@ class _FusedOneshotLaunch(_PackedMath):
                 group_ids_base,
                 hidden_packs,
             )
-            st_global_v4_u32(destination, words[0], words[1], words[2], words[3])
+            st_relaxed_sys_global_v4_u32(
+                destination, words[0], words[1], words[2], words[3]
+            )
         elif cutlass.const_expr(
             self._mode == "stage_push" or self._mode == "stage_remote_push"
         ):
@@ -1837,7 +1848,9 @@ class _FusedOneshotLaunch(_PackedMath):
                 destination = Int64(peer_ptrs[destination_rank]) + (
                     Int64(self._rank) * shard_packs + index
                 ) * Int64(16)
-                st_global_v4_u32(destination, words[0], words[1], words[2], words[3])
+                st_relaxed_sys_global_v4_u32(
+                    destination, words[0], words[1], words[2], words[3]
+                )
         elif cutlass.const_expr(self._mode == "stage_tp8_owner"):
             part = total_packs // Int64(4)
             chunk = index // part
@@ -1856,7 +1869,9 @@ class _FusedOneshotLaunch(_PackedMath):
                 group_ids_base,
                 hidden_packs,
             )
-            st_global_v4_u32(destination, words[0], words[1], words[2], words[3])
+            st_relaxed_sys_global_v4_u32(
+                destination, words[0], words[1], words[2], words[3]
+            )
 
     @cute.jit
     def _tp4_publish_rounded(
@@ -2726,7 +2741,7 @@ def _get_oneshot_launcher_cached(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 9, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 10, cache_key),
     )
 
     def run(
@@ -3078,7 +3093,7 @@ def _get_fused_oneshot_launcher_cached(
         _dummy(cutlass.Uint32, 4),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_fused_rmsnorm", 12, cache_key
+            "comm.pcie.oneshot_fused_rmsnorm", 13, cache_key
         ),
     )
 
