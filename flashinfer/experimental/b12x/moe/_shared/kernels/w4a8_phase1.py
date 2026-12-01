@@ -42,6 +42,7 @@ from b12x._lib.intrinsics.memory import (
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
+    st_global_v2_u32,
     u32_as_f32,
 )
 from b12x._lib.intrinsics.mma import (
@@ -1044,6 +1045,10 @@ class W4A8MaterializedPhase1Kernel:
         sfa_row_stride_bytes: Int32,
         compute_m: cutlass.Constexpr[int],
         transpose_grouped: cutlass.Constexpr = False,
+        mbar_base=None,
+        l2_policy=None,
+        mbar_stage: Int32 = Int32(0),
+        mbar_phase: Int32 = Int32(0),
     ):
         if cutlass.const_expr(transpose_grouped):
             assert (
@@ -1084,21 +1089,6 @@ class W4A8MaterializedPhase1Kernel:
             skip_tail_mma = (output_tile == intermediate_tiles - Int32(1)) and (
                 warp_n >= Int32(2)
             )
-        mbar_base = None
-        l2_policy = None
-        if cutlass.const_expr(self.use_tma_b):
-            mbar_base = cute.make_ptr(
-                cutlass.Int64,
-                smem_base + Int32(self.mbar_offset),
-                cute.AddressSpace.smem,
-                assumed_align=8,
-            )
-            l2_policy = create_l2_evict_first_policy()
-            if tid == Int32(0):
-                for s in cutlass.range_constexpr(self.stages):
-                    cute.arch.mbarrier_init(mbar_base + Int32(s), Int32(1))
-            if cutlass.const_expr(not self.use_tok_smem):
-                cute.arch.sync_threads()
         gate_bounds_smem = (
             smem_base + Int32(self._csf_gate_bounds_offset)
             if cutlass.const_expr(self.csf_inline)
@@ -1143,6 +1133,9 @@ class W4A8MaterializedPhase1Kernel:
         input_k64_tiles = input_k128_tiles * Int32(2)
         no_tail_barrier = self.stages >= 3
         preload_slices = self.stages - 2 if no_tail_barrier else self.stages - 1
+        stage = mbar_stage
+        stage_phase = mbar_phase
+        preload_stage = stage
         for preload_slice in cutlass.range_constexpr(preload_slices):
             k64_slice = Int32(preload_slice)
             if k64_slice < input_k64_tiles:
@@ -1167,11 +1160,14 @@ class W4A8MaterializedPhase1Kernel:
                     sfa_row_stride_bytes,
                     gate_bounds_smem,
                     stage_m=compute_m,
-                    stage_idx=Int32(preload_slice),
+                    stage_idx=preload_stage,
                     mbar_base=mbar_base,
                     l2_policy=l2_policy,
                 )
             cute.arch.cp_async_commit_group()
+            preload_stage += Int32(1)
+            if preload_stage == Int32(self.stages):
+                preload_stage = Int32(0)
 
         if cutlass.const_expr(self.csf_inline):
             # Overlap invariant base loads with committed preload A[0]+B[0]+codes[0].
@@ -1259,9 +1255,7 @@ class W4A8MaterializedPhase1Kernel:
         asc = cute.make_rmem_tensor((m_blocks,), Uint32)
         asc.fill(Uint32(0))
         k64_slice = Int32(0)
-        stage = Int32(0)
-        next_stage = Int32(preload_slices)
-        stage_phase = Int32(0)
+        next_stage = preload_stage
         while k64_slice < input_k64_tiles:
             stage_base = smem_base + stage * Int32(self.stage_bytes)
             a_base = stage_base + Int32(self.a_offset)
@@ -2149,15 +2143,23 @@ class W4A8MaterializedPhase1Kernel:
                             + Int64(subgroup_lane * Int32(2))
                         )
                         if row < valid_rows:
-                            for word in cutlass.range_constexpr(2):
-                                intermediate_u32[dst_word + Int64(word)] = (
-                                    cvt_f32x4_to_e4m3x4(
-                                        values[word * 4] * inv_scale,
-                                        values[word * 4 + 1] * inv_scale,
-                                        values[word * 4 + 2] * inv_scale,
-                                        values[word * 4 + 3] * inv_scale,
-                                    )
-                                )
+                            pw0 = cvt_f32x4_to_e4m3x4(
+                                values[0] * inv_scale,
+                                values[1] * inv_scale,
+                                values[2] * inv_scale,
+                                values[3] * inv_scale,
+                            )
+                            pw1 = cvt_f32x4_to_e4m3x4(
+                                values[4] * inv_scale,
+                                values[5] * inv_scale,
+                                values[6] * inv_scale,
+                                values[7] * inv_scale,
+                            )
+                            st_global_v2_u32(
+                                get_ptr_as_int64(intermediate_u32, dst_word),
+                                pw0,
+                                pw1,
+                            )
                         scale_word = scale_word | (
                             (scale_byte & Uint32(0xFF)) << Uint32(block * 8)
                         )
@@ -2225,15 +2227,23 @@ class W4A8MaterializedPhase1Kernel:
                             + Int64(subgroup_lane * Int32(2))
                         )
                         if row < valid_rows:
-                            for word in cutlass.range_constexpr(2):
-                                intermediate_u32[dst_word + Int64(word)] = (
-                                    cvt_f32x4_to_e4m3x4(
-                                        values[word * 4] * inv_scale,
-                                        values[word * 4 + 1] * inv_scale,
-                                        values[word * 4 + 2] * inv_scale,
-                                        values[word * 4 + 3] * inv_scale,
-                                    )
-                                )
+                            pw0 = cvt_f32x4_to_e4m3x4(
+                                values[0] * inv_scale,
+                                values[1] * inv_scale,
+                                values[2] * inv_scale,
+                                values[3] * inv_scale,
+                            )
+                            pw1 = cvt_f32x4_to_e4m3x4(
+                                values[4] * inv_scale,
+                                values[5] * inv_scale,
+                                values[6] * inv_scale,
+                                values[7] * inv_scale,
+                            )
+                            st_global_v2_u32(
+                                get_ptr_as_int64(intermediate_u32, dst_word),
+                                pw0,
+                                pw1,
+                            )
                         scale_word = scale_word | (
                             (scale_byte & Uint32(0xFF)) << Uint32(block * 8)
                         )
@@ -2293,15 +2303,23 @@ class W4A8MaterializedPhase1Kernel:
                             + subgroup_lane * Int32(2)
                         )
                         if row < valid_rows:
-                            for word in cutlass.range_constexpr(2):
-                                intermediate_u32[dst_word + Int32(word)] = (
-                                    cvt_f32x4_to_e4m3x4(
-                                        values[word * 4] * inv_scale,
-                                        values[word * 4 + 1] * inv_scale,
-                                        values[word * 4 + 2] * inv_scale,
-                                        values[word * 4 + 3] * inv_scale,
-                                    )
-                                )
+                            pw0 = cvt_f32x4_to_e4m3x4(
+                                values[0] * inv_scale,
+                                values[1] * inv_scale,
+                                values[2] * inv_scale,
+                                values[3] * inv_scale,
+                            )
+                            pw1 = cvt_f32x4_to_e4m3x4(
+                                values[4] * inv_scale,
+                                values[5] * inv_scale,
+                                values[6] * inv_scale,
+                                values[7] * inv_scale,
+                            )
+                            st_global_v2_u32(
+                                get_ptr_as_int64(intermediate_u32, Int64(dst_word)),
+                                pw0,
+                                pw1,
+                            )
                         scale_word = scale_word | (
                             (scale_byte & Uint32(0xFF)) << Uint32(block * 8)
                         )
@@ -2358,6 +2376,7 @@ class W4A8MaterializedPhase1Kernel:
         # other warps must not advance the persistent task loop and overwrite
         # the aliased shared activation tile while those threads still read it.
         cute.arch.sync_threads()
+        return stage, stage_phase
 
     @cute.kernel
     def kernel(
@@ -2424,6 +2443,19 @@ class W4A8MaterializedPhase1Kernel:
         num_experts = Int32(expert_tile_base.shape[0] - 1)
         use_dyn = self.fast_m128_src and task_head is not None
         slot_smem = smem_base + Int32(self.slot_smem_offset)
+        mbar_base = None
+        l2_policy = None
+        if cutlass.const_expr(self.use_tma_b):
+            mbar_base = cute.make_ptr(
+                cutlass.Int64,
+                smem_base + Int32(self.mbar_offset),
+                cute.AddressSpace.smem,
+                assumed_align=8,
+            )
+            l2_policy = create_l2_evict_first_policy()
+            if tid == Int32(0):
+                for s in cutlass.range_constexpr(self.stages):
+                    cute.arch.mbarrier_init(mbar_base + Int32(s), Int32(1))
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(p2_task_head is not None):
@@ -2433,9 +2465,11 @@ class W4A8MaterializedPhase1Kernel:
         total_source_halves = source_m_tiles * Int32(self.source_halves)
         task_tail = total_source_halves * output_tiles
         task_slot = Int32(bidz)
+        slot_buf = Int32(0)
+        claim_tid = Int32(self.threads_per_cta - 1)
         if cutlass.const_expr(use_dyn):
             if task_tail > Int32(0):
-                if tid == Int32(0):
+                if tid == claim_tid:
                     st_shared_u32(
                         slot_smem,
                         Uint32(
@@ -2447,15 +2481,39 @@ class W4A8MaterializedPhase1Kernel:
                 cute.arch.sync_threads()
                 task_slot = ld_shared_u32(slot_smem).to(Int32)
             else:
+                if cutlass.const_expr(self.use_tma_b):
+                    cute.arch.sync_threads()
                 task_slot = task_tail
+        elif cutlass.const_expr(self.use_tma_b):
+            cute.arch.sync_threads()
+        mbar_stage = Int32(0)
+        mbar_phase = Int32(0)
         while task_slot < task_tail:
+            next_slot_buf = Int32(1) - slot_buf
+            if cutlass.const_expr(use_dyn):
+                # Overlap next task's global atomicAdd with current task compute
+                # using 2-slot ping-pong SMEM on the last thread (never stalling
+                # warp 0's TMA/token_map issue). _run_task's trailing sync_threads
+                # publishes slot_smem[next_slot_buf] with zero extra barriers.
+                if tid == claim_tid:
+                    next_slot_val = (
+                        atomic_add_global_i32(
+                            get_ptr_as_int64(task_head, Int32(0)), Int32(1)
+                        )
+                        if task_slot + Int32(1) < task_tail
+                        else task_tail
+                    )
+                    st_shared_u32(
+                        slot_smem + (next_slot_buf << Int32(2)),
+                        Uint32(next_slot_val),
+                    )
             output_tile = Int32(0)
             source_half = Int32(0)
             if cutlass.const_expr(self.fast_m128_src):
-                # Strip N64 output tiles in groups of 3 so concurrent CTAs share
-                # hot-expert w13 weights and A rows across L2 while dynamic
-                # work-stealing eliminates Zipf M-tile tail imbalance.
-                group_n = Int32(3)
+                # Strip N64 output tiles in even groups of 4 (2 complete physical
+                # N128 tiles) so paired u16 scale halves never split across strips
+                # and N=512/1024/1536/2048 have zero remainder strips.
+                group_n = Int32(4)
                 full_strips = output_tiles // group_n
                 strip_tasks = total_source_halves * group_n
                 full_strip_tasks = full_strips * strip_tasks
@@ -2508,6 +2566,12 @@ class W4A8MaterializedPhase1Kernel:
                     a_row_stride_words,
                     sfa_row_stride_bytes,
                 )
+                task_kw = dict(
+                    mbar_base=mbar_base,
+                    l2_policy=l2_policy,
+                    mbar_stage=mbar_stage,
+                    mbar_phase=mbar_phase,
+                )
                 if cutlass.const_expr(
                     self.n64_repacked
                     and self.tile_m == 16
@@ -2515,60 +2579,90 @@ class W4A8MaterializedPhase1Kernel:
                     and not self.is_situ
                 ):
                     if valid_rows <= Int32(8):
-                        self._run_task(*task_args, 16, transpose_grouped=True)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 16, transpose_grouped=True, **task_kw
+                        )
                     else:
-                        self._run_task(*task_args, 16)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 16, **task_kw
+                        )
                 elif cutlass.const_expr(
                     self.tile_m == 128 and self.tile_n == 128 and self.num_warps == 8
                 ):
                     if valid_rows <= Int32(32):
-                        self._run_task(*task_args, 32)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 32, **task_kw
+                        )
                     elif valid_rows <= Int32(64):
-                        self._run_task(*task_args, 64)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 64, **task_kw
+                        )
                     elif valid_rows <= Int32(96):
-                        self._run_task(*task_args, 96)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 96, **task_kw
+                        )
                     else:
-                        self._run_task(*task_args, 128)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 128, **task_kw
+                        )
                 elif cutlass.const_expr(self.tile_m == 128):
                     if valid_rows <= Int32(16):
-                        self._run_task(*task_args, 16)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 16, **task_kw
+                        )
                     elif valid_rows <= Int32(32):
-                        self._run_task(*task_args, 32)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 32, **task_kw
+                        )
                     elif valid_rows <= Int32(48):
-                        self._run_task(*task_args, 48)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 48, **task_kw
+                        )
                     elif valid_rows <= Int32(64):
-                        self._run_task(*task_args, 64)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 64, **task_kw
+                        )
                     elif valid_rows <= Int32(96):
-                        self._run_task(*task_args, 96)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 96, **task_kw
+                        )
                     else:
-                        self._run_task(*task_args, 128)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 128, **task_kw
+                        )
                 elif cutlass.const_expr(self.fast_m128_src and self.tile_m == 64):
                     if valid_rows <= Int32(16):
-                        self._run_task(*task_args, 16)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 16, **task_kw
+                        )
                     elif valid_rows <= Int32(32):
-                        self._run_task(*task_args, 32)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 32, **task_kw
+                        )
                     else:
-                        self._run_task(*task_args, 64)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 64, **task_kw
+                        )
                 elif cutlass.const_expr(self.n64_repacked and self.tile_m == 64):
                     if valid_rows <= Int32(32):
-                        self._run_task(*task_args, 32)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, 32, **task_kw
+                        )
                     else:
-                        self._run_task(*task_args, self.tile_m)
+                        mbar_stage, mbar_phase = self._run_task(
+                            *task_args, self.tile_m, **task_kw
+                        )
                 else:
-                    self._run_task(*task_args, self.tile_m)
-            if cutlass.const_expr(use_dyn):
-                cute.arch.sync_threads()
-                if tid == Int32(0):
-                    st_shared_u32(
-                        slot_smem,
-                        Uint32(
-                            atomic_add_global_i32(
-                                get_ptr_as_int64(task_head, Int32(0)), Int32(1)
-                            )
-                        ),
+                    mbar_stage, mbar_phase = self._run_task(
+                        *task_args, self.tile_m, **task_kw
                     )
+            elif cutlass.const_expr(use_dyn):
                 cute.arch.sync_threads()
-                task_slot = ld_shared_u32(slot_smem).to(Int32)
+            if cutlass.const_expr(use_dyn):
+                task_slot = ld_shared_u32(
+                    slot_smem + (next_slot_buf << Int32(2))
+                ).to(Int32)
+                slot_buf = next_slot_buf
             else:
                 task_slot += Int32(gdimz)
         if cutlass.const_expr(self.use_pdl):

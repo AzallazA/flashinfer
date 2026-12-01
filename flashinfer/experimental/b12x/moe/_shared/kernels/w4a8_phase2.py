@@ -162,6 +162,12 @@ class W4A8MaterializedPhase2Kernel:
         self.mbar_offset = ((self.shared_bytes + 7) // 8) * 8
         if self.use_tma_b:
             self.shared_bytes = self.mbar_offset + self.stages * 8
+        self.epi_meta_offset = ((self.shared_bytes + 15) // 16) * 16
+        if self.tile_m == 128 and not self.direct_routes:
+            # Dedicated SMEM for token_map (tile_m * 4 B) and token_weights
+            # (tile_m * 4 B) preloaded via cp.async during the final K64 slice,
+            # disjoint from stages, mbarriers, and epilogue staging.
+            self.shared_bytes = self.epi_meta_offset + self.tile_m * 8
         self.shared_words = (self.shared_bytes + 3) // 4
         self.source_tile_m = int(source_tile_m)
         self.source_halves = (
@@ -1350,6 +1356,10 @@ class W4A8MaterializedPhase2Kernel:
         packed_output_tiles: Int32,
         route_sum: cute.Tensor,
         compute_m: cutlass.Constexpr[int],
+        mbar_base=None,
+        l2_policy=None,
+        mbar_stage: Int32 = Int32(0),
+        mbar_phase: Int32 = Int32(0),
     ):
         del m_half, trellis_lut, route_sum
         lane = tid & Int32(31)
@@ -1359,6 +1369,20 @@ class W4A8MaterializedPhase2Kernel:
         total_k64 = intermediate_tiles * Int32(2)
         if cutlass.const_expr(self.n64_repacked and self.n64_tail):
             total_k64 -= Int32(1)
+
+        physical_row_base = source_m_tile * Int32(self.source_tile_m)
+        preload_epi_meta = cutlass.const_expr(
+            token_map.element_type == cutlass.Int32
+            and token_weights.element_type == cutlass.Float32
+        )
+        epi_tok_base = (
+            smem_base + Int32(self.epi_meta_offset)
+            if cutlass.const_expr(preload_epi_meta)
+            else smem_base + Int32(compute_m * 272)
+        )
+        epi_wt_base = epi_tok_base + Int32(
+            self.tile_m * 4 if cutlass.const_expr(preload_epi_meta) else compute_m * 4
+        )
 
         sfb_bounds_smem = (
             smem_base + Int32(self._csf_bounds_offset)
@@ -1373,26 +1397,14 @@ class W4A8MaterializedPhase2Kernel:
                 sfb_bounds_smem,
                 tid,
                 num_threads=32,
-                sync_warp_after=not self.use_tma_b,
+                sync_warp_after=True,
             )
-
-        mbar_base = None
-        l2_policy = None
-        if cutlass.const_expr(self.use_tma_b):
-            mbar_base = cute.make_ptr(
-                cutlass.Int64,
-                smem_base + Int32(self.mbar_offset),
-                cute.AddressSpace.smem,
-                assumed_align=8,
-            )
-            l2_policy = create_l2_evict_first_policy()
-            if tid == Int32(0):
-                for s in cutlass.range_constexpr(self.stages):
-                    cute.arch.mbarrier_init(mbar_base + Int32(s), Int32(1))
-            cute.arch.sync_threads()
 
         no_tail_barrier = self.stages >= 3
         preload_slices = self.stages - 2 if no_tail_barrier else self.stages - 1
+        stage = mbar_stage
+        stage_phase = mbar_phase
+        preload_stage = stage
         for preload_slice in cutlass.range_constexpr(preload_slices):
             if Int32(preload_slice) < total_k64:
                 self._stage_slice_m128(
@@ -1405,7 +1417,7 @@ class W4A8MaterializedPhase2Kernel:
                     expert_idx,
                     output_tile,
                     Int32(preload_slice),
-                    Int32(preload_slice),
+                    preload_stage,
                     rows_capacity,
                     intermediate_tiles,
                     packed_output_tiles,
@@ -1415,6 +1427,9 @@ class W4A8MaterializedPhase2Kernel:
                     bounds_smem=sfb_bounds_smem,
                 )
             cute.arch.cp_async_commit_group()
+            preload_stage += Int32(1)
+            if preload_stage == Int32(self.stages):
+                preload_stage = Int32(0)
 
         sfb_bases_packed = None
         csf_r0 = warp_idx * Int32(32) + q
@@ -1446,9 +1461,7 @@ class W4A8MaterializedPhase2Kernel:
         asc.fill(Uint32(0))
 
         k64_slice = Int32(0)
-        stage = Int32(0)
-        next_stage = Int32(preload_slices)
-        stage_phase = Int32(0)
+        next_stage = preload_stage
         while k64_slice < total_k64:
             a_base = smem_base + stage * Int32(self.a_stage_bytes)
             sfa_base = a_base + Int32(self.a_payload_bytes)
@@ -1484,6 +1497,20 @@ class W4A8MaterializedPhase2Kernel:
                     l2_policy=l2_policy,
                     bounds_smem=sfb_bounds_smem,
                 )
+            elif cutlass.const_expr(preload_epi_meta):
+                if k64_slice == total_k64 - Int32(1):
+                    # Overlap token_map + token_weights fetch with final K64 MMAs;
+                    # drained by cp_async_wait_group(0) + sync_threads after loop.
+                    if tid < Int32(compute_m) and tid < valid_rows:
+                        phys = Int64(physical_row_base + tid)
+                        cp_async_u32_shared_global(
+                            epi_tok_base + (tid << Int32(2)),
+                            get_ptr_as_int64(token_map, phys),
+                        )
+                        cp_async_u32_shared_global(
+                            epi_wt_base + (tid << Int32(2)),
+                            get_ptr_as_int64(token_weights, phys),
+                        )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(preload_slices)
             if cutlass.const_expr(self.use_tma_b):
@@ -1585,7 +1612,6 @@ class W4A8MaterializedPhase2Kernel:
         cute.arch.sync_threads()
 
         scatter_n = Int32(scatter_output.shape[1])
-        physical_row_base = source_m_tile * Int32(self.source_tile_m)
         down_scale = down_alpha[expert_idx].to(cutlass.Float32) * global_scale[
             0 if cutlass.const_expr(global_scale.shape[0] == 1) else expert_idx
         ].to(cutlass.Float32)
@@ -1593,34 +1619,37 @@ class W4A8MaterializedPhase2Kernel:
         # Pad each 256-byte row to 272 bytes (68 u32s) so 8-row writes and
         # 32-lane row reads are both bank-conflict-free.
         epi_row_bytes = Int32(272)
-        epi_tok_base = smem_base + Int32(compute_m * 272)
-        epi_scale_base = epi_tok_base + Int32(compute_m * 4)
         epi_scales = cute.make_tensor(
             cute.make_ptr(
                 cutlass.Float32,
-                epi_scale_base,
+                epi_wt_base,
                 cute.AddressSpace.smem,
                 assumed_align=4,
             ),
             cute.make_layout(compute_m),
         )
-        if tid < Int32(compute_m):
-            tok_e = Int32(0)
-            sc_e = cutlass.Float32(0.0)
-            if tid < valid_rows:
-                phys = physical_row_base + tid
-                tok_e = token_map[phys].to(Int32)
-                sc_e = down_scale * token_weights[phys].to(cutlass.Float32)
-            st_shared_u32(epi_tok_base + (tid << Int32(2)), Uint32(tok_e))
-            epi_scales[tid] = sc_e
-        cute.arch.sync_threads()
+        if cutlass.const_expr(not preload_epi_meta):
+            if tid < Int32(compute_m):
+                tok_e = Int32(0)
+                sc_e = cutlass.Float32(0.0)
+                if tid < valid_rows:
+                    phys = physical_row_base + tid
+                    tok_e = token_map[phys].to(Int32)
+                    sc_e = down_scale * token_weights[phys].to(cutlass.Float32)
+                st_shared_u32(epi_tok_base + (tid << Int32(2)), Uint32(tok_e))
+                epi_scales[tid] = sc_e
+            cute.arch.sync_threads()
 
         local_col_base = warp_idx * Int32(self.tile_n // 4) + (c << Int32(1))
         for blk in cutlass.range_constexpr(m_blocks):
             row_lo = Int32(blk * 16) + q
             row_hi = row_lo + Int32(8)
             if row_lo < valid_rows:
-                scale_lo = epi_scales[row_lo]
+                scale_lo = (
+                    down_scale * epi_scales[row_lo]
+                    if cutlass.const_expr(preload_epi_meta)
+                    else epi_scales[row_lo]
+                )
                 row_smem_lo = (
                     smem_base + row_lo * epi_row_bytes + (local_col_base << Int32(1))
                 )
@@ -1633,7 +1662,11 @@ class W4A8MaterializedPhase2Kernel:
                         ),
                     )
             if row_hi < valid_rows:
-                scale_hi = epi_scales[row_hi]
+                scale_hi = (
+                    down_scale * epi_scales[row_hi]
+                    if cutlass.const_expr(preload_epi_meta)
+                    else epi_scales[row_hi]
+                )
                 row_smem_hi = (
                     smem_base + row_hi * epi_row_bytes + (local_col_base << Int32(1))
                 )
@@ -1695,6 +1728,7 @@ class W4A8MaterializedPhase2Kernel:
                         red_add_global_bf16x2(addr + Int64(8), v2)
                         red_add_global_bf16x2(addr + Int64(12), v3)
         cute.arch.sync_threads()
+        return stage, stage_phase
 
     @cute.jit
     def _sum_route_partials(
@@ -1941,9 +1975,22 @@ class W4A8MaterializedPhase2Kernel:
         if cutlass.const_expr(use_dyn):
             slot_shared = smem.allocate_tensor(
                 cutlass.Int32,
-                cute.make_layout((1,)),
+                cute.make_layout((2,)),
                 byte_alignment=16,
             )
+        mbar_base = None
+        l2_policy = None
+        if cutlass.const_expr(self.use_tma_b):
+            mbar_base = cute.make_ptr(
+                cutlass.Int64,
+                smem_base + Int32(self.mbar_offset),
+                cute.AddressSpace.smem,
+                assumed_align=8,
+            )
+            l2_policy = create_l2_evict_first_policy()
+            if tid == Int32(0):
+                for s in cutlass.range_constexpr(self.stages):
+                    cute.arch.mbarrier_init(mbar_base + Int32(s), Int32(1))
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(p1_task_head is not None):
@@ -1953,17 +2000,40 @@ class W4A8MaterializedPhase2Kernel:
         total_source_halves = source_m_tiles * Int32(self.source_halves)
         task_tail = total_source_halves * output_tiles
         task_slot = Int32(bidz)
+        slot_buf = Int32(0)
+        claim_tid = Int32(self.threads_per_cta - 1)
         if cutlass.const_expr(use_dyn):
             if task_tail > Int32(0):
-                if tid == Int32(0):
+                if tid == claim_tid:
                     slot_shared[Int32(0)] = atomic_add_global_i32(
                         get_ptr_as_int64(task_head, Int32(0)), Int32(1)
                     )
                 cute.arch.sync_threads()
                 task_slot = slot_shared[Int32(0)]
             else:
+                if cutlass.const_expr(self.use_tma_b):
+                    cute.arch.sync_threads()
                 task_slot = task_tail
+        elif cutlass.const_expr(self.use_tma_b):
+            cute.arch.sync_threads()
+        mbar_stage = Int32(0)
+        mbar_phase = Int32(0)
         while task_slot < task_tail:
+            next_slot_buf = Int32(1) - slot_buf
+            if cutlass.const_expr(use_dyn):
+                # Overlap next task's global atomicAdd with current task compute
+                # using 2-slot ping-pong SMEM on the last thread (never stalling
+                # warp 0's TMA issue). _run_task_m128's trailing sync_threads
+                # publishes slot_shared[next_slot_buf] with zero extra barriers.
+                if tid == claim_tid:
+                    next_slot_val = (
+                        atomic_add_global_i32(
+                            get_ptr_as_int64(task_head, Int32(0)), Int32(1)
+                        )
+                        if task_slot + Int32(1) < task_tail
+                        else task_tail
+                    )
+                    slot_shared[next_slot_buf] = next_slot_val
             output_tile = Int32(0)
             source_half = Int32(0)
             if cutlass.const_expr(self.tile_m == 128):
@@ -2030,28 +2100,43 @@ class W4A8MaterializedPhase2Kernel:
                     else:
                         self._run_task(*task_args)
                 elif cutlass.const_expr(self.tile_m == 128):
+                    task_kw = dict(
+                        mbar_base=mbar_base,
+                        l2_policy=l2_policy,
+                        mbar_stage=mbar_stage,
+                        mbar_phase=mbar_phase,
+                    )
                     if valid_rows <= Int32(16):
-                        self._run_task_m128(*task_args, 16)
+                        mbar_stage, mbar_phase = self._run_task_m128(
+                            *task_args, 16, **task_kw
+                        )
                     elif valid_rows <= Int32(32):
-                        self._run_task_m128(*task_args, 32)
+                        mbar_stage, mbar_phase = self._run_task_m128(
+                            *task_args, 32, **task_kw
+                        )
                     elif valid_rows <= Int32(48):
-                        self._run_task_m128(*task_args, 48)
+                        mbar_stage, mbar_phase = self._run_task_m128(
+                            *task_args, 48, **task_kw
+                        )
                     elif valid_rows <= Int32(64):
-                        self._run_task_m128(*task_args, 64)
+                        mbar_stage, mbar_phase = self._run_task_m128(
+                            *task_args, 64, **task_kw
+                        )
                     elif valid_rows <= Int32(96):
-                        self._run_task_m128(*task_args, 96)
+                        mbar_stage, mbar_phase = self._run_task_m128(
+                            *task_args, 96, **task_kw
+                        )
                     else:
-                        self._run_task_m128(*task_args, 128)
+                        mbar_stage, mbar_phase = self._run_task_m128(
+                            *task_args, 128, **task_kw
+                        )
                 else:
                     self._run_task(*task_args)
+            elif cutlass.const_expr(use_dyn):
+                cute.arch.sync_threads()
             if cutlass.const_expr(use_dyn):
-                cute.arch.sync_threads()
-                if tid == Int32(0):
-                    slot_shared[Int32(0)] = atomic_add_global_i32(
-                        get_ptr_as_int64(task_head, Int32(0)), Int32(1)
-                    )
-                cute.arch.sync_threads()
-                task_slot = slot_shared[Int32(0)]
+                task_slot = slot_shared[next_slot_buf]
+                slot_buf = next_slot_buf
             else:
                 task_slot += Int32(gdimz)
 
