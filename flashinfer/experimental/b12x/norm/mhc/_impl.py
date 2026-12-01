@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import os
 
 import torch
 
@@ -386,6 +387,29 @@ def _fused_l2_chunk_tokens(hidden_size: int) -> int:
         return 1408
     raw = (46 * 1024 * 1024) // (MHC_MULT * hidden_size * 2)
     return max(64, (raw // 64) * 64)
+
+
+def _lagged_l2_chunk_tokens(hidden_size: int) -> int:
+    """Token chunk size for lagged_mix=True keeping residual_out L2-resident
+    across gram -> project -> finalize on 128 MiB L2 GPUs.
+
+    At hidden_size=5120, 1024 tokens keeps residual_out at 41.9 MiB (total live
+    working set ~107 MiB < 128 MiB L2) and divides 3072/6144/9216/18432 cleanly.
+    Set ``B12X_MHC_LAGGED_CHUNK_M`` to override (``0`` disables chunking).
+    """
+    raw_env = os.environ.get("B12X_MHC_LAGGED_CHUNK_M", "").strip()
+    if raw_env:
+        try:
+            val = int(raw_env)
+        except ValueError:
+            val = -1
+        if val == 0:
+            return 0
+        if val > 0:
+            return max(64, (val // 64) * 64)
+    if hidden_size == 5120:
+        return 1024
+    return _fused_l2_chunk_tokens(hidden_size)
 
 
 def _validate_optional_view(
@@ -975,29 +999,68 @@ def _b12x_mhc_pre_impl(
                 y_out,
                 (residual, fn, hc_scale, hc_base, norm_weight, residual_out, partials),
             )
-        partial_kwargs = dict(
-            residual=residual,
-            fn=fn,
-            partials=partials,
-            out=residual_out,
-            pre_mix=pre_mix,
-            y=y_out,
+        chunk_m = (
+            _lagged_l2_chunk_tokens(hidden_size)
+            if _state.config.backend in ("tf32_tma", "tf32_fused")
+            and partials is not None
+            and not _has_cross_chunk_overlap(
+                (residual_out, y_out, post_out, comb_out, pre_out),
+                (residual, pre_mix),
+                (fn, hc_scale, hc_base, norm_weight, partials),
+            )
+            else 0
         )
-        if _state.config.backend == "tf32_tma":
-            partial_kwargs["norm_weight"] = norm_weight
-        _state.launchers["partial"](**partial_kwargs)
-        _state.launchers["finalize"](
-            residual=residual_out,
-            partials=partials,
-            scale=hc_scale,
-            bias=hc_base,
-            y=y_out,
-            post=post_out,
-            comb=comb_out,
-            norm_weight=norm_weight,
-            pre_mix=pre_mix,
-            pre_out=pre_out,
-        )
+        if chunk_m > 0 and tokens > chunk_m:
+            for st in range(0, tokens, chunk_m):
+                en = min(st + chunk_m, tokens)
+                chunk_partials = partials[: en - st]
+                partial_kwargs = dict(
+                    residual=residual[st:en],
+                    fn=fn,
+                    partials=chunk_partials,
+                    out=residual_out[st:en],
+                    pre_mix=pre_mix[st:en],
+                    y=y_out[st:en],
+                )
+                if _state.config.backend == "tf32_tma":
+                    partial_kwargs["norm_weight"] = norm_weight
+                _state.launchers["partial"](**partial_kwargs)
+                _state.launchers["finalize"](
+                    residual=residual_out[st:en],
+                    partials=chunk_partials,
+                    scale=hc_scale,
+                    bias=hc_base,
+                    y=y_out[st:en],
+                    post=post_out[st:en],
+                    comb=comb_out[st:en],
+                    norm_weight=norm_weight,
+                    pre_mix=pre_mix[st:en],
+                    pre_out=pre_out[st:en],
+                )
+        else:
+            partial_kwargs = dict(
+                residual=residual,
+                fn=fn,
+                partials=partials,
+                out=residual_out,
+                pre_mix=pre_mix,
+                y=y_out,
+            )
+            if _state.config.backend == "tf32_tma":
+                partial_kwargs["norm_weight"] = norm_weight
+            _state.launchers["partial"](**partial_kwargs)
+            _state.launchers["finalize"](
+                residual=residual_out,
+                partials=partials,
+                scale=hc_scale,
+                bias=hc_base,
+                y=y_out,
+                post=post_out,
+                comb=comb_out,
+                norm_weight=norm_weight,
+                pre_mix=pre_mix,
+                pre_out=pre_out,
+            )
         return residual_out, post_out, comb_out, y_out
     if (
         partials is not None
@@ -1346,34 +1409,78 @@ def _b12x_mhc_post_pre_impl(
                     partials,
                 ),
             )
-        partial_kwargs = dict(
-            x=x,
-            residual=residual,
-            prev_post=prev_post,
-            prev_comb=prev_comb,
-            fn=fn,
-            fn_bf16=fn_bf16,
-            partials=partials,
-            out=residual_out,
-            pre_mix=pre_mix,
-            y=y_out,
-            norm_weight=norm_weight,
+        chunk_m = (
+            _lagged_l2_chunk_tokens(hidden_size)
+            if _state.config.backend in ("tf32_tma", "tf32_fused")
+            and partials is not None
+            and not _has_cross_chunk_overlap(
+                (residual_out, y_out, post_out, comb_out, pre_out),
+                (x, residual, prev_post, prev_comb, pre_mix),
+                (fn, fn_bf16, hc_scale, hc_base, norm_weight, partials),
+            )
+            else 0
         )
-        if _state.config.backend == "tf32_tma":
-            partial_kwargs["norm_weight"] = norm_weight
-        _state.launchers["partial"](**partial_kwargs)
-        _state.launchers["finalize"](
-            residual=residual_out,
-            partials=partials,
-            scale=hc_scale,
-            bias=hc_base,
-            y=y_out,
-            post=post_out,
-            comb=comb_out,
-            norm_weight=norm_weight,
-            pre_mix=pre_mix,
-            pre_out=pre_out,
-        )
+        if chunk_m > 0 and tokens > chunk_m:
+            for st in range(0, tokens, chunk_m):
+                en = min(st + chunk_m, tokens)
+                chunk_partials = partials[: en - st]
+                partial_kwargs = dict(
+                    x=x[st:en],
+                    residual=residual[st:en],
+                    prev_post=prev_post[st:en],
+                    prev_comb=prev_comb[st:en],
+                    fn=fn,
+                    fn_bf16=fn_bf16,
+                    partials=chunk_partials,
+                    out=residual_out[st:en],
+                    pre_mix=pre_mix[st:en],
+                    y=y_out[st:en],
+                    norm_weight=norm_weight,
+                )
+                if _state.config.backend == "tf32_tma":
+                    partial_kwargs["norm_weight"] = norm_weight
+                _state.launchers["partial"](**partial_kwargs)
+                _state.launchers["finalize"](
+                    residual=residual_out[st:en],
+                    partials=chunk_partials,
+                    scale=hc_scale,
+                    bias=hc_base,
+                    y=y_out[st:en],
+                    post=post_out[st:en],
+                    comb=comb_out[st:en],
+                    norm_weight=norm_weight,
+                    pre_mix=pre_mix[st:en],
+                    pre_out=pre_out[st:en],
+                )
+        else:
+            partial_kwargs = dict(
+                x=x,
+                residual=residual,
+                prev_post=prev_post,
+                prev_comb=prev_comb,
+                fn=fn,
+                fn_bf16=fn_bf16,
+                partials=partials,
+                out=residual_out,
+                pre_mix=pre_mix,
+                y=y_out,
+                norm_weight=norm_weight,
+            )
+            if _state.config.backend == "tf32_tma":
+                partial_kwargs["norm_weight"] = norm_weight
+            _state.launchers["partial"](**partial_kwargs)
+            _state.launchers["finalize"](
+                residual=residual_out,
+                partials=partials,
+                scale=hc_scale,
+                bias=hc_base,
+                y=y_out,
+                post=post_out,
+                comb=comb_out,
+                norm_weight=norm_weight,
+                pre_mix=pre_mix,
+                pre_out=pre_out,
+            )
         return residual_out, post_out, comb_out, y_out
     if (
         partials is not None
