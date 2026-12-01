@@ -488,6 +488,9 @@ class B12XFP4ExpertWeights:
     a4_prefill_scales: bool = False
     _uniform_a1_scale: bool = field(default=False, init=False, repr=False)
     _a1_scale_version: int | None = field(default=None, init=False, repr=False)
+    _weight_views_cache: dict = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.plan, MoEWeightPreparationPlan):
@@ -2719,6 +2722,7 @@ def clear_tp_moe_caches() -> None:
     global _DYNAMIC_DOWN_SCALE_CACHE
     global _DYNAMIC_SWAP_AB_OVERRIDE
     _WEIGHT_CACHE.clear()
+    _W13_NORMALIZED_STORAGES.clear()
     clear_w4a16_kernel_cache()
     _compiled_direct_w4a8_compact.cache_clear()
     _MICRO_KERNEL_CACHE.clear()
@@ -6535,10 +6539,14 @@ def _swap_w13_scale_halves_inplace(
 
 
 # Storages already flipped to the kernel-native [up; gate] order, keyed by
-# data_ptr. Values hold the tensors so the allocator cannot recycle a
-# registered address (a recycled data_ptr would skip the flip for new weights);
-# deliberately NOT cleared with the view caches — the storage stays normalized.
+# data_ptr. Values hold the tensors while active so the allocator cannot recycle
+# a registered address; cleared by ``clear_tp_moe_caches()`` to release VRAM.
 _W13_NORMALIZED_STORAGES: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def is_w13_normalized(w1_fp4: torch.Tensor, w1_blockscale: torch.Tensor) -> bool:
+    """Return True if ``(w1_fp4, w1_blockscale)`` was already flipped to kernel ``w13`` order."""
+    return (w1_fp4.data_ptr(), w1_blockscale.data_ptr()) in _W13_NORMALIZED_STORAGES
 
 
 def _ensure_w13_kernel_order_inplace(

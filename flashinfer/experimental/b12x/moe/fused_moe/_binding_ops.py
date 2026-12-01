@@ -7,6 +7,7 @@ import math
 import torch
 
 from b12x.preparation.types import plan_from_handle, require_prepared
+from ._preparation import _EXPERTS_WEIGHT_VIEWS_CACHE
 
 _PRE_PHASE2_EVENTS: dict[int, torch.cuda.Event] = {}
 
@@ -90,6 +91,10 @@ def release_weight_views(experts):
     key = _impl._LAST_WEIGHTS[0]
     if key is not None and len(key) >= 4 and (key[0], key[2]) == pointers:
         _impl._LAST_WEIGHTS = (None, None)
+    if getattr(experts, "nvfp4_csf", None) is not None:
+        per_expert = getattr(experts, "_weight_views_cache", None)
+        if per_expert is not None:
+            per_expert.clear()
 
 
 def materialize_scale_templates(experts):
@@ -372,7 +377,7 @@ def prepared_moe_out(
         pre_phase2_event=pre_phase2_event,
         pre_phase2_stream=pre_phase2_stream,
         _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache={},
+        _weight_views_cache=_EXPERTS_WEIGHT_VIEWS_CACHE,
     )
     state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
 
@@ -495,7 +500,7 @@ def prepared_moe_prequant_out(
         pre_phase2_event=pre_phase2_event,
         pre_phase2_stream=pre_phase2_stream,
         _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache={},
+        _weight_views_cache=_EXPERTS_WEIGHT_VIEWS_CACHE,
     )
     state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
 
@@ -570,7 +575,7 @@ def prepared_routed_moe_out(
         num_valid_tokens=num_valid_tokens,
         scales_expanded=scales_expanded,
         _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache={},
+        _weight_views_cache=_EXPERTS_WEIGHT_VIEWS_CACHE,
     )
     state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
 
@@ -645,7 +650,7 @@ def prepared_moe_mxfp8_out(
         pre_phase2_event=pre_phase2_event,
         pre_phase2_stream=pre_phase2_stream,
         _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache={},
+        _weight_views_cache=_EXPERTS_WEIGHT_VIEWS_CACHE,
     )
     state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
 

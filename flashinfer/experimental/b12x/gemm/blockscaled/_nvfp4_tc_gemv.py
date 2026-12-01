@@ -738,10 +738,10 @@ class NVFP4MultiRowTCGemvKernel:
             else self.chunks_per_split // self.warps
         )
         # Streaming L2::evict_first keeps activations resident in L2 for M > 16
-        # and large weight matrices (>= 16384 columns, > L2 capacity) while
-        # letting smaller M <= 16 weights stay L2-cacheable across decode steps.
+        # and large vocab/projection matrices (>= 16 MiB) while letting smaller
+        # M <= 16 weights stay L2-cacheable when re-read across decode steps.
         self.evict_first = (self.chunk_k == 256) and (
-            self.max_m_tiles >= 3 or self.n >= 16384
+            self.max_m_tiles >= 3 or (self.n * self.k // 2) >= (16 << 20)
         )
         # 2-stage SMEM activation tile for n_warp_mode: [2, quarters, max_m, 4 quads, 4 u32].
         self.stage_u32s = self.quarters * self.max_m * 4 * 4
@@ -1595,7 +1595,7 @@ def _compile_nvfp4_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.nvfp4_tc_gemv", 7, key
+                "gemm.blockscaled.nvfp4_tc_gemv", 8, key
             ),
         )
 

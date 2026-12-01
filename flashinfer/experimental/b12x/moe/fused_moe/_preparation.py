@@ -1476,6 +1476,9 @@ def compile_fused_moe(
     )
 
 
+_EXPERTS_WEIGHT_VIEWS_CACHE = object()
+
+
 @dataclass(frozen=True)
 class _FusedMoeState:
     experts: PreparedExperts
@@ -1575,6 +1578,20 @@ class _FusedMoeState:
             kwargs["experts"] = _scale_view(
                 impl, resolved, replace(impl.nvfp4_csf, active=resolved[2])
             )
+        experts_impl = kwargs["experts"]
+        if weight_views_cache is _EXPERTS_WEIGHT_VIEWS_CACHE:
+            if not scale_buffers and getattr(experts_impl, "nvfp4_csf", None) is None:
+                weight_views_cache = getattr(experts_impl, "_weight_views_cache", None)
+                if weight_views_cache is None:
+                    weight_views_cache = {}
+            else:
+                weight_views_cache = {}
+        elif (
+            weight_views_cache is None
+            and not scale_buffers
+            and getattr(experts_impl, "nvfp4_csf", None) is None
+        ):
+            weight_views_cache = getattr(experts_impl, "_weight_views_cache", None)
         kwargs["unit_scale_contract"] = (
             _quant_mode(self.experts, self.config) == "w4a16"
         )
