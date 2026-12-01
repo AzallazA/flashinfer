@@ -966,6 +966,138 @@ class PreparationSession:
         finally:
             _close_all((self._reclaim_programs,))
 
+    def release_example_owners(self, *, pool_tensors=None, plans=None) -> int:
+        """Drop transient preparation/example owners from prepared plans.
+
+        Compiled programs, retained executables, materialized operator states,
+        and plan closers remain intact so functional execution and CUDA graph
+        capture continue working normally.
+
+        When ``pool_tensors`` is omitted, all ``prepared.owners`` entries on the
+        selected plans (defaulting to every live and shared plan in the session)
+        are released. When ``pool_tensors`` is provided (an iterable of tensors,
+        storages, or integer storage ``data_ptr`` values), only owner objects
+        referencing one of those storages are stripped.
+        """
+        if self.state == "CLOSED":
+            return 0
+        self._check_thread()
+        if self._job is not None:
+            raise RuntimeError("cannot release example owners during preparation")
+
+        seen_plans: set[int] = set()
+        payloads = []
+        seen_payloads: set[int] = set()
+
+        def collect(plan):
+            if plan is None or id(plan) in seen_plans:
+                return
+            seen_plans.add(id(plan))
+            prepared = getattr(plan, "_prepared", None)
+            if prepared is not None and not prepared.closed:
+                if id(prepared) not in seen_payloads:
+                    seen_payloads.add(id(prepared))
+                    payloads.append(prepared)
+                if prepared.variants:
+                    for child in prepared.variants.values():
+                        collect(child)
+            if isinstance(plan, _CompositePlan):
+                for child in plan.variants.values():
+                    collect(child)
+
+        roots = (
+            (*tuple(self._plans), *tuple(self._shared.values()))
+            if plans is None
+            else tuple(plans)
+        )
+        for plan in roots:
+            collect(plan)
+
+        if pool_tensors is None:
+            pending = [(p, ()) for p in payloads if p.owners]
+            released = sum(len(p.owners) for p, _ in pending)
+        else:
+            target_ptrs: set[int] = set()
+            for item in pool_tensors:
+                if isinstance(item, int):
+                    target_ptrs.add(item)
+                elif hasattr(item, "untyped_storage"):
+                    if not getattr(item, "is_meta", False):
+                        target_ptrs.add(int(item.untyped_storage().data_ptr()))
+                elif hasattr(item, "data_ptr"):
+                    target_ptrs.add(int(item.data_ptr()))
+            if not target_ptrs:
+                return 0
+
+            def _refs_pool(obj, visited, depth=0):
+                if (
+                    obj is None
+                    or depth > 8
+                    or isinstance(obj, (int, float, bool, str, bytes, type))
+                ):
+                    return False
+                oid = id(obj)
+                if oid in visited:
+                    return False
+                visited.add(oid)
+                if hasattr(obj, "untyped_storage"):
+                    if getattr(obj, "is_meta", False):
+                        return False
+                    return int(obj.untyped_storage().data_ptr()) in target_ptrs
+                if isinstance(obj, (tuple, list, set, frozenset)):
+                    return any(_refs_pool(child, visited, depth + 1) for child in obj)
+                if isinstance(obj, Mapping):
+                    return any(
+                        _refs_pool(val, visited, depth + 1) for val in obj.values()
+                    )
+                obj_dict = getattr(obj, "__dict__", None)
+                if isinstance(obj_dict, dict):
+                    if any(
+                        _refs_pool(val, visited, depth + 1)
+                        for val in obj_dict.values()
+                    ):
+                        return True
+                slots = getattr(type(obj), "__slots__", ())
+                if isinstance(slots, str):
+                    slots = (slots,)
+                for slot in slots:
+                    if slot in ("__dict__", "__weakref__"):
+                        continue
+                    try:
+                        val = getattr(obj, slot)
+                    except AttributeError:
+                        continue
+                    if _refs_pool(val, visited, depth + 1):
+                        return True
+                return False
+
+            pending = []
+            released = 0
+            for prepared in payloads:
+                if not prepared.owners:
+                    continue
+                kept = tuple(
+                    owner
+                    for owner in prepared.owners
+                    if not _refs_pool(owner, set())
+                )
+                dropped = len(prepared.owners) - len(kept)
+                if dropped:
+                    pending.append((prepared, kept))
+                    released += dropped
+
+        if not released:
+            return 0
+        self._synchronize()
+        for prepared, kept in pending:
+            prepared.owners = kept
+        gc.collect()
+        return released
+
+    def release_transient_owners(self, *, pool_tensors=None, plans=None) -> int:
+        """Alias for ``release_example_owners``."""
+        return self.release_example_owners(pool_tensors=pool_tensors, plans=plans)
+
     def race_contexts(
         self,
         candidates,

@@ -3286,3 +3286,73 @@ def test_sharded_finalists_reject_global_coverage_over_total_bound(
     finally:
         for engine in engines:
             engine.close()
+
+
+def test_release_example_owners_strips_pool_tensors_and_keeps_plans_functional(
+    tmp_path,
+):
+    import gc
+    import weakref
+
+    class ExampleContainer:
+        def __init__(self, tensor):
+            self.tensor = tensor
+
+    class PersistentOwner:
+        def __init__(self, tensor):
+            self.tensor = tensor
+
+    events = []
+    pool_buf = torch.zeros(1024, dtype=torch.uint8)
+    keep_buf = torch.ones(16, dtype=torch.float32)
+    example_view = pool_buf[:512].view(torch.bfloat16)
+    example_box = ExampleContainer(example_view)
+    persistent_box = PersistentOwner(keep_buf)
+    example_ref = weakref.ref(example_box)
+    persistent_ref = weakref.ref(persistent_box)
+
+    def materialize(selection, device):
+        return SimpleNamespace(scale=selection.config.width)
+
+    def bind_shared(state):
+        return PreparedCall(
+            run=lambda: state.scale * 2,
+            owners=(example_box, persistent_box),
+            close=lambda: events.append("close-shared"),
+        )
+
+    plan = replace(
+        declaration(tuning=contract(default=3, values=(3,))),
+        _materialize=materialize,
+        shared=True,
+    )
+    req = plan.request(name="shared-example", prepare_call=bind_shared)
+
+    with session(tmp_path, autotune=False, prime=True) as engine:
+        engine.prepare((req,))
+        assert plan.prepared.owners == (example_box, persistent_box)
+        assert require_prepared(plan, "test.arithmetic").scale == 3
+
+        # Drop local references before releasing; session._shared still owns them.
+        del example_view, example_box, persistent_box
+        gc.collect()
+        assert example_ref() is not None
+        assert persistent_ref() is not None
+
+        # Pool-filtered release drops only owners backed by pool_buf.
+        dropped = engine.release_example_owners(pool_tensors=(pool_buf,))
+        assert dropped == 1
+        assert example_ref() is None
+        assert persistent_ref() is not None
+        assert len(plan.prepared.owners) == 1
+        assert require_prepared(plan, "test.arithmetic").scale == 3
+
+        # Unfiltered release drops remaining owners without disturbing state/programs/closers.
+        dropped_rest = engine.release_transient_owners()
+        assert dropped_rest == 1
+        assert persistent_ref() is None
+        assert plan.prepared.owners == ()
+        assert require_prepared(plan, "test.arithmetic").scale == 3
+        assert engine.release_example_owners() == 0
+
+    assert events == ["close-shared"]
