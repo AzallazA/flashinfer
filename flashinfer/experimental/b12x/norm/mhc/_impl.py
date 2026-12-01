@@ -407,9 +407,11 @@ def _lagged_l2_chunk_tokens(hidden_size: int) -> int:
             return 0
         if val > 0:
             return max(64, (val // 64) * 64)
-    if hidden_size == 5120:
-        return 1024
-    return _fused_l2_chunk_tokens(hidden_size)
+    # Empirical SM120 microbench (M=3072, H=5120, tuned tf32_tma k_splits=8..16):
+    # chunking lagged_mix adds +20..40 ms/chunk (317 us -> 575..821 us) due to
+    # multi-pass TMA weight reloads & reduced M-wave occupancy; default off (0),
+    # opt-in via B12X_MHC_LAGGED_CHUNK_M.
+    return 0
 
 
 def _validate_optional_view(

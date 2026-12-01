@@ -234,11 +234,10 @@ def test_p3_norm_mhc_lagged_mix_l2_chunking_cpu(monkeypatch):
     from b12x.norm.mhc import _impl as mhc_impl
 
     monkeypatch.delenv("B12X_MHC_LAGGED_CHUNK_M", raising=False)
-    # Default at DS41 hidden=5120 is 1024 (42 MiB residual_out << 128 MiB L2)
-    assert mhc_impl._lagged_l2_chunk_tokens(5120) == 1024
-    # Larger hidden scales down cleanly (multiple of 64)
-    c_big = mhc_impl._lagged_l2_chunk_tokens(10240)
-    assert c_big > 0 and c_big % 64 == 0 and c_big < 1024
+    # Default is 0 (opt-in only; empirical SM120 microbench showed chunking lagged_mix
+    # adds +20..40 ms/chunk due to multi-pass TMA weight reloads & smaller M-waves)
+    assert mhc_impl._lagged_l2_chunk_tokens(5120) == 0
+    assert mhc_impl._lagged_l2_chunk_tokens(10240) == 0
 
     # Env override: 0 disables chunking; positive integer overrides directly
     monkeypatch.setenv("B12X_MHC_LAGGED_CHUNK_M", "0")
