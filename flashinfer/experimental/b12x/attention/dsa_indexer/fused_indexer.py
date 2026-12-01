@@ -18,7 +18,7 @@ import cutlass
 import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 import torch
-from cutlass import Float32, Int32, Int64, Uint32, Uint64
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 
@@ -3602,9 +3602,96 @@ class DSAFusedIndexerKernel:
         # per-head-tile layout so the score core consumes raw fragments on
         # BOTH operands (no byte packs, no 16b->8b fragment swizzles); heads
         # past num_heads stage zeros.
+        mxfp4_q_smem_addr = None
+        mxfp4_qs_smem = None
+        mxfp4_w_smem = None
         if cutlass.const_expr(self.vectorized_q_load):
             if q_owner != Int32(0):
                 st_shared_v4_u32(q_dst_addr, q_v0, q_v1, q_v2, q_v3)
+        elif cutlass.const_expr(self.mxfp4 and not self.mxfp4_compact_shared):
+            # IX1: Reuse unused storage.q_bytes SMEM (zero extra SMEM bytes) to
+            # stage this CTA's MXFP4 query, UE8M0 scales, and packed BF16 weights
+            # once before the K-tile loop (128-bit LDS.128 per head_tile).
+            from .mxfp4 import _fused_bf16_pack_weights
+
+            mxfp4_num_ht = (self.num_heads_static + 7) // 8
+            mxfp4_w_pairs = (self.num_heads_static + 1) // 2
+            mxfp4_q_smem_addr = shared_ptr_to_u32(storage.q_bytes.data_ptr())
+            mxfp4_q_smem = cute.make_tensor(
+                cute.recast_ptr(storage.q_bytes.data_ptr(), dtype=Uint32),
+                cute.make_layout((mxfp4_num_ht * 128,)),
+            )
+            mxfp4_qs_smem = cute.make_tensor(
+                cute.recast_ptr(
+                    storage.q_bytes.data_ptr() + Int32(mxfp4_num_ht * 512),
+                    dtype=Uint32,
+                ),
+                cute.make_layout((mxfp4_num_ht * 8,)),
+            )
+            mxfp4_w_smem = cute.make_tensor(
+                cute.recast_ptr(
+                    storage.q_bytes.data_ptr() + Int32(mxfp4_num_ht * 544),
+                    dtype=Uint32,
+                ),
+                cute.make_layout((mxfp4_w_pairs,)),
+            )
+            q_flat_stage = cute.make_tensor(
+                q_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
+            )
+            qs_flat_stage = cute.make_tensor(
+                mxfp4_operands[0].iterator, cute.make_layout((Int64(1) << Int64(40),))
+            )
+            q_base_ptr = get_ptr_as_int64(q_flat_stage, Int64(0))
+            qs_base_ptr = get_ptr_as_int64(qs_flat_stage, Int64(0))
+            q_aligned4 = (q_base_ptr & Int64(3)) == Int64(0)
+            qs_aligned4 = (qs_base_ptr & Int64(3)) == Int64(0)
+            total_q_words = Int32(mxfp4_num_ht * 128)
+            q_idx_s = tx
+            while q_idx_s < total_q_words:
+                ht = q_idx_s // Int32(128)
+                rem = q_idx_s - ht * Int32(128)
+                l_idx = rem // Int32(4)
+                kchunk = rem - l_idx * Int32(4)
+                h = ht * Int32(8) + (l_idx // Int32(4))
+                w_in_h = kchunk * Int32(4) + (l_idx % Int32(4))
+                word = Uint32(0)
+                if h < num_heads:
+                    bbase = (Int64(q_idx) * Int64(self.num_heads_static) + Int64(h)) * Int64(
+                        64
+                    ) + Int64(w_in_h) * Int64(4)
+                    if q_aligned4:
+                        word = ld_global_nc_u32(q_base_ptr + bbase)
+                    else:
+                        word = (
+                            Uint32(q_flat_stage[bbase])
+                            | (Uint32(q_flat_stage[bbase + Int64(1)]) << Uint32(8))
+                            | (Uint32(q_flat_stage[bbase + Int64(2)]) << Uint32(16))
+                            | (Uint32(q_flat_stage[bbase + Int64(3)]) << Uint32(24))
+                        )
+                mxfp4_q_smem[q_idx_s] = word
+                q_idx_s += Int32(self.radix_threads)
+            if tx < Int32(mxfp4_num_ht * 8):
+                word = Uint32(0x7F7F7F7F)
+                if tx < num_heads:
+                    sbase = (Int64(q_idx) * Int64(self.num_heads_static) + Int64(tx)) * Int64(
+                        4
+                    )
+                    if qs_aligned4:
+                        word = ld_global_nc_u32(qs_base_ptr + sbase)
+                    else:
+                        word = (
+                            Uint32(qs_flat_stage[sbase])
+                            | (Uint32(qs_flat_stage[sbase + Int64(1)]) << Uint32(8))
+                            | (Uint32(qs_flat_stage[sbase + Int64(2)]) << Uint32(16))
+                            | (Uint32(qs_flat_stage[sbase + Int64(3)]) << Uint32(24))
+                        )
+                mxfp4_qs_smem[tx] = word
+            if tx < Int32(mxfp4_w_pairs):
+                w0_s = weights[q_idx, tx * Int32(2)]
+                w1_s = BFloat16(0)
+                if cutlass.const_expr(self.num_heads_static != 1):
+                    w1_s = weights[q_idx, tx * Int32(2) + Int32(1)]
+                mxfp4_w_smem[tx] = _fused_bf16_pack_weights(w0_s, w1_s)
         elif cutlass.const_expr(not self.mxfp4):
             # Preserve arbitrary tensor head/row strides.  Each thread moves
             # individual bytes directly into the same XOR-permuted granules as
@@ -3906,6 +3993,9 @@ class DSAFusedIndexerKernel:
                         carry_query_offsets=self.mxfp4_query_offset_mode != 0,
                         logical_query_index=self.mxfp4_query_offset_mode == 2,
                         unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
+                        q_smem_addr=mxfp4_q_smem_addr,
+                        qs_smem=mxfp4_qs_smem,
+                        w_smem=mxfp4_w_smem,
                     )
                 filter_live = cutoff != Float32(-float("inf"))
                 if cutlass.const_expr(self.mxfp4_share_cutoff):
@@ -4214,6 +4304,9 @@ class DSAFusedIndexerKernel:
                         carry_query_offsets=self.mxfp4_query_offset_mode != 0,
                         logical_query_index=self.mxfp4_query_offset_mode == 2,
                         unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
+                        q_smem_addr=mxfp4_q_smem_addr,
+                        qs_smem=mxfp4_qs_smem,
+                        w_smem=mxfp4_w_smem,
                     )
                 if cutoff != Float32(-float("inf")):
                     cute.arch.barrier(
@@ -4459,6 +4552,9 @@ class DSAFusedIndexerKernel:
                         carry_query_offsets=self.mxfp4_query_offset_mode != 0,
                         logical_query_index=self.mxfp4_query_offset_mode == 2,
                         unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
+                        q_smem_addr=mxfp4_q_smem_addr,
+                        qs_smem=mxfp4_qs_smem,
+                        w_smem=mxfp4_w_smem,
                     )
                 carry_count += count
                 if cutlass.const_expr(self.tile_schedule == "cyclic"):

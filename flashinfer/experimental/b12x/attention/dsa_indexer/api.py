@@ -247,10 +247,15 @@ def quantize_q_mxfp4(
     *,
     q_mxfp4: torch.Tensor,
     q_scales: torch.Tensor,
+    angles: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize Q with the callable retained by an MXFP4 prepared plan."""
+    """Quantize Q with the callable retained by an MXFP4 prepared plan.
+
+    When ``angles`` (shape ``(tokens, 64)`` float32, packed ``[cos(:32), sin(:32)]``)
+    is supplied, fuses tail-64 split Q-RoPE (rounded to BF16) into the CuTe quantizer.
+    """
     return _mxfp4_state(plan, query.device).quantize_query(
-        query, q_mxfp4=q_mxfp4, q_scales=q_scales
+        query, q_mxfp4=q_mxfp4, q_scales=q_scales, angles=angles
     )
 
 

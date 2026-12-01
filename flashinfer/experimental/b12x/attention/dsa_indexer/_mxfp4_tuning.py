@@ -220,10 +220,33 @@ def _env_q14_enabled() -> bool:
     )
 
 
+def _env_prefill_q_tile() -> int | None:
+    """Optional env override for prefill q_tile (e.g. 12 for 512t/carry_cap=960)."""
+    raw = os.environ.get("B12X_DSA_INDEXER_PREFILL_QTILE", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return None
+        if val in (8, 9, 10, 11, 12, 13, 14):
+            return val
+    if os.environ.get("B12X_DSA_INDEXER_Q12", "0").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    ):
+        return 12
+    if _env_q14_enabled():
+        return 14
+    return None
+
+
 def _single_wave_prefill_q_tile(rows: int, sms: int, *, heads: int = 32) -> int:
     """Pick the best prefill q_tile balancing SM wave utilization and K-page reuse."""
-    if _env_q14_enabled() and heads <= 32 and sms > 0 and rows >= 14 * sms:
-        return 14
+    override_q = _env_prefill_q_tile()
+    if override_q is not None and heads <= 32 and sms > 0 and rows >= override_q * sms:
+        return override_q
     max_q = 11 if heads <= 32 else 8
     if sms > 0 and 4 * sms < rows <= max_q * sms:
         for candidate in range(5, max_q + 1):

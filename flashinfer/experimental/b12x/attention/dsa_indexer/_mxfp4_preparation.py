@@ -472,6 +472,7 @@ class FusedMXFP4Programs:
     quantize: object
     write: object
     facts: FrozenMapping
+    quantize_rope: object = None
 
     @property
     def __b12x_dependencies__(self):
@@ -485,6 +486,7 @@ class FusedMXFP4Programs:
                 self.sort,
                 self.quantize,
                 self.write,
+                self.quantize_rope,
             )
             if p is not None
         )
@@ -668,7 +670,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 12, spec_key
+            "attention.indexer.mxfp4_multiquery_local", 13, spec_key
         ),
     )
     merge = None
@@ -728,7 +730,7 @@ def _compile_multiquery_hierarchical(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 12, spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 13, spec_key
         ),
     )
     merge_expand = b12x_compile(
@@ -787,7 +789,7 @@ def _compile_hierarchical(query, config, facts):
         obj.local,
         *args,
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_hierarchical_local", 4, (facts.to_dict(),)
+            "attention.indexer.mxfp4_hierarchical_local", 5, (facts.to_dict(),)
         ),
     )
     merge = None
@@ -898,7 +900,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     values, runtime.scratch, width, config.mxfp4.ordered_output
                 ),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.indexer.fused_indexer", 11, (facts.to_dict(),)
+                    "attention.indexer.fused_indexer", 12, (facts.to_dict(),)
                 ),
             )
             if kernel.merge_in_kernel:
@@ -924,8 +926,19 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             if not config.mxfp4.ordered_output:
                 sort = _compile("sort", (512, False), ordinal)
         quantize = _compile("quantize", (False, 64, use_pdl), ordinal)
+        quantize_rope = _compile("quantize_rope", (use_pdl,), ordinal)
         write = _compile("quantize", (True, query.page_size, use_pdl), ordinal)
-    return FusedMXFP4Programs(fused, reset, local, merge, sort, quantize, write, facts)
+    return FusedMXFP4Programs(
+        fused,
+        reset,
+        local,
+        merge,
+        sort,
+        quantize,
+        write,
+        facts,
+        quantize_rope=quantize_rope,
+    )
 
 
 @dataclass(frozen=True)
@@ -1137,7 +1150,12 @@ class MXFP4PreparedState:
     def quantize_query(self, query, **kwargs):
         from .mxfp4 import _quantize_q_mxfp4
 
-        return _quantize_q_mxfp4(query, **kwargs, launcher=self.programs.quantize)
+        launcher = (
+            self.programs.quantize_rope
+            if kwargs.get("angles") is not None
+            else self.programs.quantize
+        )
+        return _quantize_q_mxfp4(query, **kwargs, launcher=launcher)
 
     def write_index_keys(self, keys, **kwargs):
         from .mxfp4 import _quantize_write_index_k_mxfp4
