@@ -206,7 +206,16 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     ordinary = {}
 
     def ordinary_states(config, device):
-        key = device.identity
+        key = (
+            device.identity,
+            config.wo_a_tile_k,
+            config.wo_b_tile_k,
+            config.wo_a_evict_first,
+            config.wo_b_evict_first,
+            config.wo_a_large_m_unroll,
+            config.wo_b_large_m_unroll,
+            config.programmatic_serialization,
+        )
         if key not in ordinary:
             from b12x.gemm._preparation import _default_lowering, _lower_query
             from b12x.gemm._tuning import DenseGemmQuery
@@ -257,6 +266,14 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     dtype=torch.float8_e4m3fn,
                     device="meta",
                 )
+            if config.wo_a_tile_k is not None:
+                a_options["_tile_k_override"] = config.wo_a_tile_k
+            if config.wo_a_large_m_unroll is not None:
+                a_options["_large_m_unroll_override"] = config.wo_a_large_m_unroll
+            if config.wo_a_evict_first:
+                a_options["_evict_first"] = True
+            if config.programmatic_serialization:
+                a_options["_programmatic_serialization"] = True
             a_lowering = _lower_query(a_query, device.identity, a_options)
             if (
                 not use_fused_b
@@ -277,11 +294,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                         dtype=torch.float8_e4m3fn,
                         device="meta",
                     ),
-                    torch.empty(
-                        (caps.max_tokens, quant_width // 32),
-                        dtype=torch.float8_e8m0fnu,
-                        device="meta",
-                    ),
+                    None,
                     torch.empty(
                         (
                             32,
@@ -296,10 +309,21 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     ),
                 )
                 a_lowering = _lower_query(a_query, device.identity, a_quant_options)
-            ordinary[key] = (
-                a_lowering,
-                _default_lowering(b_query, device.identity),
+            b_options = {}
+            if config.wo_b_tile_k is not None:
+                b_options["_tile_k_override"] = config.wo_b_tile_k
+            if config.wo_b_large_m_unroll is not None:
+                b_options["_large_m_unroll_override"] = config.wo_b_large_m_unroll
+            if config.wo_b_evict_first:
+                b_options["_evict_first"] = True
+            if config.programmatic_serialization:
+                b_options["_programmatic_serialization"] = True
+            b_lowering = (
+                _lower_query(b_query, device.identity, b_options)
+                if b_options
+                else _default_lowering(b_query, device.identity)
             )
+            ordinary[key] = (a_lowering, b_lowering)
         return ordinary[key]
 
     def memory(config, device):
@@ -335,8 +359,12 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 ),
             )
             return MemoryRequirements(scratch=scratch, persistent=())
+        a_lowering, _ = ordinary_states(config, device)
         scratch = _materialize_wo_projection_scratch(
-            caps, config=config
+            caps,
+            config=config,
+            quantize_c=a_lowering.quantize_c,
+            include_scale_rows=False,
         ).scratch_specs()
         # Fused dense retains alpha-one; only its state may allocate that scalar.
         from b12x._lib.dense_gemm.buffers import _ALPHA_ONE_CACHE
@@ -450,7 +478,12 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
 
         a_lowering, b_lowering = ordinary_states(config, device)
         return _PreparedWO(
-            _materialize_wo_projection_scratch(caps, config=config),
+            _materialize_wo_projection_scratch(
+                caps,
+                config=config,
+                quantize_c=a_lowering.quantize_c,
+                include_scale_rows=False,
+            ),
             query,
             _materialize_dense(a_lowering, torch.device("cuda", device.ordinal)),
             _materialize_dense(b_lowering, torch.device("cuda", device.ordinal)),
@@ -865,7 +898,11 @@ class _PreparedWO:
         quantized_c = (
             (
                 binding.tmp_q.values,
-                binding.tmp_q.scale_rows.reshape(tokens, -1),
+                (
+                    None
+                    if binding.tmp_q.scale_rows is None
+                    else binding.tmp_q.scale_rows.reshape(tokens, -1)
+                ),
                 binding.tmp_q.scale_mma,
             )
             if self.ordinary_a.lowering.quantize_c
@@ -879,7 +916,7 @@ class _PreparedWO:
                 binding.x_q.scale_mma,
             ),
             (a_values, binding.weights.wo_a.scale_mma),
-            out=binding.tmp,
+            out=None if self.ordinary_a.lowering.quantize_c else binding.tmp,
             alpha=None,
             stream=stream,
             rhs_values_tiled=(
@@ -972,7 +1009,11 @@ class _PreparedWO:
         quantized_c = (
             (
                 binding.tmp_q.values,
-                binding.tmp_q.scale_rows.reshape(tokens, -1),
+                (
+                    None
+                    if binding.tmp_q.scale_rows is None
+                    else binding.tmp_q.scale_rows.reshape(tokens, -1)
+                ),
                 binding.tmp_q.scale_mma,
             )
             if self.ordinary_a.lowering.quantize_c
@@ -986,7 +1027,7 @@ class _PreparedWO:
                 binding.x_q.scale_mma,
             ),
             (a_values, binding.weights.wo_a.scale_mma),
-            out=binding.tmp,
+            out=None if self.ordinary_a.lowering.quantize_c else binding.tmp,
             alpha=None,
             stream=stream,
             rhs_values_tiled=(

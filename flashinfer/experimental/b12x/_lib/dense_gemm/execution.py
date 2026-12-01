@@ -282,7 +282,7 @@ def dense_gemm(
     swap_ab: Optional[bool] = None,
     sfb_k_replicated: bool = False,
     rhs_values_tiled: Optional[torch.Tensor] = None,
-    _quantized_c: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    _quantized_c: Optional[Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]] = None,
     stream: object = None,
     a_preexpanded: bool = False,
     b_preexpanded: bool = False,
@@ -928,6 +928,7 @@ def dense_gemm(
         )
     if _quantized_c is not None:
         quant_c_values, quant_c_scale_rows, quant_c_scale_mma = _quantized_c
+        quantize_c_write_scale_rows = quant_c_scale_rows is not None
         quant_c_width = n * l
         expected_scale_mma_shape = (
             32,
@@ -948,21 +949,18 @@ def dense_gemm(
             or quant_c_values.shape != (m, quant_c_width)
             or not quant_c_values.is_contiguous()
             or quant_c_values.dtype != torch.float8_e4m3fn
-            or quant_c_scale_rows.shape != (m, quant_c_width // 32)
-            or not quant_c_scale_rows.is_contiguous()
-            or quant_c_scale_rows.dtype != torch.float8_e8m0fnu
+            or (
+                quant_c_scale_rows is not None
+                and (
+                    quant_c_scale_rows.shape != (m, quant_c_width // 32)
+                    or not quant_c_scale_rows.is_contiguous()
+                    or quant_c_scale_rows.dtype != torch.float8_e8m0fnu
+                )
+            )
             or quant_c_scale_mma.shape != expected_scale_mma_shape
             or quant_c_scale_mma.dtype != torch.float8_e8m0fnu
         ):
             raise ValueError("quantized C requires aligned BF16 MXFP8 output layout")
-        if out is None:
-            out = _empty_dense_gemm_output(
-                m,
-                n,
-                l,
-                dtype=torch.bfloat16,
-                device=a_torch.device,
-            )
         compiled_quant_c = _get_compiled_dense_gemm(
             n=n,
             k=k,
@@ -988,6 +986,7 @@ def dense_gemm(
             sfb_k_reuse=sfb_k_reuse,
             b_tile_major=rhs_values_tiled is not None,
             quantize_c=True,
+            quantize_c_write_scale_rows=quantize_c_write_scale_rows,
             alpha_is_one=alpha_is_one,
             direct_sfa_live16=_use_direct_sfa_live16(
                 m=m,

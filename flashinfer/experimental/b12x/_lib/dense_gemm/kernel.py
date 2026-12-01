@@ -42,12 +42,18 @@ from cutlass import Uint64
 from cutlass import Uint8
 from cutlass.cute.nvgpu.warp.mma import Field as WarpField
 from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo
-from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
+from b12x._lib.intrinsics.packed import (
+    bfloat2_habs2,
+    bfloat2_hmax2,
+    bfloat2_hmax_to_f32,
+    bfloat2_to_float2_scaled,
+)
 from b12x._lib.quant.block_codec import block_codec
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from b12x._lib.intrinsics.memory import cp_async4_shared_global
 from b12x._lib.intrinsics.memory import cp_async_bulk_g2s_mbar
 from b12x._lib.intrinsics.memory import create_l2_evict_first_policy
+from b12x._lib.intrinsics.memory import ld_shared_v4_u32
 from cutlass.cute.nvgpu import cpasync
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
@@ -158,6 +164,7 @@ class DenseGemmKernel:
         atom_shape_24: bool = False,
         b_tile_major: bool = False,
         quantize_c: bool = False,
+        quantize_c_write_scale_rows: bool = True,
         alpha_is_one: bool = False,
         row_scale: bool = False,
         direct_sfa_live16: bool = False,
@@ -396,6 +403,7 @@ class DenseGemmKernel:
         self.fused_quant_a_wide = fused_quant_a_wide
         self.b_tile_major = b_tile_major
         self.quantize_c = quantize_c
+        self.quantize_c_write_scale_rows = bool(quantize_c_write_scale_rows)
         self.has_residual = bool(has_residual)
         self.rope_head_dim = int(rope_head_dim)
         self.rope_dim = int(rope_dim)
@@ -1459,7 +1467,7 @@ class DenseGemmKernel:
                 and not self.direct_sfb_representative
             ):
                 cpasync.prefetch_descriptor(tma_atom_sfb)
-            if cutlass.const_expr(not self.use_m1_non_tma_c):
+            if cutlass.const_expr(not self.use_m1_non_tma_c and not self.quantize_c):
                 cpasync.prefetch_descriptor(tma_atom_c)
 
         cta_rank_in_cluster = cute.arch.make_warp_uniform(
@@ -1622,6 +1630,10 @@ class DenseGemmKernel:
         sC = storage.sC.get_tensor(
             epi_smem_layout_staged.outer, swizzle=epi_smem_layout_staged.inner
         )
+        if cutlass.const_expr(self.quantize_c):
+            # Capture raw u32 smem base before dynamic warp-dispatch branches
+            # so storage is never referenced inside them.
+            sc_base_addr = shared_ptr_to_u32(storage.sC.data_ptr())
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
 
@@ -3393,131 +3405,248 @@ class DenseGemmKernel:
                                             quant_elem0 = quant_chunk * Int32(
                                                 32
                                             ) + quant_lane * Int32(8)
-                                            quant_v0 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0,
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v1 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(1),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v2 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(2),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v3 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(3),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v4 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(4),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v5 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(5),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v6 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(6),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_v7 = cutlass.Float32(
-                                                sC[
-                                                    (
-                                                        quant_row_local,
-                                                        quant_elem0 + Int32(7),
-                                                        epi_buffer,
-                                                    )
-                                                ]
-                                            )
-                                            quant_max = fmax_f32(
-                                                fmax_f32(
-                                                    fmax_f32(
-                                                        fabs_f32(quant_v0),
-                                                        fabs_f32(quant_v1),
-                                                    ),
-                                                    fmax_f32(
-                                                        fabs_f32(quant_v2),
-                                                        fabs_f32(quant_v3),
-                                                    ),
-                                                ),
-                                                fmax_f32(
-                                                    fmax_f32(
-                                                        fabs_f32(quant_v4),
-                                                        fabs_f32(quant_v5),
-                                                    ),
-                                                    fmax_f32(
-                                                        fabs_f32(quant_v6),
-                                                        fabs_f32(quant_v7),
-                                                    ),
-                                                ),
-                                            )
-                                            for quant_shift in cutlass.range_constexpr(
-                                                2
+                                            if cutlass.const_expr(
+                                                self.c_dtype == cutlass.BFloat16
+                                                and self.c_layout.is_n_major_c()
+                                                and epi_smem_layout_staged.inner.num_base
+                                                >= 4
+                                                and epi_smem_layout_staged.inner.num_shift
+                                                >= 0
                                             ):
-                                                quant_max = fmax_f32(
-                                                    quant_max,
-                                                    cute.arch.shuffle_sync_bfly(
+                                                quant_byte_off = (
+                                                    Int32(
+                                                        cute.crd2idx(
+                                                            (
+                                                                quant_row_local,
+                                                                quant_elem0,
+                                                                epi_buffer,
+                                                            ),
+                                                            epi_smem_layout_staged.outer,
+                                                        )
+                                                    )
+                                                    << Int32(1)
+                                                )
+                                                if cutlass.const_expr(
+                                                    epi_smem_layout_staged.inner.num_bits
+                                                    > 0
+                                                ):
+                                                    quant_sw_mask = Int32(
+                                                        (
+                                                            (
+                                                                1
+                                                                << epi_smem_layout_staged.inner.num_bits
+                                                            )
+                                                            - 1
+                                                        )
+                                                        << epi_smem_layout_staged.inner.num_base
+                                                    )
+                                                    quant_byte_off = quant_byte_off ^ (
+                                                        (
+                                                            quant_byte_off
+                                                            >> Int32(
+                                                                epi_smem_layout_staged.inner.num_shift
+                                                            )
+                                                        )
+                                                        & quant_sw_mask
+                                                    )
+                                                qw0, qw1, qw2, qw3 = ld_shared_v4_u32(
+                                                    sc_base_addr + quant_byte_off
+                                                )
+                                                quant_max = bfloat2_hmax_to_f32(
+                                                    bfloat2_hmax2(
+                                                        bfloat2_hmax2(
+                                                            bfloat2_habs2(qw0),
+                                                            bfloat2_habs2(qw1),
+                                                        ),
+                                                        bfloat2_hmax2(
+                                                            bfloat2_habs2(qw2),
+                                                            bfloat2_habs2(qw3),
+                                                        ),
+                                                    )
+                                                )
+                                                for (
+                                                    quant_shift
+                                                ) in cutlass.range_constexpr(2):
+                                                    quant_max = fmax_f32(
                                                         quant_max,
-                                                        offset=1 << quant_shift,
+                                                        cute.arch.shuffle_sync_bfly(
+                                                            quant_max,
+                                                            offset=1 << quant_shift,
+                                                        ),
+                                                    )
+                                                _, quant_scale_byte = pow2_ceil_ue8m0(
+                                                    quant_max
+                                                    * cutlass.Float32(
+                                                        1.0 / FLOAT8_E4M3_MAX
+                                                    )
+                                                )
+                                                if quant_max == cutlass.Float32(0.0):
+                                                    quant_scale_byte = cutlass.Uint32(
+                                                        127
+                                                    )
+                                                quant_inv_scale = (
+                                                    ue8m0_to_output_scale(
+                                                        quant_scale_byte
+                                                    )
+                                                )
+                                                q_s0, q_s1 = bfloat2_to_float2_scaled(
+                                                    qw0, quant_inv_scale
+                                                )
+                                                q_s2, q_s3 = bfloat2_to_float2_scaled(
+                                                    qw1, quant_inv_scale
+                                                )
+                                                q_s4, q_s5 = bfloat2_to_float2_scaled(
+                                                    qw2, quant_inv_scale
+                                                )
+                                                q_s6, q_s7 = bfloat2_to_float2_scaled(
+                                                    qw3, quant_inv_scale
+                                                )
+                                                quant_payload_lo = (
+                                                    cvt_f32x4_to_e4m3x4(
+                                                        q_s0, q_s1, q_s2, q_s3
+                                                    )
+                                                )
+                                                quant_payload_hi = (
+                                                    cvt_f32x4_to_e4m3x4(
+                                                        q_s4, q_s5, q_s6, q_s7
+                                                    )
+                                                )
+                                            else:
+                                                quant_v0 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0,
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v1 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(1),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v2 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(2),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v3 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(3),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v4 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(4),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v5 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(5),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v6 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(6),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_v7 = cutlass.Float32(
+                                                    sC[
+                                                        (
+                                                            quant_row_local,
+                                                            quant_elem0 + Int32(7),
+                                                            epi_buffer,
+                                                        )
+                                                    ]
+                                                )
+                                                quant_max = fmax_f32(
+                                                    fmax_f32(
+                                                        fmax_f32(
+                                                            fabs_f32(quant_v0),
+                                                            fabs_f32(quant_v1),
+                                                        ),
+                                                        fmax_f32(
+                                                            fabs_f32(quant_v2),
+                                                            fabs_f32(quant_v3),
+                                                        ),
+                                                    ),
+                                                    fmax_f32(
+                                                        fmax_f32(
+                                                            fabs_f32(quant_v4),
+                                                            fabs_f32(quant_v5),
+                                                        ),
+                                                        fmax_f32(
+                                                            fabs_f32(quant_v6),
+                                                            fabs_f32(quant_v7),
+                                                        ),
                                                     ),
                                                 )
-                                            _, quant_scale_byte = pow2_ceil_ue8m0(
-                                                quant_max
-                                                * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
-                                            )
-                                            if quant_max == cutlass.Float32(0.0):
-                                                quant_scale_byte = cutlass.Uint32(127)
-                                            quant_inv_scale = ue8m0_to_output_scale(
-                                                quant_scale_byte
-                                            )
-                                            quant_payload_lo = cvt_f32x4_to_e4m3x4(
-                                                quant_v0 * quant_inv_scale,
-                                                quant_v1 * quant_inv_scale,
-                                                quant_v2 * quant_inv_scale,
-                                                quant_v3 * quant_inv_scale,
-                                            )
-                                            quant_payload_hi = cvt_f32x4_to_e4m3x4(
-                                                quant_v4 * quant_inv_scale,
-                                                quant_v5 * quant_inv_scale,
-                                                quant_v6 * quant_inv_scale,
-                                                quant_v7 * quant_inv_scale,
-                                            )
+                                                for (
+                                                    quant_shift
+                                                ) in cutlass.range_constexpr(2):
+                                                    quant_max = fmax_f32(
+                                                        quant_max,
+                                                        cute.arch.shuffle_sync_bfly(
+                                                            quant_max,
+                                                            offset=1 << quant_shift,
+                                                        ),
+                                                    )
+                                                _, quant_scale_byte = pow2_ceil_ue8m0(
+                                                    quant_max
+                                                    * cutlass.Float32(
+                                                        1.0 / FLOAT8_E4M3_MAX
+                                                    )
+                                                )
+                                                if quant_max == cutlass.Float32(0.0):
+                                                    quant_scale_byte = cutlass.Uint32(
+                                                        127
+                                                    )
+                                                quant_inv_scale = (
+                                                    ue8m0_to_output_scale(
+                                                        quant_scale_byte
+                                                    )
+                                                )
+                                                quant_payload_lo = (
+                                                    cvt_f32x4_to_e4m3x4(
+                                                        quant_v0 * quant_inv_scale,
+                                                        quant_v1 * quant_inv_scale,
+                                                        quant_v2 * quant_inv_scale,
+                                                        quant_v3 * quant_inv_scale,
+                                                    )
+                                                )
+                                                quant_payload_hi = (
+                                                    cvt_f32x4_to_e4m3x4(
+                                                        quant_v4 * quant_inv_scale,
+                                                        quant_v5 * quant_inv_scale,
+                                                        quant_v6 * quant_inv_scale,
+                                                        quant_v7 * quant_inv_scale,
+                                                    )
+                                                )
                                             quant_payload = (
                                                 Uint64(quant_payload_hi) << Uint64(32)
                                             ) | Uint64(quant_payload_lo)
@@ -3547,12 +3676,15 @@ class DenseGemmKernel:
                                                     quant_scale = cutlass.Uint8(
                                                         quant_scale_byte
                                                     ).bitcast(cutlass.Float8E8M0FNU)
-                                                    quantC_scale_rows[
-                                                        (
-                                                            quant_global_row,
-                                                            quant_global_chunk,
-                                                        )
-                                                    ] = quant_scale
+                                                    if cutlass.const_expr(
+                                                        self.quantize_c_write_scale_rows
+                                                    ):
+                                                        quantC_scale_rows[
+                                                            (
+                                                                quant_global_row,
+                                                                quant_global_chunk,
+                                                            )
+                                                        ] = quant_scale
                                                     quantC_scale_mma[
                                                         (
                                                             quant_global_row

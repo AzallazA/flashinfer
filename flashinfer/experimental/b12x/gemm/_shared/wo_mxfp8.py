@@ -107,7 +107,7 @@ class WOProjectionMXFP8Weights:
 @dataclass(frozen=True)
 class _WOProjectionScratchViews:
     x_q: MXFP8Rows
-    tmp: torch.Tensor
+    tmp: torch.Tensor | None
     tmp_q: MXFP8Rows
     output: torch.Tensor
 
@@ -117,7 +117,7 @@ class WOProjectionBinding:
     source_tgd: torch.Tensor
     weights: WOProjectionMXFP8Weights
     x_q: MXFP8Rows
-    tmp: torch.Tensor
+    tmp: torch.Tensor | None
     tmp_q: MXFP8Rows
     output: torch.Tensor
     return_3d: bool = False
@@ -144,7 +144,7 @@ class WOProjectionInvRopeBinding:
     cos_sin_cache: torch.Tensor
     weights: WOProjectionMXFP8Weights
     x_q: MXFP8Rows
-    tmp: torch.Tensor
+    tmp: torch.Tensor | None
     tmp_q: MXFP8Rows
     output: torch.Tensor
     heads_per_group: int
@@ -197,6 +197,8 @@ class _WOProjectionState:
     layout: object
     _scratch_specs: tuple[ScratchBufferSpec, ...]
     config: WoProjectionConfig
+    quantize_c: bool = False
+    include_scale_rows: bool = True
 
     def scratch_specs(self) -> tuple[ScratchBufferSpec, ...]:
         return self._scratch_specs
@@ -297,6 +299,8 @@ class _WOProjectionState:
             group_width=group_width,
             rank=rank,
             hidden=hidden,
+            quantize_c=self.quantize_c,
+            include_scale_rows=self.include_scale_rows,
         )
         if int(layout.nbytes) > int(self.layout.nbytes):
             raise RuntimeError(
@@ -328,12 +332,15 @@ class _WOProjectionState:
                     stride=(k, 1, m * k),
                     dtype=torch.float8_e4m3fn,
                 )
-            scale_rows, _ = _materialize_arena_view(
-                scratch_storage,
-                offset_bytes=scale_rows_offset_bytes,
-                shape=(num_groups, m, k // MXFP8_SCALE_VEC_SIZE),
-                dtype=torch.float8_e8m0fnu,
-            )
+            if self.include_scale_rows:
+                scale_rows, _ = _materialize_arena_view(
+                    scratch_storage,
+                    offset_bytes=scale_rows_offset_bytes,
+                    shape=(num_groups, m, k // MXFP8_SCALE_VEC_SIZE),
+                    dtype=torch.float8_e8m0fnu,
+                )
+            else:
+                scale_rows = None
             scale_physical_u8, _ = _materialize_arena_view(
                 scratch_storage,
                 offset_bytes=scale_mma_offset_bytes,
@@ -368,13 +375,16 @@ class _WOProjectionState:
             k=group_width,
             num_groups=groups,
         )
-        tmp, _ = _materialize_arena_strided_view(
-            scratch_storage,
-            offset_bytes=layout.tmp_offset_bytes,
-            shape=(tokens, rank, groups),
-            stride=(rank, 1, tokens * rank),
-            dtype=torch.bfloat16,
-        )
+        if self.quantize_c:
+            tmp = None
+        else:
+            tmp, _ = _materialize_arena_strided_view(
+                scratch_storage,
+                offset_bytes=layout.tmp_offset_bytes,
+                shape=(tokens, rank, groups),
+                stride=(rank, 1, tokens * rank),
+                dtype=torch.bfloat16,
+            )
         tmp_q = mxfp8_rows(
             values_offset_bytes=layout.tmp_q_values_offset_bytes,
             scale_rows_offset_bytes=layout.tmp_q_scale_rows_offset_bytes,
@@ -2672,7 +2682,7 @@ def _check_wo_projection_weights(weights: WOProjectionMXFP8Weights) -> None:
 def _check_wo_projection_views(
     *,
     x_q: MXFP8Rows,
-    tmp: torch.Tensor,
+    tmp: torch.Tensor | None,
     tmp_q: MXFP8Rows,
     output: torch.Tensor,
     tokens: int,
@@ -2683,20 +2693,23 @@ def _check_wo_projection_views(
         m=tokens,
         k=weights.group_width,
         num_groups=weights.groups,
+        require_scale_rows=False,
     )
-    _check_dense_gemm_mnl_view("tmp", tmp)
-    if tmp.shape != (tokens, weights.rank, weights.groups):
-        raise ValueError(
-            "tmp must have shape "
-            f"{(tokens, weights.rank, weights.groups)}, got {tuple(tmp.shape)}"
-        )
-    if tmp.dtype != torch.bfloat16:
-        raise ValueError(f"tmp must be bfloat16, got {tmp.dtype}")
+    if tmp is not None:
+        _check_dense_gemm_mnl_view("tmp", tmp)
+        if tmp.shape != (tokens, weights.rank, weights.groups):
+            raise ValueError(
+                "tmp must have shape "
+                f"{(tokens, weights.rank, weights.groups)}, got {tuple(tmp.shape)}"
+            )
+        if tmp.dtype != torch.bfloat16:
+            raise ValueError(f"tmp must be bfloat16, got {tmp.dtype}")
     _check_mxfp8_rows_storage(
         tmp_q,
         m=tokens,
         k=weights.rank * weights.groups,
         num_groups=1,
+        require_scale_rows=False,
     )
     _check_dense_gemm_mnl_view("output", output)
     if output.shape != (tokens, weights.hidden, 1):
@@ -2924,6 +2937,8 @@ def _materialize_wo_projection_scratch(
     caps: WOProjectionScratchCaps,
     *,
     config: WoProjectionConfig,
+    quantize_c: bool = False,
+    include_scale_rows: bool = True,
 ) -> _WOProjectionState:
     if not isinstance(caps, WOProjectionScratchCaps):
         raise TypeError("caps must be WOProjectionScratchCaps")
@@ -2936,6 +2951,8 @@ def _materialize_wo_projection_scratch(
         group_width=caps.group_width,
         rank=caps.rank,
         hidden=caps.hidden,
+        quantize_c=quantize_c,
+        include_scale_rows=include_scale_rows,
     )
     return _WOProjectionState(
         caps=caps,
@@ -2948,6 +2965,8 @@ def _materialize_wo_projection_scratch(
             ),
         ),
         config=config,
+        quantize_c=bool(quantize_c),
+        include_scale_rows=bool(include_scale_rows),
     )
 
 
@@ -3048,7 +3067,11 @@ def wo_a_dense_gemm_mxfp8(
         _quantized_c=(
             (
                 quantized_out.values,
-                quantized_out.scale_rows.reshape(tokens, -1),
+                (
+                    None
+                    if quantized_out.scale_rows is None
+                    else quantized_out.scale_rows.reshape(tokens, -1)
+                ),
                 quantized_out.scale_mma,
             )
             if quantized_out is not None

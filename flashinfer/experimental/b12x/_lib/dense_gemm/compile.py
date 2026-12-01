@@ -92,6 +92,7 @@ class _DenseGemmLaunch:
         sfb_k_reuse: bool,
         b_tile_major: bool = False,
         quantize_c: bool = False,
+        quantize_c_write_scale_rows: bool = True,
         alpha_is_one: bool = False,
         direct_sfa_live16: bool = False,
         direct_m1_wo_a_inputs: bool = False,
@@ -156,6 +157,7 @@ class _DenseGemmLaunch:
         self._sfb_k_reuse = sfb_k_reuse
         self._b_tile_major = b_tile_major
         self._quantize_c = quantize_c
+        self._quantize_c_write_scale_rows = bool(quantize_c_write_scale_rows)
         self._alpha_is_one = alpha_is_one
         self._direct_sfa_live16 = direct_sfa_live16
         self._direct_m1_wo_a_inputs = direct_m1_wo_a_inputs
@@ -265,6 +267,8 @@ class _DenseGemmLaunch:
                 self._alpha_reciprocal,
                 self._input_k,
             )
+        if self._quantize_c:
+            key = key + ("quantize_c_v2", self._quantize_c_write_scale_rows)
         if self._has_residual or self._rope_dim > 0:
             key = key + (
                 "epilogue_ext",
@@ -453,6 +457,7 @@ class _DenseGemmLaunch:
             atom_shape_24=self._atom_shape_24,
             b_tile_major=self._b_tile_major,
             quantize_c=self._quantize_c,
+            quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
             alpha_is_one=self._alpha_is_one,
             direct_sfa_live16=self._direct_sfa_live16,
             direct_m1_wo_a_inputs=self._direct_m1_wo_a_inputs,
@@ -1905,6 +1910,7 @@ def _get_compiled_dense_gemm(
     sfb_k_reuse: bool,
     b_tile_major: bool,
     quantize_c: bool = False,
+    quantize_c_write_scale_rows: bool = True,
     alpha_is_one: bool = False,
     direct_sfa_live16: bool = False,
     direct_m1_wo_a_inputs: bool = False,
@@ -2050,6 +2056,7 @@ def _get_compiled_dense_gemm(
         sfb_k_reuse=sfb_k_reuse,
         b_tile_major=b_tile_major,
         quantize_c=quantize_c,
+        quantize_c_write_scale_rows=quantize_c_write_scale_rows,
         alpha_is_one=alpha_is_one,
         direct_sfa_live16=direct_sfa_live16,
         direct_m1_wo_a_inputs=direct_m1_wo_a_inputs,
@@ -2127,27 +2134,43 @@ def _get_compiled_dense_gemm(
         rope_cos_sin_gpu: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         m = a_tensor_gpu.shape[0]
-        if c_tensor_gpu is None:
-            c_tensor_gpu = torch.empty(
-                (m, n, c_l),
-                dtype=cutlass_to_torch_dtype(c_dtype),
-                device=a_tensor_gpu.device,
-            )
         if alpha_tensor_gpu is None:
             alpha_tensor_gpu = _cached_alpha_one(a_tensor_gpu.device)
         quant_c_tensors = None
         if quantize_c:
             if (
                 quant_c_values_gpu is None
-                or quant_c_scale_rows_gpu is None
                 or quant_c_scale_mma_gpu is None
+                or (quantize_c_write_scale_rows and quant_c_scale_rows_gpu is None)
             ):
                 raise ValueError("quantized C output tensors are required")
+            # When quantize_c_write_scale_rows=False the kernel never accesses
+            # quantC_scale_rows; pass a valid aligned dummy pointer.
+            scale_rows_launch = (
+                quant_c_scale_rows_gpu
+                if quant_c_scale_rows_gpu is not None
+                else quant_c_scale_mma_gpu
+            )
             quant_c_tensors = [
                 quant_c_values_gpu,
-                quant_c_scale_rows_gpu,
+                scale_rows_launch,
                 quant_c_scale_mma_gpu,
             ]
+            # When quantize_c=True the kernel never reads or writes C in gmem;
+            # skip allocating a dead BF16 output buffer if caller omitted it.
+            c_launch_gpu = (
+                c_tensor_gpu if c_tensor_gpu is not None else quant_c_values_gpu
+            )
+            result_tensor = c_launch_gpu
+        else:
+            if c_tensor_gpu is None:
+                c_tensor_gpu = torch.empty(
+                    (m, n, c_l),
+                    dtype=cutlass_to_torch_dtype(c_dtype),
+                    device=a_tensor_gpu.device,
+                )
+            c_launch_gpu = c_tensor_gpu
+            result_tensor = c_tensor_gpu
         if has_residual and residual_gpu is None:
             raise ValueError("residual tensor is required when has_residual=True")
         if rope_dim > 0 and rope_cos_sin_gpu is None:
@@ -2160,7 +2183,7 @@ def _get_compiled_dense_gemm(
                 b_tensor_gpu,
                 sfa_tensor_gpu,
                 sfb_tensor_gpu,
-                c_tensor_gpu,
+                c_launch_gpu,
                 alpha_tensor_gpu,
             ],
             quant_c_tensors,
@@ -2186,6 +2209,6 @@ def _get_compiled_dense_gemm(
                 m,
                 cuda_stream_from_int_or_current(stream_int),
             )
-        return c_tensor_gpu
+        return result_tensor
 
     return attach_programs(tensor_api, compiled_kernel)

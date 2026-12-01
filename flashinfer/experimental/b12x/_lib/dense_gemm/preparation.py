@@ -117,6 +117,7 @@ class _DenseLowering:
     programmatic_serialization: bool
     evict_first: bool
     strided_a: bool = False
+    quantize_c_write_scale_rows: bool = True
 
     def to_dict(self):
         from dataclasses import asdict
@@ -151,7 +152,7 @@ def _lower_dense_gemm(
     swap_ab: Optional[bool] = None,
     sfb_k_replicated: bool = False,
     rhs_values_tiled: Optional[torch.Tensor] = None,
-    _quantized_c: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    _quantized_c: Optional[Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]] = None,
     stream: object = None,
     a_preexpanded: bool = False,
     b_preexpanded: bool = False,
@@ -388,17 +389,14 @@ def _lower_dense_gemm(
             or block_fp8
             or sf_dtype != "float8_e8m0fnu"
             or sf_vec_size != 32
-            or l != 1
-            or m > 96
-            or out is None
-            or alpha is not None
-            or load_path != "tma"
-            or swap_ab
+            or (out is None and _quantized_c is None)
+            or (_programmatic_serialization and alpha is not None)
+            or (load_path is not None and load_path != "tma")
+            or swap_ab is True
             or rhs_values_tiled is not None
-            or _quantized_c is not None
         ):
             raise ValueError(
-                "dependent RHS TMA policy requires provided small-row MXFP8"
+                "dependent RHS TMA policy requires provided MXFP8 TMA operands"
             )
     if (x_bf16 is None) != (w_gscale is None):
         raise ValueError("x_bf16 and w_gscale must be provided together")
@@ -578,6 +576,12 @@ def _lower_dense_gemm(
         _validate_mxfp8_bk64_plan(
             tile_k, mma_tiler_mn, swap_ab, allow_short_m=(k % 128 != 0)
         )
+    if _programmatic_serialization and (load_path != "tma" or swap_ab or tile_k != 128):
+        raise ValueError(
+            "programmatic MXFP8 launch requires unswapped BK128 TMA operands"
+        )
+    if _evict_first and (load_path != "tma" or swap_ab):
+        raise ValueError("evict-first MXFP8 launch requires unswapped TMA operands")
     # k-reuse relies on SFB being the 128x128-block weight operand; with
     # swap_ab the smem B slot holds activations, so force it off there.
     sfb_k_reuse = bool(sfb_k_replicated) and not swap_ab and is_mxfp8
@@ -656,9 +660,9 @@ def _lower_dense_gemm(
             preserve_raster=policy.preserve_raster,
         )
     if _large_m_unroll_override is not None:
-        if not is_mxfp8 or is_mxfp6 or l != 1:
+        if not is_mxfp8 or is_mxfp6:
             raise ValueError(
-                "_large_m_unroll_override is restricted to FP8 autotuning with L=1"
+                "_large_m_unroll_override is restricted to FP8 autotuning"
             )
         if not isinstance(_large_m_unroll_override, bool):
             raise ValueError("_large_m_unroll_override must be a bool")
@@ -755,6 +759,9 @@ def _lower_dense_gemm(
         sfb_k_reuse=sfb_k_reuse,
         b_tile_major=rhs_values_tiled is not None,
         quantize_c=_quantized_c is not None,
+        quantize_c_write_scale_rows=(
+            _quantized_c is None or _quantized_c[1] is not None
+        ),
         fused_quant=_DENSE_FUSED_QUANT and x_bf16 is not None,
         row_scale=row_scale is not None,
         output_provided=out is not None,
@@ -816,6 +823,7 @@ def _compile_dense_lowering(payload, device_ordinal):
                 sfb_k_reuse=False if p.plain_fp8 else p.sfb_k_reuse,
                 b_tile_major=False if p.plain_fp8 else p.b_tile_major,
                 quantize_c=p.quantize_c,
+                quantize_c_write_scale_rows=p.quantize_c_write_scale_rows,
                 plain_fp8=p.plain_fp8,
                 block_fp8=p.block_fp8,
                 direct_sfa_live16=False if p.plain_fp8 else p.direct_sfa_live16,
@@ -968,7 +976,7 @@ class _DenseExecutionState:
                 a = _expand_packed_mxfp6_ab(a, p.k)
             if not (p.b_preexpanded or p.b_packed):
                 b = _expand_packed_mxfp6_ab(b, p.k)
-        if out is None:
+        if out is None and not p.quantize_c:
             out = _empty_dense_gemm_output(
                 m, p.n, p.l, dtype=getattr(torch, p.c_dtype), device=self.device
             )
@@ -998,6 +1006,8 @@ class _DenseExecutionState:
         b_launch = b if rhs_values_tiled is None else rhs_values_tiled
         if p.quantize_c:
             values, rows, mma = quantized_c
+            if p.quantize_c_write_scale_rows and rows is None:
+                raise ValueError("quantized C scale_rows tensor is required")
             return self.gemm(
                 a_tensor_gpu=a,
                 b_tensor_gpu=b_launch,
@@ -1007,7 +1017,7 @@ class _DenseExecutionState:
                 alpha_tensor_gpu=alpha_value,
                 stream_int=stream_int,
                 quant_c_values_gpu=values,
-                quant_c_scale_rows_gpu=rows,
+                quant_c_scale_rows_gpu=rows if p.quantize_c_write_scale_rows else None,
                 quant_c_scale_mma_gpu=mma,
             )
         split = p.policy.split_k_slices > 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import os
 
 from b12x.preparation import (
     FrozenMapping,
@@ -53,6 +54,125 @@ class WoProjectionConfig:
     wo_a_split_k: int = 1
     wo_a_warps: int = 4
     wo_b_warps: int = 4
+    wo_a_tile_k: int | None = None
+    wo_b_tile_k: int | None = None
+    wo_a_evict_first: bool = False
+    wo_b_evict_first: bool = False
+    wo_a_large_m_unroll: bool | None = None
+    wo_b_large_m_unroll: bool | None = None
+    programmatic_serialization: bool = False
+
+
+def _wo_dense_autotune_enabled() -> bool:
+    return os.environ.get("B12X_WO_DENSE_AUTOTUNE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _dense_autotune_geometry(query, device):
+    """Return dense autotuning metadata for SM120 prefill WO, or None if ineligible."""
+    if not (
+        _wo_dense_autotune_enabled()
+        and device is not None
+        and device.compute_capability == (12, 0)
+        and query.dtype == "bfloat16"
+        and query.max_tokens >= 64
+        and not query.wo_a_tiled
+        and not query.wo_b_tiled
+        and not query.sfb_k_replicated
+        and query.group_width % 128 == 0
+        and (query.groups * query.rank) % 128 == 0
+        and query.rank >= 64
+        and query.hidden >= 64
+    ):
+        return None
+    import cutlass
+    from b12x._lib.dense_gemm.config import _dense_gemm_policy_for
+    from b12x._lib.dense_gemm.policy import (
+        _select_default_dense_gemm_plan,
+        _select_mxfp8_tile_k,
+    )
+
+    sm_count = device.sm_count
+    m = query.max_tokens
+    plan_a = _select_default_dense_gemm_plan(
+        m,
+        query.rank,
+        query.group_width,
+        sm_count,
+        is_mxfp8=True,
+        expected_m=m,
+        batch=query.groups,
+    )
+    plan_b = _select_default_dense_gemm_plan(
+        m,
+        query.hidden,
+        query.groups * query.rank,
+        sm_count,
+        is_mxfp8=True,
+        expected_m=m,
+        batch=1,
+    )
+    if (
+        plan_a.load_path != "tma"
+        or plan_a.swap_ab
+        or plan_b.load_path != "tma"
+        or plan_b.swap_ab
+    ):
+        return None
+    def_a_tk = _select_mxfp8_tile_k(
+        m, query.rank, query.group_width, m, sm_count, batch=query.groups
+    )
+    if plan_a.mma_tiler_mn[0] != 128 and query.group_width % 128 == 0:
+        def_a_tk = 128
+    def_b_tk = _select_mxfp8_tile_k(
+        m, query.hidden, query.groups * query.rank, m, sm_count, batch=1
+    )
+    if plan_b.mma_tiler_mn[0] != 128 and (query.groups * query.rank) % 128 == 0:
+        def_b_tk = 128
+    policy_a = _dense_gemm_policy_for(
+        m=m,
+        n=query.rank,
+        k=query.group_width,
+        l=query.groups,
+        ab_dtype=cutlass.Float8E4M3FN,
+        c_dtype=cutlass.BFloat16,
+        mma_tiler_mn=plan_a.mma_tiler_mn,
+        cluster_shape_mn=(1, 1),
+        sm_count=sm_count,
+        tile_k=def_a_tk,
+        expected_m=m,
+        generalize_mxfp8_split_k=True,
+    )
+    policy_b = _dense_gemm_policy_for(
+        m=m,
+        n=query.hidden,
+        k=query.groups * query.rank,
+        l=1,
+        ab_dtype=cutlass.Float8E4M3FN,
+        c_dtype=cutlass.BFloat16,
+        mma_tiler_mn=plan_b.mma_tiler_mn,
+        cluster_shape_mn=(1, 1),
+        sm_count=sm_count,
+        tile_k=def_b_tk,
+        expected_m=m,
+        generalize_mxfp8_split_k=True,
+    )
+    if policy_a.split_k_slices != 1 or policy_b.split_k_slices != 1:
+        return None
+    a_tile_ks = (64, 128) if plan_a.mma_tiler_mn[0] == 128 else (128,)
+    b_tile_ks = (64, 128) if plan_b.mma_tiler_mn[0] == 128 else (128,)
+    return {
+        "a_tile_ks": a_tile_ks,
+        "b_tile_ks": b_tile_ks,
+        "def_a_tk": def_a_tk,
+        "def_b_tk": def_b_tk,
+        "def_a_unroll": bool(policy_a.large_m_unroll),
+        "def_b_unroll": bool(policy_b.large_m_unroll),
+    }
 
 
 def _a16_tc_gemv_eligible(query, device):
@@ -164,6 +284,13 @@ def _validate(query, config, device):
             or config.wo_a_warps not in (4, 8)
             or type(config.wo_b_warps) is not int
             or config.wo_b_warps not in (4, 8)
+            or config.wo_a_tile_k is not None
+            or config.wo_b_tile_k is not None
+            or config.wo_a_evict_first
+            or config.wo_b_evict_first
+            or config.wo_a_large_m_unroll is not None
+            or config.wo_b_large_m_unroll is not None
+            or config.programmatic_serialization
         ):
             raise ValueError("invalid WO A16 TC-GEMV configuration")
         return
@@ -180,6 +307,59 @@ def _validate(query, config, device):
     override = query.codegen.get("wo_b_fused_tile", "")
     if override and config.decode_tile_n not in (0, int(override.split("x")[1])):
         raise ValueError("WO decode tile conflicts with the captured tile control")
+    has_dense_override = (
+        config.wo_a_tile_k is not None
+        or config.wo_b_tile_k is not None
+        or config.wo_a_evict_first
+        or config.wo_b_evict_first
+        or config.wo_a_large_m_unroll is not None
+        or config.wo_b_large_m_unroll is not None
+        or config.programmatic_serialization
+    )
+    if (
+        type(config.wo_a_evict_first) is not bool
+        or type(config.wo_b_evict_first) is not bool
+        or type(config.programmatic_serialization) is not bool
+        or (
+            config.wo_a_large_m_unroll is not None
+            and type(config.wo_a_large_m_unroll) is not bool
+        )
+        or (
+            config.wo_b_large_m_unroll is not None
+            and type(config.wo_b_large_m_unroll) is not bool
+        )
+    ):
+        raise ValueError("WO dense launch flags must be booleans or None")
+    if has_dense_override:
+        dense_geo = _dense_autotune_geometry(query, device)
+        if dense_geo is None:
+            raise ValueError(
+                "WO dense launch overrides require SM120 BF16 prefill (max_tokens >= 64)"
+            )
+        if config.wo_a_tile_k is not None and (
+            type(config.wo_a_tile_k) is not int
+            or config.wo_a_tile_k not in dense_geo["a_tile_ks"]
+        ):
+            raise ValueError("invalid wo_a_tile_k for WO dense configuration")
+        if config.wo_b_tile_k is not None and (
+            type(config.wo_b_tile_k) is not int
+            or config.wo_b_tile_k not in dense_geo["b_tile_ks"]
+        ):
+            raise ValueError("invalid wo_b_tile_k for WO dense configuration")
+        eff_a_tk = (
+            dense_geo["def_a_tk"]
+            if config.wo_a_tile_k is None
+            else config.wo_a_tile_k
+        )
+        eff_b_tk = (
+            dense_geo["def_b_tk"]
+            if config.wo_b_tile_k is None
+            else config.wo_b_tile_k
+        )
+        if config.programmatic_serialization and (eff_a_tk != 128 or eff_b_tk != 128):
+            raise ValueError(
+                "WO programmatic_serialization requires tile_k=128 on both wo_a and wo_b"
+            )
 
 
 def _default(query, device):
@@ -197,6 +377,17 @@ def _default(query, device):
             wo_a_split_k=1,
             wo_a_warps=warps,
             wo_b_warps=warps,
+        )
+    dense_geo = _dense_autotune_geometry(query, device)
+    if dense_geo is not None:
+        return WoProjectionConfig(
+            wo_a_tile_k=dense_geo["def_a_tk"],
+            wo_b_tile_k=dense_geo["def_b_tk"],
+            wo_a_evict_first=False,
+            wo_b_evict_first=False,
+            wo_a_large_m_unroll=dense_geo["def_a_unroll"],
+            wo_b_large_m_unroll=dense_geo["def_b_unroll"],
+            programmatic_serialization=False,
         )
     if not _decode_tuning_geometry(query):
         return WoProjectionConfig()
@@ -218,6 +409,7 @@ def _parameters(query, device):
         and query.operation == "inv_rope"
         and query.cos_sin_dtype == "float32"
     )
+    dense_geo = _dense_autotune_geometry(query, device)
     a16_tiles = (16, 32) if query.max_tokens >= 17 else (16,)
     a16_splits = [1]
     if a16_ok and query.groups * ((query.rank + 15) // 16) <= 192:
@@ -230,18 +422,42 @@ def _parameters(query, device):
 
     def eligible(choice):
         if choice["backend"] == "mxfp8":
-            return (
+            base_ok = (
                 choice["decode_tile_n"] in mxfp8_tiles
                 and choice["wo_a_split_k"] == 1
                 and choice["wo_a_warps"] == 4
                 and choice["wo_b_warps"] == 4
             )
+            if not base_ok:
+                return False
+            if dense_geo is None:
+                return (
+                    choice["wo_a_tile_k"] is None
+                    and choice["wo_b_tile_k"] is None
+                    and not choice["wo_a_evict_first"]
+                    and not choice["wo_b_evict_first"]
+                    and choice["wo_a_large_m_unroll"] is None
+                    and choice["wo_b_large_m_unroll"] is None
+                    and not choice["programmatic_serialization"]
+                )
+            if choice["programmatic_serialization"] and (
+                choice["wo_a_tile_k"] != 128 or choice["wo_b_tile_k"] != 128
+            ):
+                return False
+            return True
         return (
             a16_ok
             and choice["decode_tile_n"] in a16_tiles
             and choice["wo_a_split_k"] in a16_splits
             and choice["wo_a_warps"] in (4, 8)
             and choice["wo_b_warps"] in (4, 8)
+            and choice["wo_a_tile_k"] is None
+            and choice["wo_b_tile_k"] is None
+            and not choice["wo_a_evict_first"]
+            and not choice["wo_b_evict_first"]
+            and choice["wo_a_large_m_unroll"] is None
+            and choice["wo_b_large_m_unroll"] is None
+            and not choice["programmatic_serialization"]
         )
 
     def prefer_a16(choice):
@@ -249,6 +465,18 @@ def _parameters(query, device):
         # without activation quantization, consistently beating MXFP8 DenseGemm
         # in cold DRAM for M <= 32 even when hot-L2 single-layer tuning prefers MXFP8.
         return not a16_ok or query.dynamic_tokens or choice["backend"] == "a16_tc_gemv"
+
+    def compact_dense_search(choice):
+        if dense_geo is None or choice["backend"] != "mxfp8":
+            return True
+        if choice["wo_a_evict_first"] != choice["wo_b_evict_first"]:
+            return False
+        if choice["wo_a_large_m_unroll"] != choice["wo_b_large_m_unroll"] and not (
+            choice["wo_a_large_m_unroll"] == dense_geo["def_a_unroll"]
+            and choice["wo_b_large_m_unroll"] == dense_geo["def_b_unroll"]
+        ):
+            return False
+        return True
 
     return ParameterSpace.create(
         TUNING.knobs,
@@ -258,9 +486,18 @@ def _parameters(query, device):
             "wo_a_split_k": a16_splits if a16_ok else (1,),
             "wo_a_warps": (4, 8) if a16_ok else (4,),
             "wo_b_warps": (4, 8) if a16_ok else (4,),
+            "wo_a_tile_k": dense_geo["a_tile_ks"] if dense_geo is not None else (None,),
+            "wo_b_tile_k": dense_geo["b_tile_ks"] if dense_geo is not None else (None,),
+            "wo_a_evict_first": (False, True) if dense_geo is not None else (False,),
+            "wo_b_evict_first": (False, True) if dense_geo is not None else (False,),
+            "wo_a_large_m_unroll": (False, True) if dense_geo is not None else (None,),
+            "wo_b_large_m_unroll": (False, True) if dense_geo is not None else (None,),
+            "programmatic_serialization": (
+                (False, True) if dense_geo is not None else (False,)
+            ),
         },
         predicates=(eligible,),
-        efficiency_predicates=(prefer_a16,),
+        efficiency_predicates=(prefer_a16, compact_dense_search),
         autotune_effort=query.autotune_effort,
     )
 
@@ -268,7 +505,7 @@ def _parameters(query, device):
 TUNING = TuningContract(
     component_id="gemm.wo_projection",
     query_schema_version=23,
-    config_schema_version=23,
+    config_schema_version=24,
     query_fields=frozenset(WoProjectionQuery.__dataclass_fields__),
     config_fields=frozenset(WoProjectionConfig.__dataclass_fields__),
     encode_query=lambda query: {
@@ -289,8 +526,43 @@ TUNING = TuningContract(
         Knob(name="wo_a_split_k", values=(1, 2, 4), binding=ParameterBinding.COMPILE),
         Knob(name="wo_a_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
         Knob(name="wo_b_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
+        Knob(
+            name="wo_a_tile_k",
+            values=(None, 64, 128),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="wo_b_tile_k",
+            values=(None, 64, 128),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="wo_a_evict_first",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="wo_b_evict_first",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="wo_a_large_m_unroll",
+            values=(None, False, True),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="wo_b_large_m_unroll",
+            values=(None, False, True),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="programmatic_serialization",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+        ),
     ),
-    candidate_contract_version=10,
+    candidate_contract_version=11,
     parameters=_parameters,
     materialize=lambda query, device, choice: WoProjectionConfig(**dict(choice)),
 )
