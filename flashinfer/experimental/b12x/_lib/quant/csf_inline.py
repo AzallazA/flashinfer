@@ -10,12 +10,14 @@ from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global_l2hint,
     cp_async_u32_shared_global,
     cp_async_u32_shared_global_l2hint,
+    create_l2_evict_first_policy,
     ld_shared_u16_zx_ordered,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     st_shared_u8,
     st_shared_v4_u32,
     ld_global_nc_u32,
+    ld_global_u32,
 )
 from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
 from b12x._lib.quant.csf_blocks import CompactBlockStoragePlane
@@ -25,7 +27,7 @@ COMPACT_1BIT_SLOT_BYTES = 256
 
 
 class CsfInlineReader:
-    def __init__(self, geometry):
+    def __init__(self, geometry, *, coherent: bool = False):
         if len(geometry) != 11 or geometry[3] != 9:
             raise ValueError(
                 "Inline CSF requires native codes and compact group records"
@@ -33,6 +35,13 @@ class CsfInlineReader:
         self.plane = CompactBlockStoragePlane(geometry)
         self.plane.shared_exceptions = True
         self.expert_bytes = self.plane.rows * self.plane.columns
+        self.coherent = bool(coherent)
+
+    @cute.jit
+    def _ld_u32(self, addr: Int64) -> Uint32:
+        if cutlass.const_expr(self.coherent):
+            return ld_global_u32(addr)
+        return ld_global_nc_u32(addr)
 
     @cute.jit
     def stage_native(self, storage, offset, target, lane):
@@ -85,7 +94,9 @@ class CsfInlineReader:
             column = lane + Int32(chunk * 32)
             if column < Int32(groups):
                 group = row_group * Int32(groups) + column
-                first, end = self.plane.group_record_bounds(storage, expert, group)
+                first, end = self.plane.group_record_bounds(
+                    storage, expert, group, coherent=self.coherent
+                )
                 bounds[chunk, 0] = first
                 bounds[chunk, 1] = end
         return bounds
@@ -100,7 +111,7 @@ class CsfInlineReader:
             offset = Int64(self.plane.storage.bases) + (
                 expert * Int32(self.plane.storage.rows) + row
             ).to(Int64)
-            word = ld_global_nc_u32((storage + offset).toint())
+            word = self._ld_u32((storage + offset).toint().to(Int64))
         return word
 
     @property
@@ -142,12 +153,16 @@ class CsfInlineReader:
                 col = tid + Int32(chunk * num_threads)
                 if col < Int32(groups):
                     group = row_group * Int32(groups) + col
-                    f, e = self.plane.group_record_bounds(storage, source_expert, group)
+                    f, e = self.plane.group_record_bounds(
+                        storage, source_expert, group, coherent=self.coherent
+                    )
                     firsts[chunk] = f
                     ends[chunk] = e
             vo_u64 = Uint64(0)
             if tid == Int32(31):
-                vo_u64 = self.plane.group_value_offset(storage).to(Uint64)
+                vo_u64 = self.plane.group_value_offset(
+                    storage, coherent=self.coherent
+                ).to(Uint64)
             for chunk in cutlass.range_constexpr(n_chunks):
                 col = tid + Int32(chunk * num_threads)
                 if col < Int32(groups):
@@ -189,7 +204,9 @@ class CsfInlineReader:
             r = r0 + Int32(nt * row_stride)
             if r < nr:
                 aligned = (r >> Int32(2)) << Int32(2)
-                w = ld_global_nc_u32((storage + expert_base + aligned.to(Int64)).toint())
+                w = self._ld_u32(
+                    (storage + expert_base + aligned.to(Int64)).toint().to(Int64)
+                )
                 b = (w >> ((r & Int32(3)) << Int32(3)).to(Uint32)) & Uint32(255)
                 packed = packed | (b << Uint32(nt * 8))
         return packed
@@ -222,11 +239,15 @@ class CsfInlineReader:
                 aligned = (r >> Int32(2)) << Int32(2)
                 sh = ((r & Int32(3)) << Int32(3)).to(Uint32)
                 gb = (
-                    ld_global_nc_u32((storage + gate_base + aligned.to(Int64)).toint())
+                    self._ld_u32(
+                        (storage + gate_base + aligned.to(Int64)).toint().to(Int64)
+                    )
                     >> sh
                 ) & Uint32(255)
                 ub = (
-                    ld_global_nc_u32((storage + up_base + aligned.to(Int64)).toint())
+                    self._ld_u32(
+                        (storage + up_base + aligned.to(Int64)).toint().to(Int64)
+                    )
                     >> sh
                 ) & Uint32(255)
                 packed = packed | (gb << Uint32(nt * 8)) | (ub << Uint32((nt + 2) * 8))
@@ -481,7 +502,9 @@ class CsfInlineReader:
             overflow = (end - first - Uint32(32)).to(Int32)
             for tail in cutlass.range(overflow, unroll=1):
                 entry = first + Uint32(32) + tail.to(Uint32)
-                pos, val_u8 = self.plane.load_group_record(storage, entry, vo)
+                pos, val_u8 = self.plane.load_group_record(
+                    storage, entry, vo, coherent=self.coherent
+                )
                 if cutlass.const_expr(nc_always_4):
                     erow = pos >> Int32(2)
                     ecol = pos & Int32(3)
@@ -894,11 +917,13 @@ class CsfInlineReader:
             vo = (
                 value_offset
                 if cutlass.const_expr(value_offset is not None)
-                else self.plane.group_value_offset(storage)
+                else self.plane.group_value_offset(storage, coherent=self.coherent)
             )
             entry = first + Uint32(32) + lane.to(Uint32)
             while entry < end:
-                position, value = self.plane.load_group_record(storage, entry, vo)
+                position, value = self.plane.load_group_record(
+                    storage, entry, vo, coherent=self.coherent
+                )
                 erow = position >> Int32(2)
                 ecol = position & Int32(3)
                 if nc != Int32(4):
@@ -986,11 +1011,13 @@ class CsfInlineReader:
                 vo = (
                     value_offset
                     if cutlass.const_expr(value_offset is not None)
-                    else self.plane.group_value_offset(storage)
+                    else self.plane.group_value_offset(storage, coherent=self.coherent)
                 )
                 entry = first + Uint32(32) + lane.to(Uint32)
                 while entry < end:
-                    position, value = self.plane.load_group_record(storage, entry, vo)
+                    position, value = self.plane.load_group_record(
+                        storage, entry, vo, coherent=self.coherent
+                    )
                     erow = position >> Int32(2)
                     ecol = position & Int32(3)
                     local_r = erow - row_start
@@ -1011,6 +1038,7 @@ class CsfInlineReader:
         value_offset=None,
         base_word=None,
         coordinates=None,
+        l2_policy=None,
     ):
         """Stage codes, bases and the first 32 exceptions in a 512-byte slot.
 
@@ -1043,11 +1071,13 @@ class CsfInlineReader:
                 first, end = bounds
             else:
                 first, end = self.plane.group_record_bounds(
-                    storage, source_expert, source_group
+                    storage, source_expert, source_group, coherent=self.coherent
                 )
         address = target.toint().to(Int32)
         if cutlass.const_expr(value_offset is None):
-            value_offset = self.plane.group_value_offset(storage)
+            value_offset = self.plane.group_value_offset(
+                storage, coherent=self.coherent
+            )
         value_start = value_offset + first.to(Int64)
         if lane == Int32(0):
             st_shared_u32(address + Int32(384), first)
@@ -1064,13 +1094,16 @@ class CsfInlineReader:
         bases = Int64(self.plane.storage.bases) + (
             source_expert * Int32(self.plane.storage.rows) + row_group * Int32(128)
         ).to(Int64)
+        if cutlass.const_expr(l2_policy is None):
+            l2_policy = create_l2_evict_first_policy()
         if lane < Int32(16):
             if valid and lane * Int32(16) < nr * nc * Int32(
                 self.plane.storage.bits
             ) // Int32(8):
-                cp_async4_shared_global(
+                cp_async4_shared_global_l2hint(
                     address + lane * Int32(16),
                     (storage + codes + lane.to(Int64) * Int64(16)).toint(),
+                    l2_policy,
                 )
             else:
                 st_shared_v4_u32(
@@ -1089,9 +1122,10 @@ class CsfInlineReader:
         else:
             if lane < Int32(8):
                 if valid and lane * Int32(16) < nr:
-                    cp_async4_shared_global(
+                    cp_async4_shared_global_l2hint(
                         address + Int32(256) + lane * Int32(16),
                         (storage + bases + lane.to(Int64) * Int64(16)).toint(),
+                        l2_policy,
                     )
                 else:
                     st_shared_v4_u32(
@@ -1105,7 +1139,7 @@ class CsfInlineReader:
         if lane < Int32(17) and lane.to(Uint32) * Uint32(2) < count + (
             first & Uint32(1)
         ):
-            cp_async_u32_shared_global(
+            cp_async_u32_shared_global_l2hint(
                 address + Int32(392) + lane * Int32(4),
                 (
                     storage
@@ -1113,15 +1147,17 @@ class CsfInlineReader:
                     + (first & ~Uint32(1)).to(Int64) * Int64(2)
                     + lane.to(Int64) * Int64(4)
                 ).toint(),
+                l2_policy,
             )
         if lane < Int32(9) and lane.to(Uint32) * Uint32(4) < count + (
             value_start & Int64(3)
         ):
-            cp_async_u32_shared_global(
+            cp_async_u32_shared_global_l2hint(
                 address + Int32(460) + lane * Int32(4),
                 (
                     storage + (value_start & ~Int64(3)) + lane.to(Int64) * Int64(4)
                 ).toint(),
+                l2_policy,
             )
 
     @cute.jit
@@ -1277,7 +1313,9 @@ class Nvfp4CsfStageReader(CsfInlineReader):
                 if tile < Int32(extent) and column * Int32(2) + Int32(half) < Int32(
                     self.plane.storage.column_groups
                 ):
-                    first, end = self.plane.group_record_bounds(storage, expert, group)
+                    first, end = self.plane.group_record_bounds(
+                        storage, expert, group, coherent=self.coherent
+                    )
                     bounds[chunk, half * 2] = first
                     bounds[chunk, half * 2 + 1] = end
         return bounds
