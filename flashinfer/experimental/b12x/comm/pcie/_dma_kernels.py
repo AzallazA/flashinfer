@@ -1625,14 +1625,21 @@ def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
 
 
 def supports_stream_mem_ops(device_ordinal: int) -> bool:
-    """Return True when the CUDA device supports stream memory operations."""
+    """Return True when the CUDA device supports stream memory operations (V1 or CUDA 12+ V2)."""
     rc, dev = cuda.cuDeviceGet(int(device_ordinal))
     if rc != cuda.CUresult.CUDA_SUCCESS:
         return False
-    rc, supported = cuda.cuDeviceGetAttribute(
-        cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1, dev
-    )
-    return rc == cuda.CUresult.CUDA_SUCCESS and int(supported) != 0
+    for attr_name in (
+        "CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS",
+        "CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1",
+    ):
+        attr = getattr(cuda.CUdevice_attribute, attr_name, None)
+        if attr is None:
+            continue
+        rc, supported = cuda.cuDeviceGetAttribute(attr, dev)
+        if rc == cuda.CUresult.CUDA_SUCCESS and int(supported) != 0:
+            return True
+    return False
 
 
 def _memop_wait_eq_u32(addr: int, value: int) -> cuda.CUstreamBatchMemOpParams:
