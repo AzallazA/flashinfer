@@ -6595,14 +6595,14 @@ class UnifiedPrefillMGKernel:
         mbar_base = st.mbar.data_ptr()
         n_buf = int(L.kv_bufs)
         mbar_arrive_count = (
-            min(int(t.bi), _PREFILL_IO_THREADS)
+            (min(int(t.bi), _PREFILL_IO_THREADS) + 31) // 32
             if (is_dsv41 and not dsv41_fp8_pv)
             else 1
         )
         if tid == Int32(0):
             if cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
                 # Dedicated mbarriers for DSV4.1 BF16:
-                #   [0..1]: SWA full (IO arrive count = min(bi, io_threads))
+                #   [0..1]: SWA full (IO arrive count = ceil(min(bi, io_threads)/32) = 2 warp leaders)
                 #   [2..4]: Indexed NVFP4 3-stage full
                 #   [5..7]: Indexed NVFP4 3-stage empty (math_threads)
                 #   [8..9]: SWA 2-stage empty for mg_n_hg==1 (math_threads)
@@ -9065,6 +9065,7 @@ class UnifiedPrefillMGKernel:
                         gsum1_frag[1] = gs1[1]
 
                     if cutlass.const_expr(is_glm_next_fp8):
+                        cute.arch.fence_view_async_shared()
                         cute.arch.mbarrier_arrive(mbar_base + Int32(n_buf) + buf)
                     else:
                         cute.arch.barrier(
@@ -9551,7 +9552,10 @@ def _sparse_mla_prefill_mg_flat_launch(
         # coherent global loads, gated by B12X_MLA_PREFILL_PDL).
         # Version 10: fused Q-RoPE (q_angles) in s0_load_q_bf16_to_smem_mg +
         # coherent_loads=self.use_pdl on all DSV4.1 BF16 IO gather paths.
-        10,
+        # Version 11: P7 io_mg single-load topk_indices, <0 sentinel TMA skip with
+        # exact mbarrier_expect_tx, TMA-before-tag overlap, 2 warp-leader arrives,
+        # and #198 fence_view_async_shared on consumer empty release.
+        11,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

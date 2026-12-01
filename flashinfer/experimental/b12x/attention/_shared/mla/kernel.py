@@ -418,6 +418,7 @@ class UnifiedDecodeKernel:
         vector_q=False,
         direct_output=False,
         has_attn_sink=False,
+        write_lse=True,
         use_pdl=False,
     ):
         self.traits = traits
@@ -520,6 +521,7 @@ class UnifiedDecodeKernel:
         )
         self.direct_output = bool(direct_output)
         self.has_attn_sink = bool(direct_output and has_attn_sink)
+        self.write_lse = bool((not self.direct_output) or write_lse)
         self.use_pdl = bool(use_pdl)
         self.vector_q_hpb = 8 if self.native_h8 else int(traits.hpb)
         if self.native_dsv4_h8 or self.native_dsv4_h16:
@@ -1379,13 +1381,14 @@ class UnifiedDecodeKernel:
                                 0.0
                             ).to(mid_out.element_type)
                             z_idx += Int32(self.math_threads)
-                if tid < Int32(self.valid_hpb):
-                    empty_lse = Float32(-Float32.inf)
-                    if cutlass.const_expr(self.has_attn_sink):
-                        empty_lse = Float32(attn_sink[head_base + tid]) * Float32(
-                            LOG2_E
-                        )
-                    mid_lse[token_idx, head_base + tid, Int32(0)] = empty_lse
+                if cutlass.const_expr(self.write_lse):
+                    if tid < Int32(self.valid_hpb):
+                        empty_lse = Float32(-Float32.inf)
+                        if cutlass.const_expr(self.has_attn_sink):
+                            empty_lse = Float32(attn_sink[head_base + tid]) * Float32(
+                                LOG2_E
+                            )
+                        mid_lse[token_idx, head_base + tid, Int32(0)] = empty_lse
             else:
                 if tid < Int32(self.valid_hpb):
                     mid_lse[token_idx, head_base + tid, split_idx] = Float32(
@@ -1914,9 +1917,13 @@ class UnifiedDecodeKernel:
                     gsum_frag[0] = global_sum[0]
                     gsum_frag[1] = global_sum[1]
 
-                    cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
-                    if tid == Int32(0):
-                        cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)
+                    if Int32(lc) + Int32(1) < active_chunks:
+                        cute.arch.fence_view_async_shared()
+                        cute.arch.barrier(
+                            barrier_id=3, number_of_threads=self.math_threads
+                        )
+                        if tid == Int32(0):
+                            cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)
             else:
                 for lc in cutlass.range(active_chunks, unroll=1):
                     active_idx = Int32(lc)
@@ -2384,9 +2391,13 @@ class UnifiedDecodeKernel:
                     gsum_frag[0] = global_sum[0]
                     gsum_frag[1] = global_sum[1]
 
-                    cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
-                    if tid == Int32(0):
-                        cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)
+                    if Int32(lc) + Int32(1) < active_chunks:
+                        cute.arch.fence_view_async_shared()
+                        cute.arch.barrier(
+                            barrier_id=3, number_of_threads=self.math_threads
+                        )
+                        if tid == Int32(0):
+                            cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)
                     cons_idx += Int32(1)
                     if cons_idx == Int32(n_buf):
                         cons_idx = Int32(0)
@@ -2510,6 +2521,7 @@ class UnifiedDecodeKernel:
                     has_attn_sink=(self.direct_output and self.has_attn_sink),
                     attn_sink=attn_sink,
                     head_base=head_base_stage,
+                    write_lse=self.write_lse,
                 )
             if cutlass.const_expr(self.use_pdl and not self.direct_output):
                 cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
@@ -2643,6 +2655,7 @@ def _sparse_mla_decode_grid_flat_launch(
     indexed_num_pages: int = 0,
     attn_sink: torch.Tensor | None = None,
     direct_output: bool = False,
+    write_lse: bool = True,
     use_pdl_override: bool | None = None,
     _prepared=None,
 ) -> None:
@@ -2789,6 +2802,7 @@ def _sparse_mla_decode_grid_flat_launch(
 
     direct_output = bool(direct_output)
     has_attn_sink = bool(direct_output and attn_sink is not None)
+    write_lse = bool((not direct_output) or write_lse)
     sink_t = attn_sink if has_attn_sink else mid_lse.as_strided((1,), (1,))
     args = (
         args[:-2]
@@ -2866,6 +2880,7 @@ def _sparse_mla_decode_grid_flat_launch(
         vector_q=vector_q,
         direct_output=direct_output,
         has_attn_sink=has_attn_sink,
+        write_lse=write_lse,
         use_pdl=use_pdl,
     )
     spec_fields = [
@@ -2897,6 +2912,7 @@ def _sparse_mla_decode_grid_flat_launch(
         key_field("v41_heads_per_block", int(v41_heads_per_block)),
         key_field("direct_output", int(direct_output)),
         key_field("has_attn_sink", int(has_attn_sink)),
+        key_field("write_lse", int(write_lse)),
         key_field("use_pdl", int(use_pdl)),
         tensor_key(
             "q_all",
@@ -2986,7 +3002,10 @@ def _sparse_mla_decode_grid_flat_launch(
         # v56: consumer-side SM120 PDL (use_pdl + griddepcontrol_wait/launch_dependents).
         # v57: coherent Q loads when consumer PDL is enabled (no ld.global.nc).
         # v58: synchronize CTA/math warps after epilogue stores before launch_dependents.
-        58,
+        # v59: M2 invalid tail-gather skip in DSV4.1 decode IO, M3 vectorized LDS.128+shfl
+        # SWA MXFP8 QK, last-chunk barrier elision + #198 fence_view_async_shared, and
+        # direct_output return_lse=False LSE SFU/store skip.
+        59,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
@@ -3048,6 +3067,7 @@ def _sparse_mla_decode_grid_op(
     v41_heads_per_block: int = 16,
     attn_sink: torch.Tensor | None = None,
     direct_output: bool = False,
+    write_lse: bool = True,
 ) -> None:
     _sparse_mla_decode_grid_flat_launch(
         q_all,
@@ -3084,6 +3104,7 @@ def _sparse_mla_decode_grid_op(
         v41_heads_per_block,
         attn_sink=attn_sink,
         direct_output=direct_output,
+        write_lse=write_lse,
     )
 
 
@@ -3123,6 +3144,7 @@ def _sparse_mla_decode_grid_fake(
     v41_heads_per_block: int = 16,
     attn_sink: torch.Tensor | None = None,
     direct_output: bool = False,
+    write_lse: bool = True,
 ) -> None:
     return None
 
@@ -3963,6 +3985,7 @@ def run_unified_decode(
                 indexed_num_pages=int(indexed_k_cache.shape[0]) if has_extra else 0,
                 attn_sink=attn_sink if direct_output else None,
                 direct_output=direct_output,
+                write_lse=(not direct_output) or bool(return_lse),
                 _prepared=prepared_program,
             )
             if resolved_programs is not None:
@@ -3976,6 +3999,7 @@ def run_unified_decode(
             *args,
             attn_sink if direct_output else None,
             direct_output,
+            (not direct_output) or bool(return_lse),
         )
 
     if h_blocks_full > 0:

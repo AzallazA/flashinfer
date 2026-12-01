@@ -1132,25 +1132,72 @@ def s1_qk_dsv41_source_decode(
             if valid:
                 sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(512))
             sc_words = (sw0, sw1, sw2, sw3)
-            lane_data_base = row_addr + tid * Int32(2)
-            for blk in cutlass.range_constexpr(num_scales):
-                for ks in cutlass.range_constexpr(quant_tile // 16):
-                    ko_imm = blk * quant_tile + ks * 16
-                    scale_idx = blk * 2 + (ks // 2)
-                    scale_byte = _extract_u8(sc_words[scale_idx // 4], scale_idx % 4)
-                    p0 = ld_shared_u16_offset(lane_data_base, ko_imm)
-                    p1 = ld_shared_u16_offset(lane_data_base, ko_imm + 8)
-                    b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale_byte, swa=True)
-                    if not valid:
-                        b0 = Uint32(0)
-                        b1 = Uint32(0)
-                    a_byte = a_row * Int32(q_nope_bf16_stride * 2) + (
-                        Int32(ko_imm) + a_col
-                    ) * Int32(2)
-                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_nope_bf16_base_addr + a_byte)
-                    q0, q1, q2, q3 = mma_m16n8k16_f32_bf16(
-                        q0, q1, q2, q3, a0, a1, a2, a3, b0, b1
-                    )
+            if cutlass.const_expr(quant_tile == 64):
+                # Vectorized LDS.128 + quad warp shuffle: each lane loads 16B
+                # (4 lanes = full 64B quant_tile -> 8 LDS.128 vs 64 LDS.U16).
+                quad_base = gid << Int32(2)
+                tid_pair = (tid & Int32(2)) != Int32(0)
+                tid_hi_shift = ((tid & Int32(1)) * Int32(16)).to(Uint32)
+                for blk in cutlass.range_constexpr(num_scales):
+                    w0, w1, w2, w3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    if valid:
+                        w0, w1, w2, w3 = ld_shared_v4_u32(
+                            row_addr + Int32(blk * 64) + (tid << Int32(4))
+                        )
+                    for ks in cutlass.range_constexpr(4):
+                        ko_imm = blk * 64 + ks * 16
+                        scale_idx = blk * 2 + (ks // 2)
+                        scale_byte = _extract_u8(sc_words[scale_idx // 4], scale_idx % 4)
+                        src_lane = quad_base + Int32(ks)
+                        s0 = cute.arch.shuffle_sync(w0, src_lane)
+                        s1 = cute.arch.shuffle_sync(w1, src_lane)
+                        s2 = cute.arch.shuffle_sync(w2, src_lane)
+                        s3 = cute.arch.shuffle_sync(w3, src_lane)
+                        wp0 = s1 if tid_pair else s0
+                        wp1 = s3 if tid_pair else s2
+                        p0 = (wp0 >> tid_hi_shift) & Uint32(0xFFFF)
+                        p1 = (wp1 >> tid_hi_shift) & Uint32(0xFFFF)
+                        b0, b1 = _mixed_pairs_to_bf16x2_sm120(
+                            p0, p1, scale_byte, swa=True
+                        )
+                        if not valid:
+                            b0 = Uint32(0)
+                            b1 = Uint32(0)
+                        a_byte = a_row * Int32(q_nope_bf16_stride * 2) + (
+                            Int32(ko_imm) + a_col
+                        ) * Int32(2)
+                        a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                            q_nope_bf16_base_addr + a_byte
+                        )
+                        q0, q1, q2, q3 = mma_m16n8k16_f32_bf16(
+                            q0, q1, q2, q3, a0, a1, a2, a3, b0, b1
+                        )
+            else:
+                lane_data_base = row_addr + tid * Int32(2)
+                for blk in cutlass.range_constexpr(num_scales):
+                    for ks in cutlass.range_constexpr(quant_tile // 16):
+                        ko_imm = blk * quant_tile + ks * 16
+                        scale_idx = blk * 2 + (ks // 2)
+                        scale_byte = _extract_u8(
+                            sc_words[scale_idx // 4], scale_idx % 4
+                        )
+                        p0 = ld_shared_u16_offset(lane_data_base, ko_imm)
+                        p1 = ld_shared_u16_offset(lane_data_base, ko_imm + 8)
+                        b0, b1 = _mixed_pairs_to_bf16x2_sm120(
+                            p0, p1, scale_byte, swa=True
+                        )
+                        if not valid:
+                            b0 = Uint32(0)
+                            b1 = Uint32(0)
+                        a_byte = a_row * Int32(q_nope_bf16_stride * 2) + (
+                            Int32(ko_imm) + a_col
+                        ) * Int32(2)
+                        a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                            q_nope_bf16_base_addr + a_byte
+                        )
+                        q0, q1, q2, q3 = mma_m16n8k16_f32_bf16(
+                            q0, q1, q2, q3, a0, a1, a2, a3, b0, b1
+                        )
         else:
             sw0, sw1, sw2, sw3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
             sw4, sw5, sw6, sw7 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
@@ -3733,6 +3780,7 @@ def s7_epilogue(
     coalesced_output: cutlass.Constexpr = False,
     streaming_output: cutlass.Constexpr = False,
     contiguous_warp_dims: cutlass.Constexpr = False,
+    write_lse: cutlass.Constexpr = True,
 ):
     """S7: normalized O + base-2 LSE epilogue. ``epilogue_mode`` (const_expr)
     selects the destination + normalizer convention; the (gid, d0) output-write
@@ -4014,43 +4062,48 @@ def s7_epilogue(
                 store_idx += Int32(num_threads)
 
     # Base-2 LSE: only zero sums denote empty splits; NaNs reach the split merge.
-    if warp_id == Int32(0) and tid == Int32(0):
-        lse0 = Float32(_NEG_INF)
-        lse1 = Float32(_NEG_INF)
-        if global_sum[0] != Float32(0.0):
-            lse0 = _log2_approx_ftz_f32(global_sum[0]) + global_max[0]
-        if global_sum[1] != Float32(0.0):
-            lse1 = _log2_approx_ftz_f32(global_sum[1]) + global_max[1]
-        if cutlass.const_expr(epilogue_mode == EPILOGUE_FINAL_BF16 and has_attn_sink):
-            # Overflow-safe FlashMLA sink fold in base-2 domain:
-            # lse = max(lse, sink) + log2(1 + exp2(min(lse, sink) - max(lse, sink)))
-            if lo_valid:
-                sink0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
-                if lse0 != Float32(_NEG_INF):
-                    m0 = fmax_f32(lse0, sink0)
-                    lse0 = m0 + _log2_approx_ftz_f32(
-                        Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
-                    )
-                else:
-                    lse0 = sink0
-            if cutlass.const_expr(valid_hpb > 8):
-                if hi_valid:
-                    sink1 = Float32(attn_sink[head_base + gid + Int32(8)]) * Float32(
-                        LOG2_E
-                    )
-                    if lse1 != Float32(_NEG_INF):
-                        m1 = fmax_f32(lse1, sink1)
-                        lse1 = m1 + _log2_approx_ftz_f32(
+    # Elided completely when epilogue_mode == EPILOGUE_FINAL_BF16 and return_lse=False.
+    if cutlass.const_expr(write_lse):
+        if warp_id == Int32(0) and tid == Int32(0):
+            lse0 = Float32(_NEG_INF)
+            lse1 = Float32(_NEG_INF)
+            if global_sum[0] != Float32(0.0):
+                lse0 = _log2_approx_ftz_f32(global_sum[0]) + global_max[0]
+            if global_sum[1] != Float32(0.0):
+                lse1 = _log2_approx_ftz_f32(global_sum[1]) + global_max[1]
+            if cutlass.const_expr(
+                epilogue_mode == EPILOGUE_FINAL_BF16 and has_attn_sink
+            ):
+                # Overflow-safe FlashMLA sink fold in base-2 domain:
+                # lse = max(lse, sink) + log2(1 + exp2(min(lse, sink) - max(lse, sink)))
+                if lo_valid:
+                    sink0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
+                    if lse0 != Float32(_NEG_INF):
+                        m0 = fmax_f32(lse0, sink0)
+                        lse0 = m0 + _log2_approx_ftz_f32(
                             Float32(1.0)
-                            + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
+                            + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
                         )
                     else:
-                        lse1 = sink1
-        if lo_valid:
-            out_lse[gid] = lse0
-        if cutlass.const_expr(valid_hpb > 8):
-            if hi_valid:
-                out_lse[gid + Int32(8)] = lse1
+                        lse0 = sink0
+                if cutlass.const_expr(valid_hpb > 8):
+                    if hi_valid:
+                        sink1 = Float32(attn_sink[head_base + gid + Int32(8)]) * Float32(
+                            LOG2_E
+                        )
+                        if lse1 != Float32(_NEG_INF):
+                            m1 = fmax_f32(lse1, sink1)
+                            lse1 = m1 + _log2_approx_ftz_f32(
+                                Float32(1.0)
+                                + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
+                            )
+                        else:
+                            lse1 = sink1
+            if lo_valid:
+                out_lse[gid] = lse0
+            if cutlass.const_expr(valid_hpb > 8):
+                if hi_valid:
+                    out_lse[gid + Int32(8)] = lse1
 
 
 # ── extra typed helpers for the PV path ───────────────────────────────────────

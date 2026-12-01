@@ -255,6 +255,9 @@ def _split_lse_head_view(
 # ``num_chunks`` slots are covered, and the lanes are summed through shared
 # memory.
 _MERGE_THREADS = 128
+_REG_MERGE_THREADS = 256
+_REG_MERGE_WARPS = _REG_MERGE_THREADS // _MLA_WARP_THREADS
+_REG_MERGE_MAX_CHUNKS = 4
 _MERGE_VECTORS = _MLA_GROUP_SIZE // 8
 _MERGE_SLOT_LANES = _MERGE_THREADS // _MERGE_VECTORS
 _MERGE_SLOTS_PER_LANE = 8
@@ -579,6 +582,162 @@ def _merge_split_partials(
                     )
 
 
+@cute.jit
+def _merge_split_partials_reg_direct(
+    tmp_output: cute.Tensor,
+    tmp_lse: cute.Tensor,
+    output: cute.Tensor,
+    attn_sink: cute.Tensor,
+    heads_per_cta: Int32,
+    *,
+    has_sink: cutlass.Constexpr,
+    static_num_chunks: cutlass.Constexpr,
+    vector_output: cutlass.Constexpr,
+    vector_partials: cutlass.Constexpr,
+):
+    """Register-direct multi-head merge for S <= 4 with ZERO SMEM and ZERO bar.sync.
+
+    Each warp (32 lanes) owns 1 head at a time (up to 8 or 24 heads per 256-thread CTA).
+    Lanes compute the head's normalized split weights via a next_pow2(S)-bounded
+    warp butterfly reduction (0 shuffles for S=1, 1 for S=2, 2 for S=3..4),
+    broadcast weights via register shuffle_sync, and accumulate two 8-BF16 vectors
+    per lane (64 vectors = 512 dims) directly in registers before coalesced 16B stores.
+    """
+    tid = Int32(cute.arch.thread_idx()[0])
+    lane = cute.arch.lane_idx()
+    warp_id = tid >> Int32(5)
+    q_idx, head_block, _ = cute.arch.block_idx()
+    q_idx = Int32(q_idx)
+    head_block = Int32(head_block)
+    num_heads = Int32(output.shape[1])
+
+    s_count = int(static_num_chunks)
+    red_width = 1 if s_count <= 1 else (2 if s_count == 2 else 4)
+    red_offsets = () if red_width == 1 else ((1,) if red_width == 2 else (2, 1))
+
+    dim0 = lane * Int32(8)
+    dim1 = (lane + Int32(32)) * Int32(8)
+    acc0 = cute.make_rmem_tensor(8, Float32)
+    acc1 = cute.make_rmem_tensor(8, Float32)
+
+    h_off = warp_id
+    while h_off < heads_per_cta:
+        head_idx = head_block * heads_per_cta + h_off
+        if head_idx < num_heads:
+            lse_val = Float32(_NEG_INF)
+            if lane < Int32(s_count):
+                lse_val = Float32(tmp_lse[q_idx, head_idx, lane])
+            m = lse_val
+            for off in cutlass.range_constexpr(len(red_offsets)):
+                m = attention_ops.fmax(
+                    m, cute.arch.shuffle_sync_bfly(m, offset=red_offsets[off])
+                )
+            w_lane = Float32(0.0)
+            if lane < Int32(s_count) and lse_val != Float32(_NEG_INF):
+                w_lane = _exp2_approx_ftz_f32(lse_val - m)
+            d = w_lane
+            for off in cutlass.range_constexpr(len(red_offsets)):
+                d = d + cute.arch.shuffle_sync_bfly(d, offset=red_offsets[off])
+            w_norm = Float32(0.0)
+            if lane < Int32(s_count) and d != Float32(0.0):
+                scale = Float32(0.0)
+                if cutlass.const_expr(has_sink):
+                    sink_m = Float32(attn_sink[head_idx] * attention_ops.LOG2_E)
+                    new_m = attention_ops.fmax(m, sink_m)
+                    prev_scale = _exp2_approx_ftz_f32(m - new_m)
+                    sink_scale = _exp2_approx_ftz_f32(sink_m - new_m)
+                    scale = prev_scale * cute.arch.rcp_approx(
+                        d * prev_scale + sink_scale
+                    )
+                else:
+                    scale = cute.arch.rcp_approx(d)
+                w_norm = w_lane * scale
+
+            for i in cutlass.range_constexpr(8):
+                acc0[i] = Float32(0.0)
+                acc1[i] = Float32(0.0)
+
+            for s in cutlass.range_constexpr(s_count):
+                ws = cute.arch.shuffle_sync(w_norm, Int32(s))
+                if ws != Float32(0.0):
+                    if cutlass.const_expr(vector_partials):
+                        src0 = get_ptr_as_int64(
+                            tmp_output,
+                            cute.crd2idx(
+                                (q_idx, head_idx, Int32(s), dim0), tmp_output.layout
+                            ),
+                        )
+                        src1 = get_ptr_as_int64(
+                            tmp_output,
+                            cute.crd2idx(
+                                (q_idx, head_idx, Int32(s), dim1), tmp_output.layout
+                            ),
+                        )
+                        x0, x1, x2, x3 = ld_global_v4_u32(src0)
+                        y0, y1, y2, y3 = ld_global_v4_u32(src1)
+                        i = 0
+                        for x in (x0, x1, x2, x3):
+                            acc0[i] = acc0[i] + ws * _u32_to_f32(x << Uint32(16))
+                            acc0[i + 1] = acc0[i + 1] + ws * _u32_to_f32(
+                                x & Uint32(0xFFFF0000)
+                            )
+                            i += 2
+                        i = 0
+                        for y in (y0, y1, y2, y3):
+                            acc1[i] = acc1[i] + ws * _u32_to_f32(y << Uint32(16))
+                            acc1[i + 1] = acc1[i + 1] + ws * _u32_to_f32(
+                                y & Uint32(0xFFFF0000)
+                            )
+                            i += 2
+                    else:
+                        for i in cutlass.range_constexpr(8):
+                            acc0[i] = acc0[i] + ws * Float32(
+                                tmp_output[q_idx, head_idx, Int32(s), dim0 + Int32(i)]
+                            )
+                            acc1[i] = acc1[i] + ws * Float32(
+                                tmp_output[q_idx, head_idx, Int32(s), dim1 + Int32(i)]
+                            )
+
+            if cutlass.const_expr(vector_output):
+                dst0 = get_ptr_as_int64(
+                    output, cute.crd2idx((q_idx, head_idx, dim0), output.layout)
+                )
+                dst1 = get_ptr_as_int64(
+                    output, cute.crd2idx((q_idx, head_idx, dim1), output.layout)
+                )
+                store_v4_bf16x2(
+                    dst0,
+                    acc0[0],
+                    acc0[1],
+                    acc0[2],
+                    acc0[3],
+                    acc0[4],
+                    acc0[5],
+                    acc0[6],
+                    acc0[7],
+                )
+                store_v4_bf16x2(
+                    dst1,
+                    acc1[0],
+                    acc1[1],
+                    acc1[2],
+                    acc1[3],
+                    acc1[4],
+                    acc1[5],
+                    acc1[6],
+                    acc1[7],
+                )
+            else:
+                for i in cutlass.range_constexpr(8):
+                    output[q_idx, head_idx, dim0 + Int32(i)] = acc0[i].to(
+                        output.element_type
+                    )
+                    output[q_idx, head_idx, dim1 + Int32(i)] = acc1[i].to(
+                        output.element_type
+                    )
+        h_off += Int32(_REG_MERGE_WARPS)
+
+
 class SparseMLASplitDecodeMergeKernel:
     """Reduce normalized chunk partials into the final decode output."""
 
@@ -588,11 +747,17 @@ class SparseMLASplitDecodeMergeKernel:
         vector_output: bool = True,
         vector_partials: bool = True,
         use_pdl: bool = False,
+        reg_direct: bool = False,
     ):
         self.static_num_chunks = static_num_chunks
         self.vector_output = bool(vector_output)
         self.vector_partials = bool(vector_partials)
         self.use_pdl = bool(use_pdl)
+        self.reg_direct = bool(
+            reg_direct
+            and static_num_chunks is not None
+            and 1 <= int(static_num_chunks) <= _REG_MERGE_MAX_CHUNKS
+        )
 
     @cute.jit
     def __call__(
@@ -603,6 +768,23 @@ class SparseMLASplitDecodeMergeKernel:
         output: cute.Tensor,
         stream: cuda.CUstream,
     ):
+        if cutlass.const_expr(self.reg_direct):
+            heads_per_cta = Int32(8)
+            if output.shape[0] >= Int32(64) and output.shape[1] >= Int32(24):
+                heads_per_cta = Int32(24)
+            grid_y = (output.shape[1] + heads_per_cta - Int32(1)) // heads_per_cta
+            self.kernel_reg_direct(
+                tmp_output,
+                tmp_lse,
+                output,
+                heads_per_cta,
+            ).launch(
+                grid=(output.shape[0], grid_y, 1),
+                block=[_REG_MERGE_THREADS, 1, 1],
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
+            return
         grid_z = Int32(_MLA_SCALE_GROUPS)
         if output.shape[0] >= Int32(8) and output.shape[2] == Int32(_MLA_NOPE_DIM):
             grid_z = Int32(1)
@@ -616,6 +798,29 @@ class SparseMLASplitDecodeMergeKernel:
             block=[_MERGE_THREADS, 1, 1],
             stream=stream,
             use_pdl=self.use_pdl,
+        )
+
+    @cute.kernel
+    def kernel_reg_direct(
+        self,
+        tmp_output: cute.Tensor,
+        tmp_lse: cute.Tensor,
+        output: cute.Tensor,
+        heads_per_cta: Int32,
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+        _merge_split_partials_reg_direct(
+            tmp_output,
+            tmp_lse,
+            output,
+            tmp_lse,
+            heads_per_cta,
+            has_sink=False,
+            static_num_chunks=self.static_num_chunks,
+            vector_output=self.vector_output,
+            vector_partials=self.vector_partials,
         )
 
     @cute.kernel
@@ -663,11 +868,17 @@ class SparseMLASplitDecodeSinkMergeKernel:
         vector_output: bool = True,
         vector_partials: bool = True,
         use_pdl: bool = False,
+        reg_direct: bool = False,
     ):
         self.static_num_chunks = static_num_chunks
         self.vector_output = bool(vector_output)
         self.vector_partials = bool(vector_partials)
         self.use_pdl = bool(use_pdl)
+        self.reg_direct = bool(
+            reg_direct
+            and static_num_chunks is not None
+            and 1 <= int(static_num_chunks) <= _REG_MERGE_MAX_CHUNKS
+        )
 
     @cute.jit
     def __call__(
@@ -679,6 +890,24 @@ class SparseMLASplitDecodeSinkMergeKernel:
         output: cute.Tensor,
         stream: cuda.CUstream,
     ):
+        if cutlass.const_expr(self.reg_direct):
+            heads_per_cta = Int32(8)
+            if output.shape[0] >= Int32(64) and output.shape[1] >= Int32(24):
+                heads_per_cta = Int32(24)
+            grid_y = (output.shape[1] + heads_per_cta - Int32(1)) // heads_per_cta
+            self.kernel_reg_direct(
+                tmp_output,
+                tmp_lse,
+                attn_sink,
+                output,
+                heads_per_cta,
+            ).launch(
+                grid=(output.shape[0], grid_y, 1),
+                block=[_REG_MERGE_THREADS, 1, 1],
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
+            return
         grid_z = Int32(_MLA_SCALE_GROUPS)
         if output.shape[0] >= Int32(8) and output.shape[2] == Int32(_MLA_NOPE_DIM):
             grid_z = Int32(1)
@@ -693,6 +922,30 @@ class SparseMLASplitDecodeSinkMergeKernel:
             block=[_MERGE_THREADS, 1, 1],
             stream=stream,
             use_pdl=self.use_pdl,
+        )
+
+    @cute.kernel
+    def kernel_reg_direct(
+        self,
+        tmp_output: cute.Tensor,
+        tmp_lse: cute.Tensor,
+        attn_sink: cute.Tensor,
+        output: cute.Tensor,
+        heads_per_cta: Int32,
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+        _merge_split_partials_reg_direct(
+            tmp_output,
+            tmp_lse,
+            output,
+            attn_sink,
+            heads_per_cta,
+            has_sink=True,
+            static_num_chunks=self.static_num_chunks,
+            vector_output=self.vector_output,
+            vector_partials=self.vector_partials,
         )
 
     @cute.kernel
@@ -738,9 +991,14 @@ def _build_sparse_mla_split_merge_kernel(
     vector_output: bool = True,
     vector_partials: bool = True,
     use_pdl: bool = False,
+    reg_direct: bool = False,
 ) -> SparseMLASplitDecodeMergeKernel:
     return SparseMLASplitDecodeMergeKernel(
-        static_num_chunks, vector_output, vector_partials, use_pdl=use_pdl
+        static_num_chunks,
+        vector_output,
+        vector_partials,
+        use_pdl=use_pdl,
+        reg_direct=reg_direct,
     )
 
 
@@ -750,9 +1008,14 @@ def _build_sparse_mla_split_sink_merge_kernel(
     vector_output: bool = True,
     vector_partials: bool = True,
     use_pdl: bool = False,
+    reg_direct: bool = False,
 ) -> SparseMLASplitDecodeSinkMergeKernel:
     return SparseMLASplitDecodeSinkMergeKernel(
-        static_num_chunks, vector_output, vector_partials, use_pdl=use_pdl
+        static_num_chunks,
+        vector_output,
+        vector_partials,
+        use_pdl=use_pdl,
+        reg_direct=reg_direct,
     )
 
 
@@ -790,6 +1053,11 @@ def _sparse_mla_split_decode_merge_flat_launch(
     vector_output = _merge_vector_tensor(output)
     vector_partials = _merge_vector_tensor(tmp_output)
     use_pdl = sm120_consumer_pdl_enabled(output.device, env_var="B12X_MLA_MERGE_PDL")
+    reg_direct = bool(
+        static_num_chunks_or_none is not None
+        and 1 <= static_num_chunks_or_none <= _REG_MERGE_MAX_CHUNKS
+        and int(contract_output.shape[2]) == _MLA_NOPE_DIM
+    )
     if not has_attn_sink:
         merge_args = (
             _to_kernel_tensor(tmp_output, _torch_to_cutlass_dtype(tmp_output.dtype)),
@@ -801,7 +1069,11 @@ def _sparse_mla_split_decode_merge_flat_launch(
         if _prepared is not None:
             return run_compiled(_prepared, merge_args)
         merge_kernel = _build_sparse_mla_split_merge_kernel(
-            static_num_chunks_or_none, vector_output, vector_partials, use_pdl=use_pdl
+            static_num_chunks_or_none,
+            vector_output,
+            vector_partials,
+            use_pdl=use_pdl,
+            reg_direct=reg_direct,
         )
         merge_cache_key = (
             _tensor_compile_key(
@@ -828,10 +1100,11 @@ def _sparse_mla_split_decode_merge_flat_launch(
             int(vector_output),
             int(vector_partials),
             int(use_pdl),
+            int(reg_direct),
         )
         merge_spec = KernelCompileSpec.from_key(
             "attention.mla.merge",
-            9,
+            10,
             merge_cache_key,
             labels=(
                 "tmp_output",
@@ -844,6 +1117,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
                 "vector_output",
                 "vector_partials",
                 "use_pdl",
+                "reg_direct",
             ),
         )
         return b12x_launch(
@@ -864,7 +1138,11 @@ def _sparse_mla_split_decode_merge_flat_launch(
     if _prepared is not None:
         return run_compiled(_prepared, merge_args)
     merge_kernel = _build_sparse_mla_split_sink_merge_kernel(
-        static_num_chunks_or_none, vector_output, vector_partials, use_pdl=use_pdl
+        static_num_chunks_or_none,
+        vector_output,
+        vector_partials,
+        use_pdl=use_pdl,
+        reg_direct=reg_direct,
     )
     merge_cache_key = (
         _tensor_compile_key(
@@ -893,10 +1171,11 @@ def _sparse_mla_split_decode_merge_flat_launch(
         int(vector_output),
         int(vector_partials),
         int(use_pdl),
+        int(reg_direct),
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.mla.sink_merge",
-        9,
+        10,
         merge_cache_key,
         labels=(
             "tmp_output",
@@ -911,6 +1190,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
             "vector_output",
             "vector_partials",
             "use_pdl",
+            "reg_direct",
         ),
     )
     return b12x_launch(
