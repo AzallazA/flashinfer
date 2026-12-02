@@ -70,6 +70,8 @@ from b12x._lib.dense_gemm.policy import (
 from b12x._lib.dense_gemm.reductions import (
     _reduce_split_k2_bf16_kernel,
     _reduce_split_k4_bf16_kernel,
+    _reduce_split_k5_bf16_kernel,
+    _reduce_split_k8_bf16_kernel,
 )
 
 
@@ -621,9 +623,9 @@ def _lower_dense_gemm(
                 "_split_k_slices_override is restricted to MXFP8 or block-FP8 "
                 "autotuning"
             )
-        if _split_k_slices_override not in (1, 2, 4):
+        if _split_k_slices_override not in (1, 2, 4, 5, 8):
             raise ValueError(
-                "FP8 _split_k_slices_override must be 1, 2, or 4, got "
+                "FP8 _split_k_slices_override must be 1, 2, 4, 5, or 8, got "
                 f"{_split_k_slices_override}"
             )
         if _split_k_slices_override > 1:
@@ -848,16 +850,15 @@ def _compile_dense_lowering(payload, device_ordinal):
             )
         programs = {"gemm": gemm}
         if split and not atomic:
-            reducer = (
-                _reduce_split_k2_bf16_kernel
-                if p.policy.split_k_slices == 2
-                else _reduce_split_k4_bf16_kernel
-                if p.policy.split_k_slices == 4
-                else None
-            )
+            reducer = {
+                2: _reduce_split_k2_bf16_kernel,
+                4: _reduce_split_k4_bf16_kernel,
+                5: _reduce_split_k5_bf16_kernel,
+                8: _reduce_split_k8_bf16_kernel,
+            }.get(p.policy.split_k_slices)
             if reducer is None:
                 raise ValueError(
-                    "non-atomic dense reduction requires two or four slices"
+                    "non-atomic dense reduction requires 2, 4, 5, or 8 slices"
                 )
             programs["reduce"] = reducer.warmup(
                 torch.float32,

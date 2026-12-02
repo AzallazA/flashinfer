@@ -1848,6 +1848,7 @@ def _dense_gemm_target_occupancy(
     swap_ab: bool,
     b_tile_major: bool,
     is_mxfp6: bool = False,
+    split_k_slices: int = 1,
 ) -> int:
     tile_m, tile_n = mma_tiler_mn
     n_tiles = ((n + tile_n - 1) // tile_n) * l
@@ -1868,20 +1869,32 @@ def _dense_gemm_target_occupancy(
         # Two resident CTAs avoid a partial tail wave when the decode grid is
         # larger than the SM count. Occupancy does not change MMA ordering.
         return 2
-    return (
-        2
-        if ab_dtype == cutlass.Float8E4M3FN
-        and c_dtype == cutlass.BFloat16
+    if (
+        ab_dtype == cutlass.Float8E4M3FN
         and tile_k == 128
         and tile_m == 16
-        and k <= 1024
         and cluster_shape_mn == (1, 1)
         and load_path == "tma"
         and not swap_ab
         and not b_tile_major
-        and n_tiles >= 2 * sm_count
-        else 1
-    )
+    ):
+        # D2-B: MXFP8 (16, 64, 128) FP32 split-K fits in <=49,664 B SMEM at occ=2
+        # (38.9 KB), enabling 224-CTA split_k=8 qkv_a to fit in a single SM wave.
+        if (
+            c_dtype == cutlass.Float32
+            and split_k_slices > 1
+            and tile_n == 64
+            and n_tiles * split_k_slices > sm_count
+        ):
+            return 2
+        # D2-C: MXFP8 (16, 64, 128) BF16 fits in 48,128 B SMEM (<=49,664 B) at
+        # occ=2, allowing q_b (k=1536, n_tiles=192 > 188) to avoid a 4-CTA tail wave.
+        if c_dtype == cutlass.BFloat16 and (
+            (k <= 1024 and n_tiles >= 2 * sm_count)
+            or (tile_n == 64 and k <= 1536 and n_tiles > sm_count)
+        ):
+            return 2
+    return 1
 
 
 @program_cache
@@ -2082,6 +2095,7 @@ def _get_compiled_dense_gemm(
                 load_path=load_path,
                 swap_ab=swap_ab,
                 b_tile_major=b_tile_major,
+                split_k_slices=policy.split_k_slices,
             )
         ),
         programmatic_serialization=programmatic_serialization,

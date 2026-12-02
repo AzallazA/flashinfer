@@ -614,8 +614,6 @@ class MXFP8MultiRowTCGemvKernel:
                     acc[nt, mt, e] = Float32(0.0)
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.n_tiles == 1):
             row_a = cutlass.min(first_n + group, Int32(self.n - 1))
             row_b = cutlass.min(first_n + group + 8, Int32(self.n - 1))
@@ -628,32 +626,73 @@ class MXFP8MultiRowTCGemvKernel:
                 )
                 else 0
             )
+            # D2-C: Hoist immutable pstep=0 weight/scale loads BEFORE
+            # griddepcontrol_wait() so DRAM/L2 weight fetch overlaps the
+            # preceding producer tail while activations x stay strictly
+            # post-wait; emit griddepcontrol_launch_dependents() right after
+            # wait so downstream kernels (e.g. H24DecodeKernel) overlap launch.
+            if cutlass.const_expr(self.use_pdl and pair_steps > 0):
+                chunk0 = split_chunk_base + warp * self.chunks_per_warp
+                k_col0 = chunk0 * Int32(64) + quad * Int32(32)
+                g0 = chunk0 * Int32(2) + quad
+                w_off0 = Int64(k_col0)
+                pre_pa_words = _load_weight_v8_u32(
+                    w_base, w_base + Int64(row_a) * Int64(self.k) + w_off0, True
+                )
+                pre_pb_words = _load_weight_v8_u32(
+                    w_base, w_base + Int64(row_b) * Int64(self.k) + w_off0, True
+                )
+                pre_sa = _ue8m0_to_bf16x2_sm120(
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_a, g0, self.k_blocks4),
+                        True,
+                    )
+                )
+                pre_sb = _ue8m0_to_bf16x2_sm120(
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_b, g0, self.k_blocks4),
+                        True,
+                    )
+                )
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+                cute.arch.griddepcontrol_launch_dependents()
             for pstep in cutlass.range_constexpr(pair_steps):
                 chunk = split_chunk_base + warp * self.chunks_per_warp + pstep * 2
                 k_col = chunk * Int32(64) + quad * Int32(32)
                 g = chunk * Int32(2) + quad
                 w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7 = _load_weight_v8_u32(
-                    w_base, w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
-                )
-                pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7 = _load_weight_v8_u32(
-                    w_base, w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
-                )
-                sa = _ue8m0_to_bf16x2_sm120(
-                    _load_u8(
-                        s_base + _f8_128x4_offset(row_a, g, self.k_blocks4),
+                if cutlass.const_expr(self.use_pdl and pstep == 0):
+                    pa_words = pre_pa_words
+                    pb_words = pre_pb_words
+                    sa = pre_sa
+                    sb = pre_sb
+                else:
+                    pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7 = _load_weight_v8_u32(
+                        w_base,
+                        w_base + Int64(row_a) * Int64(self.k) + w_off,
                         self.use_pdl,
                     )
-                )
-                sb = _ue8m0_to_bf16x2_sm120(
-                    _load_u8(
-                        s_base + _f8_128x4_offset(row_b, g, self.k_blocks4),
+                    pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7 = _load_weight_v8_u32(
+                        w_base,
+                        w_base + Int64(row_b) * Int64(self.k) + w_off,
                         self.use_pdl,
                     )
-                )
-                pa_words = (pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7)
-                pb_words = (pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7)
+                    sa = _ue8m0_to_bf16x2_sm120(
+                        _load_u8(
+                            s_base + _f8_128x4_offset(row_a, g, self.k_blocks4),
+                            self.use_pdl,
+                        )
+                    )
+                    sb = _ue8m0_to_bf16x2_sm120(
+                        _load_u8(
+                            s_base + _f8_128x4_offset(row_b, g, self.k_blocks4),
+                            self.use_pdl,
+                        )
+                    )
+                    pa_words = (pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7)
+                    pb_words = (pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7)
                 for quarter in cutlass.range_constexpr(4):
                     wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
                         pa_words[quarter * 2], sa
@@ -782,6 +821,9 @@ class MXFP8MultiRowTCGemvKernel:
                             a3,
                         )
         else:
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+                cute.arch.griddepcontrol_launch_dependents()
             row_a0 = cutlass.min(first_n + group, Int32(self.n - 1))
             row_b0 = cutlass.min(first_n + group + 8, Int32(self.n - 1))
             row_a1 = cutlass.min(first_n + 16 + group, Int32(self.n - 1))
@@ -1248,7 +1290,7 @@ def _compile_mxfp8_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv", 14, key
+                "gemm.blockscaled.mxfp8_tc_gemv", 15, key
             ),
         )
 
@@ -1517,7 +1559,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv_rope", 8, key
+                "gemm.blockscaled.mxfp8_tc_gemv_rope", 9, key
             ),
         )
 
