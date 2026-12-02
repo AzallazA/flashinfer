@@ -54,10 +54,32 @@ _A2A_DONE_FLAG_BASE = 240
 _MEMOP_DONE_TP4_FLAG_BASE = 256
 PCIE_DMA_AG_SUPPORTS_1HOP = True
 PCIE_DMA_AG_SUPPORTS_ASYMMETRIC_SHARDS = True
+PCIE_DMA_AG_SUPPORTS_SCRATCH_VIEWS = True
 PCIE_DMA_RS_SUPPORTS_1HOP = True
 PCIE_DMA_SUPPORTS_RS_AG_SLOTS = True
 PCIE_DMA_A2A_SUPPORTS_MEMOP = True
 PCIE_DMA_A2A_SUPPORTS_SM_LOCAL_COPY = True
+_AG_SINGLE_PIECE_MAX_BYTES = 3 << 20
+
+
+def _ag_single_piece_max_bytes() -> int:
+    raw = os.getenv("B12X_PCIE_DMA_AG_SINGLE_PIECE_MAX_BYTES", "")
+    if raw.strip():
+        return max(0, int(raw))
+    return _AG_SINGLE_PIECE_MAX_BYTES
+
+
+class _ScratchSlabView:
+    """Zero-copy __cuda_array_interface__ view over a local DMA scratch slot."""
+
+    def __init__(self, ptr: int, nbytes: int, owner: object) -> None:
+        self._owner = owner
+        self.__cuda_array_interface__ = {
+            "shape": (int(nbytes),),
+            "typestr": "|u1",
+            "data": (int(ptr), False),
+            "version": 3,
+        }
 
 
 def _create_high_priority_stream(device: torch.device) -> torch.cuda.ExternalStream:
@@ -374,6 +396,19 @@ class PCIeDmaAllReduce:
         )
         self._flags_base = list(self._slab.peer_ptrs)
         self._scratch_base = [ptr + flags_bytes for ptr in self._slab.peer_ptrs]
+        # Pre-built zero-copy byte views over local scratch slots (allocated
+        # once at channel init so consumer-direct all_gather is graph-capture safe).
+        self._scratch_u8_views: tuple[torch.Tensor, ...] = tuple(
+            torch.as_tensor(
+                _ScratchSlabView(
+                    self._scratch_base[self.rank] + step * self.shard_capacity,
+                    self.shard_capacity,
+                    self._slab,
+                ),
+                device=self.device,
+            )
+            for step in range(self._scratch_slots)
+        )
         # Device-resident monotonic counters: one per flag slot for the
         # publisher role and one for the waiter role.
         self._send_counters = torch.zeros(
@@ -539,6 +574,52 @@ class PCIeDmaAllReduce:
             if shard_elems % (pieces * 8) == 0 and shard_bytes // pieces >= 512 << 10:
                 return pieces
         return 1
+
+    def _pick_ag_pieces(self, shard_elems: int, shard_bytes: int) -> int:
+        """Select piece count for all-gather: pieces=1 for <= 3 MiB (5 -> 3 CopyLaunches)."""
+        override = self._pieces_override
+        if 1 <= override <= MAX_PIECES:
+            return self._pick_pieces(shard_elems, shard_bytes)
+        if shard_bytes <= _ag_single_piece_max_bytes():
+            return 1
+        return self._pick_pieces(shard_elems, shard_bytes)
+
+    def _scratch_tensor_view(
+        self, step: int, shape: tuple[int, ...], dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Return a zero-copy CUDA tensor view of local scratch slot ``step``."""
+        nbytes = 1
+        for dim in shape:
+            nbytes *= int(dim)
+        nbytes *= dtype.itemsize
+        if nbytes > self.shard_capacity:
+            raise ValueError(
+                f"requested scratch view ({nbytes} B) exceeds shard_capacity ({self.shard_capacity} B)"
+            )
+        views = getattr(self, "_scratch_u8_views", ())
+        if step < len(views):
+            raw = views[step]
+        else:
+            raw = torch.as_tensor(
+                _ScratchSlabView(
+                    self._scratch_ptr(self.rank, step),
+                    self.shard_capacity,
+                    getattr(self, "_slab", None),
+                ),
+                device=self.device,
+            )
+        return raw[:nbytes].view(dtype).view(shape)
+
+    def scratch_slot_views(
+        self, *, shape: tuple[int, ...], dtype: torch.dtype
+    ) -> tuple[torch.Tensor, ...]:
+        """Return zero-copy views for this rank's ``world_size - 1`` incoming AG scratch slots."""
+        if self._closed:
+            raise RuntimeError("PCIe DMA channel is closed")
+        return tuple(
+            self._scratch_tensor_view(k, tuple(shape), dtype)
+            for k in range(self.world_size - 1)
+        )
 
     def should_allreduce(self, inp: torch.Tensor) -> bool:
         if (
@@ -732,6 +813,68 @@ class PCIeDmaAllReduce:
         return state.run_all_gather(
             inp, out=out, shard_bytes_per_rank=shard_bytes_per_rank
         )
+
+    def all_gather_to_scratch(
+        self,
+        inp: torch.Tensor,
+        *,
+        plan: Plan,
+        shard_bytes_per_rank: Optional[Sequence[int]] = None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Zero-copy all-gather returning rank-indexed views ``(r0, ..., r{W-1})``.
+
+        Transfers peers' shards into this rank's pre-allocated DMA scratch slots
+        with ZERO intermediate ``CopyLaunch``es and ZERO ``shared_raw`` output
+        allocation.  ``views[self.rank]`` is ``inp`` itself; remote rank
+        ``(self.rank - 1 - k) % world_size`` is a zero-copy view of local
+        scratch slot ``k``.
+
+        The caller MUST invoke :meth:`release_all_gather_scratch` (or use the
+        :meth:`all_gather_scratch_views` context manager) on the same stream
+        after its consumer kernel finishes reading the returned views, before
+        issuing any subsequent collective on this channel.
+        """
+        state = require_prepared(plan, "comm.pcie", self.device)
+        if not hasattr(state, "require_runtime") or not hasattr(
+            state, "run_all_gather_to_scratch"
+        ):
+            raise TypeError("plan does not contain a prepared DMA channel")
+        state.require_runtime(self)
+        if not self.should_all_gather(inp):
+            raise ValueError(
+                "input does not satisfy ring allgather requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
+            )
+        return state.run_all_gather_to_scratch(
+            inp, shard_bytes_per_rank=shard_bytes_per_rank
+        )
+
+    def release_all_gather_scratch(self, *, plan: Plan) -> None:
+        """Complete the all-peer exit barrier after consumer kernels read scratch views."""
+        state = require_prepared(plan, "comm.pcie", self.device)
+        if not hasattr(state, "require_runtime") or not hasattr(
+            state, "release_all_gather_scratch"
+        ):
+            raise TypeError("plan does not contain a prepared DMA channel")
+        state.require_runtime(self)
+        state.release_all_gather_scratch()
+
+    @contextmanager
+    def all_gather_scratch_views(
+        self,
+        inp: torch.Tensor,
+        *,
+        plan: Plan,
+        shard_bytes_per_rank: Optional[Sequence[int]] = None,
+    ):
+        """Context manager yielding rank-indexed zero-copy scratch views and releasing on exit."""
+        views = self.all_gather_to_scratch(
+            inp, plan=plan, shard_bytes_per_rank=shard_bytes_per_rank
+        )
+        try:
+            yield views
+        finally:
+            self.release_all_gather_scratch(plan=plan)
 
     def reduce_scatter(
         self,
@@ -1198,7 +1341,7 @@ class PCIeDmaAllReduce:
             shard_bytes_per_rank, world_size=world, shard_bytes=shard_bytes
         )
         local_bytes = active_bytes[rank]
-        pieces = self._pick_pieces(shard_elems, shard_bytes)
+        pieces = self._pick_ag_pieces(shard_elems, shard_bytes)
         piece_elems = shard_elems // pieces
         piece_bytes = piece_elems * elem
         steps = world - 1
@@ -1411,6 +1554,221 @@ class PCIeDmaAllReduce:
             main, use_memop=use_memop, extra_streams=(local_stream,)
         )
         return out
+
+    def _run_prepared_all_gather_to_scratch(
+        self,
+        inp: torch.Tensor,
+        *,
+        state,
+        shard_bytes_per_rank: Optional[Sequence[int]] = None,
+    ) -> tuple[torch.Tensor, ...]:
+        state.require_runtime(self)
+        torch.cuda.set_device(self.device)
+        if not self.should_all_gather(inp):
+            raise ValueError(
+                "input does not satisfy ring allgather requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype}, device={inp.device})"
+            )
+        kernels = self._kernels
+        world = self.world_size
+        rank = self.rank
+        nxt = (rank + 1) % world
+        elem = inp.element_size()
+        shard_elems = inp.numel()
+        shard_bytes = shard_elems * elem
+        active_bytes = _normalize_shard_bytes_per_rank(
+            shard_bytes_per_rank, world_size=world, shard_bytes=shard_bytes
+        )
+        local_bytes = active_bytes[rank]
+        pieces = self._pick_ag_pieces(shard_elems, shard_bytes)
+        piece_elems = shard_elems // pieces
+        piece_bytes = piece_elems * elem
+        steps = world - 1
+
+        in_base = inp.data_ptr()
+        main = torch.cuda.current_stream(self.device)
+        copy_stream = self._copy_stream
+        flag_stream = self._flag_stream
+        add_done = self._piece_events
+        copied = self._copied_events
+
+        def in_piece_ptr(piece: int) -> int:
+            return in_base + piece * piece_bytes
+
+        def scratch_piece(owner: int, step: int, piece: int) -> int:
+            return self._scratch_ptr(owner, step) + piece * piece_bytes
+
+        def slot(step: int, piece: int) -> int:
+            return step * pieces + piece
+
+        use_memop = getattr(self, "_use_memop_sync", False)
+        const_one = self._const_one.data_ptr() if use_memop else 0
+        use_1hop = world == 3 and getattr(self, "_use_ag_1hop", _env_ag_1hop())
+        self._input_ready.record(main)
+
+        if use_1hop:
+            ag_ready = getattr(self, "_ag_ready", self._input_ready)
+
+            def slot_1hop(step: int, piece: int) -> int:
+                return (
+                    step * pieces + piece
+                    if use_memop
+                    else _A2A_DATA_FLAG_BASE + step * MAX_PIECES + piece
+                )
+
+            if use_memop:
+                kernels.dma_memop_barrier_sys()
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    rslot = _MEMOP_DONE_TP4_FLAG_BASE + k
+                    kernels.dma_copy(self._flag_ptr(src_peer, rslot), const_one, 4)
+                kernels.dma_memop_wait_reset(
+                    [
+                        self._flag_ptr(rank, _MEMOP_DONE_TP4_FLAG_BASE + k)
+                        for k in range(steps)
+                    ]
+                )
+            else:
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    rslot = _A2A_READY_FLAG_BASE + k
+                    kernels.dma_set_flag(
+                        self._flag_ptr(src_peer, rslot),
+                        self._counter_ptr(self._send_counters, rslot),
+                    )
+                for k in range(steps):
+                    rslot = _A2A_READY_FLAG_BASE + k
+                    kernels.dma_wait_flag(
+                        self._flag_ptr(rank, rslot),
+                        self._counter_ptr(self._wait_counters, rslot),
+                    )
+
+            ag_ready.record(main)
+            copy_stream.wait_event(ag_ready)
+            if not use_memop:
+                flag_stream.wait_event(ag_ready)
+
+            for k in range(steps):
+                dst_peer = (rank + 1 + k) % world
+                for p in range(pieces):
+                    p_off, p_len = _piece_span(local_bytes, p, piece_bytes)
+                    fslot = slot_1hop(k, p)
+                    ev = copied[k * pieces + p]
+                    with torch.cuda.stream(copy_stream):
+                        if p_len > 0:
+                            kernels.dma_copy(
+                                self._scratch_ptr(dst_peer, k) + p_off,
+                                in_base + p_off,
+                                p_len,
+                            )
+                        if use_memop:
+                            kernels.dma_copy(
+                                self._flag_ptr(dst_peer, fslot), const_one, 4
+                            )
+                        else:
+                            ev.record(copy_stream)
+                    if not use_memop:
+                        with torch.cuda.stream(flag_stream):
+                            flag_stream.wait_event(ev)
+                            kernels.dma_set_flag(
+                                self._flag_ptr(dst_peer, fslot),
+                                self._counter_ptr(self._send_counters, fslot),
+                            )
+
+            for k in range(steps):
+                for p in range(pieces):
+                    self._wait_flags((slot_1hop(k, p),), use_memop)
+
+            main.wait_stream(copy_stream)
+            if not use_memop:
+                main.wait_stream(flag_stream)
+        else:
+            copy_stream.wait_event(self._input_ready)
+            if not use_memop:
+                flag_stream.wait_event(self._input_ready)
+
+            for k in range(steps):
+                send_chunk = (rank - k) % world
+                send_chunk_bytes = active_bytes[send_chunk]
+                for p in range(pieces):
+                    _, send_len = _piece_span(send_chunk_bytes, p, piece_bytes)
+                    send_src = (
+                        in_piece_ptr(p) if k == 0 else scratch_piece(rank, k - 1, p)
+                    )
+                    send_dst = scratch_piece(nxt, k, p)
+                    with torch.cuda.stream(copy_stream):
+                        if k > 0:
+                            copy_stream.wait_event(add_done[p])
+                        if send_len > 0:
+                            kernels.dma_copy(send_dst, send_src, send_len)
+                        if use_memop:
+                            kernels.dma_copy(
+                                self._flag_ptr(nxt, slot(k, p)), const_one, 4
+                            )
+                        else:
+                            copied[slot(k, p)].record(copy_stream)
+                    if not use_memop:
+                        with torch.cuda.stream(flag_stream):
+                            flag_stream.wait_event(copied[slot(k, p)])
+                            kernels.dma_set_flag(
+                                self._flag_ptr(nxt, slot(k, p)),
+                                self._counter_ptr(self._send_counters, slot(k, p)),
+                            )
+                    self._wait_flags((slot(k, p),), use_memop)
+                    add_done[p].record(main)
+
+            main.wait_stream(copy_stream)
+            if not use_memop:
+                main.wait_stream(flag_stream)
+
+        rank_views: list[torch.Tensor | None] = [None] * world
+        rank_views[rank] = inp
+        shape = tuple(inp.shape)
+        for k in range(steps):
+            src_peer = (rank - 1 - k) % world
+            rank_views[src_peer] = self._scratch_tensor_view(k, shape, inp.dtype)
+        return tuple(v for v in rank_views if v is not None)
+
+    def _release_prepared_all_gather_scratch(self, *, state) -> None:
+        state.require_runtime(self)
+        torch.cuda.set_device(self.device)
+        kernels = self._kernels
+        world = self.world_size
+        rank = self.rank
+        steps = world - 1
+        main = torch.cuda.current_stream(self.device)
+        use_memop = getattr(self, "_use_memop_sync", False)
+        const_one = self._const_one.data_ptr() if use_memop else 0
+        use_1hop = world == 3 and getattr(self, "_use_ag_1hop", _env_ag_1hop())
+        if use_1hop:
+            if use_memop:
+                kernels.dma_memop_barrier_sys()
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    dslot = _MEMOP_DONE_TP4_FLAG_BASE + 2 + k
+                    kernels.dma_copy(self._flag_ptr(src_peer, dslot), const_one, 4)
+                kernels.dma_memop_wait_reset(
+                    [
+                        self._flag_ptr(rank, _MEMOP_DONE_TP4_FLAG_BASE + 2 + k)
+                        for k in range(steps)
+                    ]
+                )
+            else:
+                for k in range(steps):
+                    src_peer = (rank - 1 - k) % world
+                    dslot = _A2A_DONE_FLAG_BASE + k
+                    kernels.dma_set_flag(
+                        self._flag_ptr(src_peer, dslot),
+                        self._counter_ptr(self._send_counters, dslot),
+                    )
+                for k in range(steps):
+                    dslot = _A2A_DONE_FLAG_BASE + k
+                    kernels.dma_wait_flag(
+                        self._flag_ptr(rank, dslot),
+                        self._counter_ptr(self._wait_counters, dslot),
+                    )
+            return
+        self._finish_done_barrier(main, use_memop=use_memop)
 
     def _run_prepared_reduce_scatter(
         self, inp: torch.Tensor, *, out: Optional[torch.Tensor], state
@@ -2208,6 +2566,7 @@ class PCIeDmaAllReduce:
         # the exported slab.
         torch.cuda.synchronize(self.device)
         self._eager_replays.clear()
+        self._scratch_u8_views = ()
         dist.barrier(group=self.group)
         for ptr in self._slab.remote_ptrs:
             with suppress(Exception):
@@ -2237,6 +2596,7 @@ class PCIeDmaAllReduce:
 __all__ = [
     "PCIE_DMA_AG_SUPPORTS_1HOP",
     "PCIE_DMA_AG_SUPPORTS_ASYMMETRIC_SHARDS",
+    "PCIE_DMA_AG_SUPPORTS_SCRATCH_VIEWS",
     "PCIE_DMA_RS_SUPPORTS_1HOP",
     "PCIE_DMA_SUPPORTS_RS_AG_SLOTS",
     "PCIeDmaAllReduce",

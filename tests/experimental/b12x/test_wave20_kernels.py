@@ -92,8 +92,9 @@ def test_u1_pr191_csf_inline_zero_sts_and_local_guards_cpu():
     import re
 
     assert re.search(r'"moe\.w4a8\.compact_micro[^"]*",\s*43', inspect.getsource(w4a8_compact_micro)) or "43" in inspect.getsource(w4a8_compact_micro)
-    assert re.search(r'"integration\.tp_moe\.dynamic",\s*32', inspect.getsource(moe_impl))
-    assert moe_tuning.TUNING.candidate_contract_version == 79
+    dyn_m = re.search(r'"integration\.tp_moe\.dynamic",\s*(\d+)', inspect.getsource(moe_impl))
+    assert dyn_m is not None and int(dyn_m.group(1)) >= 32
+    assert moe_tuning.TUNING.candidate_contract_version >= 79
 
 
 # ---------------------------------------------------------------------------

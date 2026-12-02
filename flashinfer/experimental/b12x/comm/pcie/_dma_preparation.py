@@ -165,6 +165,14 @@ class _DmaExecutionState:
             inp, out=out, state=self, shard_bytes_per_rank=shard_bytes_per_rank
         )
 
+    def run_all_gather_to_scratch(self, inp, *, shard_bytes_per_rank=None):
+        return self.runtime._run_prepared_all_gather_to_scratch(
+            inp, state=self, shard_bytes_per_rank=shard_bytes_per_rank
+        )
+
+    def release_all_gather_scratch(self):
+        return self.runtime._release_prepared_all_gather_scratch(state=self)
+
     def run_reduce_scatter(self, inp, *, out=None):
         return self.runtime._run_prepared_reduce_scatter(inp, out=out, state=self)
 

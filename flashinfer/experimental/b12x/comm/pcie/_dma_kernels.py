@@ -12,6 +12,7 @@ ordering are part of the collective ABI, not compiler hints.
 from __future__ import annotations
 
 import functools
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -47,7 +48,15 @@ from b12x._lib.utils.pointers import make_ptr
 
 _THREADS = 256
 _MAX_GRID = 64
+_COPY_MAX_GRID = 64
 _ADD3_MAX_GRID = 188
+
+
+def _copy_max_grid() -> int:
+    raw = os.getenv("B12X_PCIE_DMA_COPY_MAX_GRID", "")
+    if raw.strip():
+        return max(1, int(raw))
+    return _COPY_MAX_GRID
 _QUANT_BLOCK = 128
 _WARPS_PER_CTA = _THREADS // 32
 _MX_SCALES_PER_BLOCK = 4
@@ -1724,8 +1733,15 @@ class DmaKernels:
         if status != cuda.CUresult.CUDA_SUCCESS:
             raise RuntimeError(f"cuStreamBatchMemOp(barrier_sys) failed: {status}")
 
-    def dma_sm_copy(self, dst_ptr: int, src_ptr: int, bytes_: int) -> None:
-        """Local D2D 16-byte SM copy (frees CE for concurrent peer ring traffic)."""
+    def dma_sm_copy(
+        self,
+        dst_ptr: int,
+        src_ptr: int,
+        bytes_: int,
+        *,
+        max_grid: int | None = None,
+    ) -> None:
+        """Local D2D 16-byte SM copy (capped at grid_x <= 64 to avoid preempting compute)."""
         nbytes = int(bytes_)
         dst_addr = int(dst_ptr)
         src_addr = int(src_ptr)
@@ -1738,7 +1754,8 @@ class DmaKernels:
             and (src_addr & 15) == 0
         ):
             packs = nbytes >> 4
-            grid_x = max(1, min(256, (packs + _THREADS - 1) // _THREADS))
+            cap = _copy_max_grid() if max_grid is None else max(1, int(max_grid))
+            grid_x = max(1, min(cap, (packs + _THREADS - 1) // _THREADS))
             raw(
                 _ptr(Uint32, dst_addr, 16),
                 _ptr(Uint32, src_addr, 16),

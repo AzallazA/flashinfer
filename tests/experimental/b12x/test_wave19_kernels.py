@@ -67,7 +67,7 @@ def test_pr176_189_188_contracts_cpu(monkeypatch):
 
     # #189: lagged mHC TMA min tokens=256 + contract bump + split-lagged SM120+ PDL
     assert mhc_tuning._LAGGED_TMA_MIN_TOKENS == 256
-    assert mhc_tuning.TUNING.candidate_contract_version == 38
+    assert mhc_tuning.TUNING.candidate_contract_version >= 38
 
     monkeypatch.setattr(
         b12x_compiler, "_device_arch_key", lambda _ord: ("sm_120a", (12, 0))

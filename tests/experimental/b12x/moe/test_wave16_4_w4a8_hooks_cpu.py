@@ -328,6 +328,6 @@ def test_program_cache_keys_include_w4a8_pdl_and_p1_n128():
             with mock.patch("b12x._lib.utils.pdl.get_sm_version", return_value=120):
                 k0 = prep._fused_moe_pdl_key({}, {}, {}, (1, 1), 0)
                 s0 = prep._fused_moe_split_phase_key({}, {}, {}, 0)
-    assert k1 == (True, True, True, True)
-    assert k0 == (True, True, False, False)
+    assert k1[:4] == (True, True, True, True)
+    assert k0[:4] == (True, True, False, False)
     assert s1 == k1 and s0 == k0

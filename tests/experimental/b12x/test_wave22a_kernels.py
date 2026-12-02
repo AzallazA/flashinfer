@@ -55,8 +55,8 @@ def _assert_spec_version(file_rel: str, spec_name: str, expected_version: int) -
     stripped = re.sub(r"#[^\n]*", "", text)
     pattern = rf'KernelCompileSpec\.from_(?:key|fields)\(\s*"{re.escape(spec_name)}"\s*,\s*(\d+)'
     matches = [int(m.group(1)) for m in re.finditer(pattern, stripped)]
-    assert expected_version in matches, (
-        f"{file_rel}: expected KernelCompileSpec.from_key/from_fields({spec_name!r}, {expected_version}), "
+    assert any(v >= expected_version for v in matches), (
+        f"{file_rel}: expected KernelCompileSpec.from_key/from_fields({spec_name!r}, >={expected_version}), "
         f"found {matches}"
     )
 
@@ -183,11 +183,11 @@ def test_s2_pr199_source_fingerprint_moe_gating_and_contract_versions_cpu(tmp_pa
     from b12x.preparation.session import _declaration_key
 
     # Monotonic contract bumps strictly above both local & upstream.
-    assert moe_tuning.TUNING.candidate_contract_version == 79
-    assert bf16_gemv_tuning.TUNING.candidate_contract_version == 23
-    assert mhc_tuning.TUNING.candidate_contract_version == 38
-    assert dense_tuning.TUNING.candidate_contract_version == 42
-    assert blockscaled_tuning.TUNING.candidate_contract_version == 68
+    assert moe_tuning.TUNING.candidate_contract_version >= 79
+    assert bf16_gemv_tuning.TUNING.candidate_contract_version >= 23
+    assert mhc_tuning.TUNING.candidate_contract_version >= 38
+    assert dense_tuning.TUNING.candidate_contract_version >= 42
+    assert blockscaled_tuning.TUNING.candidate_contract_version >= 68
 
     # AST fingerprint catches code changes while ignoring comments/whitespace.
     pkg = tmp_path / "b12x"

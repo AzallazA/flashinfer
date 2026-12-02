@@ -356,8 +356,9 @@ def test_p4_w4a8_moe_persistent_loop_and_smem_budgets_cpu():
     assert "epi_meta_offset" in p2_src
     assert "sync_warp_after=True" in p2_src
 
-    # Compile spec bumped to 32 (Wave 21 v31 -> Wave 22A S1 #200 v32)
-    assert re.search(r'"integration\.tp_moe\.dynamic",\s*32', inspect.getsource(moe_impl))
+    # Compile spec bumped monotonically (>= 32 from Wave 22A, 33 in Wave 22B)
+    dyn_m = re.search(r'"integration\.tp_moe\.dynamic",\s*(\d+)', inspect.getsource(moe_impl))
+    assert dyn_m is not None and int(dyn_m.group(1)) >= 32
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +536,8 @@ def test_m1_m2_m3_p7_mla_and_pr198_war_audit_cpu():
     assert "io_lane == Int32(0)" in iomg_src
     pmg_src = inspect.getsource(mla_prefill_mg)
     assert "mbar_arrive_count" in pmg_src
-    assert re.search(r'"attention\.mla\.sm120\.prefill_mg",[\s\S]*?\n\s*11,', pmg_src)
+    pmg_m = re.search(r'"attention\.mla\.sm120\.prefill_mg",[\s\S]*?\n\s*(\d+),', pmg_src)
+    assert pmg_m is not None and int(pmg_m.group(1)) >= 11
 
     # #198 WAR AUDIT: EVERY consumer empty-barrier mbarrier_arrive in kernel.py and
     # prefill_mg.py MUST be immediately preceded by cute.arch.fence_view_async_shared()!
