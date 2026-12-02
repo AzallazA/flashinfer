@@ -228,6 +228,8 @@ class _RecordedDmaKernels:
     def dma_copy(self, dst: int, src: int, nbytes: int) -> None:
         self._ops.append(("copy", self._current_stream().name, dst, src, nbytes))
 
+    dma_sm_copy = dma_copy
+
     def dma_set_flag(self, flag_ptr: int, counter_ptr: int) -> None:
         self._ops.append(
             ("set_flag", self._current_stream().name, flag_ptr, counter_ptr)

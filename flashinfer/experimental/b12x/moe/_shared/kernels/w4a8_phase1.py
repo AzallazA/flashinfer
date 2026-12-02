@@ -82,11 +82,12 @@ def w4a8_n256_tma_enabled() -> bool:
 
 
 def w4a8_l2_multitile_enabled() -> bool:
-    """Use L2::evict_normal (instead of evict_first) on multi-tile experts (default ON).
+    """Use L2::evict_normal (instead of evict_first) on multi-tile experts (opt-in; default OFF).
 
-    Guarded by ``B12X_W4A8_L2_MULTITILE`` (default ``"1"``).
+    SM120 DS41 E=384 K=5120 N=768 prefill A/B measured +0.33..+0.96 ms/40L slower with
+    evict_normal (weight retention displaces shared activation L2); keep opt-in via env=1.
     """
-    return os.getenv("B12X_W4A8_L2_MULTITILE", "1").strip().lower() not in (
+    return os.getenv("B12X_W4A8_L2_MULTITILE", "0").strip().lower() not in (
         "0",
         "false",
         "no",

@@ -1263,8 +1263,12 @@ class _SplitFinalize:
 
 
 def _split_fused_m18_enabled() -> bool:
-    """Enable single-launch ReadOnlyFnFusedM18 for tokens <= 18 (default ON)."""
-    return os.getenv("B12X_MHC_SPLIT_FUSED_M18", "1").strip().lower() not in (
+    """Enable single-launch ReadOnlyFnFusedM18 for tokens <= 18 (opt-in; default OFF).
+
+    Real SM120 43-layer graph microbenches showed single-CTA Sinkhorn is +65..+275 us/step
+    slower than 2-kernel ReadOnlyFnPartialM8 + _SplitFinalize; keep available via env=1.
+    """
+    return os.getenv("B12X_MHC_SPLIT_FUSED_M18", "0").strip().lower() not in (
         "0",
         "false",
         "no",

@@ -487,12 +487,12 @@ def test_d8_split_lagged_fused_m18_contract_cpu():
         smem_bytes = 32 * 132 * 2 + 2 * 24 * 132 * 4 + 16
         assert smem_bytes == 33_808 <= 49_152
 
-    # Env toggle default ON and clean A/B disable.
+    # Env toggle default OFF (opt-in via "1") and clean A/B enable.
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("B12X_MHC_SPLIT_FUSED_M18", None)
-        assert sl._split_fused_m18_enabled() is True
-    with mock.patch.dict(os.environ, {"B12X_MHC_SPLIT_FUSED_M18": "0"}):
         assert sl._split_fused_m18_enabled() is False
+    with mock.patch.dict(os.environ, {"B12X_MHC_SPLIT_FUSED_M18": "1"}):
+        assert sl._split_fused_m18_enabled() is True
 
     # Deadlock-free last-CTA atomic protocol + L2-coherent cg loads + counter self-reset + PDL.
     ksrc = inspect.getsource(sl.ReadOnlyFnFusedM18.kernel)
@@ -529,14 +529,14 @@ def test_p10_w4a8_l2_multitile_and_hoisted_sfb_cpu():
     # PTX evict_normal policy helper exists.
     assert "L2::evict_normal" in inspect.getsource(b12x_mem.create_l2_evict_normal_policy)
 
-    # Env toggle default ON; P1_N128 default strictly untouched (False).
+    # Env toggle default OFF (opt-in via "1"); P1_N128 default strictly untouched (False).
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("B12X_W4A8_L2_MULTITILE", None)
         os.environ.pop("B12X_MOE_W4A8_P1_N128", None)
-        assert w4a8_phase1.w4a8_l2_multitile_enabled() is True
-        assert w4a8_phase1.w4a8_p1_n128_enabled() is False
-    with mock.patch.dict(os.environ, {"B12X_W4A8_L2_MULTITILE": "0"}):
         assert w4a8_phase1.w4a8_l2_multitile_enabled() is False
+        assert w4a8_phase1.w4a8_p1_n128_enabled() is False
+    with mock.patch.dict(os.environ, {"B12X_W4A8_L2_MULTITILE": "1"}):
+        assert w4a8_phase1.w4a8_l2_multitile_enabled() is True
 
     # Dynamic kernel plumbs l2_multitile into both Phase 1 and Phase 2.
     dyn_on = MoEDynamicKernelBackend(

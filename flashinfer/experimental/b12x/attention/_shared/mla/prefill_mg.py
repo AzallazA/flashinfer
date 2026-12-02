@@ -3723,10 +3723,10 @@ def _run_dsv41_bf16_swa32_subtile(
     reduce_group_bytes: cutlass.Constexpr,
     math_threads: cutlass.Constexpr,
 ):
-    """Execute one 32-row DSV4.1 SWA MXFP8 sub-tile at 528B stride (mg_n_hg=2)."""
-    if valid_mask == Uint32(0):
-        return
+    """Execute one 32-row DSV4.1 SWA MXFP8 sub-tile at 528B stride (mg_n_hg=2).
 
+    Caller guards ``valid_mask != Uint32(0)`` (CuTe DSL disallows early return).
+    """
     g_qk = warp_id >> Int32(2)
     w_in_g = warp_id & Int32(3)
     gid = lane >> Int32(2)
@@ -10489,33 +10489,34 @@ class UnifiedPrefillMGKernel:
                             valid_mask_s32 = ld_shared_u32(
                                 swa32_mask_base + buf_s32 * Int32(4)
                             )
-                            _run_dsv41_bf16_swa32_subtile(
-                                q_nope_bf16_g0,
-                                q_nope_bf16_g1,
-                                kv_fp8_addr + buf_s32 * swa32_buf_bytes,
-                                valid_mask_s32,
-                                reduce_addr,
-                                w_fp8_addr,
-                                acc0_frag,
-                                acc1_frag,
-                                gsum0_frag,
-                                gsum1_frag,
-                                gmax0_frag,
-                                gmax1_frag,
-                                sm_scale_log2,
-                                warp_id,
-                                lane,
-                                n_v_chunks=t.n_v_chunks,
-                                quant_tile=t.quant_tile,
-                                nt_per_warp_xv=t.nt_per_warp_xv,
-                                n_acc_tiles=n_acc_tiles,
-                                bi=t.bi,
-                                hpb=t.hpb,
-                                q_nope_bf16_stride=L.q_nope_bf16_stride,
-                                sm_p_full_stride=L.sm_p_full_stride,
-                                reduce_group_bytes=L.reduce_group_bytes,
-                                math_threads=self.math_threads,
-                            )
+                            if valid_mask_s32 != Uint32(0):
+                                _run_dsv41_bf16_swa32_subtile(
+                                    q_nope_bf16_g0,
+                                    q_nope_bf16_g1,
+                                    kv_fp8_addr + buf_s32 * swa32_buf_bytes,
+                                    valid_mask_s32,
+                                    reduce_addr,
+                                    w_fp8_addr,
+                                    acc0_frag,
+                                    acc1_frag,
+                                    gsum0_frag,
+                                    gsum1_frag,
+                                    gmax0_frag,
+                                    gmax1_frag,
+                                    sm_scale_log2,
+                                    warp_id,
+                                    lane,
+                                    n_v_chunks=t.n_v_chunks,
+                                    quant_tile=t.quant_tile,
+                                    nt_per_warp_xv=t.nt_per_warp_xv,
+                                    n_acc_tiles=n_acc_tiles,
+                                    bi=t.bi,
+                                    hpb=t.hpb,
+                                    q_nope_bf16_stride=L.q_nope_bf16_stride,
+                                    sm_p_full_stride=L.sm_p_full_stride,
+                                    reduce_group_bytes=L.reduce_group_bytes,
+                                    math_threads=self.math_threads,
+                                )
                             # #200 WAR fence: ensure generic SMEM reads complete
                             # before async TMA reuse of SWA sub-buffer or Indexed slots.
                             cute.arch.fence_view_async_shared()
@@ -12446,9 +12447,11 @@ def _sparse_mla_prefill_mg_flat_launch(
         and os.environ.get("B12X_MLA_PREFILL_SWA32_PIPE", "1")
         not in ("0", "false", "False", "off")
     )
+    # PTX setmaxnreg.dec.sync.aligned requires full 128-thread warpgroups (block_threads % 128 == 0);
+    # 320 threads (64-thread IO half-warpgroup) deadlocks SM120 hardware, so keep default OFF.
     dsv41_blk320 = bool(
         is_dsv41_bf16
-        and os.environ.get("B12X_MLA_PREFILL_DSV41_BLK320", "1")
+        and os.environ.get("B12X_MLA_PREFILL_DSV41_BLK320", "0")
         not in ("0", "false", "False", "off")
     )
     # DSV4 dual-cache MG: the union puts tile 0 in the MAIN section, so
