@@ -116,6 +116,7 @@ def tuning_bucket(obligation):
                     contract.config_schema_version,
                     contract.semantic_version,
                     contract.candidate_contract_version,
+                    contract.source_fingerprint,
                 ),
                 invocation=request.plan.invocation.to_dict(),
                 bucket=bucket.identity,

@@ -263,6 +263,7 @@ def _declaration_key(plan):
         contract.config_schema_version,
         contract.semantic_version,
         contract.candidate_contract_version,
+        contract.source_fingerprint,
         FrozenMapping(contract.encode_query(plan.query)),
         plan.invocation,
         None if plan.override is None else contract.config_payload(plan.override),
@@ -1660,6 +1661,7 @@ class PreparationJob:
             "config_schema": contract.config_schema_version,
             "semantic_version": contract.semantic_version,
             "candidate_contract_version": contract.candidate_contract_version,
+            "candidate_contract_fingerprint": contract.source_fingerprint,
             "query": configuration.encoded_query.to_dict(),
             "invocation": request.plan.invocation.to_dict(),
             "pin": None
