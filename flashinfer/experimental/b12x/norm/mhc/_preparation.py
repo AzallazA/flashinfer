@@ -29,6 +29,7 @@ _CONTROL_NAMES = (
     "B12X_MHC_PREFILL_TILE_N",
     "B12X_MHC_PREFILL_COMPACT",
     "B12X_MHC_PREFILL_BF16_TMA",
+    "B12X_MHC_PREFILL_FUSE_PROJ",
     "B12X_MHC_DECODE_SPLITS",
     "B12X_MHC_DECODE_TILE_N",
     "B12X_MHC_DECODE_BF16X2",
@@ -291,6 +292,17 @@ def _lagged_prefill_y_fused(query, native):
     return query.lagged_mix and native.route in ("tf32", "lagged_tf32")
 
 
+def _prefill_fuse_proj_enabled(query, native) -> bool:
+    if (
+        native.route != "tf32"
+        or query.operation != "post_pre"
+        or query.hidden_size % 64 != 0
+    ):
+        return False
+    raw = str(query.controls.get("B12X_MHC_PREFILL_FUSE_PROJ", "1")).strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
 @program_cache(scope="preparation")
 def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
     """Compile exactly the chosen branch using shape-faithful CUDA FakeTensors."""
@@ -384,24 +396,34 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                         norm_eps=query.norm_eps,
                         fuse_norm=query.has_norm_weight,
                     )
-                programs["gram"] = kernels._run_mhc_post_pre_prefill_gram_launch(
-                    **gram_args
-                )
-                if native.route == "tf32":
-                    programs["project"] = kernels._run_mhc_prefill_tf32_project_launch(
-                        out=out,
-                        fn=fn,
-                        partials=partials,
-                        split_fp32_fn=True,
-                        **_projection_options(config),
+                if _prefill_fuse_proj_enabled(query, native):
+                    gram_args.update(fn=fn, fuse_proj=True)
+                    programs["gram"] = kernels._run_mhc_post_pre_prefill_gram_launch(
+                        **gram_args
                     )
                 else:
-                    programs["project"] = kernels._run_mhc_prefill_bf16_project_launch(
-                        out=out,
-                        fn_bf16=operands["fn_bf16"],
-                        partials=partials,
-                        use_tma=native.route == "bf16_tma",
+                    programs["gram"] = kernels._run_mhc_post_pre_prefill_gram_launch(
+                        **gram_args
                     )
+                    if native.route == "tf32":
+                        programs["project"] = (
+                            kernels._run_mhc_prefill_tf32_project_launch(
+                                out=out,
+                                fn=fn,
+                                partials=partials,
+                                split_fp32_fn=True,
+                                **_projection_options(config),
+                            )
+                        )
+                    else:
+                        programs["project"] = (
+                            kernels._run_mhc_prefill_bf16_project_launch(
+                                out=out,
+                                fn_bf16=operands["fn_bf16"],
+                                partials=partials,
+                                use_tma=native.route == "bf16_tma",
+                            )
+                        )
             elif native.route == "block_m":
                 programs["partial"] = (
                     kernels._run_mhc_post_pre_prefill_block_m_partial_launch(
@@ -538,6 +560,7 @@ def _projection_options(config):
 
 def _finalize_options(query, config, native):
     compact = native.route in ("tf32", "bf16_tma", "bf16_mma", "block_m", "compact")
+    fuse_proj = _prefill_fuse_proj_enabled(query, native)
     return dict(
         rms_eps=query.rms_eps,
         hc_eps=query.hc_eps,
@@ -545,9 +568,9 @@ def _finalize_options(query, config, native):
         norm_eps=query.norm_eps,
         fuse_norm=query.has_norm_weight,
         compact_partials=compact,
-        compact_projection_splits=config.projection_k_splits
-        if native.route == "tf32"
-        else 1,
+        compact_projection_splits=1
+        if fuse_proj
+        else (config.projection_k_splits if native.route == "tf32" else 1),
         active_source_splits=native.source_splits if native.route == "decode" else 0,
         single_cta_threads=native.finalize_threads,
         single_cta_groups=native.finalize_groups,
@@ -555,6 +578,7 @@ def _finalize_options(query, config, native):
 
 
 def _lagged_finalize_options(query, config, native):
+    fuse_proj = _prefill_fuse_proj_enabled(query, native)
     return dict(
         rms_eps=query.rms_eps,
         hc_eps=query.hc_eps,
@@ -563,9 +587,13 @@ def _lagged_finalize_options(query, config, native):
         fuse_norm=query.has_norm_weight,
         compact_partials=native.route
         in ("lagged_tf32", "tf32", "bf16_tma", "bf16_mma", "block_m", "compact"),
-        compact_projection_splits=config.projection_k_splits
-        if native.route in ("lagged_tf32", "tf32")
-        else 1,
+        compact_projection_splits=1
+        if fuse_proj
+        else (
+            config.projection_k_splits
+            if native.route in ("lagged_tf32", "tf32")
+            else 1
+        ),
         active_source_splits=native.source_splits if native.route == "decode" else 0,
         lagged_prepared=config.lagged_prepare,
         lagged_y_ready=_lagged_prefill_y_fused(query, native),
@@ -577,38 +605,50 @@ def _post_pre_primary(query, config, native, programs):
 
     if native.route in ("tf32", "bf16_tma", "bf16_mma"):
         gram_fused = _lagged_prefill_y_fused(query, native)
-        gram = partial(
-            kernels._run_mhc_post_pre_prefill_gram_launch,
-            norm_eps=query.norm_eps if gram_fused else 0.0,
-            fuse_norm=query.has_norm_weight if gram_fused else False,
-            _prepared=programs["gram"],
-        )
-        if native.route == "tf32":
-            project = partial(
-                kernels._run_mhc_prefill_tf32_project_launch,
-                _prepared=programs["project"],
-                split_fp32_fn=True,
-                **_projection_options(config),
+        if _prefill_fuse_proj_enabled(query, native):
+            gram = partial(
+                kernels._run_mhc_post_pre_prefill_gram_launch,
+                norm_eps=query.norm_eps if gram_fused else 0.0,
+                fuse_norm=query.has_norm_weight if gram_fused else False,
+                fuse_proj=True,
+                _prepared=programs["gram"],
             )
 
             def primary(*, fn, fn_bf16=None, **args):
-                kernels._require_tma_aligned(args["out"], name="out")
-                kernels._require_tma_aligned(fn, name="fn")
-                gram(**args)
-                project(out=args["out"], fn=fn, partials=args["partials"])
+                gram(fn=fn, **args)
         else:
-            project = partial(
-                kernels._run_mhc_prefill_bf16_project_launch,
-                _prepared=programs["project"],
-                use_tma=native.route == "bf16_tma",
+            gram = partial(
+                kernels._run_mhc_post_pre_prefill_gram_launch,
+                norm_eps=query.norm_eps if gram_fused else 0.0,
+                fuse_norm=query.has_norm_weight if gram_fused else False,
+                _prepared=programs["gram"],
             )
+            if native.route == "tf32":
+                project = partial(
+                    kernels._run_mhc_prefill_tf32_project_launch,
+                    _prepared=programs["project"],
+                    split_fp32_fn=True,
+                    **_projection_options(config),
+                )
 
-            def primary(*, fn, fn_bf16, **args):
-                if native.route == "bf16_tma":
+                def primary(*, fn, fn_bf16=None, **args):
                     kernels._require_tma_aligned(args["out"], name="out")
-                    kernels._require_tma_aligned(fn_bf16, name="fn_bf16")
-                gram(**args)
-                project(out=args["out"], fn_bf16=fn_bf16, partials=args["partials"])
+                    kernels._require_tma_aligned(fn, name="fn")
+                    gram(**args)
+                    project(out=args["out"], fn=fn, partials=args["partials"])
+            else:
+                project = partial(
+                    kernels._run_mhc_prefill_bf16_project_launch,
+                    _prepared=programs["project"],
+                    use_tma=native.route == "bf16_tma",
+                )
+
+                def primary(*, fn, fn_bf16, **args):
+                    if native.route == "bf16_tma":
+                        kernels._require_tma_aligned(args["out"], name="out")
+                        kernels._require_tma_aligned(fn_bf16, name="fn_bf16")
+                    gram(**args)
+                    project(out=args["out"], fn_bf16=fn_bf16, partials=args["partials"])
     else:
         if native.route == "block_m":
             entry = partial(
