@@ -47,6 +47,7 @@ from b12x._lib.utils.pointers import make_ptr
 
 _THREADS = 256
 _MAX_GRID = 64
+_ADD3_MAX_GRID = 188
 _QUANT_BLOCK = 128
 _WARPS_PER_CTA = _THREADS // 32
 _MX_SCALES_PER_BLOCK = 4
@@ -1540,8 +1541,8 @@ def _compiled_dequant_add_quant(codec: str, store_bf16: bool) -> Callable:
     )
 
 
-def _grid_for_packs(packs: int) -> int:
-    return max(1, min(_MAX_GRID, (int(packs) + _THREADS - 1) // _THREADS))
+def _grid_for_packs(packs: int, *, max_grid: int = _MAX_GRID) -> int:
+    return max(1, min(int(max_grid), (int(packs) + _THREADS - 1) // _THREADS))
 
 
 def _grid_for_quant_blocks(blocks: int) -> int:
@@ -1817,7 +1818,7 @@ class DmaKernels:
             _ptr(dtype, b_ptr, 16),
             _ptr(dtype, c_ptr, 16),
             packs,
-            _grid_for_packs(packs),
+            _grid_for_packs(packs, max_grid=_ADD3_MAX_GRID),
             current_cuda_stream(),
         )
 
