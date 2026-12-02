@@ -3005,7 +3005,8 @@ def _sparse_mla_decode_grid_flat_launch(
         # v59: M2 invalid tail-gather skip in DSV4.1 decode IO, M3 vectorized LDS.128+shfl
         # SWA MXFP8 QK, last-chunk barrier elision + #198 fence_view_async_shared, and
         # direct_output return_lse=False LSE SFU/store skip.
-        59,
+        # v60: L2::evict_first cache hint on cp.async.bulk KV payload gathers (#197).
+        60,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

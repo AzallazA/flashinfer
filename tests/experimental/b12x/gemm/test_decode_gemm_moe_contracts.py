@@ -442,3 +442,210 @@ def test_w4a8_compact_kernels_gate_negative_expert_ids_cleanly():
     assert phase2.direct_routes and phase2.fused_topk == 6 and phase2.fused_groups == 2
     phase2_src = inspect.getsource(W4A8MaterializedPhase2Kernel.kernel)
     assert "if valid0 or valid1:" in phase2_src
+
+
+def test_sm12x_mxfp8_mma_warps_8_and_compact_search_candidates():
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+
+    qkv_a_m6 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=6,
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=2112,
+        activation_mode="auto",
+    )
+    for dev in (GB10, RTX):
+        default_m6 = TUNING.default_config(qkv_a_m6, dev)
+        assert default_m6.a16_backend == "tc_gemv"
+        assert default_m6.mma_warps == 8
+
+        cands_m6 = [cfg for _, cfg in TUNING.eligible_plan(qkv_a_m6, dev).candidates]
+        assert any(
+            cfg.mode == "a16"
+            and cfg.a16_backend == "auto"
+            and cfg.tile_m == 16
+            and cfg.tile_n == 64
+            for cfg in cands_m6
+        )
+
+    engram_m16 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=16,
+        in_features=1536,
+        padded_in_features=1536,
+        out_features=25600,
+        activation_mode="auto",
+    )
+    for dev in (GB10, RTX):
+        cands_engram = [
+            cfg for _, cfg in TUNING.eligible_plan(engram_m16, dev).candidates
+        ]
+        assert any(
+            cfg.mode == "quantized"
+            and cfg.dense_config is not None
+            and cfg.dense_config["tile_m"] == 64
+            and cfg.dense_config["tile_n"] == 64
+            for cfg in cands_engram
+        )
+
+
+def test_dense_split_k_underoccupied_m_and_evict_first():
+    from b12x.gemm._tuning import (
+        DenseGemmConfig,
+        DenseGemmQuery,
+        TUNING as DENSE_TUNING,
+        knob_values,
+    )
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING as BS_TUNING
+
+    # Underoccupied 17 <= M <= tile_m (33 CTAs < 48 SMs and < 188 SMs) allows split_k in (2, 4).
+    underoccupied = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=24,
+        in_features=5120,
+        out_features=2112,
+        output_mode="provided",
+        alpha_mode="unit",
+        workspace_form="provided",
+        workspace_nbytes=4 * 24 * 2112 * 4,
+    )
+    for dev in (GB10, RTX):
+        choices = [cfg for _, cfg in DENSE_TUNING.choices(underoccupied, dev)]
+        m64_n64_splits = {
+            cfg.split_k_slices
+            for cfg in choices
+            if cfg.tile_m == 64 and cfg.tile_n == 64 and not cfg.swap_ab
+        }
+        assert m64_n64_splits == {1, 2, 4}
+
+    # M > tile_m still rejects split_k_slices > 1.
+    too_tall = DenseGemmConfig(
+        backend="cutedsl",
+        tile_m=16,
+        tile_n=64,
+        tile_k=128,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=2,
+        large_m_unroll=False,
+        target_occupancy=None,
+    )
+    with pytest.raises(ValueError, match="split-K"):
+        DENSE_TUNING.validate_config(underoccupied, too_tall, GB10)
+
+    # Saturated non-split CTA count (>= sm_count) rejects split_k_slices > 1 for M > 16.
+    saturated = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=24,
+        in_features=5120,
+        out_features=25600,
+        output_mode="provided",
+        alpha_mode="unit",
+        workspace_form="provided",
+        workspace_nbytes=4 * 24 * 25600 * 4,
+    )
+    sat_split = DenseGemmConfig(
+        backend="cutedsl",
+        tile_m=64,
+        tile_n=64,
+        tile_k=128,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=2,
+        large_m_unroll=False,
+        target_occupancy=None,
+    )
+    with pytest.raises(ValueError, match="split-K"):
+        DENSE_TUNING.validate_config(saturated, sat_split, GB10)
+    with pytest.raises(ValueError, match="split-K"):
+        DENSE_TUNING.validate_config(saturated, sat_split, RTX)
+
+    # evict_first raced on both GB10 and RTX for single-M-tile unswapped TMA, default True on GB10 only.
+    decode_q = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=24,
+        in_features=5120,
+        out_features=1920,
+        output_mode="provided",
+        alpha_mode="unit",
+        rhs_prefetch_ready=False,
+    )
+    assert knob_values(decode_q)["evict_first"] == (False, True)
+    assert DENSE_TUNING.default_config(decode_q, GB10).evict_first is True
+    assert DENSE_TUNING.default_config(decode_q, RTX).evict_first is False
+
+    bs_q = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=24,
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=25600,
+        activation_mode="quantized",
+    )
+    for dev in (GB10, RTX):
+        quant_evict = [
+            cfg
+            for _, cfg in BS_TUNING.choices(bs_q, dev)
+            if cfg.mode == "quantized"
+            and cfg.dense_config is not None
+            and cfg.dense_config["evict_first"]
+        ]
+        assert quant_evict
+
+    # Multi-M-tile GEMMs (max_rows > tile_m) reject evict_first=True.
+    multi_tile_q = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=96,
+        in_features=5120,
+        out_features=1920,
+        output_mode="provided",
+        alpha_mode="unit",
+        rhs_prefetch_ready=False,
+    )
+    bad_evict = DenseGemmConfig(
+        backend="cutedsl",
+        tile_m=64,
+        tile_n=64,
+        tile_k=128,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=1,
+        large_m_unroll=False,
+        target_occupancy=None,
+        evict_first=True,
+    )
+    with pytest.raises(ValueError, match="max_rows <= tile_m"):
+        DENSE_TUNING.validate_config(multi_tile_q, bad_evict, GB10)
+
+    prefill_q = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=256,
+        in_features=5120,
+        out_features=1920,
+        output_mode="provided",
+        alpha_mode="unit",
+        rhs_prefetch_ready=False,
+    )
+    assert knob_values(prefill_q)["evict_first"] == (False,)
+    assert DENSE_TUNING.default_config(prefill_q, GB10).evict_first is False
