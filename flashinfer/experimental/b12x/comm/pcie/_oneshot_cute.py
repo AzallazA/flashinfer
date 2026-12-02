@@ -968,7 +968,7 @@ class _OneshotLaunch(_PackedMath):
                             + Int64(source_slot) * source_bytes
                         )
                         if cutlass.const_expr(self._transport == "remote_push_simple"):
-                            st_global_v4_u32(
+                            st_relaxed_sys_global_v4_u32(
                                 address + Int64(publish_index) * Int64(16),
                                 words[0],
                                 words[1],
@@ -989,6 +989,7 @@ class _OneshotLaunch(_PackedMath):
                 publish_index += stride
 
             if cutlass.const_expr(self._transport == "remote_push_simple"):
+                _membar_sys()
                 cute.arch.sync_threads()
                 if tidx == Int32(0):
                     for destination in cutlass.range_constexpr(self._world_size):
@@ -1030,6 +1031,7 @@ class _OneshotLaunch(_PackedMath):
                                 )
                             ld_acquire_sys_global_v4_u32(address)
                 cute.arch.sync_threads()
+                _fence_acquire_sys()
 
             while index < size_packs:
                 accumulator = cute.make_rmem_tensor((self._pack_elems,), Float32)
@@ -1057,7 +1059,7 @@ class _OneshotLaunch(_PackedMath):
                             for word in cutlass.range_constexpr(4):
                                 words[word] = incoming[word]
                             # Arbitrary dense bits must never remain as a later LL wire tag.
-                            st_global_v4_u32(
+                            st_relaxed_sys_global_v4_u32(
                                 address + Int64(index) * Int64(16),
                                 Uint32(0),
                                 Uint32(0),
@@ -1198,7 +1200,7 @@ class _OneshotLaunch(_PackedMath):
                     if size_packs <= stride:
                         for word in cutlass.range_constexpr(4):
                             retained_words[word] = words[word]
-                    st_global_v4_u32(
+                    st_relaxed_sys_global_v4_u32(
                         peer_write_base + Int64(publish_index) * Int64(16),
                         words[0],
                         words[1],
@@ -1206,6 +1208,7 @@ class _OneshotLaunch(_PackedMath):
                         words[3],
                     )
                     publish_index += stride
+                _membar_sys()
                 cute.arch.sync_threads()
                 if Int32(tidx) == Int32(0):
                     st_release_sys_global_v4_u32(
@@ -1237,6 +1240,7 @@ class _OneshotLaunch(_PackedMath):
                     # The successful read and same-location acquire form one pattern.
                     ld_acquire_sys_global_v4_u32(local_poll_base + flag_offset)
                 cute.arch.sync_threads()
+                _fence_acquire_sys()
                 while index < size_packs:
                     local_words = retained_words
                     if size_packs > stride:
@@ -1266,7 +1270,7 @@ class _OneshotLaunch(_PackedMath):
                         packed_sum[3],
                     )
                     # Dense payload bits must not become tags in a later LL epoch.
-                    st_global_v4_u32(
+                    st_relaxed_sys_global_v4_u32(
                         local_poll_base + Int64(index) * Int64(16),
                         Uint32(0),
                         Uint32(0),
@@ -2741,7 +2745,7 @@ def _get_oneshot_launcher_cached(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 10, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 11, cache_key),
     )
 
     def run(
