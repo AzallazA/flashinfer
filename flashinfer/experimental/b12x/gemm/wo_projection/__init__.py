@@ -25,6 +25,7 @@ META = OpMeta(
         "WoProjectionConfig",
         "WoProjectionQuery",
         "MXFP8Rows",
+        "WO_PROJECTION_SUPPORTS_PREQUANTIZED_OUT",
         "plan",
         "bind",
         "bind_inv_rope",
@@ -32,6 +33,9 @@ META = OpMeta(
         "run_out",
         "run_inv_rope",
         "run_inv_rope_out",
+        "run_prequantized_out",
+        "prequantized_x_q_views",
+        "supports_prequantized",
         "pack_weights",
         "quantize_input",
         "quantize_input_inv_rope",
@@ -61,6 +65,7 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         InvRopeBinding,
         MXFP8Rows,
         Plan,
+        WO_PROJECTION_SUPPORTS_PREQUANTIZED_OUT,
         Weights,
         WoProjectionConfig,
         WoProjectionQuery,
@@ -69,6 +74,7 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         is_supported,
         pack_weights,
         plan,
+        prequantized_x_q_views,
         quantize_input,
         quantize_input_b,
         quantize_input_inv_rope,
@@ -76,6 +82,8 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         run_out,
         run_inv_rope,
         run_inv_rope_out,
+        run_prequantized_out,
+        supports_prequantized,
     )
 
 install_lazy_api(globals(), META)

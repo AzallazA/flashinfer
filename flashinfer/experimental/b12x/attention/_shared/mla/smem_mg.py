@@ -288,11 +288,19 @@ def make_smem_layout_mg(
     w_fp8_stride = bi + _W_FP8_PAD
     w_fp8_group_bytes = hpb * w_fp8_stride
     w_fp8_parity_bytes = mg_n_hg * w_fp8_group_bytes
-    w_fp8_bufs = (
-        4
-        if (is_glm and traits.scale_format == ScaleFormat.ARBITRARY_FP32)
-        else _W_FP8_BUF_COUNT
-    )
+    if (
+        not bf16_qk
+        and traits.model_type == ModelType.GLM_NEXT
+        and traits.scale_format == ScaleFormat.ARBITRARY_FP32
+        and mg_n_hg == 1
+    ):
+        # Single-head-group GLM_NEXT stages all four FP16 V-chunks simultaneously
+        # (4 * 2,304 B = 9,216 B <= 10,240 B) to eliminate inter-pair barriers.
+        w_fp8_bufs = 8
+    elif is_glm and traits.scale_format == ScaleFormat.ARBITRARY_FP32:
+        w_fp8_bufs = 4
+    else:
+        w_fp8_bufs = _W_FP8_BUF_COUNT
     off = w_fp8_off + w_fp8_parity_bytes * w_fp8_bufs
 
     if alias_qrope:
@@ -579,8 +587,13 @@ def _run_module_asserts() -> None:
     assert v41_bf16_2.kv_smem_stride == 304
     assert v41_bf16_2.kv_bufs == 3
     assert v41_bf16_2.kv_fp8_buf_bytes == 64 * 304
+    assert v41_bf16_2.kv_fp8_buf_bytes * (v41_bf16_2.kv_bufs - 1) >= 64 * 544
+    # 2x32 conflict-free 528B SWA sub-buffers + 8B valid masks fit strictly below
+    # Indexed Slot 2 [38,912..58,368) with zero extra SMEM (total 99,968B <= 101,376B).
+    assert 2 * 32 * 528 + 8 <= v41_bf16_2.kv_fp8_buf_bytes * 2
     assert v41_bf16_2.kv_fp8_buf_bytes * v41_bf16_2.kv_bufs >= 64 * 544 + 64 * 304
     assert v41_bf16_2.mbar_bytes == 80
+    assert v41_bf16_2.mbar_bytes % 16 == 0
     assert v41_bf16_2.total_bytes < SM120_SMEM_CARVEOUT_BYTES, (
         f"V4.1 BF16 MG2 prefill smem {v41_bf16_2.total_bytes}B exceeds "
         f"SM120 carveout {SM120_SMEM_CARVEOUT_BYTES}B"

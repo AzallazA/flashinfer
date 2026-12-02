@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import os
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -52,6 +53,7 @@ def invocation_from_descriptors(
     lse_scale: str = "base2",
     output_mode: str = "internal",
     q_angles_present: bool = False,
+    mxfp8_inv_rope_heads_per_group: int = 0,
 ) -> FrozenMapping:
     """Freeze the complete caller-owned storage ABI without allocating tensors."""
     if lse_scale not in ("base2", "natural"):
@@ -95,6 +97,8 @@ def invocation_from_descriptors(
     }
     if q_angles_present:
         payload["q_angles_present"] = True
+    if mxfp8_inv_rope_heads_per_group:
+        payload["mxfp8_inv_rope_heads_per_group"] = int(mxfp8_inv_rope_heads_per_group)
     return FrozenMapping(payload)
 
 
@@ -108,6 +112,7 @@ def invocation_from_tensors(
     return_lse: bool = False,
     lse_scale: str = "base2",
     q_angles_present: bool = False,
+    mxfp8_inv_rope_heads_per_group: int = 0,
 ) -> FrozenMapping:
     """Capture storage ABI from the actual caller-owned tensor owners."""
     return invocation_from_descriptors(
@@ -123,6 +128,7 @@ def invocation_from_tensors(
         lse_scale=lse_scale,
         output_mode="provided" if out is not None else "internal",
         q_angles_present=bool(q_angles_present),
+        mxfp8_inv_rope_heads_per_group=int(mxfp8_inv_rope_heads_per_group),
     )
 
 
@@ -152,7 +158,7 @@ def _query(
         "lse_scale",
         "output_mode",
     }
-    optional = {"q_angles_present"}
+    optional = {"q_angles_present", "mxfp8_inv_rope_heads_per_group"}
     keys = set(invocation)
     if not expected.issubset(keys) or not keys.issubset(expected | optional):
         raise ValueError(
@@ -224,6 +230,9 @@ def _query(
         output_mode=str(invocation["output_mode"]),
         compute_mode=caps.compute_mode,
         q_angles_present=bool(invocation.get("q_angles_present", False)),
+        mxfp8_inv_rope_heads_per_group=int(
+            invocation.get("mxfp8_inv_rope_heads_per_group", 0)
+        ),
     )
 
 
@@ -471,6 +480,43 @@ def _lower_prefill_launch(
             if query.q_angles_present
             else None
         )
+        mxfp8_kw = {}
+        if query.mxfp8_inv_rope_heads_per_group > 0:
+            hpg = int(query.mxfp8_inv_rope_heads_per_group)
+            groups = query.num_q_heads // hpg
+            group_width = hpg * query.v_head_dim
+            m_tiles = (query.query_rows + 127) // 128
+            k_tiles = hpg * 4
+            mxfp8_vals = (
+                _fake(
+                    (query.query_rows, group_width),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+                if groups == 1
+                else _fake(
+                    (groups, query.query_rows, group_width),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+            )
+            mxfp8_sc = _fake(
+                (groups, m_tiles, k_tiles, 32, 4, 4),
+                dtype=torch.uint8,
+                device=device,
+            )
+            inv_angles = (
+                q_angles
+                if q_angles is not None
+                else _fake((query.query_rows, 64), dtype=torch.float32, device=device)
+            )
+            mxfp8_kw = dict(
+                out_mxfp8_values=mxfp8_vals,
+                out_mxfp8_scale_mma=mxfp8_sc,
+                inv_rope_angles=inv_angles,
+                mxfp8_heads_per_group=hpg,
+            )
+            out = None
         retained = run_unified_prefill(
             q=binding.q,
             kv_cache=swa,
@@ -489,6 +535,7 @@ def _lower_prefill_launch(
             mg_enabled=True,
             traits_override=traits,
             q_angles=q_angles,
+            **mxfp8_kw,
         )
     if not isinstance(retained, tuple) or any(
         isinstance(value, torch.Tensor) for value in retained
@@ -581,6 +628,10 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
         sm120_consumer_pdl_enabled(
             ordinal, env_var="B12X_MLA_PREFILL_PDL", default=True
         ),
+        os.environ.get("B12X_MLA_PREFILL_SWA32_PIPE", "1")
+        not in ("0", "false", "False", "off"),
+        os.environ.get("B12X_MLA_PREFILL_DSV41_BLK320", "1")
+        not in ("0", "false", "False", "off"),
     )
 
 
@@ -611,6 +662,12 @@ class _PreparedCompressedSparseMla:
     @property
     def uses_q_angles(self) -> bool:
         return bool(self.query.q_angles_present and self.config.single_pass)
+
+    @property
+    def uses_mxfp8_inv_rope_out(self) -> bool:
+        return bool(
+            self.query.mxfp8_inv_rope_heads_per_group > 0 and self.config.single_pass
+        )
 
     def scratch_specs(self):
         return self.scratch_plan.scratch_specs()
@@ -647,9 +704,23 @@ class _PreparedCompressedSparseMla:
             raise ValueError("compressed MLA return_lse differs from the prepared plan")
         if kwargs.get("lse_scale", "base2") != self.query.lse_scale:
             raise ValueError("compressed MLA lse_scale differs from the prepared plan")
-        if (kwargs.get("out") is not None) != (self.query.output_mode == "provided"):
+        if (kwargs.get("out") is not None) != (
+            self.query.output_mode == "provided" and not self.uses_mxfp8_inv_rope_out
+        ):
             raise ValueError(
                 "compressed MLA output ownership differs from the prepared plan"
+            )
+        out_mxfp8_values = kwargs.pop("out_mxfp8_values", None)
+        out_mxfp8_scale_mma = kwargs.pop("out_mxfp8_scale_mma", None)
+        inv_rope_angles = kwargs.pop("inv_rope_angles", None)
+        if self.uses_mxfp8_inv_rope_out:
+            if out_mxfp8_values is None or out_mxfp8_scale_mma is None:
+                raise ValueError(
+                    "compressed MLA fused MXFP8 inv-RoPE plan requires out_mxfp8_values and out_mxfp8_scale_mma"
+                )
+        elif out_mxfp8_values is not None or out_mxfp8_scale_mma is not None:
+            raise ValueError(
+                "out_mxfp8_values/out_mxfp8_scale_mma require a plan declared with mxfp8_inv_rope_heads_per_group"
             )
         if (kwargs.get("attn_sink") is not None) != self.query.attn_sink_present:
             raise ValueError(
@@ -694,6 +765,14 @@ class _PreparedCompressedSparseMla:
             mapper_launcher=self.mapper,
             cache_format=self.query.cache_format,
             q_angles=q_angles,
+            out_mxfp8_values=out_mxfp8_values,
+            out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+            inv_rope_angles=inv_rope_angles,
+            mxfp8_heads_per_group=(
+                self.query.mxfp8_inv_rope_heads_per_group
+                if self.uses_mxfp8_inv_rope_out
+                else None
+            ),
             **kwargs,
         )
 

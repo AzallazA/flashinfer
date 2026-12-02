@@ -287,6 +287,142 @@ def quantize_input_b(tmp_trg, *, plan: Plan, out=None):
     return state.quantize_b(tmp_trg, out=out)
 
 
+WO_PROJECTION_SUPPORTS_PREQUANTIZED_OUT = True
+
+
+@torch.library.custom_op(
+    "b12x::wo_projection_prequantized_out", mutates_args=("out", "scratch")
+)
+def _run_prequantized_out(
+    x_q_values: torch.Tensor,
+    x_q_scale_mma: torch.Tensor,
+    weights: list[torch.Tensor],
+    scale_rows_a: torch.Tensor | None,
+    scale_rows_b: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    handle: int,
+) -> None:
+    require_disjoint(
+        out,
+        (
+            x_q_values,
+            x_q_scale_mma,
+            scratch,
+            *weights,
+            scale_rows_a,
+            scale_rows_b,
+            tiled_a,
+            tiled_b,
+        ),
+        owner="WO prequantized output",
+    )
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", x_q_values.device)
+    q = plan.query
+
+    def matrix(parts, scale_rows, tiled):
+        return MXFP8Rows(
+            parts[0],
+            None if scale_rows is None else scale_rows.view(torch.float8_e8m0fnu),
+            parts[1].view(torch.float8_e8m0fnu),
+            tiled,
+        )
+
+    packed = Weights(
+        matrix(weights[:2], scale_rows_a, tiled_a),
+        matrix(weights[2:], scale_rows_b, tiled_b),
+        q.groups,
+        q.group_width,
+        q.rank,
+        q.hidden,
+        q.sfb_k_replicated,
+    )
+    state.run_prequantized(
+        x_q_values=x_q_values,
+        x_q_scale_mma=x_q_scale_mma,
+        weights=packed,
+        out=out,
+        scratch=scratch,
+        return_3d=q.return_3d,
+    )
+
+
+@_run_prequantized_out.register_fake
+def _run_prequantized_out_fake(
+    x_q_values,
+    x_q_scale_mma,
+    weights,
+    scale_rows_a,
+    scale_rows_b,
+    tiled_a,
+    tiled_b,
+    out,
+    scratch,
+    handle,
+) -> None:
+    pass
+
+
+def run_prequantized_out(
+    x_q_values: torch.Tensor,
+    x_q_scale_mma: torch.Tensor,
+    weights: Weights,
+    *,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    plan: Plan,
+):
+    """Run WO-A + WO-B directly from pre-quantized MXFP8 (values, scale_mma)."""
+    operands = [
+        tensor
+        for packed in (weights.wo_a, weights.wo_b)
+        for tensor in (
+            packed.values,
+            packed.scale_mma.view(torch.uint8),
+        )
+    ]
+    scale_rows_a = (
+        None
+        if weights.wo_a.scale_rows is None
+        else weights.wo_a.scale_rows.view(torch.uint8)
+    )
+    scale_rows_b = (
+        None
+        if weights.wo_b.scale_rows is None
+        else weights.wo_b.scale_rows.view(torch.uint8)
+    )
+    _run_prequantized_out(
+        x_q_values,
+        x_q_scale_mma.view(torch.uint8),
+        operands,
+        scale_rows_a,
+        scale_rows_b,
+        weights.wo_a.values_tiled,
+        weights.wo_b.values_tiled,
+        out,
+        scratch,
+        plan.handle,
+    )
+    return out
+
+
+def prequantized_x_q_views(
+    plan: Plan, *, scratch: torch.Tensor, tokens: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (x_q.values, x_q.scale_mma) views backed by WO scratch."""
+    state = require_prepared(plan, "gemm.wo_projection", scratch.device)
+    return state.prequantized_x_q_views(scratch=scratch, tokens=tokens)
+
+
+def supports_prequantized(plan: Plan, device=None) -> bool:
+    """Return True if this prepared WO plan consumes pre-quantized MXFP8 inputs."""
+    state = require_prepared(plan, "gemm.wo_projection", device)
+    return bool(state.supports_prequantized)
+
+
 def is_supported(device=None) -> bool:
     return default_is_supported(device, requires=META.requires)
 
@@ -298,6 +434,7 @@ __all__ = [
     "InvRopeBinding",
     "Weights",
     "MXFP8Rows",
+    "WO_PROJECTION_SUPPORTS_PREQUANTIZED_OUT",
     "WoProjectionConfig",
     "WoProjectionQuery",
     "plan",
@@ -307,6 +444,9 @@ __all__ = [
     "run_out",
     "run_inv_rope",
     "run_inv_rope_out",
+    "run_prequantized_out",
+    "prequantized_x_q_views",
+    "supports_prequantized",
     "pack_weights",
     "quantize_input",
     "quantize_input_inv_rope",

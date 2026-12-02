@@ -153,6 +153,10 @@ def run_unified_prefill(
     prepared: object | None = None,
     mg_enabled: bool | None = None,
     q_angles: torch.Tensor | None = None,
+    out_mxfp8_values: torch.Tensor | None = None,
+    out_mxfp8_scale_mma: torch.Tensor | None = None,
+    inv_rope_angles: torch.Tensor | None = None,
+    mxfp8_heads_per_group: int | None = None,
 ):
     """Unified SM120 sparse-MLA single-pass prefill -> BF16 O + base-2 LSE.
 
@@ -289,10 +293,16 @@ def run_unified_prefill(
 
     q = q.contiguous()
     topk_indices = topk_indices.contiguous()
+    fuse_mxfp8_out = (
+        out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
+    )
     if output is None:
-        output = torch.empty(
-            (num_tokens, heads, d_v), dtype=torch.bfloat16, device=device
-        )
+        if fuse_mxfp8_out:
+            output = q[:1, :1, :1]
+        else:
+            output = torch.empty(
+                (num_tokens, heads, d_v), dtype=torch.bfloat16, device=device
+            )
     if lse_out is None:
         lse_out = torch.empty((num_tokens, heads), dtype=torch.float32, device=device)
 
@@ -363,6 +373,13 @@ def run_unified_prefill(
                 )
             if q_angles is not None:
                 kwargs["q_angles"] = q_angles
+            if fuse_mxfp8_out:
+                kwargs.update(
+                    out_mxfp8_values=out_mxfp8_values,
+                    out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+                    inv_rope_angles=inv_rope_angles,
+                    mxfp8_heads_per_group=mxfp8_heads_per_group,
+                )
             if len(partitions) > 1 or active_heads != heads or head_offset != 0:
                 kwargs.update(active_heads=active_heads, head_offset=head_offset)
             launch = run_unified_prefill_mg(**kwargs)
@@ -370,6 +387,8 @@ def run_unified_prefill(
                 launches.append(launch)
         if compile_only_launches_enabled():
             return tuple(launches)
+        if fuse_mxfp8_out:
+            return out_mxfp8_values, out_mxfp8_scale_mma, lse_out
         return output, lse_out
 
     if model_type == ModelType.DSV41:

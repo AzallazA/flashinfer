@@ -78,7 +78,11 @@ def compressed_sparse_mla_decode_forward(
     mapper_launcher: object | None = None,
     prepared=None,
     q_angles: torch.Tensor | None = None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    out_mxfp8_values: torch.Tensor | None = None,
+    out_mxfp8_scale_mma: torch.Tensor | None = None,
+    inv_rope_angles: torch.Tensor | None = None,
+    mxfp8_heads_per_group: int | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Run compressed sparse MLA decode directly from compressed KV pages.
 
     ``out``, when given, is the final O destination: the kernel/merge writes it
@@ -343,6 +347,10 @@ def compressed_sparse_mla_decode_forward(
             out=out,
             prepared=prepared,
             q_angles=q_angles,
+            out_mxfp8_values=out_mxfp8_values,
+            out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+            inv_rope_angles=inv_rope_angles,
+            mxfp8_heads_per_group=mxfp8_heads_per_group,
         )
 
     if prepared is None:
@@ -417,7 +425,11 @@ def _run_sm120_compressed_prefill(
     out: torch.Tensor | None = None,
     prepared: object | None = None,
     q_angles: torch.Tensor | None = None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    out_mxfp8_values: torch.Tensor | None = None,
+    out_mxfp8_scale_mma: torch.Tensor | None = None,
+    inv_rope_angles: torch.Tensor | None = None,
+    mxfp8_heads_per_group: int | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Route a DSV4 prefill-like (extend/verify/draft_extend) compressed call to the
     active SM120 single-pass prefill.
 
@@ -449,7 +461,12 @@ def _run_sm120_compressed_prefill(
     )
 
     swa_indices_2d = _normalize_index_matrix(swa_indices, name="swa_indices")
-    if out is not None:
+    fuse_mxfp8_out = (
+        out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
+    )
+    if fuse_mxfp8_out:
+        output = q3[:1, :1, :1]
+    elif out is not None:
         output = out
     else:
         output = _get_mla_output_view(
@@ -467,6 +484,13 @@ def _run_sm120_compressed_prefill(
             ),
             extra_topk_length=indexed_topk_lengths,
             extra_page_block_size=int(indexed_page_size),
+        )
+    if fuse_mxfp8_out:
+        extra_kwargs.update(
+            out_mxfp8_values=out_mxfp8_values,
+            out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+            inv_rope_angles=inv_rope_angles,
+            mxfp8_heads_per_group=mxfp8_heads_per_group,
         )
 
     result = run_unified_prefill(
@@ -489,6 +513,12 @@ def _run_sm120_compressed_prefill(
     )
     if isinstance(result, tuple) and result and not isinstance(result[0], torch.Tensor):
         return result
+    if fuse_mxfp8_out:
+        mxfp8_vals, mxfp8_scales, lse_base2 = result
+        if not return_lse:
+            return mxfp8_vals, mxfp8_scales
+        lse = lse_base2 if lse_scale == "base2" else (lse_base2.mul_(_LN2))
+        return mxfp8_vals, mxfp8_scales, lse
     _, lse_base2 = result
     if not return_lse:
         return output

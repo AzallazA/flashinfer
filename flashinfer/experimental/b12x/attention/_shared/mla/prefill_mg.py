@@ -43,6 +43,7 @@ from b12x._lib.intrinsics.atomics import (
 )
 from b12x._lib.intrinsics.packed import (
     byte_perm,
+    f32_to_raw_bits,
     mxfp8_pair_to_bf16x2_sm120,
     nvfp4_pair_to_bf16x2_sm120,
     pack_f32x2_to_bfloat2,
@@ -57,18 +58,21 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_u32,
     ld_shared_u16_offset,
     ld_shared_u8_offset,
+    ld_shared_v2_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x2_b16,
     ldmatrix_m8n8x4_b16,
     ldmatrix_m16n16x1_trans_b8,
     quantize_scaled_store_shared_v2_e4m3,
     shared_ptr_to_u32,
+    st_global_cs_v4_u32,
     st_shared_u8,
     st_shared_v4_u32,
     u32_as_f32,
 )
 from b12x._lib.intrinsics.conversion import (
     cvt_e4m3_to_f32_via_f16,
+    cvt_f32x4_to_e4m3x4,
     dequant_kv_e4m3_pair_to_bf16x2,
     f16x2_to_f32x2,
     fp4_decode_2,
@@ -79,6 +83,7 @@ from b12x._lib.intrinsics.mma import mma_m16n8k32_f32_e4m3, mxfp8_mma_m16n8k32_f
 
 from .decode_math import (
     EPILOGUE_FINAL_BF16,
+    _NEG_INF,
     _cvt_e4m3x2_to_f16x2,
     _cvt_f32x2_to_e4m3x2,
     _d2_load_b_fp8,
@@ -86,6 +91,7 @@ from .decode_math import (
     _exp2_approx_ftz_f32,
     _fp32_to_ue8m0_byte,
     _ld_u8_zext,
+    _log2_approx_ftz_f32,
     _mixed_pairs_to_bf16x2_sm120,
     _nvfp4_pair_bfloat2,
     _u32_to_f32,
@@ -100,7 +106,11 @@ from .decode_math import (
     st_shared_f32,
     s7_epilogue,
 )
-from .io_mg import io_issue_gather_dsv4_nope, io_issue_gather_glm_mg
+from .io_mg import (
+    io_issue_gather_dsv41_swa32,
+    io_issue_gather_dsv4_nope,
+    io_issue_gather_glm_mg,
+)
 from .smem_mg import get_prefill_mg_shared_storage_cls, make_smem_layout_mg
 from .traits import (
     ComputeMode,
@@ -114,6 +124,9 @@ from .traits import (
 
 
 MLA_PREFILL_MG_SUPPORTS_Q_ANGLES = True
+MLA_PREFILL_MG_SUPPORTS_SWA32_PIPE = True
+MLA_PREFILL_MG_SUPPORTS_DSV41_BLK320 = True
+MLA_PREFILL_MG_SUPPORTS_MXFP8_INV_ROPE_OUT = True
 
 _CAND_WINDOW = 64
 _DSV4_HEAD_DIM = 512
@@ -121,6 +134,10 @@ _GLM_HEAD_DIM = 576
 _GLM_NEXT_HEAD_DIM = 512
 _PREFILL_BLOCK_THREADS = 384
 _PREFILL_IO_THREADS = 128
+_PREFILL_DSV41_BLOCK_THREADS = 320
+_PREFILL_DSV41_IO_THREADS = 64
+_DSV41_SWA32_BUF_BYTES = 32 * 528
+_DSV41_SWA32_VALID_MASK_OFF = 2 * _DSV41_SWA32_BUF_BYTES  # 33,792 B (< 38,912 B Slot 2)
 _IO_REGS = 32
 _MATH_REGS = 232
 _H32_IO_REGS = 24
@@ -158,6 +175,25 @@ def _ld_global_u32(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def _st_global_cs_u32(base_ptr: Int64, val: Uint32, *, loc=None, ip=None):
+    """Store 32 bits to global memory with streaming (.cs) cache hint."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.u32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -2335,6 +2371,8 @@ def s6_xv_dsv41_source_mg2(
     n_hg: cutlass.Constexpr = 2,
     ks_start: cutlass.Constexpr = 0,
     ks_end: cutlass.Constexpr = 4,
+    use_swa_valid_mask: cutlass.Constexpr = False,
+    swa_valid_mask: Uint32 = Uint32(0xFFFFFFFF),
 ):
     """Compile-time source-specialized BF16 P.V for DSV4.1.
 
@@ -2343,9 +2381,13 @@ def s6_xv_dsv41_source_mg2(
     tiles, accumulates directly into ``acc0``/``acc1`` without RAW dependency
     chains, fuses row-0/row-8 scale conversions, and prefetches V loads by one
     chunk. ``ks_start..ks_end`` allows running a half-tile before waiting on
-    the next tile's KV buffer.
+    the next tile's KV buffer. When ``use_swa_valid_mask=True`` (32-row SWA
+    sub-buffers at conflict-free 528B stride), reads validity directly from the
+    register ``swa_valid_mask`` without per-row shared-memory tag loads.
     """
-    kv_row_stride = cutlass.const_expr(544 if swa else 304)
+    kv_row_stride = cutlass.const_expr(
+        528 if (swa and use_swa_valid_mask) else (544 if swa else 304)
+    )
     tag_off = cutlass.const_expr(528 if swa else 288)
     expected_tag = Uint32(1 if swa else 0)
     p_stride = cutlass.const_expr(sm_p_stride if sm_p_stride else bi)
@@ -2362,20 +2404,35 @@ def s6_xv_dsv41_source_mg2(
     base_ent = tid * Int32(2) + entry_parity
     row0_base = kv_base_addr + base_ent * Int32(kv_row_stride)
 
-    valid_mask = Uint32(0)
-    full_mask = Uint32(0)
-    for ks_off in cutlass.range_constexpr(ks_end - ks_start):
-        ks_t = ks_start + ks_off
-        full_mask = full_mask | Uint32(3 << (ks_off * 2))
-        t0 = ld_shared_u32(row0_base + Int32(ks_t * 16 * kv_row_stride + tag_off))
-        t8 = ld_shared_u32(row0_base + Int32((ks_t * 16 + 8) * kv_row_stride + tag_off))
-        if t0 == expected_tag:
-            valid_mask = valid_mask | Uint32(1 << (ks_off * 2))
-        if t8 == expected_tag:
-            valid_mask = valid_mask | Uint32(1 << (ks_off * 2 + 1))
+    if cutlass.const_expr(swa and use_swa_valid_mask):
+        valid_mask = Uint32(0)
+        for ks_off in cutlass.range_constexpr(ks_end - ks_start):
+            ks_t = ks_start + ks_off
+            r0_idx = base_ent + Int32(ks_t * 16)
+            r8_idx = r0_idx + Int32(8)
+            if ((swa_valid_mask >> r0_idx.to(Uint32)) & Uint32(1)) != Uint32(0):
+                valid_mask = valid_mask | Uint32(1 << (ks_off * 2))
+            if ((swa_valid_mask >> r8_idx.to(Uint32)) & Uint32(1)) != Uint32(0):
+                valid_mask = valid_mask | Uint32(1 << (ks_off * 2 + 1))
+        all_valid = swa_valid_mask == Uint32(0xFFFFFFFF)
+        none_valid = swa_valid_mask == Uint32(0)
+    else:
+        valid_mask = Uint32(0)
+        full_mask = Uint32(0)
+        for ks_off in cutlass.range_constexpr(ks_end - ks_start):
+            ks_t = ks_start + ks_off
+            full_mask = full_mask | Uint32(3 << (ks_off * 2))
+            t0 = ld_shared_u32(row0_base + Int32(ks_t * 16 * kv_row_stride + tag_off))
+            t8 = ld_shared_u32(
+                row0_base + Int32((ks_t * 16 + 8) * kv_row_stride + tag_off)
+            )
+            if t0 == expected_tag:
+                valid_mask = valid_mask | Uint32(1 << (ks_off * 2))
+            if t8 == expected_tag:
+                valid_mask = valid_mask | Uint32(1 << (ks_off * 2 + 1))
 
-    all_valid = cute.arch.vote_all_sync(valid_mask == full_mask)
-    none_valid = cute.arch.vote_all_sync(valid_mask == Uint32(0))
+        all_valid = cute.arch.vote_all_sync(valid_mask == full_mask)
+        none_valid = cute.arch.vote_all_sync(valid_mask == Uint32(0))
 
     if cutlass.const_expr(swa):
         data_row_base = row0_base + warp_id * Int32(8) + (gid & ~Int32(1))
@@ -3528,6 +3585,942 @@ def _run_dsv41_bf16_tile(
             acc1_frag[at * 4 + 1] = acc1[at][1]
             acc1_frag[at * 4 + 2] = acc1[at][2]
             acc1_frag[at * 4 + 3] = acc1[at][3]
+
+
+@cute.jit
+def s1_qk_dsv41_swa32_mg2(
+    q_nope_bf16_g0_addr: Int32,
+    q_nope_bf16_g1_addr: Int32,
+    kv_base_addr: Int32,
+    valid_mask: Uint32,
+    warp_id: Int32,
+    lane: Int32,
+    *,
+    q_nope_bf16_stride: cutlass.Constexpr,
+):
+    """Conflict-free 528B-stride 32-row SWA QK-NoPE for DSV4.1 BF16 (mg_n_hg=2).
+
+    Splits the 8 math warps across the 2 head groups:
+    - Warps 0..3 compute head group 0 x 32 candidates (8 candidates/warp).
+    - Warps 4..7 compute head group 1 x 32 candidates (8 candidates/warp).
+    All 8 warps remain 100% active while only 32 x 528B = 16,896B is staged per
+    SWA sub-buffer, enabling lock-free 2-stage SWA double-buffering inside the
+    existing 99,968B SM120 shared-memory footprint with zero bank conflicts.
+    """
+    g_qk = warp_id >> Int32(2)
+    w_in_g = warp_id & Int32(3)
+    q_nope_g = q_nope_bf16_g0_addr
+    if g_qk != Int32(0):
+        q_nope_g = q_nope_bf16_g1_addr
+
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
+    a_col = (lane >> Int32(4)) * Int32(8)
+    kv_gid_row = w_in_g * Int32(8) + gid
+    row_addr = kv_base_addr + kv_gid_row * Int32(528)
+
+    warp_mask8 = (valid_mask >> (w_in_g * Int32(8)).to(Uint32)) & Uint32(0xFF)
+    all_valid = warp_mask8 == Uint32(0xFF)
+    none_valid = warp_mask8 == Uint32(0)
+    valid = ((warp_mask8 >> gid.to(Uint32)) & Uint32(1)) != Uint32(0)
+
+    q00 = Float32(0.0)
+    q01 = Float32(0.0)
+    q02 = Float32(0.0)
+    q03 = Float32(0.0)
+
+    if all_valid:
+        sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(512))
+        sc_words = (sw0, sw1, sw2, sw3)
+        tid_pair = (tid & Int32(2)) != Int32(0)
+        tid_hi_shift = ((tid & Int32(1)) * Int32(16)).to(Uint32)
+        w0, w1, w2, w3 = ld_shared_v4_u32(row_addr)
+        for sw_idx in cutlass.range_constexpr(4):
+            f0, f1, f2, f3 = _unpack_dsv41_scales_4x_sm120(sc_words[sw_idx], swa=True)
+            factors_list = (f0, f0, f1, f1, f2, f2, f3, f3)
+            for step in cutlass.range_constexpr(8):
+                gstep = sw_idx * 8 + step
+                ko_imm = gstep * 16
+                if cutlass.const_expr(gstep + 1 < 32):
+                    w0_n, w1_n, w2_n, w3_n = ld_shared_v4_u32(
+                        row_addr + Int32((gstep + 1) * 16)
+                    )
+                wp0 = w0
+                wp1 = w2
+                if tid_pair:
+                    wp0 = w1
+                    wp1 = w3
+                p0 = wp0 >> tid_hi_shift
+                p1 = wp1 >> tid_hi_shift
+                b0, b1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
+                    p0, p1, factors_list[step], swa=True
+                )
+                a_byte = a_row * Int32(q_nope_bf16_stride * 2) + (
+                    Int32(ko_imm) + a_col
+                ) * Int32(2)
+                a00, a01, a02, a03 = ldmatrix_m8n8x4_b16(q_nope_g + a_byte)
+                q00, q01, q02, q03 = mma_m16n8k16_f32_bf16(
+                    q00, q01, q02, q03, a00, a01, a02, a03, b0, b1
+                )
+                if cutlass.const_expr(gstep + 1 < 32):
+                    w0, w1, w2, w3 = w0_n, w1_n, w2_n, w3_n
+    elif not none_valid:
+        sw0, sw1, sw2, sw3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+        if valid:
+            sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(512))
+        sc_words = (sw0, sw1, sw2, sw3)
+        lane_data_base = row_addr + tid * Int32(2)
+        for sw_idx in cutlass.range_constexpr(4):
+            f0, f1, f2, f3 = _unpack_dsv41_scales_4x_sm120(sc_words[sw_idx], swa=True)
+            factors_list = (f0, f0, f1, f1, f2, f2, f3, f3)
+            for step in cutlass.range_constexpr(8):
+                ko_imm = (sw_idx * 8 + step) * 16
+                b0, b1 = Uint32(0), Uint32(0)
+                if valid:
+                    p0 = ld_shared_u16_offset(lane_data_base, ko_imm)
+                    p1 = ld_shared_u16_offset(lane_data_base, ko_imm + 8)
+                    b0, b1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
+                        p0, p1, factors_list[step], swa=True
+                    )
+                a_byte = a_row * Int32(q_nope_bf16_stride * 2) + (
+                    Int32(ko_imm) + a_col
+                ) * Int32(2)
+                a00, a01, a02, a03 = ldmatrix_m8n8x4_b16(q_nope_g + a_byte)
+                q00, q01, q02, q03 = mma_m16n8k16_f32_bf16(
+                    q00, q01, q02, q03, a00, a01, a02, a03, b0, b1
+                )
+
+    return q00, q01, q02, q03, warp_mask8
+
+
+@cute.jit
+def _run_dsv41_bf16_swa32_subtile(
+    q_nope_bf16_g0: Int32,
+    q_nope_bf16_g1: Int32,
+    kv_swa_addr: Int32,
+    valid_mask: Uint32,
+    reduce_addr: Int32,
+    w_fp8_addr: Int32,
+    acc0_frag: cute.Tensor,
+    acc1_frag: cute.Tensor,
+    gsum0_frag: cute.Tensor,
+    gsum1_frag: cute.Tensor,
+    gmax0_frag: cute.Tensor,
+    gmax1_frag: cute.Tensor,
+    sm_scale_log2: Float32,
+    warp_id: Int32,
+    lane: Int32,
+    *,
+    n_v_chunks: cutlass.Constexpr,
+    quant_tile: cutlass.Constexpr,
+    nt_per_warp_xv: cutlass.Constexpr,
+    n_acc_tiles: cutlass.Constexpr,
+    bi: cutlass.Constexpr,
+    hpb: cutlass.Constexpr,
+    q_nope_bf16_stride: cutlass.Constexpr,
+    sm_p_full_stride: cutlass.Constexpr,
+    reduce_group_bytes: cutlass.Constexpr,
+    math_threads: cutlass.Constexpr,
+):
+    """Execute one 32-row DSV4.1 SWA MXFP8 sub-tile at 528B stride (mg_n_hg=2)."""
+    if valid_mask == Uint32(0):
+        return
+
+    g_qk = warp_id >> Int32(2)
+    w_in_g = warp_id & Int32(3)
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+
+    q00, q01, q02, q03, warp_mask8 = s1_qk_dsv41_swa32_mg2(
+        q_nope_bf16_g0,
+        q_nope_bf16_g1,
+        kv_swa_addr,
+        valid_mask,
+        warp_id,
+        lane,
+        q_nope_bf16_stride=q_nope_bf16_stride,
+    )
+
+    # S3: register-only masking from warp_mask8 + log2 scale.
+    if warp_mask8 != Uint32(0xFF):
+        c0_bit = (warp_mask8 >> (tid * Int32(2)).to(Uint32)) & Uint32(1)
+        c1_bit = (warp_mask8 >> (tid * Int32(2) + Int32(1)).to(Uint32)) & Uint32(1)
+        if c0_bit == Uint32(0):
+            q00 = Float32(-1.0e30)
+            q02 = Float32(-1.0e30)
+        if c1_bit == Uint32(0):
+            q01 = Float32(-1.0e30)
+            q03 = Float32(-1.0e30)
+    q00 = q00 * sm_scale_log2
+    q01 = q01 * sm_scale_log2
+    q02 = q02 * sm_scale_log2
+    q03 = q03 * sm_scale_log2
+
+    # S4-max: 4 warps per head group reduce and publish max to reduce[g_qk, 0..3].
+    lm0 = fmax_f32(q00, q01)
+    lm1 = fmax_f32(q02, q03)
+    lm0 = fmax_f32(lm0, cute.arch.shuffle_sync_bfly(lm0, offset=2))
+    lm1 = fmax_f32(lm1, cute.arch.shuffle_sync_bfly(lm1, offset=2))
+    lm0 = fmax_f32(lm0, cute.arch.shuffle_sync_bfly(lm0, offset=1))
+    lm1 = fmax_f32(lm1, cute.arch.shuffle_sync_bfly(lm1, offset=1))
+    if tid == Int32(0):
+        red_dst = (
+            reduce_addr
+            + g_qk * Int32(reduce_group_bytes)
+            + (w_in_g * Int32(hpb) + gid) * Int32(4)
+        )
+        st_shared_f32_offset(red_dst, 0, lm0)
+        st_shared_f32_offset(red_dst, 8 * 4, lm1)
+    cute.arch.barrier(barrier_id=3, number_of_threads=math_threads)
+
+    # S4-exp + rescale + BF16 P pack (cols 0..31 of sm_p[g]).
+    w_addr = reduce_addr + (tid * Int32(hpb) + gid) * Int32(4)
+    bmax00 = ld_shared_f32_offset(w_addr, 0)
+    bmax01 = ld_shared_f32_offset(w_addr, 8 * 4)
+    bmax10 = ld_shared_f32_offset(w_addr, reduce_group_bytes)
+    bmax11 = ld_shared_f32_offset(w_addr, reduce_group_bytes + 8 * 4)
+    bmax00 = fmax_f32(bmax00, cute.arch.shuffle_sync_bfly(bmax00, offset=2))
+    bmax01 = fmax_f32(bmax01, cute.arch.shuffle_sync_bfly(bmax01, offset=2))
+    bmax10 = fmax_f32(bmax10, cute.arch.shuffle_sync_bfly(bmax10, offset=2))
+    bmax11 = fmax_f32(bmax11, cute.arch.shuffle_sync_bfly(bmax11, offset=2))
+    bmax00 = fmax_f32(bmax00, cute.arch.shuffle_sync_bfly(bmax00, offset=1))
+    bmax01 = fmax_f32(bmax01, cute.arch.shuffle_sync_bfly(bmax01, offset=1))
+    bmax10 = fmax_f32(bmax10, cute.arch.shuffle_sync_bfly(bmax10, offset=1))
+    bmax11 = fmax_f32(bmax11, cute.arch.shuffle_sync_bfly(bmax11, offset=1))
+
+    old_m00 = gmax0_frag[0]
+    ngm00 = fmax_f32(old_m00, bmax00)
+    alpha00 = _exp2_approx_ftz_f32(old_m00 - ngm00)
+    gmax0_frag[0] = ngm00
+    old_m01 = gmax0_frag[1]
+    ngm01 = fmax_f32(old_m01, bmax01)
+    alpha01 = _exp2_approx_ftz_f32(old_m01 - ngm01)
+    gmax0_frag[1] = ngm01
+
+    old_m10 = gmax1_frag[0]
+    ngm10 = fmax_f32(old_m10, bmax10)
+    alpha10 = _exp2_approx_ftz_f32(old_m10 - ngm10)
+    gmax1_frag[0] = ngm10
+    old_m11 = gmax1_frag[1]
+    ngm11 = fmax_f32(old_m11, bmax11)
+    alpha11 = _exp2_approx_ftz_f32(old_m11 - ngm11)
+    gmax1_frag[1] = ngm11
+
+    ngm_a = ngm00
+    ngm_b = ngm01
+    if g_qk != Int32(0):
+        ngm_a = ngm10
+        ngm_b = ngm11
+    p0 = _exp2_approx_ftz_f32(q00 - ngm_a)
+    p1 = _exp2_approx_ftz_f32(q01 - ngm_a)
+    p2 = _exp2_approx_ftz_f32(q02 - ngm_b)
+    p3 = _exp2_approx_ftz_f32(q03 - ngm_b)
+
+    if fmin_f32(alpha00, alpha01) < Float32(1.0):
+        for vc in cutlass.range_constexpr(n_acc_tiles):
+            acc0_frag[vc * 4 + 0] = acc0_frag[vc * 4 + 0] * alpha00
+            acc0_frag[vc * 4 + 1] = acc0_frag[vc * 4 + 1] * alpha00
+            acc0_frag[vc * 4 + 2] = acc0_frag[vc * 4 + 2] * alpha01
+            acc0_frag[vc * 4 + 3] = acc0_frag[vc * 4 + 3] * alpha01
+        gsum0_frag[0] = gsum0_frag[0] * alpha00
+        gsum0_frag[1] = gsum0_frag[1] * alpha01
+
+    if fmin_f32(alpha10, alpha11) < Float32(1.0):
+        for vc in cutlass.range_constexpr(n_acc_tiles):
+            acc1_frag[vc * 4 + 0] = acc1_frag[vc * 4 + 0] * alpha10
+            acc1_frag[vc * 4 + 1] = acc1_frag[vc * 4 + 1] * alpha10
+            acc1_frag[vc * 4 + 2] = acc1_frag[vc * 4 + 2] * alpha11
+            acc1_frag[vc * 4 + 3] = acc1_frag[vc * 4 + 3] * alpha11
+        gsum1_frag[0] = gsum1_frag[0] * alpha10
+        gsum1_frag[1] = gsum1_frag[1] * alpha11
+
+    if g_qk == Int32(0):
+        gsum0_frag[0] = gsum0_frag[0] + (p0 + p1)
+        gsum0_frag[1] = gsum0_frag[1] + (p2 + p3)
+    else:
+        gsum1_frag[0] = gsum1_frag[0] + (p0 + p1)
+        gsum1_frag[1] = gsum1_frag[1] + (p2 + p3)
+
+    c0 = w_in_g * Int32(8) + tid * Int32(2)
+    group_stride = Int32(sm_p_full_stride * hpb * 2)
+    sm_p_dst = w_fp8_addr + g_qk * group_stride
+    st_shared_bf16x2_from_f32(
+        sm_p_dst + (gid * Int32(sm_p_full_stride) + c0) * Int32(2), p0, p1
+    )
+    st_shared_bf16x2_from_f32(
+        sm_p_dst + ((gid + Int32(8)) * Int32(sm_p_full_stride) + c0) * Int32(2), p2, p3
+    )
+    cute.arch.barrier(barrier_id=3, number_of_threads=math_threads)
+
+    # S6 PV (ks = 0..1 -> rows 0..31 at 528B stride).
+    acc0 = [
+        [
+            acc0_frag[at * 4 + 0],
+            acc0_frag[at * 4 + 1],
+            acc0_frag[at * 4 + 2],
+            acc0_frag[at * 4 + 3],
+        ]
+        for at in range(n_acc_tiles)
+    ]
+    acc1 = [
+        [
+            acc1_frag[at * 4 + 0],
+            acc1_frag[at * 4 + 1],
+            acc1_frag[at * 4 + 2],
+            acc1_frag[at * 4 + 3],
+        ]
+        for at in range(n_acc_tiles)
+    ]
+    sm_p_g0 = w_fp8_addr
+    sm_p_g1 = w_fp8_addr + group_stride
+    acc0, acc1 = s6_xv_dsv41_source_mg2(
+        acc0,
+        acc1,
+        sm_p_g0,
+        sm_p_g1,
+        kv_swa_addr,
+        warp_id,
+        lane,
+        n_v_chunks=n_v_chunks,
+        v_chunk=quant_tile,
+        bi=bi,
+        n_warps=8,
+        nt_per_warp_xv=nt_per_warp_xv,
+        sm_p_stride=sm_p_full_stride,
+        swa=True,
+        n_hg=2,
+        ks_start=0,
+        ks_end=2,
+        use_swa_valid_mask=True,
+        swa_valid_mask=valid_mask,
+    )
+    for at in cutlass.range_constexpr(n_acc_tiles):
+        acc0_frag[at * 4 + 0] = acc0[at][0]
+        acc0_frag[at * 4 + 1] = acc0[at][1]
+        acc0_frag[at * 4 + 2] = acc0[at][2]
+        acc0_frag[at * 4 + 3] = acc0[at][3]
+    for at in cutlass.range_constexpr(n_acc_tiles):
+        acc1_frag[at * 4 + 0] = acc1[at][0]
+        acc1_frag[at * 4 + 1] = acc1[at][1]
+        acc1_frag[at * 4 + 2] = acc1[at][2]
+        acc1_frag[at * 4 + 3] = acc1[at][3]
+
+
+@cute.jit
+def _compute_epilogue_inv_g_pair(
+    global_max,
+    global_sum,
+    attn_sink: cute.Tensor,
+    head_base: Int32,
+    gid: Int32,
+    *,
+    valid_hpb: cutlass.Constexpr,
+    has_attn_sink: cutlass.Constexpr,
+):
+    """Compute overflow-safe reciprocal normalizers for (gid, gid+8) heads."""
+    lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
+    hi_valid = (
+        (gid + Int32(8)) < Int32(valid_hpb)
+        if cutlass.const_expr(8 < valid_hpb < 16)
+        else True
+    )
+    inv_g0 = Float32(0.0)
+    inv_g1 = Float32(0.0)
+    if cutlass.const_expr(has_attn_sink):
+        if lo_valid and global_sum[0] != Float32(0.0):
+            s0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
+            new_m0 = fmax_f32(global_max[0], s0)
+            prev_s0 = _exp2_approx_ftz_f32(global_max[0] - new_m0)
+            sink_s0 = _exp2_approx_ftz_f32(s0 - new_m0)
+            denom0 = global_sum[0] * prev_s0 + sink_s0
+            if denom0 != Float32(0.0):
+                inv_g0 = prev_s0 * rcp_approx_ftz(denom0)
+        if cutlass.const_expr(valid_hpb > 8):
+            if hi_valid and global_sum[1] != Float32(0.0):
+                s1 = Float32(attn_sink[head_base + gid + Int32(8)]) * Float32(LOG2_E)
+                new_m1 = fmax_f32(global_max[1], s1)
+                prev_s1 = _exp2_approx_ftz_f32(global_max[1] - new_m1)
+                sink_s1 = _exp2_approx_ftz_f32(s1 - new_m1)
+                denom1 = global_sum[1] * prev_s1 + sink_s1
+                if denom1 != Float32(0.0):
+                    inv_g1 = prev_s1 * rcp_approx_ftz(denom1)
+    else:
+        if global_sum[0] != Float32(0.0):
+            inv_g0 = rcp_approx_ftz(global_sum[0])
+        if cutlass.const_expr(valid_hpb > 8):
+            if global_sum[1] != Float32(0.0):
+                inv_g1 = rcp_approx_ftz(global_sum[1])
+    return inv_g0, inv_g1
+
+
+@cute.jit
+def _write_epilogue_lse_pair(
+    global_max,
+    global_sum,
+    attn_sink: cute.Tensor,
+    out_lse: cute.Tensor,
+    head_base: Int32,
+    gid: Int32,
+    *,
+    valid_hpb: cutlass.Constexpr,
+    has_attn_sink: cutlass.Constexpr,
+):
+    """Write base-2 LSE (with optional overflow-safe sink fold) for (gid, gid+8)."""
+    lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
+    hi_valid = (
+        (gid + Int32(8)) < Int32(valid_hpb)
+        if cutlass.const_expr(8 < valid_hpb < 16)
+        else True
+    )
+    lse0 = Float32(_NEG_INF)
+    lse1 = Float32(_NEG_INF)
+    if global_sum[0] != Float32(0.0):
+        lse0 = _log2_approx_ftz_f32(global_sum[0]) + global_max[0]
+    if cutlass.const_expr(valid_hpb > 8):
+        if global_sum[1] != Float32(0.0):
+            lse1 = _log2_approx_ftz_f32(global_sum[1]) + global_max[1]
+    if cutlass.const_expr(has_attn_sink):
+        if lo_valid:
+            sink0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
+            if lse0 != Float32(_NEG_INF):
+                m0 = fmax_f32(lse0, sink0)
+                lse0 = m0 + _log2_approx_ftz_f32(
+                    Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
+                )
+            else:
+                lse0 = sink0
+        if cutlass.const_expr(valid_hpb > 8):
+            if hi_valid:
+                sink1 = Float32(attn_sink[head_base + gid + Int32(8)]) * Float32(LOG2_E)
+                if lse1 != Float32(_NEG_INF):
+                    m1 = fmax_f32(lse1, sink1)
+                    lse1 = m1 + _log2_approx_ftz_f32(
+                        Float32(1.0)
+                        + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
+                    )
+                else:
+                    lse1 = sink1
+    if lo_valid:
+        out_lse[gid] = lse0
+    if cutlass.const_expr(valid_hpb > 8):
+        if hi_valid:
+            out_lse[gid + Int32(8)] = lse1
+
+
+@cute.jit
+def s7_epilogue_h32(
+    acc0_frag: cute.Tensor,
+    acc1_frag: cute.Tensor,
+    gmax0,
+    gsum0,
+    gmax1,
+    gsum1,
+    out_o: cute.Tensor,
+    out_lse0: cute.Tensor,
+    out_lse1: cute.Tensor,
+    attn_sink: cute.Tensor,
+    head_base: Int32,
+    warp_id: Int32,
+    lane: Int32,
+    staging_base_addr: Int32,
+    *,
+    n_v_chunks: cutlass.Constexpr,
+    v_chunk: cutlass.Constexpr,
+    nt_per_warp_xv: cutlass.Constexpr,
+    d_v: cutlass.Constexpr,
+    num_threads: cutlass.Constexpr,
+    barrier_id: cutlass.Constexpr,
+    has_attn_sink: cutlass.Constexpr,
+    contiguous_warp_dims: cutlass.Constexpr = False,
+):
+    """Single-pass 32-head BF16 epilogue using 1 barrier instead of 3.
+
+    Stages all 32 heads x 512 BF16 (32,768B <= 58,368B kv_fp8 region) in one
+    pass, syncs once at ``barrier_id``, and emits 8 coalesced 128-bit streaming
+    stores per math thread (2,048 x 16B = 32,768B).
+    """
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    inv_g00, inv_g01 = _compute_epilogue_inv_g_pair(
+        gmax0, gsum0, attn_sink, head_base, gid, valid_hpb=16, has_attn_sink=has_attn_sink
+    )
+    inv_g10, inv_g11 = _compute_epilogue_inv_g_pair(
+        gmax1,
+        gsum1,
+        attn_sink,
+        head_base + Int32(16),
+        gid,
+        valid_hpb=16,
+        has_attn_sink=has_attn_sink,
+    )
+    g1_stage_base = staging_base_addr + Int32(16 * d_v * 2)
+    for vc in cutlass.range_constexpr(n_v_chunks):
+        for nt in cutlass.range_constexpr(nt_per_warp_xv):
+            at = vc * nt_per_warp_xv + nt
+            if cutlass.const_expr(contiguous_warp_dims):
+                d0 = (
+                    Int32(vc) * Int32(v_chunk)
+                    + (warp_id * Int32(nt_per_warp_xv) + Int32(nt)) * Int32(8)
+                    + tid * Int32(2)
+                )
+            else:
+                d0 = (
+                    Int32(vc) * Int32(v_chunk)
+                    + (Int32(nt) * Int32(8) + warp_id) * Int32(8)
+                    + tid * Int32(2)
+                )
+            row_lo_off = (gid * Int32(d_v) + d0) * Int32(2)
+            row_hi_off = ((gid + Int32(8)) * Int32(d_v) + d0) * Int32(2)
+            st_shared_bf16x2_from_f32(
+                staging_base_addr + row_lo_off,
+                acc0_frag[at * 4 + 0] * inv_g00,
+                acc0_frag[at * 4 + 1] * inv_g00,
+            )
+            st_shared_bf16x2_from_f32(
+                staging_base_addr + row_hi_off,
+                acc0_frag[at * 4 + 2] * inv_g01,
+                acc0_frag[at * 4 + 3] * inv_g01,
+            )
+            st_shared_bf16x2_from_f32(
+                g1_stage_base + row_lo_off,
+                acc1_frag[at * 4 + 0] * inv_g10,
+                acc1_frag[at * 4 + 1] * inv_g10,
+            )
+            st_shared_bf16x2_from_f32(
+                g1_stage_base + row_hi_off,
+                acc1_frag[at * 4 + 2] * inv_g11,
+                acc1_frag[at * 4 + 3] * inv_g11,
+            )
+    cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
+
+    stores_per_head = d_v // 8
+    total_stores = 32 * stores_per_head
+    store_steps = total_stores // num_threads
+    tidx = warp_id * Int32(32) + lane
+    for step in cutlass.range_constexpr(store_steps):
+        store_idx = Int32(step * num_threads) + tidx
+        h = store_idx // Int32(stores_per_head)
+        d8 = (store_idx - h * Int32(stores_per_head)) * Int32(8)
+        v0, v1, v2, v3 = ld_shared_v4_u32(
+            staging_base_addr + (h * Int32(d_v) + d8) * Int32(2)
+        )
+        st_global_cs_v4_u32(
+            get_ptr_as_int64(out_o, h.to(Int64) * Int64(d_v) + d8.to(Int64)),
+            v0,
+            v1,
+            v2,
+            v3,
+        )
+
+    if warp_id == Int32(0) and tid == Int32(0):
+        _write_epilogue_lse_pair(
+            gmax0,
+            gsum0,
+            attn_sink,
+            out_lse0,
+            head_base,
+            gid,
+            valid_hpb=16,
+            has_attn_sink=has_attn_sink,
+        )
+        _write_epilogue_lse_pair(
+            gmax1,
+            gsum1,
+            attn_sink,
+            out_lse1,
+            head_base + Int32(16),
+            gid,
+            valid_hpb=16,
+            has_attn_sink=has_attn_sink,
+        )
+
+
+@cute.jit
+def s7_epilogue_mxfp8_inv_rope_mg(
+    acc0_frag: cute.Tensor,
+    acc1_frag: cute.Tensor,
+    gmax0,
+    gsum0,
+    gmax1,
+    gsum1,
+    out_mxfp8_values: cute.Tensor,
+    out_mxfp8_scale_mma: cute.Tensor,
+    inv_rope_angles_row: cute.Tensor,
+    out_lse0: cute.Tensor,
+    out_lse1: cute.Tensor,
+    attn_sink: cute.Tensor,
+    token_idx: Int32,
+    head_base: Int32,
+    m_tiles: Int32,
+    values_stride_t: Int64,
+    values_stride_g: Int64,
+    warp_id: Int32,
+    lane: Int32,
+    staging_base_addr: Int32,
+    *,
+    n_hg: cutlass.Constexpr,
+    valid_hpb: cutlass.Constexpr,
+    n_v_chunks: cutlass.Constexpr,
+    v_chunk: cutlass.Constexpr,
+    nt_per_warp_xv: cutlass.Constexpr,
+    d_v: cutlass.Constexpr,
+    num_threads: cutlass.Constexpr,
+    barrier_id: cutlass.Constexpr,
+    has_attn_sink: cutlass.Constexpr,
+    heads_per_group: cutlass.Constexpr,
+    coherent_angles: cutlass.Constexpr = False,
+):
+    """Fused inverse-RoPE (dims [448, 512)) + block-32 MXFP8 TDG epilogue.
+
+    Stages normalized BF16 outputs into ``kv_fp8`` (32,768B for mg2, 16,384B
+    for mg1 — 0 extra SMEM), applies exact inverse RoPE on dims [448, 512)
+    matching ``_quantize_attention_inv_rope_to_tdg_kernel``, computes exact
+    ``FAST_B16_SCALE`` UE8M0 scales via 8-lane butterfly max, converts via
+    ``cvt.rn.satfinite.e4m3x2.f32``, and writes coalesced 128B E4M3 rows +
+    packed 4-byte MMA-swizzled UE8M0 scales directly to global memory.
+    """
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    inv_g00, inv_g01 = _compute_epilogue_inv_g_pair(
+        gmax0,
+        gsum0,
+        attn_sink,
+        head_base,
+        gid,
+        valid_hpb=valid_hpb,
+        has_attn_sink=has_attn_sink,
+    )
+    if cutlass.const_expr(n_hg == 2):
+        inv_g10, inv_g11 = _compute_epilogue_inv_g_pair(
+            gmax1,
+            gsum1,
+            attn_sink,
+            head_base + Int32(16),
+            gid,
+            valid_hpb=16,
+            has_attn_sink=has_attn_sink,
+        )
+    lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
+    hi_valid = (
+        (gid + Int32(8)) < Int32(valid_hpb)
+        if cutlass.const_expr(8 < valid_hpb < 16)
+        else True
+    )
+    g1_stage_base = staging_base_addr + Int32(16 * d_v * 2)
+    for vc in cutlass.range_constexpr(n_v_chunks):
+        for nt in cutlass.range_constexpr(nt_per_warp_xv):
+            at = vc * nt_per_warp_xv + nt
+            d0 = (
+                Int32(vc) * Int32(v_chunk)
+                + (Int32(nt) * Int32(8) + warp_id) * Int32(8)
+                + tid * Int32(2)
+            )
+            row_lo_off = (gid * Int32(d_v) + d0) * Int32(2)
+            row_hi_off = ((gid + Int32(8)) * Int32(d_v) + d0) * Int32(2)
+            if lo_valid:
+                st_shared_bf16x2_from_f32(
+                    staging_base_addr + row_lo_off,
+                    acc0_frag[at * 4 + 0] * inv_g00,
+                    acc0_frag[at * 4 + 1] * inv_g00,
+                )
+            if cutlass.const_expr(valid_hpb > 8):
+                if hi_valid:
+                    st_shared_bf16x2_from_f32(
+                        staging_base_addr + row_hi_off,
+                        acc0_frag[at * 4 + 2] * inv_g01,
+                        acc0_frag[at * 4 + 3] * inv_g01,
+                    )
+            if cutlass.const_expr(n_hg == 2):
+                st_shared_bf16x2_from_f32(
+                    g1_stage_base + row_lo_off,
+                    acc1_frag[at * 4 + 0] * inv_g10,
+                    acc1_frag[at * 4 + 1] * inv_g10,
+                )
+                st_shared_bf16x2_from_f32(
+                    g1_stage_base + row_hi_off,
+                    acc1_frag[at * 4 + 2] * inv_g11,
+                    acc1_frag[at * 4 + 3] * inv_g11,
+                )
+    cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
+
+    # Preload inverse-RoPE (cos, sin) pairs once for lanes 16..31 (reused across
+    # all heads owned by this warp on tile_k_in_head == 3 -> dims [448, 512)).
+    cos0 = Float32(1.0)
+    cos1 = Float32(1.0)
+    sin0 = Float32(0.0)
+    sin1 = Float32(0.0)
+    is_rope_lane = lane >= Int32(16)
+    if is_rope_lane:
+        pair0 = (lane - Int32(16)) * Int32(2)
+        c_ptr0 = get_ptr_as_int64(inv_rope_angles_row, pair0)
+        c_ptr1 = get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(1))
+        s_ptr0 = get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(32))
+        s_ptr1 = get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(33))
+        cos0 = u32_as_f32(_ld_global_u32_opt(c_ptr0, coherent_loads=coherent_angles))
+        cos1 = u32_as_f32(_ld_global_u32_opt(c_ptr1, coherent_loads=coherent_angles))
+        sin0 = u32_as_f32(_ld_global_u32_opt(s_ptr0, coherent_loads=coherent_angles))
+        sin1 = u32_as_f32(_ld_global_u32_opt(s_ptr1, coherent_loads=coherent_angles))
+
+    n_heads_cta = 32 if n_hg == 2 else int(valid_hpb)
+    heads_per_warp = n_heads_cta // 8
+    k_tiles = Int32(heads_per_group * 4)
+    tile_m = token_idx >> Int32(7)
+    row4 = (token_idx >> Int32(5)) & Int32(3)
+    row32 = token_idx & Int32(31)
+    values_base_ptr = get_ptr_as_int64(out_mxfp8_values, Int64(0))
+    scale_mma_base_ptr = get_ptr_as_int64(out_mxfp8_scale_mma, Int64(0))
+
+    for hi in cutlass.range_constexpr(heads_per_warp):
+        h_local = warp_id * Int32(heads_per_warp) + Int32(hi)
+        h_global = head_base + h_local
+        group = h_global // Int32(heads_per_group)
+        head_in_group = h_global - group * Int32(heads_per_group)
+        val_head_ptr = (
+            values_base_ptr
+            + group.to(Int64) * values_stride_g
+            + token_idx.to(Int64) * values_stride_t
+            + head_in_group.to(Int64) * Int64(512)
+        )
+        smem_head_addr = staging_base_addr + h_local * Int32(d_v * 2)
+        for tk_in_head in cutlass.range_constexpr(4):
+            # 32 lanes x 4 elements = 128 elements = 4 MXFP8 blocks (k4 = 0..3).
+            v0, v1 = ld_shared_v2_u32(
+                smem_head_addr + Int32(tk_in_head * 128 * 2) + lane * Int32(8)
+            )
+            e0 = u32_as_f32(v0 << Uint32(16))
+            o0 = u32_as_f32(v0 & Uint32(0xFFFF0000))
+            e1 = u32_as_f32(v1 << Uint32(16))
+            o1 = u32_as_f32(v1 & Uint32(0xFFFF0000))
+            if cutlass.const_expr(tk_in_head == 3):
+                if is_rope_lane:
+                    re0 = e0 * cos0 + o0 * sin0
+                    ro0 = o0 * cos0 - e0 * sin0
+                    re1 = e1 * cos1 + o1 * sin1
+                    ro1 = o1 * cos1 - e1 * sin1
+                    e0, o0, e1, o1 = re0, ro0, re1, ro1
+
+            max_abs = fmax_f32(
+                fmax_f32(fabs_f32(e0), fabs_f32(o0)),
+                fmax_f32(fabs_f32(e1), fabs_f32(o1)),
+            )
+            max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=4))
+            max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
+            max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
+
+            # Exact FAST_B16_SCALE matching _quantize_attention_inv_rope_to_tdg_kernel.
+            max_bits = f32_to_raw_bits(max_abs)
+            biased_exp = Int32((max_bits >> Uint32(23)) & Uint32(0xFF))
+            mantissa = max_bits & Uint32(0x7FFFFF)
+            scale_exp = biased_exp - Int32(135)
+            if mantissa > Uint32(0x600000):
+                scale_exp = scale_exp + Int32(1)
+            if scale_exp < Int32(-127):
+                scale_exp = Int32(-127)
+            if scale_exp > Int32(127):
+                scale_exp = Int32(127)
+            if not (max_abs > Float32(0.0)):
+                scale_exp = Int32(0)
+            inv_scale_bits = Uint32(0x00400000)
+            if scale_exp != Int32(127):
+                inv_scale_bits = (Int32(127) - scale_exp).to(Uint32) << Uint32(23)
+            inv_scale = u32_as_f32(inv_scale_bits)
+            scale_u8 = (scale_exp + Int32(127)).to(Uint32) & Uint32(0xFF)
+
+            q_u32 = cvt_f32x4_to_e4m3x4(
+                e0 * inv_scale, o0 * inv_scale, e1 * inv_scale, o1 * inv_scale
+            )
+            _st_global_cs_u32(
+                val_head_ptr
+                + Int64(tk_in_head * 128)
+                + lane.to(Int64) * Int64(4),
+                q_u32,
+            )
+
+            sc0 = cute.arch.shuffle_sync(scale_u8, Int32(0))
+            sc1 = cute.arch.shuffle_sync(scale_u8, Int32(8))
+            sc2 = cute.arch.shuffle_sync(scale_u8, Int32(16))
+            sc3 = cute.arch.shuffle_sync(scale_u8, Int32(24))
+            if lane == Int32(0):
+                sc_packed = (
+                    sc0
+                    | (sc1 << Uint32(8))
+                    | (sc2 << Uint32(16))
+                    | (sc3 << Uint32(24))
+                )
+                tile_k = head_in_group * Int32(4) + Int32(tk_in_head)
+                scale_off = (
+                    (
+                        (
+                            (group.to(Int64) * m_tiles.to(Int64) + tile_m.to(Int64))
+                            * k_tiles.to(Int64)
+                            + tile_k.to(Int64)
+                        )
+                        * Int64(32)
+                        + row32.to(Int64)
+                    )
+                    * Int64(4)
+                    + row4.to(Int64)
+                ) * Int64(4)
+                _st_global_cs_u32(scale_mma_base_ptr + scale_off, sc_packed)
+
+    if warp_id == Int32(0) and tid == Int32(0):
+        _write_epilogue_lse_pair(
+            gmax0,
+            gsum0,
+            attn_sink,
+            out_lse0,
+            head_base,
+            gid,
+            valid_hpb=valid_hpb,
+            has_attn_sink=has_attn_sink,
+        )
+        if cutlass.const_expr(n_hg == 2):
+            _write_epilogue_lse_pair(
+                gmax1,
+                gsum1,
+                attn_sink,
+                out_lse1,
+                head_base + Int32(16),
+                gid,
+                valid_hpb=16,
+                has_attn_sink=has_attn_sink,
+            )
+
+
+@cute.jit
+def s7_empty_row_zero_store_mg(
+    output: cute.Tensor,
+    out_mxfp8_values: cute.Tensor,
+    out_mxfp8_scale_mma: cute.Tensor,
+    out_lse0: cute.Tensor,
+    out_lse1: cute.Tensor,
+    attn_sink: cute.Tensor,
+    token_idx: Int32,
+    head_base: Int32,
+    m_tiles: Int32,
+    values_stride_t: Int64,
+    values_stride_g: Int64,
+    warp_id: Int32,
+    lane: Int32,
+    *,
+    n_hg: cutlass.Constexpr,
+    valid_hpb: cutlass.Constexpr,
+    d_v: cutlass.Constexpr,
+    output_stride_row: cutlass.Constexpr,
+    output_stride_head: cutlass.Constexpr,
+    output_stride_dim: cutlass.Constexpr,
+    num_threads: cutlass.Constexpr,
+    has_attn_sink: cutlass.Constexpr,
+    fuse_mxfp8_out: cutlass.Constexpr,
+    heads_per_group: cutlass.Constexpr,
+):
+    """Direct zero-store fast exit for empty rows (loop_tiles == 0).
+
+    Skips Q loading, accumulator init, softmax finalize, and SMEM staging.
+    """
+    n_heads_cta = 32 if n_hg == 2 else int(valid_hpb)
+    tidx = warp_id * Int32(32) + lane
+    if cutlass.const_expr(fuse_mxfp8_out):
+        heads_per_warp = n_heads_cta // 8
+        k_tiles = Int32(heads_per_group * 4)
+        tile_m = token_idx >> Int32(7)
+        row4 = (token_idx >> Int32(5)) & Int32(3)
+        row32 = token_idx & Int32(31)
+        values_base_ptr = get_ptr_as_int64(out_mxfp8_values, Int64(0))
+        scale_mma_base_ptr = get_ptr_as_int64(out_mxfp8_scale_mma, Int64(0))
+        for hi in cutlass.range_constexpr(heads_per_warp):
+            h_local = warp_id * Int32(heads_per_warp) + Int32(hi)
+            h_global = head_base + h_local
+            group = h_global // Int32(heads_per_group)
+            head_in_group = h_global - group * Int32(heads_per_group)
+            val_head_ptr = (
+                values_base_ptr
+                + group.to(Int64) * values_stride_g
+                + token_idx.to(Int64) * values_stride_t
+                + head_in_group.to(Int64) * Int64(512)
+            )
+            for tk_in_head in cutlass.range_constexpr(4):
+                _st_global_cs_u32(
+                    val_head_ptr
+                    + Int64(tk_in_head * 128)
+                    + lane.to(Int64) * Int64(4),
+                    Uint32(0),
+                )
+                if lane == Int32(0):
+                    tile_k = head_in_group * Int32(4) + Int32(tk_in_head)
+                    scale_off = (
+                        (
+                            (
+                                (
+                                    group.to(Int64) * m_tiles.to(Int64)
+                                    + tile_m.to(Int64)
+                                )
+                                * k_tiles.to(Int64)
+                                + tile_k.to(Int64)
+                            )
+                            * Int64(32)
+                            + row32.to(Int64)
+                        )
+                        * Int64(4)
+                        + row4.to(Int64)
+                    ) * Int64(4)
+                    _st_global_cs_u32(
+                        scale_mma_base_ptr + scale_off, Uint32(0x7F7F7F7F)
+                    )
+    elif cutlass.const_expr(output_stride_dim == 1 and output_stride_head == d_v):
+        out_base_ptr = get_ptr_as_int64(
+            output,
+            token_idx.to(Int64) * Int64(output_stride_row)
+            + head_base.to(Int64) * Int64(output_stride_head),
+        )
+        stores_per_head = d_v // 8
+        total_stores = n_heads_cta * stores_per_head
+        store_steps = total_stores // num_threads
+        for step in cutlass.range_constexpr(store_steps):
+            store_idx = Int32(step * num_threads) + tidx
+            st_global_cs_v4_u32(
+                out_base_ptr + store_idx.to(Int64) * Int64(16),
+                Uint32(0),
+                Uint32(0),
+                Uint32(0),
+                Uint32(0),
+            )
+    else:
+        total_elems = n_heads_cta * d_v
+        idx = tidx
+        while idx < Int32(total_elems):
+            h = idx // Int32(d_v)
+            d = idx - h * Int32(d_v)
+            output[token_idx, head_base + h, d] = cutlass.BFloat16(0.0)
+            idx += Int32(num_threads)
+
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    if warp_id == Int32(0) and tid == Int32(0):
+        zero_max = [Float32(-1e30), Float32(-1e30)]
+        zero_sum = [Float32(0.0), Float32(0.0)]
+        _write_epilogue_lse_pair(
+            zero_max,
+            zero_sum,
+            attn_sink,
+            out_lse0,
+            head_base,
+            gid,
+            valid_hpb=valid_hpb,
+            has_attn_sink=has_attn_sink,
+        )
+        if cutlass.const_expr(n_hg == 2):
+            _write_epilogue_lse_pair(
+                zero_max,
+                zero_sum,
+                attn_sink,
+                out_lse1,
+                head_base + Int32(16),
+                gid,
+                valid_hpb=16,
+                has_attn_sink=has_attn_sink,
+            )
 
 
 @cute.jit
@@ -5578,6 +6571,1256 @@ def s6_xv_nope_glm_next_mg2(
 
 
 @cute.jit
+def _s1_qk_nope_glm_next_mg2_pipelined(
+    q_fp8_g0_addr: Int32,
+    q_fp8_g1_addr: Int32,
+    kv_fp8_base_addr: Int32,
+    qsc00_all,
+    qsc01_all,
+    qsc10_all,
+    qsc11_all,
+    warp_first_cand: Int32,
+    lane: Int32,
+    *,
+    num_scales: cutlass.Constexpr,
+    quant_tile: cutlass.Constexpr,
+    q_nope_stride: cutlass.Constexpr,
+    kv_smem_stride: cutlass.Constexpr,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+):
+    """Pipelined FP8 QK-NoPE for GLM_NEXT (512 E4M3 + 4 inline FP32 scales).
+
+    Consumes register-resident Q block scales (loaded once before the tile loop),
+    loads per-candidate inline K/V scales with 128-bit shared loads, pipelines
+    ``ldmatrix`` across all 16 k32 steps so group-1 and next-step fragment loads
+    overlap with FP8 MMA execution, and returns raw Uint32 K/V scale words for
+    mask-and-reuse in XV-NoPE.
+    """
+    two = cutlass.const_expr(n_hg == 2)
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    tid4 = lane & Int32(3)
+    glm_c0 = warp_first_cand + tid4 * Int32(2)
+    glm_c1 = glm_c0 + Int32(1)
+    glm_scale_base = Int32(num_scales * quant_tile)
+
+    k0u0, k0u1, k0u2, k0u3 = ld_shared_v4_u32(
+        kv_fp8_base_addr + glm_c0 * Int32(kv_smem_stride) + glm_scale_base
+    )
+    k1u0, k1u1, k1u2, k1u3 = ld_shared_v4_u32(
+        kv_fp8_base_addr + glm_c1 * Int32(kv_smem_stride) + glm_scale_base
+    )
+    ks0_all = (
+        _u32_to_f32(k0u0),
+        _u32_to_f32(k0u1),
+        _u32_to_f32(k0u2),
+        _u32_to_f32(k0u3),
+    )
+    ks1_all = (
+        _u32_to_f32(k1u0),
+        _u32_to_f32(k1u1),
+        _u32_to_f32(k1u2),
+        _u32_to_f32(k1u3),
+    )
+
+    a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
+    a_col = (lane >> Int32(4)) * Int32(16)
+    b_row = lane & Int32(7)
+    b_col = ((lane >> Int32(3)) & Int32(1)) * Int32(16)
+    kv_cand_base = (warp_first_cand + b_row) * Int32(kv_smem_stride) + b_col
+    q_row_off = a_row * Int32(q_nope_stride) + a_col
+
+    k_steps_per_blk = quant_tile // 32
+    total_k_steps = num_scales * k_steps_per_blk
+
+    b0_cur, b1_cur = ldmatrix_m8n8x2_b16(kv_fp8_base_addr + kv_cand_base)
+    a00_cur, a01_cur, a02_cur, a03_cur = ldmatrix_m8n8x4_b16(
+        q_fp8_g0_addr + q_row_off
+    )
+
+    qk00, qk01, qk02, qk03 = (
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+    )
+    qk10, qk11, qk12, qk13 = (
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+    )
+
+    for blk in cutlass.range_constexpr(num_scales):
+        t00, t01, t02, t03 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        t10, t11, t12, t13 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        for ks in cutlass.range_constexpr(k_steps_per_blk):
+            step = blk * k_steps_per_blk + ks
+            ko = Int32(step * 32)
+            if cutlass.const_expr(two):
+                a10, a11, a12, a13 = ldmatrix_m8n8x4_b16(
+                    q_fp8_g1_addr + q_row_off + ko
+                )
+            t00, t01, t02, t03 = mma_m16n8k32_f32_e4m3(
+                t00,
+                t01,
+                t02,
+                t03,
+                a00_cur,
+                a01_cur,
+                a02_cur,
+                a03_cur,
+                b0_cur,
+                b1_cur,
+            )
+            if cutlass.const_expr(step + 1 < total_k_steps):
+                ko_nxt = Int32((step + 1) * 32)
+                b0_nxt, b1_nxt = ldmatrix_m8n8x2_b16(
+                    kv_fp8_base_addr + kv_cand_base + ko_nxt
+                )
+                a00_nxt, a01_nxt, a02_nxt, a03_nxt = ldmatrix_m8n8x4_b16(
+                    q_fp8_g0_addr + q_row_off + ko_nxt
+                )
+            if cutlass.const_expr(two):
+                t10, t11, t12, t13 = mma_m16n8k32_f32_e4m3(
+                    t10,
+                    t11,
+                    t12,
+                    t13,
+                    a10,
+                    a11,
+                    a12,
+                    a13,
+                    b0_cur,
+                    b1_cur,
+                )
+            if cutlass.const_expr(step + 1 < total_k_steps):
+                b0_cur, b1_cur = b0_nxt, b1_nxt
+                a00_cur, a01_cur, a02_cur, a03_cur = (
+                    a00_nxt,
+                    a01_nxt,
+                    a02_nxt,
+                    a03_nxt,
+                )
+        ks0 = ks0_all[blk]
+        ks1 = ks1_all[blk]
+        if cutlass.const_expr(blk == 0):
+            qk00 = t00 * (ks0 * qsc00_all[blk])
+            qk01 = t01 * (ks1 * qsc00_all[blk])
+            if cutlass.const_expr(hi0):
+                qk02 = t02 * (ks0 * qsc01_all[blk])
+                qk03 = t03 * (ks1 * qsc01_all[blk])
+            if cutlass.const_expr(two):
+                qk10 = t10 * (ks0 * qsc10_all[blk])
+                qk11 = t11 * (ks1 * qsc10_all[blk])
+                qk12 = t12 * (ks0 * qsc11_all[blk])
+                qk13 = t13 * (ks1 * qsc11_all[blk])
+        else:
+            qk00 = qk00 + t00 * (ks0 * qsc00_all[blk])
+            qk01 = qk01 + t01 * (ks1 * qsc00_all[blk])
+            if cutlass.const_expr(hi0):
+                qk02 = qk02 + t02 * (ks0 * qsc01_all[blk])
+                qk03 = qk03 + t03 * (ks1 * qsc01_all[blk])
+            if cutlass.const_expr(two):
+                qk10 = qk10 + t10 * (ks0 * qsc10_all[blk])
+                qk11 = qk11 + t11 * (ks1 * qsc10_all[blk])
+                qk12 = qk12 + t12 * (ks0 * qsc11_all[blk])
+                qk13 = qk13 + t13 * (ks1 * qsc11_all[blk])
+    return (
+        qk00,
+        qk01,
+        qk02,
+        qk03,
+        qk10,
+        qk11,
+        qk12,
+        qk13,
+        k0u0,
+        k0u1,
+        k0u2,
+        k0u3,
+        k1u0,
+        k1u1,
+        k1u2,
+        k1u3,
+    )
+
+
+@cute.jit
+def _s3_mask_glm_next_mg2_prefetched(
+    qk00: Float32,
+    qk01: Float32,
+    qk02: Float32,
+    qk03: Float32,
+    qk10: Float32,
+    qk11: Float32,
+    qk12: Float32,
+    qk13: Float32,
+    k0u0: Uint32,
+    k0u1: Uint32,
+    k0u2: Uint32,
+    k0u3: Uint32,
+    k1u0: Uint32,
+    k1u1: Uint32,
+    k1u2: Uint32,
+    k1u3: Uint32,
+    idx0: Int32,
+    idx1: Int32,
+    kv_fp8_b: Int32,
+    warp_first_cand: Int32,
+    sm_scale_log2: Float32,
+    lane: Int32,
+    *,
+    kv_smem_stride: cutlass.Constexpr,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+    skip_scale: cutlass.Constexpr = False,
+    coherent_loads: cutlass.Constexpr = False,
+):
+    """Mask QK scores, bitwise-zero hoisted K/V scales, and clear invalid KV rows.
+
+    Uses pre-fetched candidate indices (``< 0`` when out-of-range or masked) so
+    the global index loads overlap with prior PV/QK work. Zeroing ``k*u*`` via
+    bitmask prevents non-finite values in unselected records from leaking into
+    hoisted V scales.
+    """
+    two = cutlass.const_expr(n_hg == 2)
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    gid = lane >> Int32(2)
+    tid4 = lane & Int32(3)
+    c0 = warp_first_cand + tid4 * Int32(2)
+    c1 = c0 + Int32(1)
+    words_per_row = kv_smem_stride // 4
+
+    # All warp lanes must finish QK LDSM reads of kv_fp8_b before any lane
+    # overwrites an invalid candidate row in-place.
+    cute.arch.sync_warp()
+    m0 = Uint32(0xFFFFFFFF)
+    if idx0 < Int32(0):
+        qk00 = Float32(-1.0e30)
+        if cutlass.const_expr(hi0):
+            qk02 = Float32(-1.0e30)
+        if cutlass.const_expr(two):
+            qk10 = Float32(-1.0e30)
+            qk12 = Float32(-1.0e30)
+        m0 = Uint32(0)
+        row0_dst = kv_fp8_b + c0 * Int32(kv_smem_stride)
+        w = gid
+        while w < Int32(words_per_row):
+            st_shared_u32(row0_dst + w * Int32(4), Uint32(0))
+            w += Int32(8)
+    m1 = Uint32(0xFFFFFFFF)
+    if idx1 < Int32(0):
+        qk01 = Float32(-1.0e30)
+        if cutlass.const_expr(hi0):
+            qk03 = Float32(-1.0e30)
+        if cutlass.const_expr(two):
+            qk11 = Float32(-1.0e30)
+            qk13 = Float32(-1.0e30)
+        m1 = Uint32(0)
+        row1_dst = kv_fp8_b + c1 * Int32(kv_smem_stride)
+        w = gid
+        while w < Int32(words_per_row):
+            st_shared_u32(row1_dst + w * Int32(4), Uint32(0))
+            w += Int32(8)
+
+    if cutlass.const_expr(not skip_scale):
+        qk00 = qk00 * sm_scale_log2
+        qk01 = qk01 * sm_scale_log2
+        if cutlass.const_expr(hi0):
+            qk02 = qk02 * sm_scale_log2
+            qk03 = qk03 * sm_scale_log2
+        if cutlass.const_expr(two):
+            qk10 = qk10 * sm_scale_log2
+            qk11 = qk11 * sm_scale_log2
+            qk12 = qk12 * sm_scale_log2
+            qk13 = qk13 * sm_scale_log2
+
+    return (
+        qk00,
+        qk01,
+        qk02,
+        qk03,
+        qk10,
+        qk11,
+        qk12,
+        qk13,
+        _u32_to_f32(k0u0 & m0),
+        _u32_to_f32(k0u1 & m0),
+        _u32_to_f32(k0u2 & m0),
+        _u32_to_f32(k0u3 & m0),
+        _u32_to_f32(k1u0 & m1),
+        _u32_to_f32(k1u1 & m1),
+        _u32_to_f32(k1u2 & m1),
+        _u32_to_f32(k1u3 & m1),
+    )
+
+
+@cute.jit
+def _s4_store_warp_max_glm_next_mg2(
+    qk00: Float32,
+    qk01: Float32,
+    qk02: Float32,
+    qk03: Float32,
+    qk10: Float32,
+    qk11: Float32,
+    qk12: Float32,
+    qk13: Float32,
+    reduce_addr: Int32,
+    warp_id: Int32,
+    lane: Int32,
+    *,
+    hpb: cutlass.Constexpr,
+    reduce_group_bytes: cutlass.Constexpr,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+):
+    """Reduce per-warp score maxima across each 4-lane quad and store to ``reduce_addr``."""
+    two = cutlass.const_expr(n_hg == 2)
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    gid = lane >> Int32(2)
+    tid4 = lane & Int32(3)
+
+    lm00 = fmax_f32(qk00, qk01)
+    lm00 = fmax_f32(lm00, cute.arch.shuffle_sync_bfly(lm00, offset=2))
+    lm00 = fmax_f32(lm00, cute.arch.shuffle_sync_bfly(lm00, offset=1))
+    if cutlass.const_expr(hi0):
+        lm01 = fmax_f32(qk02, qk03)
+        lm01 = fmax_f32(lm01, cute.arch.shuffle_sync_bfly(lm01, offset=2))
+        lm01 = fmax_f32(lm01, cute.arch.shuffle_sync_bfly(lm01, offset=1))
+    if cutlass.const_expr(two):
+        lm10 = fmax_f32(qk10, qk11)
+        lm11 = fmax_f32(qk12, qk13)
+        lm10 = fmax_f32(lm10, cute.arch.shuffle_sync_bfly(lm10, offset=2))
+        lm11 = fmax_f32(lm11, cute.arch.shuffle_sync_bfly(lm11, offset=2))
+        lm10 = fmax_f32(lm10, cute.arch.shuffle_sync_bfly(lm10, offset=1))
+        lm11 = fmax_f32(lm11, cute.arch.shuffle_sync_bfly(lm11, offset=1))
+
+    reduce_warp_head_addr = reduce_addr + (warp_id * Int32(hpb) + gid) * Int32(4)
+    if tid4 == Int32(0):
+        st_shared_f32_offset(reduce_warp_head_addr, 0, lm00)
+        if cutlass.const_expr(hi0):
+            st_shared_f32_offset(reduce_warp_head_addr, 8 * 4, lm01)
+        if cutlass.const_expr(two):
+            st_shared_f32_offset(reduce_warp_head_addr, reduce_group_bytes, lm10)
+            st_shared_f32_offset(
+                reduce_warp_head_addr, reduce_group_bytes + 8 * 4, lm11
+            )
+
+
+@cute.jit
+def _s4_reduce_bmax_alpha_glm_next_mg2(
+    gmax0_frag: cute.Tensor,
+    gmax1_frag: cute.Tensor,
+    gsum0_frag: cute.Tensor,
+    gsum1_frag: cute.Tensor,
+    reduce_addr: Int32,
+    lane: Int32,
+    *,
+    hpb: cutlass.Constexpr,
+    reduce_group_bytes: cutlass.Constexpr,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+    is_first_tile: cutlass.Constexpr = False,
+):
+    """Reduce 8 per-warp maxima into ``gmax*_frag``, rescale ``gsum*_frag``, and return ``(ngm*, alpha*)``."""
+    two = cutlass.const_expr(n_hg == 2)
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    gid = lane >> Int32(2)
+    tid4 = lane & Int32(3)
+
+    w_addr = reduce_addr + (tid4 * Int32(hpb) + gid) * Int32(4)
+    bmax00 = fmax_f32(
+        ld_shared_f32_offset(w_addr, 0),
+        ld_shared_f32_offset(w_addr, 4 * hpb * 4),
+    )
+    bmax00 = fmax_f32(bmax00, cute.arch.shuffle_sync_bfly(bmax00, offset=2))
+    bmax00 = fmax_f32(bmax00, cute.arch.shuffle_sync_bfly(bmax00, offset=1))
+
+    old_m00 = gmax0_frag[0]
+    ngm00 = fmax_f32(old_m00, bmax00)
+    gmax0_frag[0] = ngm00
+    if cutlass.const_expr(is_first_tile):
+        alpha00 = Float32(1.0)
+    else:
+        alpha00 = _exp2_approx_ftz_f32(old_m00 - ngm00)
+        gsum0_frag[0] = gsum0_frag[0] * alpha00
+
+    ngm01 = Float32(-1.0e30)
+    alpha01 = Float32(1.0)
+    if cutlass.const_expr(hi0):
+        bmax01 = fmax_f32(
+            ld_shared_f32_offset(w_addr, 8 * 4),
+            ld_shared_f32_offset(w_addr, 4 * hpb * 4 + 8 * 4),
+        )
+        bmax01 = fmax_f32(bmax01, cute.arch.shuffle_sync_bfly(bmax01, offset=2))
+        bmax01 = fmax_f32(bmax01, cute.arch.shuffle_sync_bfly(bmax01, offset=1))
+        old_m01 = gmax0_frag[1]
+        ngm01 = fmax_f32(old_m01, bmax01)
+        gmax0_frag[1] = ngm01
+        if cutlass.const_expr(not is_first_tile):
+            alpha01 = _exp2_approx_ftz_f32(old_m01 - ngm01)
+            gsum0_frag[1] = gsum0_frag[1] * alpha01
+
+    ngm10 = Float32(-1.0e30)
+    ngm11 = Float32(-1.0e30)
+    alpha10 = Float32(1.0)
+    alpha11 = Float32(1.0)
+    if cutlass.const_expr(two):
+        bmax10 = fmax_f32(
+            ld_shared_f32_offset(w_addr, reduce_group_bytes),
+            ld_shared_f32_offset(w_addr, reduce_group_bytes + 4 * hpb * 4),
+        )
+        bmax11 = fmax_f32(
+            ld_shared_f32_offset(w_addr, reduce_group_bytes + 8 * 4),
+            ld_shared_f32_offset(w_addr, reduce_group_bytes + 4 * hpb * 4 + 8 * 4),
+        )
+        bmax10 = fmax_f32(bmax10, cute.arch.shuffle_sync_bfly(bmax10, offset=2))
+        bmax11 = fmax_f32(bmax11, cute.arch.shuffle_sync_bfly(bmax11, offset=2))
+        bmax10 = fmax_f32(bmax10, cute.arch.shuffle_sync_bfly(bmax10, offset=1))
+        bmax11 = fmax_f32(bmax11, cute.arch.shuffle_sync_bfly(bmax11, offset=1))
+        old_m10 = gmax1_frag[0]
+        ngm10 = fmax_f32(old_m10, bmax10)
+        gmax1_frag[0] = ngm10
+        old_m11 = gmax1_frag[1]
+        ngm11 = fmax_f32(old_m11, bmax11)
+        gmax1_frag[1] = ngm11
+        if cutlass.const_expr(not is_first_tile):
+            alpha10 = _exp2_approx_ftz_f32(old_m10 - ngm10)
+            alpha11 = _exp2_approx_ftz_f32(old_m11 - ngm11)
+            gsum1_frag[0] = gsum1_frag[0] * alpha10
+            gsum1_frag[1] = gsum1_frag[1] * alpha11
+
+    return ngm00, ngm01, ngm10, ngm11, alpha00, alpha01, alpha10, alpha11
+
+
+@cute.jit
+def _s6b_reduce_wsc_glm_next_mg2(
+    w_head_sc_base: Int32,
+    gid: Int32,
+    tid4: Int32,
+    *,
+    sc_g1_bytes: cutlass.Constexpr,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+):
+    """Reduce 8 per-warp packed BF16x2 absmaxes per lane and compute reciprocal scales."""
+    two = cutlass.const_expr(n_hg == 2)
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    my_vc_addr = w_head_sc_base + (tid4 * Int32(8) + (gid ^ tid4)) * Int32(32)
+    my_sc0_pk = _reduce_8warp_bf16x2_scaled(my_vc_addr)
+    my_i00 = rcp_approx_ftz(_u32_to_f32(my_sc0_pk << Uint32(16)))
+    my_i01 = Float32(0.0)
+    if cutlass.const_expr(hi0):
+        my_i01 = rcp_approx_ftz(_u32_to_f32(my_sc0_pk & Uint32(0xFFFF0000)))
+    my_sc1_pk = Uint32(0)
+    my_i10 = Float32(0.0)
+    my_i11 = Float32(0.0)
+    if cutlass.const_expr(two):
+        my_sc1_pk = _reduce_8warp_bf16x2_scaled(my_vc_addr + Int32(sc_g1_bytes))
+        my_i10 = rcp_approx_ftz(_u32_to_f32(my_sc1_pk << Uint32(16)))
+        my_i11 = rcp_approx_ftz(_u32_to_f32(my_sc1_pk & Uint32(0xFFFF0000)))
+    return my_sc0_pk, my_sc1_pk, my_i00, my_i01, my_i10, my_i11
+
+
+@cute.jit
+def _store_w16_slot_glm_next_mg2(
+    w_fp8_addr: Int32,
+    row0_off: Int32,
+    row1_off: Int32,
+    w00: Uint32,
+    w01: Uint32,
+    w10: Uint32,
+    w11: Uint32,
+    *,
+    slot: cutlass.Constexpr,
+    w16_group: cutlass.Constexpr,
+    w16_vc: cutlass.Constexpr,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+):
+    """Store one V-chunk's packed FP16x2 weights into slot ``slot`` of ``w_fp8``."""
+    two = cutlass.const_expr(n_hg == 2)
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    g0_base = w_fp8_addr + Int32(slot * w16_vc)
+    st_shared_u32(g0_base + row0_off, w00)
+    if cutlass.const_expr(hi0):
+        st_shared_u32(g0_base + row1_off, w01)
+    if cutlass.const_expr(two):
+        g1_base = g0_base + Int32(w16_group)
+        st_shared_u32(g1_base + row0_off, w10)
+        st_shared_u32(g1_base + row1_off, w11)
+
+
+@cute.jit
+def _pv_accum_vc_glm_next_mg2(
+    acc0_frag: cute.Tensor,
+    acc1_frag: cute.Tensor,
+    xv0_0_0: Float32,
+    xv0_0_1: Float32,
+    xv0_0_2: Float32,
+    xv0_0_3: Float32,
+    xv0_1_0: Float32,
+    xv0_1_1: Float32,
+    xv0_1_2: Float32,
+    xv0_1_3: Float32,
+    xv1_0_0: Float32,
+    xv1_0_1: Float32,
+    xv1_0_2: Float32,
+    xv1_0_3: Float32,
+    xv1_1_0: Float32,
+    xv1_1_1: Float32,
+    xv1_1_2: Float32,
+    xv1_1_3: Float32,
+    sc0_pk: Uint32,
+    sc1_pk: Uint32,
+    *,
+    vc: cutlass.Constexpr,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+):
+    """Unpack per-head BF16x2 scales for ``vc`` and accumulate XV tiles into ``acc*_frag``."""
+    two = cutlass.const_expr(n_hg == 2)
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    at0 = vc * 2
+    at1 = vc * 2 + 1
+    sc00 = _u32_to_f32(sc0_pk << Uint32(16))
+    acc0_frag[at0 * 4 + 0] = acc0_frag[at0 * 4 + 0] + xv0_0_0 * sc00
+    acc0_frag[at0 * 4 + 1] = acc0_frag[at0 * 4 + 1] + xv0_0_1 * sc00
+    acc0_frag[at1 * 4 + 0] = acc0_frag[at1 * 4 + 0] + xv0_1_0 * sc00
+    acc0_frag[at1 * 4 + 1] = acc0_frag[at1 * 4 + 1] + xv0_1_1 * sc00
+    if cutlass.const_expr(hi0):
+        sc01 = _u32_to_f32(sc0_pk & Uint32(0xFFFF0000))
+        acc0_frag[at0 * 4 + 2] = acc0_frag[at0 * 4 + 2] + xv0_0_2 * sc01
+        acc0_frag[at0 * 4 + 3] = acc0_frag[at0 * 4 + 3] + xv0_0_3 * sc01
+        acc0_frag[at1 * 4 + 2] = acc0_frag[at1 * 4 + 2] + xv0_1_2 * sc01
+        acc0_frag[at1 * 4 + 3] = acc0_frag[at1 * 4 + 3] + xv0_1_3 * sc01
+    if cutlass.const_expr(two):
+        sc10 = _u32_to_f32(sc1_pk << Uint32(16))
+        sc11 = _u32_to_f32(sc1_pk & Uint32(0xFFFF0000))
+        acc1_frag[at0 * 4 + 0] = acc1_frag[at0 * 4 + 0] + xv1_0_0 * sc10
+        acc1_frag[at0 * 4 + 1] = acc1_frag[at0 * 4 + 1] + xv1_0_1 * sc10
+        acc1_frag[at0 * 4 + 2] = acc1_frag[at0 * 4 + 2] + xv1_0_2 * sc11
+        acc1_frag[at0 * 4 + 3] = acc1_frag[at0 * 4 + 3] + xv1_0_3 * sc11
+        acc1_frag[at1 * 4 + 0] = acc1_frag[at1 * 4 + 0] + xv1_1_0 * sc10
+        acc1_frag[at1 * 4 + 1] = acc1_frag[at1 * 4 + 1] + xv1_1_1 * sc10
+        acc1_frag[at1 * 4 + 2] = acc1_frag[at1 * 4 + 2] + xv1_1_2 * sc11
+        acc1_frag[at1 * 4 + 3] = acc1_frag[at1 * 4 + 3] + xv1_1_3 * sc11
+
+
+@cute.jit
+def _pv_one_vc_cross_glm_next_mg2(
+    acc0_frag: cute.Tensor,
+    acc1_frag: cute.Tensor,
+    w_fp8_addr: Int32,
+    v_lane_base: Int32,
+    a_row_off: Int32,
+    r0_cur: Uint32,
+    r1_cur: Uint32,
+    sc0_pk: Uint32,
+    sc1_pk: Uint32,
+    empty_mbar_ptr,
+    *,
+    vc: cutlass.Constexpr,
+    slot: cutlass.Constexpr,
+    v_chunk: cutlass.Constexpr,
+    w16_group: cutlass.Constexpr,
+    w16_vc: cutlass.Constexpr,
+    kv_smem_stride: cutlass.Constexpr,
+    prefetch_next_vc: cutlass.Constexpr = False,
+    arrive_empty_on_last_k16: cutlass.Constexpr = False,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+):
+    """Run one V-chunk of FP16 HMMA PV with balanced LDSM/HMMA scheduling and
+    cross-V-chunk V-load pipelining.
+
+    When ``arrive_empty_on_last_k16`` is set (final V-chunk ``vc=3``), arrives
+    on ``empty_mbar_ptr`` immediately after ``k16=3`` unpacks the last V words
+    so IO warps begin prefetching tile ``ci+2`` ahead of the final HMMAs and
+    accumulator scale-accumulate FFMAs.
+    """
+    two = cutlass.const_expr(n_hg == 2)
+    g0_base = w_fp8_addr + Int32(slot * w16_vc)
+    g1_base = g0_base + Int32(w16_group)
+    v_warp_base = v_lane_base + Int32(vc * v_chunk)
+
+    xv0_0_0, xv0_0_1, xv0_0_2, xv0_0_3 = (
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+    )
+    xv0_1_0, xv0_1_1, xv0_1_2, xv0_1_3 = (
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+    )
+    xv1_0_0, xv1_0_1, xv1_0_2, xv1_0_3 = (
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+    )
+    xv1_1_0, xv1_1_1, xv1_1_2, xv1_1_3 = (
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+    )
+
+    for k16 in cutlass.range_constexpr(4):
+        a_off = a_row_off + Int32(k16 * 32)
+        a00, a01, a02, a03 = ldmatrix_m8n8x4_b16(g0_base + a_off)
+        b0_lo, b0_hi = _cvt_e4m3x4_to_f16x2_pair(r0_cur)
+        b1_lo, b1_hi = _cvt_e4m3x4_to_f16x2_pair(r1_cur)
+        if cutlass.const_expr(k16 + 1 < 4):
+            r0_nxt, r1_nxt = ldmatrix_m16n16x1_trans_b8(
+                v_warp_base + Int32((k16 + 1) * 16 * kv_smem_stride)
+            )
+        elif cutlass.const_expr(prefetch_next_vc):
+            r0_nxt, r1_nxt = ldmatrix_m16n16x1_trans_b8(
+                v_lane_base + Int32((vc + 1) * v_chunk)
+            )
+        else:
+            if cutlass.const_expr(arrive_empty_on_last_k16):
+                cute.arch.fence_view_async_shared()
+                cute.arch.mbarrier_arrive(empty_mbar_ptr)
+            r0_nxt, r1_nxt = r0_cur, r1_cur
+        xv0_0_0, xv0_0_1, xv0_0_2, xv0_0_3 = _mma_m16n8k16_f32_f16(
+            xv0_0_0,
+            xv0_0_1,
+            xv0_0_2,
+            xv0_0_3,
+            a00,
+            a01,
+            a02,
+            a03,
+            b0_lo,
+            b0_hi,
+        )
+        xv0_1_0, xv0_1_1, xv0_1_2, xv0_1_3 = _mma_m16n8k16_f32_f16(
+            xv0_1_0,
+            xv0_1_1,
+            xv0_1_2,
+            xv0_1_3,
+            a00,
+            a01,
+            a02,
+            a03,
+            b1_lo,
+            b1_hi,
+        )
+        if cutlass.const_expr(two):
+            a10, a11, a12, a13 = ldmatrix_m8n8x4_b16(g1_base + a_off)
+            xv1_0_0, xv1_0_1, xv1_0_2, xv1_0_3 = _mma_m16n8k16_f32_f16(
+                xv1_0_0,
+                xv1_0_1,
+                xv1_0_2,
+                xv1_0_3,
+                a10,
+                a11,
+                a12,
+                a13,
+                b0_lo,
+                b0_hi,
+            )
+            xv1_1_0, xv1_1_1, xv1_1_2, xv1_1_3 = _mma_m16n8k16_f32_f16(
+                xv1_1_0,
+                xv1_1_1,
+                xv1_1_2,
+                xv1_1_3,
+                a10,
+                a11,
+                a12,
+                a13,
+                b1_lo,
+                b1_hi,
+            )
+        r0_cur, r1_cur = r0_nxt, r1_nxt
+
+    _pv_accum_vc_glm_next_mg2(
+        acc0_frag,
+        acc1_frag,
+        xv0_0_0,
+        xv0_0_1,
+        xv0_0_2,
+        xv0_0_3,
+        xv0_1_0,
+        xv0_1_1,
+        xv0_1_2,
+        xv0_1_3,
+        xv1_0_0,
+        xv1_0_1,
+        xv1_0_2,
+        xv1_0_3,
+        xv1_1_0,
+        xv1_1_1,
+        xv1_1_2,
+        xv1_1_3,
+        sc0_pk,
+        sc1_pk,
+        vc=vc,
+        n_hg=n_hg,
+        valid_hpb=valid_hpb,
+    )
+    return r0_cur, r1_cur
+
+
+@cute.jit
+def _run_glm_next_fp8_pipelined(
+    topk_row: cute.Tensor,
+    q_fp8_g0: Int32,
+    q_fp8_g1: Int32,
+    q_sc_g0_addr: Int32,
+    q_sc_g1_addr: Int32,
+    kv_fp8_addr: Int32,
+    kv_fp8_buf: Int32,
+    reduce_addr: Int32,
+    w_fp8_addr: Int32,
+    w_head_sc_base: Int32,
+    mbar_base,
+    acc0_frag: cute.Tensor,
+    acc1_frag: cute.Tensor,
+    gsum0_frag: cute.Tensor,
+    gsum1_frag: cute.Tensor,
+    gmax0_frag: cute.Tensor,
+    gmax1_frag: cute.Tensor,
+    sm_scale_log2: Float32,
+    section_len: Int32,
+    loop_tiles: Int32,
+    warp_first_cand: Int32,
+    warp_id: Int32,
+    lane: Int32,
+    *,
+    num_scales: cutlass.Constexpr,
+    quant_tile: cutlass.Constexpr,
+    n_v_chunks: cutlass.Constexpr,
+    hpb: cutlass.Constexpr,
+    n_acc_tiles: cutlass.Constexpr,
+    kv_smem_stride: cutlass.Constexpr,
+    q_nope_stride: cutlass.Constexpr,
+    reduce_group_bytes: cutlass.Constexpr,
+    n_buf: cutlass.Constexpr,
+    num_threads: cutlass.Constexpr,
+    barrier_id: cutlass.Constexpr,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+    skip_scale: cutlass.Constexpr = False,
+):
+    """Register-recycled, zero-spill GLM_NEXT FP8 prefill loop.
+
+    Stacks register recycling and latency hiding onto single-pass FP16 HMMA
+    XV-NoPE while preserving a >100% tile IO prefetch window:
+      - Preloads per-head Q block scales once into registers (4 LDS.128 for mg2,
+        2 for mg1), eliminating 16 SMEM scale loads per tile in QK.
+      - Prefetches per-lane candidate indices before QK so global/L2 index
+        latency hides behind all 32 FP8 QK MMAs, and hoists inline K/V scales
+        from QK through NaN-safe bitwise masking in S3 into XV-NoPE (zero V
+        scale SMEM reloads).
+      - Pipelines ``ldmatrix`` across all 16 k32 steps of FP8 QK.
+      - Packs Pair-1 FP16x2 weights into 8 Uint32 registers before Pair-0 PV on
+        mg2 (reclaiming all 32 ``pv`` and 16 ``inv`` registers before PV and
+        reducing the inter-pair barrier window to 8 ``STS.32`` stores); on mg1
+        stages all 4 V-chunks simultaneously in ``w_fp8`` (3 math BARs/tile and
+        continuous cross-V-chunk V-load pipelining across all 4 V-chunks).
+      - Releases ``empty[buf]`` immediately when ``vc=3, k16=3`` unpacks the
+        final V words from ``kv_fp8[buf]`` (ahead of the final HMMAs and
+        accumulator scale-accumulate FFMAs).
+    """
+    two = cutlass.const_expr(n_hg == 2)
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    all_4_w_slots = cutlass.const_expr(n_hg == 1)
+    bar_kw = dict(barrier_id=barrier_id, number_of_threads=num_threads)
+
+    gid = lane >> Int32(2)
+    tid4 = lane & Int32(3)
+    quad_base = gid << Int32(2)
+    cand_e0 = warp_id * Int32(8) + tid4 * Int32(2)
+    cand_e1 = cand_e0 + Int32(1)
+    wcol_e0 = (
+        (cand_e0 & ~Int32(15))
+        + ((cand_e0 & Int32(2)) << Int32(2))
+        + ((cand_e0 & Int32(12)) >> Int32(1))
+    )
+    wcol_bytes = wcol_e0 * Int32(2)
+
+    w16_stride = 144
+    w16_group = hpb * w16_stride
+    w16_vc = n_hg * w16_group
+    sc_g1_bytes = n_v_chunks * 8 * 32
+    row0_off = gid * Int32(w16_stride) + wcol_bytes
+    row1_off = (gid + Int32(8)) * Int32(w16_stride) + wcol_bytes
+    a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
+    a_col = (lane >> Int32(4)) * Int32(16)
+    a_row_off = a_row * Int32(w16_stride) + a_col
+    row_lane = lane & Int32(15)
+    v_lane_off = row_lane * Int32(kv_smem_stride) + warp_id * Int32(16)
+
+    # Preload per-head Q block scales once into registers.
+    qs00_u0, qs00_u1, qs00_u2, qs00_u3 = ld_shared_v4_u32(
+        q_sc_g0_addr + gid * Int32(16)
+    )
+    qsc00_all = (
+        _u32_to_f32(qs00_u0),
+        _u32_to_f32(qs00_u1),
+        _u32_to_f32(qs00_u2),
+        _u32_to_f32(qs00_u3),
+    )
+    if cutlass.const_expr(hi0):
+        qs01_u0, qs01_u1, qs01_u2, qs01_u3 = ld_shared_v4_u32(
+            q_sc_g0_addr + (gid + Int32(8)) * Int32(16)
+        )
+        qsc01_all = (
+            _u32_to_f32(qs01_u0),
+            _u32_to_f32(qs01_u1),
+            _u32_to_f32(qs01_u2),
+            _u32_to_f32(qs01_u3),
+        )
+    else:
+        qsc01_all = (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
+    if cutlass.const_expr(two):
+        qs10_u0, qs10_u1, qs10_u2, qs10_u3 = ld_shared_v4_u32(
+            q_sc_g1_addr + gid * Int32(16)
+        )
+        qs11_u0, qs11_u1, qs11_u2, qs11_u3 = ld_shared_v4_u32(
+            q_sc_g1_addr + (gid + Int32(8)) * Int32(16)
+        )
+        qsc10_all = (
+            _u32_to_f32(qs10_u0),
+            _u32_to_f32(qs10_u1),
+            _u32_to_f32(qs10_u2),
+            _u32_to_f32(qs10_u3),
+        )
+        qsc11_all = (
+            _u32_to_f32(qs11_u0),
+            _u32_to_f32(qs11_u1),
+            _u32_to_f32(qs11_u2),
+            _u32_to_f32(qs11_u3),
+        )
+    else:
+        qsc10_all = (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
+        qsc11_all = (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
+
+    for lc in cutlass.range(loop_tiles, unroll=1):
+        ci = Int32(lc)
+        buf = ci & Int32(1)
+        kv_fp8_b = kv_fp8_addr + buf * kv_fp8_buf
+        v_lane_base = kv_fp8_b + v_lane_off
+
+        split_start = ci * Int32(_CAND_WINDOW)
+        split_end = split_start + Int32(_CAND_WINDOW)
+        if split_end > section_len:
+            split_end = section_len
+        idx_ptr = get_ptr_as_int64(topk_row, split_start)
+
+        # Prefetch candidate indices before QK so GMEM/L2 latency hides behind QK.
+        idx0 = Int32(-1)
+        if split_start + cand_e0 < split_end:
+            idx0 = _ld_global_index_i32(idx_ptr, cand_e0, coherent_loads=coherent_loads)
+        idx1 = Int32(-1)
+        if split_start + cand_e1 < split_end:
+            idx1 = _ld_global_index_i32(idx_ptr, cand_e1, coherent_loads=coherent_loads)
+
+        # --- S1: pipelined FP8 QK-NoPE + hoisted inline K/V scales ---
+        (
+            qk00,
+            qk01,
+            qk02,
+            qk03,
+            qk10,
+            qk11,
+            qk12,
+            qk13,
+            k0u0,
+            k0u1,
+            k0u2,
+            k0u3,
+            k1u0,
+            k1u1,
+            k1u2,
+            k1u3,
+        ) = _s1_qk_nope_glm_next_mg2_pipelined(
+            q_fp8_g0,
+            q_fp8_g1,
+            kv_fp8_b,
+            qsc00_all,
+            qsc01_all,
+            qsc10_all,
+            qsc11_all,
+            warp_first_cand,
+            lane,
+            num_scales=num_scales,
+            quant_tile=quant_tile,
+            q_nope_stride=q_nope_stride,
+            kv_smem_stride=kv_smem_stride,
+            n_hg=n_hg,
+            valid_hpb=valid_hpb,
+        )
+
+        # --- S3: mask QK, bitwise-zero hoisted K/V scales, zero invalid KV rows ---
+        (
+            qk00,
+            qk01,
+            qk02,
+            qk03,
+            qk10,
+            qk11,
+            qk12,
+            qk13,
+            vs0_0,
+            vs0_1,
+            vs0_2,
+            vs0_3,
+            vs1_0,
+            vs1_1,
+            vs1_2,
+            vs1_3,
+        ) = _s3_mask_glm_next_mg2_prefetched(
+            qk00,
+            qk01,
+            qk02,
+            qk03,
+            qk10,
+            qk11,
+            qk12,
+            qk13,
+            k0u0,
+            k0u1,
+            k0u2,
+            k0u3,
+            k1u0,
+            k1u1,
+            k1u2,
+            k1u3,
+            idx0,
+            idx1,
+            kv_fp8_b,
+            warp_first_cand,
+            sm_scale_log2,
+            lane,
+            kv_smem_stride=kv_smem_stride,
+            n_hg=n_hg,
+            valid_hpb=valid_hpb,
+            skip_scale=skip_scale,
+        )
+
+        # --- S4: online softmax (BAR 1) ---
+        _s4_store_warp_max_glm_next_mg2(
+            qk00,
+            qk01,
+            qk02,
+            qk03,
+            qk10,
+            qk11,
+            qk12,
+            qk13,
+            reduce_addr,
+            warp_id,
+            lane,
+            hpb=hpb,
+            reduce_group_bytes=reduce_group_bytes,
+            n_hg=n_hg,
+            valid_hpb=valid_hpb,
+        )
+        cute.arch.barrier(**bar_kw)
+
+        ngm00, ngm01, ngm10, ngm11, alpha00, alpha01, alpha10, alpha11 = (
+            _s4_reduce_bmax_alpha_glm_next_mg2(
+                gmax0_frag,
+                gmax1_frag,
+                gsum0_frag,
+                gsum1_frag,
+                reduce_addr,
+                lane,
+                hpb=hpb,
+                reduce_group_bytes=reduce_group_bytes,
+                n_hg=n_hg,
+                valid_hpb=valid_hpb,
+                is_first_tile=False,
+            )
+        )
+        if cutlass.const_expr(hi0):
+            if fmin_f32(alpha00, alpha01) < Float32(1.0):
+                for at in cutlass.range_constexpr(n_acc_tiles):
+                    acc0_frag[at * 4 + 0] = acc0_frag[at * 4 + 0] * alpha00
+                    acc0_frag[at * 4 + 1] = acc0_frag[at * 4 + 1] * alpha00
+                    acc0_frag[at * 4 + 2] = acc0_frag[at * 4 + 2] * alpha01
+                    acc0_frag[at * 4 + 3] = acc0_frag[at * 4 + 3] * alpha01
+        else:
+            if alpha00 < Float32(1.0):
+                for at in cutlass.range_constexpr(n_acc_tiles):
+                    acc0_frag[at * 4 + 0] = acc0_frag[at * 4 + 0] * alpha00
+                    acc0_frag[at * 4 + 1] = acc0_frag[at * 4 + 1] * alpha00
+        if cutlass.const_expr(two):
+            if fmin_f32(alpha10, alpha11) < Float32(1.0):
+                for at in cutlass.range_constexpr(n_acc_tiles):
+                    acc1_frag[at * 4 + 0] = acc1_frag[at * 4 + 0] * alpha10
+                    acc1_frag[at * 4 + 1] = acc1_frag[at * 4 + 1] * alpha10
+                    acc1_frag[at * 4 + 2] = acc1_frag[at * 4 + 2] * alpha11
+                    acc1_frag[at * 4 + 3] = acc1_frag[at * 4 + 3] * alpha11
+
+        p00 = _exp2_approx_ftz_f32(qk00 - ngm00)
+        p01 = _exp2_approx_ftz_f32(qk01 - ngm00)
+        gsum0_frag[0] = gsum0_frag[0] + (p00 + p01)
+        if cutlass.const_expr(hi0):
+            p02 = _exp2_approx_ftz_f32(qk02 - ngm01)
+            p03 = _exp2_approx_ftz_f32(qk03 - ngm01)
+            gsum0_frag[1] = gsum0_frag[1] + (p02 + p03)
+        else:
+            p02, p03 = Float32(0.0), Float32(0.0)
+        if cutlass.const_expr(two):
+            p10 = _exp2_approx_ftz_f32(qk10 - ngm10)
+            p11 = _exp2_approx_ftz_f32(qk11 - ngm10)
+            p12 = _exp2_approx_ftz_f32(qk12 - ngm11)
+            p13 = _exp2_approx_ftz_f32(qk13 - ngm11)
+            gsum1_frag[0] = gsum1_frag[0] + (p10 + p11)
+            gsum1_frag[1] = gsum1_frag[1] + (p12 + p13)
+        else:
+            p10, p11, p12, p13 = (
+                Float32(0.0),
+                Float32(0.0),
+                Float32(0.0),
+                Float32(0.0),
+            )
+
+        # --- S6a: compute pv = p * vs once and stage packed BF16x2 absmax (BAR 2) ---
+        vs0_t = (vs0_0, vs0_1, vs0_2, vs0_3)
+        vs1_t = (vs1_0, vs1_1, vs1_2, vs1_3)
+        pv00_0, pv00_1 = [], []
+        pv01_0, pv01_1 = [], []
+        pv10_0, pv10_1 = [], []
+        pv11_0, pv11_1 = [], []
+        for vc in cutlass.range_constexpr(n_v_chunks):
+            vs0 = vs0_t[vc]
+            vs1 = vs1_t[vc]
+            a0 = p00 * vs0
+            a1 = p01 * vs1
+            pv00_0.append(a0)
+            pv00_1.append(a1)
+            m00 = fmax_f32(fabs_f32(a0), fabs_f32(a1))
+            if cutlass.const_expr(hi0):
+                b0 = p02 * vs0
+                b1 = p03 * vs1
+                pv01_0.append(b0)
+                pv01_1.append(b1)
+                m01 = fmax_f32(fabs_f32(b0), fabs_f32(b1))
+            else:
+                pv01_0.append(Float32(0.0))
+                pv01_1.append(Float32(0.0))
+                m01 = Float32(0.0)
+            p0_pk = _pack_f32x2_to_bf16x2(m00, m01)
+            p0_pk = _max_bf16x2(p0_pk, cute.arch.shuffle_sync_bfly(p0_pk, offset=2))
+            p0_pk = _max_bf16x2(p0_pk, cute.arch.shuffle_sync_bfly(p0_pk, offset=1))
+            slot_off = (Int32(vc * 8) + (gid ^ Int32(vc))) * Int32(32) + warp_id * Int32(4)
+            if tid4 == Int32(0):
+                st_shared_u32(w_head_sc_base + slot_off, p0_pk)
+            if cutlass.const_expr(two):
+                c0 = p10 * vs0
+                c1 = p11 * vs1
+                d0 = p12 * vs0
+                d1 = p13 * vs1
+                pv10_0.append(c0)
+                pv10_1.append(c1)
+                pv11_0.append(d0)
+                pv11_1.append(d1)
+                m10 = fmax_f32(fabs_f32(c0), fabs_f32(c1))
+                m11 = fmax_f32(fabs_f32(d0), fabs_f32(d1))
+                p1_pk = _pack_f32x2_to_bf16x2(m10, m11)
+                p1_pk = _max_bf16x2(p1_pk, cute.arch.shuffle_sync_bfly(p1_pk, offset=2))
+                p1_pk = _max_bf16x2(p1_pk, cute.arch.shuffle_sync_bfly(p1_pk, offset=1))
+                if tid4 == Int32(0):
+                    st_shared_u32(w_head_sc_base + Int32(sc_g1_bytes) + slot_off, p1_pk)
+            else:
+                pv10_0.append(Float32(0.0))
+                pv10_1.append(Float32(0.0))
+                pv11_0.append(Float32(0.0))
+                pv11_1.append(Float32(0.0))
+        cute.arch.barrier(**bar_kw)
+
+        # --- S6b: reduce w_head_sc, pack all 4 V-chunks (BAR 3) ---
+        my_sc0_pk, my_sc1_pk, my_i00, my_i01, my_i10, my_i11 = (
+            _s6b_reduce_wsc_glm_next_mg2(
+                w_head_sc_base,
+                gid,
+                tid4,
+                sc_g1_bytes=sc_g1_bytes,
+                n_hg=n_hg,
+                valid_hpb=valid_hpb,
+            )
+        )
+        sc0_pk_list = []
+        sc1_pk_list = []
+        w16_p1 = []
+        for vc in cutlass.range_constexpr(n_v_chunks):
+            src_lane = quad_base + Int32(vc)
+            sc0_pk = cute.arch.shuffle_sync(my_sc0_pk, src_lane)
+            sc0_pk_list.append(sc0_pk)
+            i00 = cute.arch.shuffle_sync(my_i00, src_lane)
+            w00 = _cvt_f32x2_to_f16x2(pv00_0[vc] * i00, pv00_1[vc] * i00)
+            w01 = Uint32(0)
+            if cutlass.const_expr(hi0):
+                i01 = cute.arch.shuffle_sync(my_i01, src_lane)
+                w01 = _cvt_f32x2_to_f16x2(pv01_0[vc] * i01, pv01_1[vc] * i01)
+            sc1_pk = Uint32(0)
+            w10 = Uint32(0)
+            w11 = Uint32(0)
+            if cutlass.const_expr(two):
+                sc1_pk = cute.arch.shuffle_sync(my_sc1_pk, src_lane)
+                i10 = cute.arch.shuffle_sync(my_i10, src_lane)
+                i11 = cute.arch.shuffle_sync(my_i11, src_lane)
+                w10 = _cvt_f32x2_to_f16x2(pv10_0[vc] * i10, pv10_1[vc] * i10)
+                w11 = _cvt_f32x2_to_f16x2(pv11_0[vc] * i11, pv11_1[vc] * i11)
+            sc1_pk_list.append(sc1_pk)
+            if cutlass.const_expr(all_4_w_slots or vc < 2):
+                _store_w16_slot_glm_next_mg2(
+                    w_fp8_addr,
+                    row0_off,
+                    row1_off,
+                    w00,
+                    w01,
+                    w10,
+                    w11,
+                    slot=vc,
+                    w16_group=w16_group,
+                    w16_vc=w16_vc,
+                    n_hg=n_hg,
+                    valid_hpb=valid_hpb,
+                )
+            else:
+                w16_p1.append((w00, w01, w10, w11))
+        cute.arch.barrier(**bar_kw)
+
+        # --- PV: all 4 V-chunks with early empty[buf] release on vc=3, k16=3 ---
+        empty_mbar_ptr = mbar_base + Int32(n_buf) + buf
+        r0_cur, r1_cur = ldmatrix_m16n16x1_trans_b8(v_lane_base)
+        r0_cur, r1_cur = _pv_one_vc_cross_glm_next_mg2(
+            acc0_frag,
+            acc1_frag,
+            w_fp8_addr,
+            v_lane_base,
+            a_row_off,
+            r0_cur,
+            r1_cur,
+            sc0_pk_list[0],
+            sc1_pk_list[0],
+            empty_mbar_ptr,
+            vc=0,
+            slot=0,
+            v_chunk=quant_tile,
+            w16_group=w16_group,
+            w16_vc=w16_vc,
+            kv_smem_stride=kv_smem_stride,
+            prefetch_next_vc=True,
+            arrive_empty_on_last_k16=False,
+            n_hg=n_hg,
+            valid_hpb=valid_hpb,
+        )
+        r0_cur, r1_cur = _pv_one_vc_cross_glm_next_mg2(
+            acc0_frag,
+            acc1_frag,
+            w_fp8_addr,
+            v_lane_base,
+            a_row_off,
+            r0_cur,
+            r1_cur,
+            sc0_pk_list[1],
+            sc1_pk_list[1],
+            empty_mbar_ptr,
+            vc=1,
+            slot=1,
+            v_chunk=quant_tile,
+            w16_group=w16_group,
+            w16_vc=w16_vc,
+            kv_smem_stride=kv_smem_stride,
+            prefetch_next_vc=all_4_w_slots,
+            arrive_empty_on_last_k16=False,
+            n_hg=n_hg,
+            valid_hpb=valid_hpb,
+        )
+
+        if cutlass.const_expr(not all_4_w_slots):
+            cute.arch.barrier(**bar_kw)
+            for sub in cutlass.range_constexpr(2):
+                w00_s, w01_s, w10_s, w11_s = w16_p1[sub]
+                _store_w16_slot_glm_next_mg2(
+                    w_fp8_addr,
+                    row0_off,
+                    row1_off,
+                    w00_s,
+                    w01_s,
+                    w10_s,
+                    w11_s,
+                    slot=sub,
+                    w16_group=w16_group,
+                    w16_vc=w16_vc,
+                    n_hg=n_hg,
+                    valid_hpb=valid_hpb,
+                )
+            cute.arch.barrier(**bar_kw)
+            r0_cur, r1_cur = ldmatrix_m16n16x1_trans_b8(
+                v_lane_base + Int32(2 * quant_tile)
+            )
+
+        slot_vc2 = cutlass.const_expr(2 if all_4_w_slots else 0)
+        slot_vc3 = cutlass.const_expr(3 if all_4_w_slots else 1)
+        r0_cur, r1_cur = _pv_one_vc_cross_glm_next_mg2(
+            acc0_frag,
+            acc1_frag,
+            w_fp8_addr,
+            v_lane_base,
+            a_row_off,
+            r0_cur,
+            r1_cur,
+            sc0_pk_list[2],
+            sc1_pk_list[2],
+            empty_mbar_ptr,
+            vc=2,
+            slot=slot_vc2,
+            v_chunk=quant_tile,
+            w16_group=w16_group,
+            w16_vc=w16_vc,
+            kv_smem_stride=kv_smem_stride,
+            prefetch_next_vc=True,
+            arrive_empty_on_last_k16=False,
+            n_hg=n_hg,
+            valid_hpb=valid_hpb,
+        )
+        _pv_one_vc_cross_glm_next_mg2(
+            acc0_frag,
+            acc1_frag,
+            w_fp8_addr,
+            v_lane_base,
+            a_row_off,
+            r0_cur,
+            r1_cur,
+            sc0_pk_list[3],
+            sc1_pk_list[3],
+            empty_mbar_ptr,
+            vc=3,
+            slot=slot_vc3,
+            v_chunk=quant_tile,
+            w16_group=w16_group,
+            w16_vc=w16_vc,
+            kv_smem_stride=kv_smem_stride,
+            prefetch_next_vc=False,
+            arrive_empty_on_last_k16=True,
+            n_hg=n_hg,
+            valid_hpb=valid_hpb,
+        )
+
+        next_lc = ci + Int32(1)
+        if next_lc < loop_tiles:
+            next_phase = (next_lc >> Int32(1)) & Int32(1)
+            cute.arch.mbarrier_wait(
+                mbar_base + (next_lc & Int32(1)), phase=next_phase
+            )
+
+
+
+
+@cute.jit
 def s1_qk_nope_glm_mg2(
     qk0,
     qk1,
@@ -6013,6 +8256,11 @@ class UnifiedPrefillMGKernel:
         use_pdl=False,
         fuse_q_rope=False,
         q_angles_stride0=64,
+        swa32_pipe=False,
+        dsv41_blk320=False,
+        fuse_mxfp8_out=False,
+        mxfp8_heads_per_group=0,
+        inv_rope_angles_stride0=64,
     ):
         self.traits = traits
         self.layout = layout
@@ -6051,12 +8299,28 @@ class UnifiedPrefillMGKernel:
         self.use_pdl = bool(use_pdl)
         self.fuse_q_rope = bool(fuse_q_rope)
         self.q_angles_stride_row = int(q_angles_stride0)
+        self.swa32_pipe = bool(swa32_pipe)
+        self.fuse_mxfp8_out = bool(fuse_mxfp8_out)
+        self.mxfp8_heads_per_group = int(mxfp8_heads_per_group)
+        self.inv_rope_angles_stride_row = int(inv_rope_angles_stride0)
         # MG head-group count (1 for heads==16, 2 for heads % 32 == 0). Derived
         # from the layout (heads_per_cta // hpb) and threaded as a compile-time
         # const so every group-1 op const_expr-elides for n_hg==1.
         self.mg_n_hg = int(layout.heads_per_cta // traits.hpb)
         self.math_threads = int(traits.math_threads)
-        self.block_threads = _PREFILL_BLOCK_THREADS
+        is_dsv41_bf16 = (
+            int(traits.model_type) == int(ModelType.DSV41)
+            and not bool(traits.fp8_internal)
+        )
+        self.dsv41_blk320 = bool(dsv41_blk320 and is_dsv41_bf16)
+        self.io_threads = (
+            _PREFILL_DSV41_IO_THREADS if self.dsv41_blk320 else _PREFILL_IO_THREADS
+        )
+        self.block_threads = (
+            _PREFILL_DSV41_BLOCK_THREADS
+            if self.dsv41_blk320
+            else _PREFILL_BLOCK_THREADS
+        )
         # H32 register-pool policy: give the CUTLASS 4.6 DSV4 FP8 trace eight
         # more math-warp registers while returning the same amount from the IO
         # warpgroup. Keep the budget pinned to the exact topk512 specialization;
@@ -6266,6 +8530,206 @@ class UnifiedPrefillMGKernel:
             use_pdl=self.use_pdl,
         )
 
+    @cute.jit
+    def call_single_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_mxfp8_values: cute.Tensor,
+        out_mxfp8_scale_mma: cute.Tensor,
+        inv_rope_angles: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        m_tiles: Int32,
+        values_stride_t: Int64,
+        values_stride_g: Int64,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel_single_mxfp8(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            out_mxfp8_values,
+            out_mxfp8_scale_mma,
+            inv_rope_angles,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            m_tiles,
+            values_stride_t,
+            values_stride_g,
+        ).launch(
+            grid=(num_tokens * Int32(self.replicate_h), 1, 1),
+            block=[self.block_threads, 1, 1],
+            min_blocks_per_mp=1,
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.jit
+    def call_dual_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_mxfp8_values: cute.Tensor,
+        out_mxfp8_scale_mma: cute.Tensor,
+        inv_rope_angles: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        extra_kv_cache_u8: cute.Tensor,
+        extra_indices: cute.Tensor,
+        extra_topk_length: cute.Tensor,
+        stride_extra_kv_block: Int64,
+        m_tiles: Int32,
+        values_stride_t: Int64,
+        values_stride_g: Int64,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel_dual_mxfp8(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            out_mxfp8_values,
+            out_mxfp8_scale_mma,
+            inv_rope_angles,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            extra_kv_cache_u8,
+            extra_indices,
+            extra_topk_length,
+            stride_extra_kv_block,
+            m_tiles,
+            values_stride_t,
+            values_stride_g,
+        ).launch(
+            grid=(num_tokens * Int32(self.replicate_h), 1, 1),
+            block=[self.block_threads, 1, 1],
+            min_blocks_per_mp=1,
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.jit
+    def call_single_rope_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_mxfp8_values: cute.Tensor,
+        out_mxfp8_scale_mma: cute.Tensor,
+        inv_rope_angles: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        q_angles: cute.Tensor,
+        m_tiles: Int32,
+        values_stride_t: Int64,
+        values_stride_g: Int64,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel_single_rope_mxfp8(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            out_mxfp8_values,
+            out_mxfp8_scale_mma,
+            inv_rope_angles,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            q_angles,
+            m_tiles,
+            values_stride_t,
+            values_stride_g,
+        ).launch(
+            grid=(num_tokens * Int32(self.replicate_h), 1, 1),
+            block=[self.block_threads, 1, 1],
+            min_blocks_per_mp=1,
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.jit
+    def call_dual_rope_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_mxfp8_values: cute.Tensor,
+        out_mxfp8_scale_mma: cute.Tensor,
+        inv_rope_angles: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        extra_kv_cache_u8: cute.Tensor,
+        extra_indices: cute.Tensor,
+        extra_topk_length: cute.Tensor,
+        stride_extra_kv_block: Int64,
+        q_angles: cute.Tensor,
+        m_tiles: Int32,
+        values_stride_t: Int64,
+        values_stride_g: Int64,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel_dual_rope_mxfp8(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            out_mxfp8_values,
+            out_mxfp8_scale_mma,
+            inv_rope_angles,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            extra_kv_cache_u8,
+            extra_indices,
+            extra_topk_length,
+            stride_extra_kv_block,
+            q_angles,
+            m_tiles,
+            values_stride_t,
+            values_stride_g,
+        ).launch(
+            grid=(num_tokens * Int32(self.replicate_h), 1, 1),
+            block=[self.block_threads, 1, 1],
+            min_blocks_per_mp=1,
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
     @cute.kernel
     def kernel(
         self,
@@ -6300,9 +8764,16 @@ class UnifiedPrefillMGKernel:
             topk_length,
             stride_kv_block,
             attn_sink,
+            kv_cache_u8,
+            kv_cache_u8,
+            attn_sink,
+            Int32(0),
+            Int64(0),
+            Int64(0),
             has_extra=False,
             row_xor=False,
             fuse_q_rope=False,
+            fuse_mxfp8_out=False,
         )
 
     @cute.kernel
@@ -6336,9 +8807,16 @@ class UnifiedPrefillMGKernel:
             topk_length,
             stride_kv_block,
             q_angles,
+            kv_cache_u8,
+            kv_cache_u8,
+            q_angles,
+            Int32(0),
+            Int64(0),
+            Int64(0),
             has_extra=False,
             row_xor=False,
             fuse_q_rope=True,
+            fuse_mxfp8_out=False,
         )
 
     @cute.kernel
@@ -6377,9 +8855,16 @@ class UnifiedPrefillMGKernel:
             extra_topk_length,
             stride_extra_kv_block,
             attn_sink,
+            kv_cache_u8,
+            kv_cache_u8,
+            attn_sink,
+            Int32(0),
+            Int64(0),
+            Int64(0),
             has_extra=True,
             row_xor=cutlass.const_expr(self.row_xor),
             fuse_q_rope=False,
+            fuse_mxfp8_out=False,
         )
 
     @cute.kernel
@@ -6417,9 +8902,214 @@ class UnifiedPrefillMGKernel:
             extra_topk_length,
             stride_extra_kv_block,
             q_angles,
+            kv_cache_u8,
+            kv_cache_u8,
+            q_angles,
+            Int32(0),
+            Int64(0),
+            Int64(0),
             has_extra=True,
             row_xor=cutlass.const_expr(self.row_xor),
             fuse_q_rope=True,
+            fuse_mxfp8_out=False,
+        )
+
+    @cute.kernel
+    def kernel_single_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_mxfp8_values: cute.Tensor,
+        out_mxfp8_scale_mma: cute.Tensor,
+        inv_rope_angles: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        m_tiles: Int32,
+        values_stride_t: Int64,
+        values_stride_g: Int64,
+    ):
+        self._body(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            q_all,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            stride_kv_block,
+            inv_rope_angles,
+            out_mxfp8_values,
+            out_mxfp8_scale_mma,
+            inv_rope_angles,
+            m_tiles,
+            values_stride_t,
+            values_stride_g,
+            has_extra=False,
+            row_xor=False,
+            fuse_q_rope=False,
+            fuse_mxfp8_out=True,
+        )
+
+    @cute.kernel
+    def kernel_dual_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_mxfp8_values: cute.Tensor,
+        out_mxfp8_scale_mma: cute.Tensor,
+        inv_rope_angles: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        extra_kv_cache_u8: cute.Tensor,
+        extra_indices: cute.Tensor,
+        extra_topk_length: cute.Tensor,
+        stride_extra_kv_block: Int64,
+        m_tiles: Int32,
+        values_stride_t: Int64,
+        values_stride_g: Int64,
+    ):
+        self._body(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            q_all,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            extra_kv_cache_u8,
+            extra_indices,
+            extra_topk_length,
+            stride_extra_kv_block,
+            inv_rope_angles,
+            out_mxfp8_values,
+            out_mxfp8_scale_mma,
+            inv_rope_angles,
+            m_tiles,
+            values_stride_t,
+            values_stride_g,
+            has_extra=True,
+            row_xor=cutlass.const_expr(self.row_xor),
+            fuse_q_rope=False,
+            fuse_mxfp8_out=True,
+        )
+
+    @cute.kernel
+    def kernel_single_rope_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_mxfp8_values: cute.Tensor,
+        out_mxfp8_scale_mma: cute.Tensor,
+        inv_rope_angles: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        q_angles: cute.Tensor,
+        m_tiles: Int32,
+        values_stride_t: Int64,
+        values_stride_g: Int64,
+    ):
+        self._body(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            q_all,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            stride_kv_block,
+            q_angles,
+            out_mxfp8_values,
+            out_mxfp8_scale_mma,
+            inv_rope_angles,
+            m_tiles,
+            values_stride_t,
+            values_stride_g,
+            has_extra=False,
+            row_xor=False,
+            fuse_q_rope=True,
+            fuse_mxfp8_out=True,
+        )
+
+    @cute.kernel
+    def kernel_dual_rope_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_mxfp8_values: cute.Tensor,
+        out_mxfp8_scale_mma: cute.Tensor,
+        inv_rope_angles: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        extra_kv_cache_u8: cute.Tensor,
+        extra_indices: cute.Tensor,
+        extra_topk_length: cute.Tensor,
+        stride_extra_kv_block: Int64,
+        q_angles: cute.Tensor,
+        m_tiles: Int32,
+        values_stride_t: Int64,
+        values_stride_g: Int64,
+    ):
+        self._body(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            q_all,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            extra_kv_cache_u8,
+            extra_indices,
+            extra_topk_length,
+            stride_extra_kv_block,
+            q_angles,
+            out_mxfp8_values,
+            out_mxfp8_scale_mma,
+            inv_rope_angles,
+            m_tiles,
+            values_stride_t,
+            values_stride_g,
+            has_extra=True,
+            row_xor=cutlass.const_expr(self.row_xor),
+            fuse_q_rope=True,
+            fuse_mxfp8_out=True,
         )
 
     @cute.jit
@@ -6440,10 +9130,17 @@ class UnifiedPrefillMGKernel:
         extra_topk_length: cute.Tensor,
         stride_extra_kv_block: Int64,
         q_angles: cute.Tensor,
+        out_mxfp8_values: cute.Tensor,
+        out_mxfp8_scale_mma: cute.Tensor,
+        inv_rope_angles: cute.Tensor,
+        m_tiles: Int32,
+        values_stride_t: Int64,
+        values_stride_g: Int64,
         *,
         has_extra: cutlass.Constexpr = False,
         row_xor: cutlass.Constexpr = False,
         fuse_q_rope: cutlass.Constexpr = False,
+        fuse_mxfp8_out: cutlass.Constexpr = False,
     ):
         t = self.traits
         L = self.layout
@@ -6594,20 +9291,28 @@ class UnifiedPrefillMGKernel:
 
         mbar_base = st.mbar.data_ptr()
         n_buf = int(L.kv_bufs)
+        use_swa32_pipe = cutlass.const_expr(
+            is_dsv41
+            and not dsv41_fp8_pv
+            and hybrid_dsv41_kv
+            and n_hg == 2
+            and self.swa32_pipe
+        )
         mbar_arrive_count = (
-            (min(int(t.bi), _PREFILL_IO_THREADS) + 31) // 32
+            (min(int(t.bi), int(self.io_threads)) + 31) // 32
             if (is_dsv41 and not dsv41_fp8_pv)
             else 1
         )
+        swa_full_arrive_count = 1 if use_swa32_pipe else mbar_arrive_count
         if tid == Int32(0):
             if cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
                 # Dedicated mbarriers for DSV4.1 BF16:
-                #   [0..1]: SWA full (IO arrive count = ceil(min(bi, io_threads)/32) = 2 warp leaders)
-                #   [2..4]: Indexed NVFP4 3-stage full
+                #   [0..1]: SWA full (1 warp leader for swa32_pipe, else 2 warp leaders)
+                #   [2..4]: Indexed NVFP4 3-stage full (2 warp leaders)
                 #   [5..7]: Indexed NVFP4 3-stage empty (math_threads)
-                #   [8..9]: SWA 2-stage empty for mg_n_hg==1 (math_threads)
+                #   [8..9]: SWA 2-stage empty (math_threads)
                 for s in cutlass.range_constexpr(2):
-                    cute.arch.mbarrier_init(mbar_base + s, Int32(mbar_arrive_count))
+                    cute.arch.mbarrier_init(mbar_base + s, Int32(swa_full_arrive_count))
                 for s in cutlass.range_constexpr(3):
                     cute.arch.mbarrier_init(
                         mbar_base + Int32(2 + s), Int32(mbar_arrive_count)
@@ -6635,12 +9340,15 @@ class UnifiedPrefillMGKernel:
             cute.arch.griddepcontrol_wait()
 
         section_len = Int32(topk_length[token_idx])
+        if cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
+            section_len = cute.arch.make_warp_uniform(section_len)
         if section_len < Int32(0):
             section_len = Int32(0)
         if section_len > Int32(self.topk):
             section_len = Int32(self.topk)
         is_empty_row = section_len == Int32(0)
         actual_tiles = (section_len + Int32(_CAND_WINDOW - 1)) // Int32(_CAND_WINDOW)
+        swa_sub_tiles = (section_len + Int32(31)) // Int32(32)
 
         # Dual-cache (has_extra) union: run only the exact valid tiles for both
         # sections (active_main_tiles = ceil(section_len/64), num_extra_tiles =
@@ -6697,10 +9405,22 @@ class UnifiedPrefillMGKernel:
             )
         else:
             q_angles_row = None
+        if cutlass.const_expr(fuse_mxfp8_out):
+            inv_rope_angles_row = cute.make_tensor(
+                inv_rope_angles.iterator
+                + token_idx.to(Int64) * Int64(self.inv_rope_angles_stride_row),
+                cute.make_layout(64),
+            )
+        else:
+            inv_rope_angles_row = None
         warp_first_cand = warp_id * Int32(8)
+        use_240_24_reg_budget = cutlass.const_expr(
+            self.use_h32_240_24_reg_budget
+            or (is_glm_next_fp8 and t.nt_per_warp_xv == 2 and not has_extra)
+        )
 
         if is_io:
-            if cutlass.const_expr(self.use_h32_240_24_reg_budget):
+            if cutlass.const_expr(use_240_24_reg_budget):
                 cute.arch.setmaxregister_decrease(_H32_IO_REGS)
             else:
                 cute.arch.setmaxregister_decrease(_IO_REGS)
@@ -6878,6 +9598,8 @@ class UnifiedPrefillMGKernel:
             elif cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
                 idx_slot_bytes = Int32(t.bi * 304)
                 swa_slot_bytes = Int32(t.bi * 544)
+                swa32_buf_bytes = Int32(_DSV41_SWA32_BUF_BYTES)
+                swa32_mask_base = kv_fp8_addr + Int32(_DSV41_SWA32_VALID_MASK_OFF)
                 idx_phys_offset = Int32(0)
                 if active_main_tiles > Int32(0):
                     if cutlass.const_expr(hybrid_dsv41_kv):
@@ -6887,7 +9609,117 @@ class UnifiedPrefillMGKernel:
                         if last_swa_buf == Int32(0):
                             idx_phys_offset = Int32(2)
 
-                if active_main_tiles > Int32(0):
+                if cutlass.const_expr(use_swa32_pipe):
+                    if swa_sub_tiles > Int32(0):
+                        # Lock-free 2x32 conflict-free 528B SWA sub-buffer pipeline:
+                        # buf 0 [0..16896), buf 1 [16896..33792), masks [33792..33800),
+                        # completely disjoint from Indexed Slot 2 [38912..58368).
+                        g_end_s0 = Int32(32)
+                        if g_end_s0 > section_len:
+                            g_end_s0 = section_len
+                        io_issue_gather_dsv41_swa32(
+                            kv_cache_u8,
+                            topk_row,
+                            kv_fp8_addr,
+                            swa32_mask_base,
+                            mbar_base,
+                            Int32(0),
+                            g_end_s0,
+                            Int32(self.page_block_size),
+                            stride_kv_block,
+                            io_lane,
+                            coherent_loads=self.use_pdl,
+                        )
+                        if swa_sub_tiles > Int32(1):
+                            g_end_s1 = Int32(64)
+                            if g_end_s1 > section_len:
+                                g_end_s1 = section_len
+                            io_issue_gather_dsv41_swa32(
+                                kv_cache_u8,
+                                topk_row,
+                                kv_fp8_addr + swa32_buf_bytes,
+                                swa32_mask_base + Int32(4),
+                                mbar_base + Int32(1),
+                                Int32(32),
+                                g_end_s1,
+                                Int32(self.page_block_size),
+                                stride_kv_block,
+                                io_lane,
+                                coherent_loads=self.use_pdl,
+                            )
+                        if swa_sub_tiles > Int32(2):
+                            for lc_io_s32 in cutlass.range(
+                                swa_sub_tiles - Int32(2), unroll=1
+                            ):
+                                done_s = Int32(lc_io_s32)
+                                b_s = done_s & Int32(1)
+                                p_s = (done_s >> Int32(1)) & Int32(1)
+                                cute.arch.mbarrier_wait(
+                                    mbar_base + Int32(8) + b_s, phase=p_s
+                                )
+                                next_s = done_s + Int32(2)
+                                g_start_s = next_s * Int32(32)
+                                g_end_s = g_start_s + Int32(32)
+                                if g_end_s > section_len:
+                                    g_end_s = section_len
+                                io_issue_gather_dsv41_swa32(
+                                    kv_cache_u8,
+                                    topk_row,
+                                    kv_fp8_addr + b_s * swa32_buf_bytes,
+                                    swa32_mask_base + b_s * Int32(4),
+                                    mbar_base + b_s,
+                                    g_start_s,
+                                    g_end_s,
+                                    Int32(self.page_block_size),
+                                    stride_kv_block,
+                                    io_lane,
+                                    coherent_loads=self.use_pdl,
+                                )
+                        if cutlass.const_expr(has_extra):
+                            if num_extra_tiles > Int32(0):
+                                # Slot 2 [38912..58368) is disjoint from BOTH SWA32
+                                # buffers [0..33800): prefetch Indexed tile 0 immediately!
+                                g_end_i0 = Int32(_CAND_WINDOW)
+                                if g_end_i0 > extra_section_len:
+                                    g_end_i0 = extra_section_len
+                                io_issue_gather_glm_mg(
+                                    extra_kv_cache_u8,
+                                    extra_row,
+                                    kv_fp8_addr + Int32(2) * idx_slot_bytes,
+                                    mbar_base + Int32(2),
+                                    Int32(0),
+                                    g_end_i0,
+                                    Int32(self.pbs_extra),
+                                    stride_extra_kv_block,
+                                    io_lane,
+                                    bi=t.bi,
+                                    kv_smem_stride=304,
+                                    io_threads=self.io_threads,
+                                    scale_format=t.scale_format,
+                                    fp8_rope=False,
+                                    has_rope=False,
+                                    dsv41=True,
+                                    dsv41_swa=False,
+                                    dsv41_fp8=False,
+                                    coherent_loads=self.use_pdl,
+                                )
+                                if num_extra_tiles > Int32(1):
+                                    # Wait for the live SWA32 buffers to be released
+                                    # (math fenced generic reads before arriving) so
+                                    # Indexed slots 0..1 [0..38912) can be refilled
+                                    # without any CTA-wide barrier(1).
+                                    last_s = swa_sub_tiles - Int32(1)
+                                    cute.arch.mbarrier_wait(
+                                        mbar_base + Int32(8) + (last_s & Int32(1)),
+                                        phase=(last_s >> Int32(1)) & Int32(1),
+                                    )
+                                    if swa_sub_tiles > Int32(1):
+                                        prev_s = swa_sub_tiles - Int32(2)
+                                        cute.arch.mbarrier_wait(
+                                            mbar_base + Int32(8) + (prev_s & Int32(1)),
+                                            phase=(prev_s >> Int32(1)) & Int32(1),
+                                        )
+                elif active_main_tiles > Int32(0):
                     g_end0 = Int32(_CAND_WINDOW)
                     if g_end0 > section_len:
                         g_end0 = section_len
@@ -6903,7 +9735,7 @@ class UnifiedPrefillMGKernel:
                         io_lane,
                         bi=t.bi,
                         kv_smem_stride=544,
-                        io_threads=_PREFILL_IO_THREADS,
+                        io_threads=self.io_threads,
                         scale_format=t.scale_format,
                         fp8_rope=False,
                         has_rope=False,
@@ -6938,7 +9770,7 @@ class UnifiedPrefillMGKernel:
                                         io_lane,
                                         bi=t.bi,
                                         kv_smem_stride=304,
-                                        io_threads=_PREFILL_IO_THREADS,
+                                        io_threads=self.io_threads,
                                         scale_format=t.scale_format,
                                         fp8_rope=False,
                                         has_rope=False,
@@ -6968,7 +9800,7 @@ class UnifiedPrefillMGKernel:
                                     io_lane,
                                     bi=t.bi,
                                     kv_smem_stride=544,
-                                    io_threads=_PREFILL_IO_THREADS,
+                                    io_threads=self.io_threads,
                                     scale_format=t.scale_format,
                                     fp8_rope=False,
                                     has_rope=False,
@@ -6995,7 +9827,7 @@ class UnifiedPrefillMGKernel:
                                 io_lane,
                                 bi=t.bi,
                                 kv_smem_stride=544,
-                                io_threads=_PREFILL_IO_THREADS,
+                                io_threads=self.io_threads,
                                 scale_format=t.scale_format,
                                 fp8_rope=False,
                                 has_rope=False,
@@ -7031,7 +9863,7 @@ class UnifiedPrefillMGKernel:
                                     io_lane,
                                     bi=t.bi,
                                     kv_smem_stride=544,
-                                    io_threads=_PREFILL_IO_THREADS,
+                                    io_threads=self.io_threads,
                                     scale_format=t.scale_format,
                                     fp8_rope=False,
                                     has_rope=False,
@@ -7064,7 +9896,7 @@ class UnifiedPrefillMGKernel:
                                     io_lane,
                                     bi=t.bi,
                                     kv_smem_stride=304,
-                                    io_threads=_PREFILL_IO_THREADS,
+                                    io_threads=self.io_threads,
                                     scale_format=t.scale_format,
                                     fp8_rope=False,
                                     has_rope=False,
@@ -7095,7 +9927,7 @@ class UnifiedPrefillMGKernel:
                                 io_lane,
                                 bi=t.bi,
                                 kv_smem_stride=304,
-                                io_threads=_PREFILL_IO_THREADS,
+                                io_threads=self.io_threads,
                                 scale_format=t.scale_format,
                                 fp8_rope=False,
                                 has_rope=False,
@@ -7124,7 +9956,7 @@ class UnifiedPrefillMGKernel:
                                 io_lane,
                                 bi=t.bi,
                                 kv_smem_stride=304,
-                                io_threads=_PREFILL_IO_THREADS,
+                                io_threads=self.io_threads,
                                 scale_format=t.scale_format,
                                 fp8_rope=False,
                                 has_rope=False,
@@ -7153,7 +9985,7 @@ class UnifiedPrefillMGKernel:
                                 io_lane,
                                 bi=t.bi,
                                 kv_smem_stride=304,
-                                io_threads=_PREFILL_IO_THREADS,
+                                io_threads=self.io_threads,
                                 scale_format=t.scale_format,
                                 fp8_rope=False,
                                 has_rope=False,
@@ -7191,7 +10023,7 @@ class UnifiedPrefillMGKernel:
                                     io_lane,
                                     bi=t.bi,
                                     kv_smem_stride=304,
-                                    io_threads=_PREFILL_IO_THREADS,
+                                    io_threads=self.io_threads,
                                     scale_format=t.scale_format,
                                     fp8_rope=False,
                                     has_rope=False,
@@ -7363,7 +10195,7 @@ class UnifiedPrefillMGKernel:
                     )
 
         else:
-            if cutlass.const_expr(self.use_h32_240_24_reg_budget):
+            if cutlass.const_expr(use_240_24_reg_budget):
                 cute.arch.setmaxregister_increase(_H32_MATH_REGS)
             else:
                 cute.arch.setmaxregister_increase(_MATH_REGS)
@@ -7641,7 +10473,56 @@ class UnifiedPrefillMGKernel:
                             idx_phys_offset = Int32(2)
 
                 # ---- SWA tiles ----
-                if active_main_tiles > Int32(0):
+                if cutlass.const_expr(use_swa32_pipe):
+                    if swa_sub_tiles > Int32(0):
+                        swa32_buf_bytes = Int32(_DSV41_SWA32_BUF_BYTES)
+                        swa32_mask_base = kv_fp8_addr + Int32(
+                            _DSV41_SWA32_VALID_MASK_OFF
+                        )
+                        for lc_s32 in cutlass.range(swa_sub_tiles, unroll=1):
+                            ci_s32 = Int32(lc_s32)
+                            buf_s32 = ci_s32 & Int32(1)
+                            phase_s32 = (ci_s32 >> Int32(1)) & Int32(1)
+                            cute.arch.mbarrier_wait(
+                                mbar_base + buf_s32, phase=phase_s32
+                            )
+                            valid_mask_s32 = ld_shared_u32(
+                                swa32_mask_base + buf_s32 * Int32(4)
+                            )
+                            _run_dsv41_bf16_swa32_subtile(
+                                q_nope_bf16_g0,
+                                q_nope_bf16_g1,
+                                kv_fp8_addr + buf_s32 * swa32_buf_bytes,
+                                valid_mask_s32,
+                                reduce_addr,
+                                w_fp8_addr,
+                                acc0_frag,
+                                acc1_frag,
+                                gsum0_frag,
+                                gsum1_frag,
+                                gmax0_frag,
+                                gmax1_frag,
+                                sm_scale_log2,
+                                warp_id,
+                                lane,
+                                n_v_chunks=t.n_v_chunks,
+                                quant_tile=t.quant_tile,
+                                nt_per_warp_xv=t.nt_per_warp_xv,
+                                n_acc_tiles=n_acc_tiles,
+                                bi=t.bi,
+                                hpb=t.hpb,
+                                q_nope_bf16_stride=L.q_nope_bf16_stride,
+                                sm_p_full_stride=L.sm_p_full_stride,
+                                reduce_group_bytes=L.reduce_group_bytes,
+                                math_threads=self.math_threads,
+                            )
+                            # #200 WAR fence: ensure generic SMEM reads complete
+                            # before async TMA reuse of SWA sub-buffer or Indexed slots.
+                            cute.arch.fence_view_async_shared()
+                            cute.arch.mbarrier_arrive(
+                                mbar_base + Int32(8) + buf_s32
+                            )
+                elif active_main_tiles > Int32(0):
                     if cutlass.const_expr(not hybrid_dsv41_kv and self.swa_pipe):
                         # 2-stage register-recycled SWA MXFP8 pipeline:
                         # Prologue: wait(buf 0, phase 0) -> QK(0) -> S3(0) -> S4_max(0) + BAR(3).
@@ -7922,17 +10803,18 @@ class UnifiedPrefillMGKernel:
                                 swa=True,
                                 n_hg=n_hg,
                             )
+                            cute.arch.fence_view_async_shared()
                             if cutlass.const_expr(hybrid_dsv41_kv):
                                 cute.arch.barrier(
                                     barrier_id=1, number_of_threads=self.block_threads
                                 )
                             else:
-                                cute.arch.fence_view_async_shared()
                                 cute.arch.mbarrier_arrive(
                                     mbar_base + Int32(8) + buf_swa
                                 )
                     if cutlass.const_expr(not hybrid_dsv41_kv and has_extra):
                         if num_extra_tiles > Int32(0):
+                            cute.arch.fence_view_async_shared()
                             cute.arch.barrier(
                                 barrier_id=1, number_of_threads=self.block_threads
                             )
@@ -8183,6 +11065,55 @@ class UnifiedPrefillMGKernel:
                                 acc1_frag[at * 4 + 1] = acc1_ep[at][1]
                                 acc1_frag[at * 4 + 2] = acc1_ep[at][2]
                                 acc1_frag[at * 4 + 3] = acc1_ep[at][3]
+            elif cutlass.const_expr(
+                is_glm_next_fp8 and t.nt_per_warp_xv == 2 and not has_extra
+            ):
+                if loop_tiles > Int32(0):
+                    q_sc_g0_addr = shared_ptr_to_u32(q_sc_g0.iterator)
+                    q_sc_g1_addr = shared_ptr_to_u32(q_sc_g1.iterator)
+                    w_head_sc_base = shared_ptr_to_u32(w_head_sc_view_all.iterator)
+                    _run_glm_next_fp8_pipelined(
+                        topk_row,
+                        q_fp8_g0,
+                        q_fp8_g1,
+                        q_sc_g0_addr,
+                        q_sc_g1_addr,
+                        kv_fp8_addr,
+                        kv_fp8_buf,
+                        reduce_addr,
+                        w_fp8_addr,
+                        w_head_sc_base,
+                        mbar_base,
+                        acc0_frag,
+                        acc1_frag,
+                        gsum0_frag,
+                        gsum1_frag,
+                        gmax0_frag,
+                        gmax1_frag,
+                        sm_scale_log2,
+                        section_len,
+                        loop_tiles,
+                        warp_first_cand,
+                        warp_id,
+                        lane,
+                        num_scales=t.num_scales,
+                        quant_tile=t.quant_tile,
+                        n_v_chunks=t.n_v_chunks,
+                        hpb=t.hpb,
+                        n_acc_tiles=n_acc_tiles,
+                        kv_smem_stride=L.kv_smem_stride,
+                        q_nope_stride=t.q_nope_stride,
+                        reduce_group_bytes=L.reduce_group_bytes,
+                        n_buf=n_buf,
+                        num_threads=self.math_threads,
+                        barrier_id=3,
+                        n_hg=n_hg,
+                        valid_hpb=self.valid_hpb,
+                        skip_scale=cutlass.const_expr(
+                            self.q_stride_dim == 1 and self.q_stride_head % 8 == 0
+                        ),
+                        coherent_loads=self.use_pdl,
+                    )
             else:
                 for lc in cutlass.range(loop_tiles, unroll=1):
                     ci = Int32(lc)
@@ -9070,8 +12001,8 @@ class UnifiedPrefillMGKernel:
                         gsum1_frag[0] = gs1[0]
                         gsum1_frag[1] = gs1[1]
 
+                    cute.arch.fence_view_async_shared()
                     if cutlass.const_expr(is_glm_next_fp8):
-                        cute.arch.fence_view_async_shared()
                         cute.arch.mbarrier_arrive(mbar_base + Int32(n_buf) + buf)
                     else:
                         cute.arch.barrier(
@@ -9084,174 +12015,307 @@ class UnifiedPrefillMGKernel:
                             mbar_base + (next_lc & Int32(1)), phase=next_phase
                         )
 
-            final_gmax0 = [gmax0_frag[0], gmax0_frag[1]]
-            final_gmax1 = [gmax1_frag[0], gmax1_frag[1]]
-
-            if is_empty_row:
-                gsum0_frag[0] = Float32(0.0)
-                gsum0_frag[1] = Float32(0.0)
-                if cutlass.const_expr(n_hg == 2):
-                    gsum1_frag[0] = Float32(0.0)
-                    gsum1_frag[1] = Float32(0.0)
-
-            final_sum0 = [gsum0_frag[0], gsum0_frag[1]]
-            final_sum1 = [gsum1_frag[0], gsum1_frag[1]]
-            final_sum0, final_sum1 = s4_finalize_row_sum_mg2(
-                final_sum0,
-                final_sum1,
-                reduce_g0 + Int32(L.reduce_warp_sum_group_off),
-                reduce_g1 + Int32(L.reduce_warp_sum_group_off),
-                warp_id,
-                lane,
-                tid,
-                hpb=t.hpb,
-                n_warps=8,
-                num_threads=self.math_threads,
-                barrier_id=3,
-                n_hg=n_hg,
-                valid_hpb=self.valid_hpb,
-                defer_quad_sum=cutlass.const_expr(
-                    is_glm_next_fp8 or (is_dsv41 and not dsv41_fp8_pv)
-                ),
-            )
-            gsum0_frag[0] = final_sum0[0]
-            gsum0_frag[1] = final_sum0[1]
-            if cutlass.const_expr(n_hg == 2):
-                gsum1_frag[0] = final_sum1[0]
-                gsum1_frag[1] = final_sum1[1]
-
-            fin0 = [
-                [
-                    acc0_frag[at * 4 + 0],
-                    acc0_frag[at * 4 + 1],
-                    acc0_frag[at * 4 + 2],
-                    acc0_frag[at * 4 + 3],
-                ]
-                for at in range(n_acc_tiles)
-            ]
-            rope0 = [rope0_frag[0], rope0_frag[1], rope0_frag[2], rope0_frag[3]]
-            out_o0 = cute.make_tensor(
-                output.iterator
-                + token_idx.to(Int64) * Int64(self.output_stride_row)
-                + head_base.to(Int64) * Int64(self.output_stride_head),
-                cute.make_layout(
-                    (self.valid_hpb, t.d_v),
-                    stride=(self.output_stride_head, self.output_stride_dim),
-                ),
-            )
             out_lse0 = cute.make_tensor(
                 out_lse.iterator
                 + token_idx.to(Int64) * Int64(self.out_lse_stride_row)
                 + head_base.to(Int64) * Int64(self.out_lse_stride_head),
                 cute.make_layout((self.valid_hpb,), stride=(self.out_lse_stride_head,)),
             )
-            # Hoist PDL dependent-grid launch right before epilogue global stores
-            # so the next grid can launch and run its prologue in parallel while
-            # stalling at its griddepcontrol_wait() until our stores complete.
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_launch_dependents()
-            s7_epilogue(
-                fin0,
-                rope0,
-                final_gmax0,
-                [gsum0_frag[0], gsum0_frag[1]],
-                out_o0,
-                out_lse0,
-                warp_id,
-                lane,
-                n_v_chunks=t.n_v_chunks,
-                v_chunk=t.quant_tile,
-                d_nope=t.d_nope,
-                d_rope=t.d_rope,
-                n_warps=8,
-                valid_hpb=self.valid_hpb,
-                nt_per_warp_xv=t.nt_per_warp_xv,
-                v_has_rope=t.v_has_rope,
-                epilogue_mode=EPILOGUE_FINAL_BF16,
-                has_attn_sink=self.has_sink,
-                attn_sink=attn_sink,
-                head_base=head_base,
-                fast_rcp=True,
-                staging_base_addr=kv_fp8_addr,
-                d_v=t.d_v,
-                num_threads=self.math_threads,
-                barrier_id=3,
-                coalesced_output=cutlass.const_expr(
-                    self.output_stride_dim == 1 and self.output_stride_head == t.d_v
-                ),
-                streaming_output=True,
-                contiguous_warp_dims=cutlass.const_expr(
-                    is_glm_next_fp8 and t.nt_per_warp_xv == 2
-                ),
+            head_base1 = head_base + Int32(t.hpb)
+            out_lse1 = cute.make_tensor(
+                out_lse.iterator
+                + token_idx.to(Int64) * Int64(self.out_lse_stride_row)
+                + head_base1.to(Int64) * Int64(self.out_lse_stride_head),
+                cute.make_layout((t.hpb,), stride=(self.out_lse_stride_head,)),
             )
 
-            # Group-1 epilogue: const_expr-elided for n_hg==1 (single-group MG ->
-            # only group-0 output). The inter-group barrier (group-0 epilogue reads
-            # smem the group-1 path reuses) is part of the gated block, so n_hg==1
-            # emits neither it nor any group-1 instruction.
-            if cutlass.const_expr(n_hg == 2):
-                cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
+            use_fast_empty_exit = cutlass.const_expr(
+                is_dsv41 and not dsv41_fp8_pv and not t.v_has_rope
+            )
+            use_single_pass_h32 = cutlass.const_expr(
+                (not fuse_mxfp8_out)
+                and n_hg == 2
+                and (not t.v_has_rope)
+                and t.d_v == 512
+                and self.valid_hpb == 16
+                and self.output_stride_dim == 1
+                and self.output_stride_head == t.d_v
+                and (L.kv_fp8_buf_bytes * L.kv_bufs >= 32 * 512 * 2)
+            )
 
-                fin1 = [
-                    [
-                        acc1_frag[at * 4 + 0],
-                        acc1_frag[at * 4 + 1],
-                        acc1_frag[at * 4 + 2],
-                        acc1_frag[at * 4 + 3],
-                    ]
-                    for at in range(n_acc_tiles)
-                ]
-                rope1 = [rope1_frag[0], rope1_frag[1], rope1_frag[2], rope1_frag[3]]
-                head_base1 = head_base + Int32(t.hpb)
-                out_o1 = cute.make_tensor(
-                    output.iterator
-                    + token_idx.to(Int64) * Int64(self.output_stride_row)
-                    + head_base1.to(Int64) * Int64(self.output_stride_head),
-                    cute.make_layout(
-                        (t.hpb, t.d_v),
-                        stride=(self.output_stride_head, self.output_stride_dim),
-                    ),
-                )
-                out_lse1 = cute.make_tensor(
-                    out_lse.iterator
-                    + token_idx.to(Int64) * Int64(self.out_lse_stride_row)
-                    + head_base1.to(Int64) * Int64(self.out_lse_stride_head),
-                    cute.make_layout((t.hpb,), stride=(self.out_lse_stride_head,)),
-                )
-                s7_epilogue(
-                    fin1,
-                    rope1,
-                    final_gmax1,
-                    [gsum1_frag[0], gsum1_frag[1]],
-                    out_o1,
+            if cutlass.const_expr(use_fast_empty_exit) and is_empty_row:
+                if cutlass.const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_launch_dependents()
+                s7_empty_row_zero_store_mg(
+                    output,
+                    out_mxfp8_values,
+                    out_mxfp8_scale_mma,
+                    out_lse0,
                     out_lse1,
+                    attn_sink,
+                    token_idx,
+                    head_base,
+                    m_tiles,
+                    values_stride_t,
+                    values_stride_g,
                     warp_id,
                     lane,
-                    n_v_chunks=t.n_v_chunks,
-                    v_chunk=t.quant_tile,
-                    d_nope=t.d_nope,
-                    d_rope=t.d_rope,
-                    n_warps=8,
-                    valid_hpb=t.hpb,
-                    nt_per_warp_xv=t.nt_per_warp_xv,
-                    v_has_rope=t.v_has_rope,
-                    epilogue_mode=EPILOGUE_FINAL_BF16,
-                    has_attn_sink=self.has_sink,
-                    attn_sink=attn_sink,
-                    head_base=head_base1,
-                    fast_rcp=True,
-                    staging_base_addr=kv_fp8_addr,
+                    n_hg=n_hg,
+                    valid_hpb=self.valid_hpb,
                     d_v=t.d_v,
+                    output_stride_row=self.output_stride_row,
+                    output_stride_head=self.output_stride_head,
+                    output_stride_dim=self.output_stride_dim,
+                    num_threads=self.math_threads,
+                    has_attn_sink=self.has_sink,
+                    fuse_mxfp8_out=fuse_mxfp8_out,
+                    heads_per_group=self.mxfp8_heads_per_group,
+                )
+            else:
+                final_gmax0 = [gmax0_frag[0], gmax0_frag[1]]
+                final_gmax1 = [gmax1_frag[0], gmax1_frag[1]]
+
+                if is_empty_row:
+                    gsum0_frag[0] = Float32(0.0)
+                    gsum0_frag[1] = Float32(0.0)
+                    if cutlass.const_expr(n_hg == 2):
+                        gsum1_frag[0] = Float32(0.0)
+                        gsum1_frag[1] = Float32(0.0)
+
+                final_sum0 = [gsum0_frag[0], gsum0_frag[1]]
+                final_sum1 = [gsum1_frag[0], gsum1_frag[1]]
+                final_sum0, final_sum1 = s4_finalize_row_sum_mg2(
+                    final_sum0,
+                    final_sum1,
+                    reduce_g0 + Int32(L.reduce_warp_sum_group_off),
+                    reduce_g1 + Int32(L.reduce_warp_sum_group_off),
+                    warp_id,
+                    lane,
+                    tid,
+                    hpb=t.hpb,
+                    n_warps=8,
                     num_threads=self.math_threads,
                     barrier_id=3,
-                    coalesced_output=cutlass.const_expr(
-                        self.output_stride_dim == 1 and self.output_stride_head == t.d_v
-                    ),
-                    streaming_output=True,
-                    contiguous_warp_dims=cutlass.const_expr(
-                        is_glm_next_fp8 and t.nt_per_warp_xv == 2
+                    n_hg=n_hg,
+                    valid_hpb=self.valid_hpb,
+                    defer_quad_sum=cutlass.const_expr(
+                        is_glm_next_fp8 or (is_dsv41 and not dsv41_fp8_pv)
                     ),
                 )
+                gsum0_frag[0] = final_sum0[0]
+                gsum0_frag[1] = final_sum0[1]
+                if cutlass.const_expr(n_hg == 2):
+                    gsum1_frag[0] = final_sum1[0]
+                    gsum1_frag[1] = final_sum1[1]
+
+                # Hoist PDL dependent-grid launch right before epilogue global stores
+                # so the next grid can launch and run its prologue in parallel while
+                # stalling at its griddepcontrol_wait() until our stores complete.
+                if cutlass.const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_launch_dependents()
+
+                if cutlass.const_expr(fuse_mxfp8_out):
+                    s7_epilogue_mxfp8_inv_rope_mg(
+                        acc0_frag,
+                        acc1_frag,
+                        final_gmax0,
+                        [gsum0_frag[0], gsum0_frag[1]],
+                        final_gmax1,
+                        [gsum1_frag[0], gsum1_frag[1]],
+                        out_mxfp8_values,
+                        out_mxfp8_scale_mma,
+                        inv_rope_angles_row,
+                        out_lse0,
+                        out_lse1,
+                        attn_sink,
+                        token_idx,
+                        head_base,
+                        m_tiles,
+                        values_stride_t,
+                        values_stride_g,
+                        warp_id,
+                        lane,
+                        kv_fp8_addr,
+                        n_hg=n_hg,
+                        valid_hpb=self.valid_hpb,
+                        n_v_chunks=t.n_v_chunks,
+                        v_chunk=t.quant_tile,
+                        nt_per_warp_xv=t.nt_per_warp_xv,
+                        d_v=t.d_v,
+                        num_threads=self.math_threads,
+                        barrier_id=3,
+                        has_attn_sink=self.has_sink,
+                        heads_per_group=self.mxfp8_heads_per_group,
+                        coherent_angles=self.use_pdl,
+                    )
+                elif cutlass.const_expr(use_single_pass_h32):
+                    out_o_all = cute.make_tensor(
+                        output.iterator
+                        + token_idx.to(Int64) * Int64(self.output_stride_row)
+                        + head_base.to(Int64) * Int64(self.output_stride_head),
+                        cute.make_layout(
+                            (32, t.d_v),
+                            stride=(self.output_stride_head, self.output_stride_dim),
+                        ),
+                    )
+                    s7_epilogue_h32(
+                        acc0_frag,
+                        acc1_frag,
+                        final_gmax0,
+                        [gsum0_frag[0], gsum0_frag[1]],
+                        final_gmax1,
+                        [gsum1_frag[0], gsum1_frag[1]],
+                        out_o_all,
+                        out_lse0,
+                        out_lse1,
+                        attn_sink,
+                        head_base,
+                        warp_id,
+                        lane,
+                        kv_fp8_addr,
+                        n_v_chunks=t.n_v_chunks,
+                        v_chunk=t.quant_tile,
+                        nt_per_warp_xv=t.nt_per_warp_xv,
+                        d_v=t.d_v,
+                        num_threads=self.math_threads,
+                        barrier_id=3,
+                        has_attn_sink=self.has_sink,
+                        contiguous_warp_dims=cutlass.const_expr(
+                            is_glm_next_fp8 and t.nt_per_warp_xv == 2
+                        ),
+                    )
+                else:
+                    fin0 = [
+                        [
+                            acc0_frag[at * 4 + 0],
+                            acc0_frag[at * 4 + 1],
+                            acc0_frag[at * 4 + 2],
+                            acc0_frag[at * 4 + 3],
+                        ]
+                        for at in range(n_acc_tiles)
+                    ]
+                    rope0 = [
+                        rope0_frag[0],
+                        rope0_frag[1],
+                        rope0_frag[2],
+                        rope0_frag[3],
+                    ]
+                    out_o0 = cute.make_tensor(
+                        output.iterator
+                        + token_idx.to(Int64) * Int64(self.output_stride_row)
+                        + head_base.to(Int64) * Int64(self.output_stride_head),
+                        cute.make_layout(
+                            (self.valid_hpb, t.d_v),
+                            stride=(self.output_stride_head, self.output_stride_dim),
+                        ),
+                    )
+                    s7_epilogue(
+                        fin0,
+                        rope0,
+                        final_gmax0,
+                        [gsum0_frag[0], gsum0_frag[1]],
+                        out_o0,
+                        out_lse0,
+                        warp_id,
+                        lane,
+                        n_v_chunks=t.n_v_chunks,
+                        v_chunk=t.quant_tile,
+                        d_nope=t.d_nope,
+                        d_rope=t.d_rope,
+                        n_warps=8,
+                        valid_hpb=self.valid_hpb,
+                        nt_per_warp_xv=t.nt_per_warp_xv,
+                        v_has_rope=t.v_has_rope,
+                        epilogue_mode=EPILOGUE_FINAL_BF16,
+                        has_attn_sink=self.has_sink,
+                        attn_sink=attn_sink,
+                        head_base=head_base,
+                        fast_rcp=True,
+                        staging_base_addr=kv_fp8_addr,
+                        d_v=t.d_v,
+                        num_threads=self.math_threads,
+                        barrier_id=3,
+                        coalesced_output=cutlass.const_expr(
+                            self.output_stride_dim == 1
+                            and self.output_stride_head == t.d_v
+                        ),
+                        streaming_output=True,
+                        contiguous_warp_dims=cutlass.const_expr(
+                            is_glm_next_fp8 and t.nt_per_warp_xv == 2
+                        ),
+                    )
+
+                    # Group-1 epilogue: const_expr-elided for n_hg==1 (single-group MG ->
+                    # only group-0 output). The inter-group barrier (group-0 epilogue reads
+                    # smem the group-1 path reuses) is part of the gated block, so n_hg==1
+                    # emits neither it nor any group-1 instruction.
+                    if cutlass.const_expr(n_hg == 2):
+                        cute.arch.barrier(
+                            barrier_id=3, number_of_threads=self.math_threads
+                        )
+
+                        fin1 = [
+                            [
+                                acc1_frag[at * 4 + 0],
+                                acc1_frag[at * 4 + 1],
+                                acc1_frag[at * 4 + 2],
+                                acc1_frag[at * 4 + 3],
+                            ]
+                            for at in range(n_acc_tiles)
+                        ]
+                        rope1 = [
+                            rope1_frag[0],
+                            rope1_frag[1],
+                            rope1_frag[2],
+                            rope1_frag[3],
+                        ]
+                        out_o1 = cute.make_tensor(
+                            output.iterator
+                            + token_idx.to(Int64) * Int64(self.output_stride_row)
+                            + head_base1.to(Int64) * Int64(self.output_stride_head),
+                            cute.make_layout(
+                                (t.hpb, t.d_v),
+                                stride=(
+                                    self.output_stride_head,
+                                    self.output_stride_dim,
+                                ),
+                            ),
+                        )
+                        s7_epilogue(
+                            fin1,
+                            rope1,
+                            final_gmax1,
+                            [gsum1_frag[0], gsum1_frag[1]],
+                            out_o1,
+                            out_lse1,
+                            warp_id,
+                            lane,
+                            n_v_chunks=t.n_v_chunks,
+                            v_chunk=t.quant_tile,
+                            d_nope=t.d_nope,
+                            d_rope=t.d_rope,
+                            n_warps=8,
+                            valid_hpb=t.hpb,
+                            nt_per_warp_xv=t.nt_per_warp_xv,
+                            v_has_rope=t.v_has_rope,
+                            epilogue_mode=EPILOGUE_FINAL_BF16,
+                            has_attn_sink=self.has_sink,
+                            attn_sink=attn_sink,
+                            head_base=head_base1,
+                            fast_rcp=True,
+                            staging_base_addr=kv_fp8_addr,
+                            d_v=t.d_v,
+                            num_threads=self.math_threads,
+                            barrier_id=3,
+                            coalesced_output=cutlass.const_expr(
+                                self.output_stride_dim == 1
+                                and self.output_stride_head == t.d_v
+                            ),
+                            streaming_output=True,
+                            contiguous_warp_dims=cutlass.const_expr(
+                                is_glm_next_fp8 and t.nt_per_warp_xv == 2
+                            ),
+                        )
 
 
 def _normalize_q_angles(
@@ -9317,6 +12381,10 @@ def _sparse_mla_prefill_mg_flat_launch(
     prepared: object | None = None,
     use_pdl_override: bool | None = None,
     q_angles: torch.Tensor | None = None,
+    out_mxfp8_values: torch.Tensor | None = None,
+    out_mxfp8_scale_mma: torch.Tensor | None = None,
+    inv_rope_angles: torch.Tensor | None = None,
+    mxfp8_heads_per_group: int | None = None,
 ) -> None:
     traits = make_unified_traits(
         int(model_type),
@@ -9363,10 +12431,24 @@ def _sparse_mla_prefill_mg_flat_launch(
         and os.environ.get("B12X_MLA_SM120_PREFILL_PACK_HILO_ROWS", "1")
         not in ("0", "false", "False", "off")
     )
+    is_dsv41_bf16 = int(model_type) == int(ModelType.DSV41) and not bool(
+        traits.fp8_internal
+    )
     swa_pipe = bool(
-        int(model_type) == int(ModelType.DSV41)
-        and not bool(traits.fp8_internal)
+        is_dsv41_bf16
         and os.environ.get("B12X_MLA_PREFILL_SWA_PIPE", "1")
+        not in ("0", "false", "False", "off")
+    )
+    swa32_pipe = bool(
+        is_dsv41_bf16
+        and int(mg_n_hg) == 2
+        and layout.kv_fp8_buf_bytes < int(traits.bi) * 544
+        and os.environ.get("B12X_MLA_PREFILL_SWA32_PIPE", "1")
+        not in ("0", "false", "False", "off")
+    )
+    dsv41_blk320 = bool(
+        is_dsv41_bf16
+        and os.environ.get("B12X_MLA_PREFILL_DSV41_BLK320", "1")
         not in ("0", "false", "False", "off")
     )
     # DSV4 dual-cache MG: the union puts tile 0 in the MAIN section, so
@@ -9397,6 +12479,117 @@ def _sparse_mla_prefill_mg_flat_launch(
         q_angles_2d = _normalize_q_angles(
             q_angles, num_tokens=int(q.shape[0]), device=q.device
         )
+
+    fuse_mxfp8_out = (
+        out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
+    )
+    mxfp8_val_flat: torch.Tensor | None = None
+    mxfp8_sc_flat: torch.Tensor | None = None
+    inv_rope_angles_2d: torch.Tensor | None = None
+    mxfp8_hpg = 0
+    mxfp8_m_tiles = 0
+    mxfp8_val_stride_t = 0
+    mxfp8_val_stride_g = 0
+    if fuse_mxfp8_out:
+        if out_mxfp8_values is None or out_mxfp8_scale_mma is None:
+            raise ValueError(
+                "SM120 sparse MLA MG MXFP8 output requires out_mxfp8_values and out_mxfp8_scale_mma together"
+            )
+        if not is_dsv41_bf16 or int(traits.d_v) != 512 or bool(traits.v_has_rope):
+            raise ValueError(
+                "SM120 sparse MLA MG fused MXFP8 inv-RoPE epilogue requires DSV4.1 BF16 (d_v=512)"
+            )
+        if inv_rope_angles is None:
+            inv_rope_angles = q_angles
+        if inv_rope_angles is None:
+            raise ValueError(
+                "SM120 sparse MLA MG fused MXFP8 inv-RoPE epilogue requires inv_rope_angles (or q_angles)"
+            )
+        num_tok = int(q.shape[0])
+        inv_rope_angles_2d = _normalize_q_angles(
+            inv_rope_angles, num_tokens=num_tok, device=q.device
+        )
+        mxfp8_m_tiles = (num_tok + 127) // 128
+        if out_mxfp8_values.ndim == 2:
+            if int(out_mxfp8_values.shape[0]) != num_tok:
+                raise ValueError(
+                    f"out_mxfp8_values rows ({out_mxfp8_values.shape[0]}) != num_tokens ({num_tok})"
+                )
+            groups = 1
+            group_width = int(out_mxfp8_values.shape[1])
+            if int(out_mxfp8_values.stride(1)) != 1:
+                raise ValueError("out_mxfp8_values must be contiguous along group_width")
+            mxfp8_val_stride_t = int(out_mxfp8_values.stride(0))
+            mxfp8_val_stride_g = 0
+            mxfp8_val_flat = out_mxfp8_values.view(torch.uint8).reshape(-1)
+        elif out_mxfp8_values.ndim == 3:
+            # Accept either dense-GEMM MNL view [T, group_width, groups] with stride
+            # (group_width, 1, T * group_width) or physical [groups, T, group_width].
+            if (
+                int(out_mxfp8_values.shape[0]) == num_tok
+                and int(out_mxfp8_values.stride(1)) == 1
+            ):
+                group_width = int(out_mxfp8_values.shape[1])
+                groups = int(out_mxfp8_values.shape[2])
+                mxfp8_val_stride_t = int(out_mxfp8_values.stride(0))
+                mxfp8_val_stride_g = int(out_mxfp8_values.stride(2))
+                # Physical contiguous base [groups, T, group_width]
+                if mxfp8_val_stride_t != group_width or mxfp8_val_stride_g != num_tok * group_width:
+                    raise ValueError(
+                        "out_mxfp8_values [T, group_width, groups] view must be backed by physical [groups, T, group_width] storage"
+                    )
+                mxfp8_val_flat = (
+                    out_mxfp8_values.permute(2, 0, 1)
+                    .view(torch.uint8)
+                    .reshape(-1)
+                )
+            elif (
+                int(out_mxfp8_values.shape[1]) == num_tok
+                and out_mxfp8_values.is_contiguous()
+            ):
+                groups = int(out_mxfp8_values.shape[0])
+                group_width = int(out_mxfp8_values.shape[2])
+                mxfp8_val_stride_t = int(out_mxfp8_values.stride(1))
+                mxfp8_val_stride_g = int(out_mxfp8_values.stride(0))
+                mxfp8_val_flat = out_mxfp8_values.view(torch.uint8).reshape(-1)
+            else:
+                raise ValueError(
+                    f"out_mxfp8_values must be [T, group_width, groups] MNL view or contiguous [groups, T, group_width], got shape={tuple(out_mxfp8_values.shape)} stride={tuple(out_mxfp8_values.stride())}"
+                )
+        else:
+            raise ValueError(
+                f"out_mxfp8_values must be 2D or 3D, got {out_mxfp8_values.ndim}D"
+            )
+        if mxfp8_heads_per_group is None:
+            if group_width % 512 != 0:
+                raise ValueError(
+                    f"out_mxfp8_values group_width ({group_width}) must be a multiple of 512"
+                )
+            mxfp8_hpg = group_width // 512
+        else:
+            mxfp8_hpg = int(mxfp8_heads_per_group)
+        if mxfp8_hpg <= 0 or mxfp8_hpg * 512 != group_width or groups * mxfp8_hpg != total_heads:
+            raise ValueError(
+                f"out_mxfp8_values geometry mismatch: groups={groups}, heads_per_group={mxfp8_hpg}, group_width={group_width}, total_heads={total_heads}"
+            )
+        k_tiles_expected = mxfp8_hpg * 4
+        expected_phys_shape = (groups, mxfp8_m_tiles, k_tiles_expected, 32, 4, 4)
+        expected_perm_shape = (32, 4, mxfp8_m_tiles, 4, k_tiles_expected, groups)
+        sc_u8 = out_mxfp8_scale_mma.view(torch.uint8)
+        if tuple(sc_u8.shape) == expected_phys_shape and sc_u8.is_contiguous():
+            mxfp8_sc_flat = sc_u8.reshape(-1)
+        elif tuple(sc_u8.shape) == expected_perm_shape:
+            sc_phys = sc_u8.permute(5, 2, 4, 0, 1, 3)
+            if not sc_phys.is_contiguous():
+                raise ValueError(
+                    "out_mxfp8_scale_mma permuted view must be backed by contiguous physical [groups, m_tiles, k_tiles, 32, 4, 4] storage"
+                )
+            mxfp8_sc_flat = sc_phys.reshape(-1)
+        else:
+            raise ValueError(
+                f"out_mxfp8_scale_mma shape must be {expected_phys_shape} or {expected_perm_shape}, got {tuple(sc_u8.shape)}"
+            )
+
     use_pdl = (
         bool(use_pdl_override)
         if use_pdl_override is not None
@@ -9430,24 +12623,46 @@ def _sparse_mla_prefill_mg_flat_launch(
         use_pdl=use_pdl,
         fuse_q_rope=fuse_q_rope,
         q_angles_stride0=int(q_angles_2d.stride(0)) if fuse_q_rope else 64,
+        swa32_pipe=swa32_pipe,
+        dsv41_blk320=dsv41_blk320,
+        fuse_mxfp8_out=fuse_mxfp8_out,
+        mxfp8_heads_per_group=mxfp8_hpg,
+        inv_rope_angles_stride0=int(inv_rope_angles_2d.stride(0))
+        if fuse_mxfp8_out
+        else 64,
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    base_args = (
-        _to_cute(q, cutlass.BFloat16, dynamic_layout=True),
-        _to_cute(kv_flat, cutlass.Uint8, align=16),
-        _to_cute(topk_indices, cutlass.Int32, align=4, dynamic_layout=True),
-        _to_cute(topk_length, cutlass.Int32, align=4, dynamic_layout=True),
-        _to_cute(attn_sink_t, cutlass.Float32, align=4),
-        _to_cute(output, cutlass.BFloat16, align=16, dynamic_layout=True),
-        _to_cute(lse_out, cutlass.Float32, align=4, dynamic_layout=True),
-        Float32(float(sm_scale) * LOG2_E),
-        Float32(float(latent_scale)),
-        Int64(stride_kv_block),
-    )
+    if fuse_mxfp8_out:
+        base_args = (
+            _to_cute(q, cutlass.BFloat16, dynamic_layout=True),
+            _to_cute(kv_flat, cutlass.Uint8, align=16),
+            _to_cute(topk_indices, cutlass.Int32, align=4, dynamic_layout=True),
+            _to_cute(topk_length, cutlass.Int32, align=4, dynamic_layout=True),
+            _to_cute(attn_sink_t, cutlass.Float32, align=4),
+            _to_cute(mxfp8_val_flat, cutlass.Uint8, align=16, dynamic_layout=True),
+            _to_cute(mxfp8_sc_flat, cutlass.Uint8, align=4, dynamic_layout=True),
+            _to_cute(
+                inv_rope_angles_2d, cutlass.Float32, align=16, dynamic_layout=True
+            ),
+            _to_cute(lse_out, cutlass.Float32, align=4, dynamic_layout=True),
+            Float32(float(sm_scale) * LOG2_E),
+            Float32(float(latent_scale)),
+            Int64(stride_kv_block),
+        )
+    else:
+        base_args = (
+            _to_cute(q, cutlass.BFloat16, dynamic_layout=True),
+            _to_cute(kv_flat, cutlass.Uint8, align=16),
+            _to_cute(topk_indices, cutlass.Int32, align=4, dynamic_layout=True),
+            _to_cute(topk_length, cutlass.Int32, align=4, dynamic_layout=True),
+            _to_cute(attn_sink_t, cutlass.Float32, align=4),
+            _to_cute(output, cutlass.BFloat16, align=16, dynamic_layout=True),
+            _to_cute(lse_out, cutlass.Float32, align=4, dynamic_layout=True),
+            Float32(float(sm_scale) * LOG2_E),
+            Float32(float(latent_scale)),
+            Int64(stride_kv_block),
+        )
     if has_extra:
-        # call_dual / call_dual_rope signature: ... stride_kv_block, extra_kv,
-        # extra_indices, extra_topk_length, stride_extra_kv_block, [q_angles],
-        # num_tokens, stream.
         args = base_args + (
             _to_cute(extra_kv_flat, cutlass.Uint8, align=16),
             _to_cute(extra_indices_t, cutlass.Int32, align=4, dynamic_layout=True),
@@ -9459,6 +12674,12 @@ def _sparse_mla_prefill_mg_flat_launch(
     if fuse_q_rope:
         args = args + (
             _to_cute(q_angles_2d, cutlass.Float32, align=16, dynamic_layout=True),
+        )
+    if fuse_mxfp8_out:
+        args = args + (
+            Int32(mxfp8_m_tiles),
+            Int64(mxfp8_val_stride_t),
+            Int64(mxfp8_val_stride_g),
         )
     args = args + (Int32(int(q.shape[0])), stream)
     spec_fields = [
@@ -9474,6 +12695,8 @@ def _sparse_mla_prefill_mg_flat_launch(
         key_field("valid_hpb", int(valid_hpb)),
         key_field("pack_hilo_rows", int(pack_hilo_rows)),
         key_field("swa_pipe", int(swa_pipe)),
+        key_field("swa32_pipe", int(swa32_pipe)),
+        key_field("dsv41_blk320", int(dsv41_blk320)),
         key_field("use_pdl", int(use_pdl)),
         key_field("num_tiles", int(num_tiles)),
         key_field("page_block_size", int(page_block_size)),
@@ -9491,15 +12714,36 @@ def _sparse_mla_prefill_mg_flat_launch(
         tensor_key(
             "topk_indices", topk_indices, dims=(DimKey.dynamic(), DimKey.bucket(topk))
         ),
-        tensor_key(
-            "output",
-            output,
-            dims=(DimKey.dynamic(), DimKey.exact(total_heads), DimKey.exact(512)),
-        ),
+    ]
+    if fuse_mxfp8_out:
+        spec_fields.extend(
+            [
+                key_field("fuse_mxfp8_out", 1),
+                key_field("mxfp8_heads_per_group", int(mxfp8_hpg)),
+                tensor_key(
+                    "inv_rope_angles",
+                    inv_rope_angles_2d,
+                    dims=(DimKey.dynamic(), DimKey.exact(64)),
+                ),
+            ]
+        )
+    else:
+        spec_fields.append(
+            tensor_key(
+                "output",
+                output,
+                dims=(
+                    DimKey.dynamic(),
+                    DimKey.exact(total_heads),
+                    DimKey.exact(512),
+                ),
+            )
+        )
+    spec_fields.append(
         tensor_key(
             "out_lse", lse_out, dims=(DimKey.dynamic(), DimKey.exact(total_heads))
-        ),
-    ]
+        )
+    )
     if active_heads != total_heads or head_offset != 0:
         spec_fields.extend(
             [
@@ -9561,14 +12805,30 @@ def _sparse_mla_prefill_mg_flat_launch(
         # Version 11: P7 io_mg single-load topk_indices, <0 sentinel TMA skip with
         # exact mbarrier_expect_tx, TMA-before-tag overlap, 2 warp-leader arrives,
         # and #198 fence_view_async_shared on consumer empty release.
-        11,
+        # Version 12 (Wave 22B P6): PR #175 GLM_NEXT pipelined staging + #200 WAR
+        # fences before every consumer release (both mbarrier_arrive and barrier(1)),
+        # lock-free 2x32 conflict-free 528B SWA double-buffering on DSV4.1 mg2,
+        # blk=320 (2 IO warps), direct is_empty_row zero-store exit, single-pass
+        # s7_epilogue_h32, and opt-in fused inv-RoPE + MXFP8 TDG epilogue.
+        12,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
         ),
         *spec_fields,
     )
-    if fuse_q_rope:
+    if fuse_mxfp8_out:
+        if fuse_q_rope:
+            entry = (
+                kernel.call_dual_rope_mxfp8
+                if has_extra
+                else kernel.call_single_rope_mxfp8
+            )
+        else:
+            entry = (
+                kernel.call_dual_mxfp8 if has_extra else kernel.call_single_mxfp8
+            )
+    elif fuse_q_rope:
         entry = kernel.call_dual_rope if has_extra else kernel.call_single_rope
     else:
         entry = kernel.call_dual if has_extra else kernel
@@ -9795,6 +13055,10 @@ def run_unified_prefill_mg(
     traits_override: UnifiedMLATraits | None = None,
     prepared: object | None = None,
     q_angles: torch.Tensor | None = None,
+    out_mxfp8_values: torch.Tensor | None = None,
+    out_mxfp8_scale_mma: torch.Tensor | None = None,
+    inv_rope_angles: torch.Tensor | None = None,
+    mxfp8_heads_per_group: int | None = None,
 ):
     if traits_override is not None:
         model_type = int(traits_override.model_type)
@@ -9915,10 +13179,20 @@ def run_unified_prefill_mg(
 
     q = q.contiguous()
     topk_indices = topk_indices.contiguous()
+    fuse_mxfp8_out = (
+        out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
+    )
     if output is None:
-        output = torch.empty(
-            (num_tokens, heads, int(traits.d_v)), dtype=torch.bfloat16, device=device
-        )
+        if fuse_mxfp8_out:
+            # Fused MXFP8 epilogue never touches `output`; avoid allocating a
+            # dead BF16 [T, H, 512] buffer (saves ~93 MiB pool0 at PREFILL=18432).
+            output = q[:1, :1, :1]
+        else:
+            output = torch.empty(
+                (num_tokens, heads, int(traits.d_v)),
+                dtype=torch.bfloat16,
+                device=device,
+            )
     if lse_out is None:
         lse_out = torch.empty((num_tokens, heads), dtype=torch.float32, device=device)
 
@@ -9957,6 +13231,7 @@ def run_unified_prefill_mg(
             and head_offset == 0
             and not traits.fp8_internal
             and q_angles is None
+            and not fuse_mxfp8_out
             and prepared is None
             and not compile_only_launches_enabled()
         ):
@@ -10023,10 +13298,18 @@ def run_unified_prefill_mg(
                 fp8_internal=bool(traits.fp8_internal),
                 prepared=prepared,
                 q_angles=q_angles,
+                out_mxfp8_values=out_mxfp8_values,
+                out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+                inv_rope_angles=inv_rope_angles,
+                mxfp8_heads_per_group=mxfp8_heads_per_group,
             )
             if compile_only_launches_enabled():
                 return result
-        return output, lse_out
+        return (
+            (out_mxfp8_values, out_mxfp8_scale_mma, lse_out)
+            if fuse_mxfp8_out
+            else (output, lse_out)
+        )
 
     if (
         full_head_tile
@@ -10034,6 +13317,7 @@ def run_unified_prefill_mg(
         and head_offset == 0
         and not traits.fp8_internal
         and q_angles is None
+        and not fuse_mxfp8_out
         and prepared is None
         and not compile_only_launches_enabled()
     ):
@@ -10095,7 +13379,15 @@ def run_unified_prefill_mg(
             fp8_internal=bool(traits.fp8_internal),
             prepared=prepared,
             q_angles=q_angles,
+            out_mxfp8_values=out_mxfp8_values,
+            out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+            inv_rope_angles=inv_rope_angles,
+            mxfp8_heads_per_group=mxfp8_heads_per_group,
         )
         if compile_only_launches_enabled():
             return result
-    return output, lse_out
+    return (
+        (out_mxfp8_values, out_mxfp8_scale_mma, lse_out)
+        if fuse_mxfp8_out
+        else (output, lse_out)
+    )

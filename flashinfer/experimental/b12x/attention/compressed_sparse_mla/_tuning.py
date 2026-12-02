@@ -63,6 +63,7 @@ class SparseMlaQuery:
     output_mode: str
     compute_mode: str = "auto"
     q_angles_present: bool = False
+    mxfp8_inv_rope_heads_per_group: int = 0
     autotune_effort: AutotuneEffort = field(default_factory=capture_autotune_effort)
 
     def to_dict(self) -> dict[str, object]:
@@ -72,6 +73,8 @@ class SparseMlaQuery:
             del payload["compute_mode"]
         if not self.q_angles_present:
             del payload["q_angles_present"]
+        if not self.mxfp8_inv_rope_heads_per_group:
+            del payload["mxfp8_inv_rope_heads_per_group"]
         return payload
 
 
@@ -319,8 +322,8 @@ def _materialize(
 
 TUNING = TuningContract(
     component_id="attention.compressed_sparse_mla",
-    query_schema_version=25,
-    config_schema_version=22,
+    query_schema_version=27,
+    config_schema_version=23,
     query_fields=frozenset(SparseMlaQuery.__dataclass_fields__) - {"compute_mode"},
     config_fields=frozenset(SparseMlaConfig.__dataclass_fields__),
     encode_query=SparseMlaQuery.to_dict,
@@ -352,7 +355,7 @@ TUNING = TuningContract(
 
 _ARITHMETIC_TUNING = replace(
     TUNING,
-    query_schema_version=26,
+    query_schema_version=28,
     query_fields=frozenset(SparseMlaQuery.__dataclass_fields__),
 )
 

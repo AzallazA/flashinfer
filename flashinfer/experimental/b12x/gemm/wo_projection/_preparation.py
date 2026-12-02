@@ -1088,5 +1088,114 @@ class _PreparedWO:
             )
         return binding.output if binding.return_3d else binding.output[:, :, 0]
 
+    @property
+    def supports_prequantized(self) -> bool:
+        """True when WO-A uses the MXFP8 dense GEMM path (not A16 TC-GEMV)."""
+        return self.a16_wo_a is None
+
+    def prequantized_x_q_views(self, *, scratch, tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Carve the MXFP8 (x_q.values, x_q.scale_mma) views directly from WO scratch."""
+        if self.a16_wo_a is not None:
+            raise ValueError("prequantized_x_q_views requires MXFP8 WO-A path, not A16 TC-GEMV")
+        self._check_tokens(tokens)
+        views = self._scratch_state._views_from_scratch(
+            scratch=scratch, tokens=int(tokens), out=None
+        )
+        return views.x_q.values, views.x_q.scale_mma
+
+    def run_prequantized(
+        self,
+        *,
+        x_q_values: torch.Tensor,
+        x_q_scale_mma: torch.Tensor,
+        weights,
+        out: torch.Tensor,
+        scratch,
+        return_3d: bool = False,
+        stream=None,
+    ):
+        """Run WO-A + WO-B directly from pre-quantized MXFP8 (values, scale_mma)."""
+        if self.a16_wo_a is not None:
+            raise ValueError("run_prequantized requires MXFP8 WO-A path, not A16 TC-GEMV")
+        tokens = int(out.shape[0])
+        self._check_tokens(tokens)
+        self._check_weights(weights)
+        views = self._scratch_state._views_from_scratch(
+            scratch=scratch, tokens=tokens, out=out
+        )
+        x_q_val_3d = x_q_values.view(tokens, self.query.group_width, self.query.groups)
+        x_q_sc_mma = (
+            x_q_scale_mma.view(torch.float8_e8m0fnu)
+            if x_q_scale_mma.dtype == torch.uint8
+            else x_q_scale_mma
+        )
+        if x_q_sc_mma.ndim == 6 and x_q_sc_mma.shape[0] == self.query.groups and x_q_sc_mma.shape[3:] == (32, 4, 4):
+            x_q_sc_mma = x_q_sc_mma.permute(3, 4, 1, 5, 2, 0)
+        a_values = weights.wo_a.values
+        if a_values.ndim == 2:
+            a_values = a_values.unsqueeze(-1)
+        quantized_c = (
+            (
+                views.tmp_q.values,
+                (
+                    None
+                    if views.tmp_q.scale_rows is None
+                    else views.tmp_q.scale_rows.reshape(tokens, -1)
+                ),
+                views.tmp_q.scale_mma,
+            )
+            if self.ordinary_a.lowering.quantize_c
+            else None
+        )
+        self.ordinary_a.run(
+            (x_q_val_3d, x_q_sc_mma),
+            (a_values, weights.wo_a.scale_mma),
+            out=None if self.ordinary_a.lowering.quantize_c else views.tmp,
+            alpha=None,
+            stream=stream,
+            rhs_values_tiled=(
+                weights.wo_a.values_tiled
+                if self.ordinary_a.lowering.b_tile_major
+                else None
+            ),
+            quantized_c=quantized_c,
+        )
+        if self.fused_b is not None:
+            source = (
+                views.tmp
+                if weights.groups != 1
+                else views.tmp.as_strided(
+                    (tokens, weights.rank), (weights.rank, 1)
+                )
+            )
+            self.fused_b.run(
+                source,
+                weights.wo_b.values.reshape(weights.hidden, -1, 1),
+                weights.wo_b.scale_mma,
+                out=views.output,
+                stream=stream,
+                rhs_values_tiled=(
+                    weights.wo_b.values_tiled if self.query.wo_b_tiled else None
+                ),
+            )
+        else:
+            if quantized_c is None:
+                self.quantizers.quantize_b(
+                    views.tmp,
+                    views.tmp_q,
+                    write_scale_rows=views.tmp_q.scale_rows is not None,
+                )
+            self.ordinary_b.run(
+                (views.tmp_q.values.unsqueeze(-1), views.tmp_q.scale_mma),
+                (
+                    weights.wo_b.values.unsqueeze(-1),
+                    weights.wo_b.scale_mma,
+                ),
+                out=views.output,
+                alpha=None,
+                stream=stream,
+            )
+        return views.output if return_3d else views.output[:, :, 0]
+
 
 __all__ = ["plan"]

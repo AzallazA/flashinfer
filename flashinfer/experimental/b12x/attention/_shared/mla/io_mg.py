@@ -364,3 +364,60 @@ def io_issue_gather_glm_mg(
                 full_mbar_u32,
             )
         eo += Int32(io_threads)
+
+
+@cute.jit
+def io_issue_gather_dsv41_swa32(
+    kv_cache_u8: cute.Tensor,
+    topk_indices: cute.Tensor,
+    kv_fp8_dst_addr: Int32,
+    valid_mask_dst_addr: Int32,
+    full_mbar_ptr,
+    g_start: Int32,
+    g_end: Int32,
+    page_block_size: Int32,
+    stride_kv_block: Int64,
+    io_lane: Int32,
+    *,
+    coherent_loads: cutlass.Constexpr = False,
+):
+    """Gather one 32-row DSV4.1 SWA MXFP8 sub-tile at conflict-free 528B stride.
+
+    Uses a single IO warp (``io_lane < 32``):
+    - Computes the exact 32-bit candidate validity mask via one ``vote_ballot_sync``.
+    - Registers exact valid TMA bytes (``popc(valid_mask) * 528``) via
+      ``mbarrier_expect_tx`` and launches 528B ``cp.async.bulk`` transfers before
+      storing the 4-byte ``valid_mask`` to shared memory.
+    - Emits ``fence_acq_rel_cta()`` + ``sync_warp()`` and a single warp-leader
+      ``mbarrier_arrive(full_mbar_ptr)`` (so ``full_mbar_ptr`` must be initialized
+      with arrive count 1).
+    """
+    if io_lane < Int32(32):
+        idx_raw = Int32(-1)
+        if g_start + io_lane < g_end:
+            idx_raw = Int32(topk_indices[g_start + io_lane])
+        is_valid = idx_raw >= Int32(0)
+        valid_mask = cute.arch.vote_ballot_sync(Boolean(is_valid))
+        warp_valid = Int32(cute.arch.popc(valid_mask))
+        if io_lane == Int32(0) and warp_valid > Int32(0):
+            cute.arch.mbarrier_expect_tx(full_mbar_ptr, warp_valid * Int32(528))
+        cute.arch.sync_warp()
+        full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
+        if is_valid:
+            block_idx = idx_raw // page_block_size
+            local_idx = idx_raw - block_idx * page_block_size
+            data_base_off = (
+                Int64(block_idx) * stride_kv_block + Int64(local_idx) * Int64(528)
+            )
+            cp_async_bulk_g2s_mbar(
+                kv_fp8_dst_addr + io_lane * Int32(528),
+                get_ptr_as_int64(kv_cache_u8, data_base_off),
+                Int32(528),
+                full_mbar_u32,
+            )
+        if io_lane == Int32(0):
+            st_shared_u32(valid_mask_dst_addr, valid_mask)
+        cute.arch.fence_acq_rel_cta()
+        cute.arch.sync_warp()
+        if io_lane == Int32(0):
+            cute.arch.mbarrier_arrive(full_mbar_ptr)
