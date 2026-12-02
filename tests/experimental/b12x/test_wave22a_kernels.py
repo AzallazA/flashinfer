@@ -281,12 +281,12 @@ def test_s3_oneshot_remote_push_simple_all_warp_sm120_coherence_cpu():
     assert "st_global_v4_u32(" not in rp_publish
 
     rp_sync = kernel_src[rp_sync_idx:rp_consume_idx]
-    assert "_membar_sys()" in rp_sync
+    assert "_fence_acq_rel_sys()" in rp_sync
     assert "cute.arch.sync_threads()" in rp_sync
     assert "st_release_sys_global_v4_u32(" in rp_sync
     assert "ld_acquire_sys_global_v4_u32(" in rp_sync
     assert "_fence_acquire_sys()" in rp_sync
-    assert rp_sync.index("_membar_sys()") < rp_sync.index("cute.arch.sync_threads()")
+    assert rp_sync.index("_fence_acq_rel_sys()") < rp_sync.index("cute.arch.sync_threads()")
     assert rp_sync.index("cute.arch.sync_threads()") < rp_sync.index(
         "st_release_sys_global_v4_u32("
     )
@@ -309,7 +309,7 @@ def test_s3_oneshot_remote_push_simple_all_warp_sm120_coherence_cpu():
     )
     tp2_block = kernel_src[tp2_start:tp2_end]
 
-    membar_pos = tp2_block.index("_membar_sys()")
+    membar_pos = tp2_block.index("_fence_acq_rel_sys()")
     first_sync_pos = tp2_block.index("cute.arch.sync_threads()")
     release_pos = tp2_block.index("st_release_sys_global_v4_u32(")
     acquire_pos = tp2_block.index("ld_acquire_sys_global_v4_u32(")

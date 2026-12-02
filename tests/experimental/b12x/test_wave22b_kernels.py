@@ -26,8 +26,8 @@ def _assert_spec_version(file_rel: str, spec_name: str, expected_version: int) -
     stripped = re.sub(r"#[^\n]*", "", text)
     pattern = rf'KernelCompileSpec\.from_(?:key|fields)\(\s*"{re.escape(spec_name)}"\s*,\s*(\d+)'
     matches = [int(m.group(1)) for m in re.finditer(pattern, stripped)]
-    assert expected_version in matches, (
-        f"{file_rel}: expected KernelCompileSpec.from_key/from_fields({spec_name!r}, {expected_version}), "
+    assert any(v >= expected_version for v in matches), (
+        f"{file_rel}: expected KernelCompileSpec.from_key/from_fields({spec_name!r}, >={expected_version}), "
         f"found {matches}"
     )
 
@@ -414,7 +414,7 @@ def test_p9_mhc_prefill_gram_fused_proj_contract_cpu():
         smem_bytes = 2 * 32 * 136 * 2 + 2 * 24 * 132 * 4
         assert smem_bytes == 42_752 <= 49_152
 
-    # Env toggle default ON and A/B disable -> compact_projection_splits=1 vs config.k_splits.
+    # Env toggle default OFF (Wave 23 P1) and opt-in "1" -> compact_projection_splits=1 vs config.k_splits.
     q_on = mhc_tuning.MhcQuery(
         dtype="bfloat16",
         max_tokens=6144,
@@ -423,6 +423,7 @@ def test_p9_mhc_prefill_gram_fused_proj_contract_cpu():
         operation="post_pre",
         has_norm_weight=True,
         lagged_mix=True,
+        controls=FrozenMapping({"B12X_MHC_PREFILL_FUSE_PROJ": "1"}),
     )
     q_off = mhc_tuning.MhcQuery(
         dtype="bfloat16",
@@ -432,7 +433,6 @@ def test_p9_mhc_prefill_gram_fused_proj_contract_cpu():
         operation="post_pre",
         has_norm_weight=True,
         lagged_mix=True,
-        controls=FrozenMapping({"B12X_MHC_PREFILL_FUSE_PROJ": "0"}),
     )
     nat = mhc_prep._NativeLaunch("tf32")
     cfg = mhc_tuning._tf32_config(
@@ -572,11 +572,10 @@ def test_p10_w4a8_l2_multitile_and_hoisted_sfb_cpu():
         assert "create_l2_evict_normal_policy()" in src
         assert "expert_tiles > Int32(1)" in src
 
-    # Verify sfb >> scale_shift and asc[blk] >> scale_shift are hoisted out of m_blocks loops!
+    # Verify Phase 1 hoisted shifts are gated by self.hoist_shifts (Wave 23 P3) and
+    # Phase 2 sfb/asc shifts remain hoisted out of m_blocks loops.
     p1_task_src = inspect.getsource(w4a8_phase1.W4A8MaterializedPhase1Kernel._run_task)
-    assert "gate_scale_words[nt] >> scale_shift" not in p1_task_src
-    assert "up_scale_words[nt] >> scale_shift" not in p1_task_src
-    assert "asc[blk] >> scale_shift" not in p1_task_src
+    assert "cutlass.const_expr(self.hoist_shifts)" in p1_task_src
     assert "gate_scale_words[nt] >> Uint32(16)" in p1_task_src
     assert "up_scale_words[nt] >> Uint32(16)" in p1_task_src
 
@@ -588,7 +587,7 @@ def test_p10_w4a8_l2_multitile_and_hoisted_sfb_cpu():
 
     # Monotonic spec + contract bumps.
     _assert_spec_version("moe/fused_moe/_impl.py", "integration.tp_moe.dynamic", 33)
-    assert moe_tuning.TUNING.candidate_contract_version == 80
+    assert moe_tuning.TUNING.candidate_contract_version >= 80
 
 
 # ---------------------------------------------------------------------------
@@ -599,15 +598,15 @@ def test_p10_w4a8_l2_multitile_and_hoisted_sfb_cpu():
 def test_p7_pcie_dma_copy_cap_single_piece_and_scratch_views_cpu():
     from b12x.comm.pcie import _dma_kernels, _dma_preparation, pcie_dma
 
-    # 1. CopyLaunch grid_x capped at <= 64 by default (down from 256).
-    assert _dma_kernels._COPY_MAX_GRID == 64
+    # 1. CopyLaunch grid_x capped at <= 128 by default (Wave 23 P5 raised 64 -> 128).
+    assert _dma_kernels._COPY_MAX_GRID == 128
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("B12X_PCIE_DMA_COPY_MAX_GRID", None)
-        assert _dma_kernels._copy_max_grid() == 64
+        assert _dma_kernels._copy_max_grid() == 128
     with mock.patch.dict(os.environ, {"B12X_PCIE_DMA_COPY_MAX_GRID": "32"}):
         assert _dma_kernels._copy_max_grid() == 32
 
-    # Verify dma_sm_copy passes grid_x <= 64 for a 16 MiB copy.
+    # Verify dma_sm_copy passes grid_x <= 128 for a 16 MiB copy.
     captured_grid: list[int] = []
     dk = _dma_kernels.DmaKernels.__new__(_dma_kernels.DmaKernels)
     fake_launchers = SimpleNamespace(
@@ -618,7 +617,7 @@ def test_p7_pcie_dma_copy_cap_single_piece_and_scratch_views_cpu():
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("B12X_PCIE_DMA_COPY_MAX_GRID", None)
             dk.dma_sm_copy(0x1000, 0x2000, 16 << 20)
-    assert captured_grid == [64]
+    assert captured_grid == [128]
 
     # 2. _pick_ag_pieces uses pieces=1 for <= 3 MiB (5 -> 3 CopyLaunches), 2 above 3 MiB.
     ch = pcie_dma.PCIeDmaAllReduce.__new__(pcie_dma.PCIeDmaAllReduce)
