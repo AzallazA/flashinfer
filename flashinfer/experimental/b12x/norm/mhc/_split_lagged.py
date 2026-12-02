@@ -264,14 +264,13 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
 def split_lagged_cluster_size(tokens: int) -> int:
     """Return the SM120 CTA-per-row cluster size for ``ClusterMhcPostYNorm``.
 
-    Smaller batches split each hidden row across an 8-CTA or 4-CTA DSM cluster to
-    minimize per-row latency; wider batches (M > 48) already saturate SM120 SMs
-    with one CTA per row and avoid hardware cluster-slot serialization.
+    Small batches (``tokens <= 24``) split each hidden row across a 4-CTA DSM
+    cluster (at most 96 CTAs, avoiding 188-CTA 100%-GPU saturation alongside
+    concurrent Engram collectives); wider batches (``tokens > 24``) use one CTA
+    per row to prevent hardware cluster-slot starvation (e.g. ``M=47``).
     """
     tokens = int(tokens)
-    if tokens <= 16:
-        return 8
-    if tokens <= 48:
+    if tokens <= 24:
         return 4
     return 1
 
@@ -1285,7 +1284,7 @@ def _compile_cluster_post_y_norm(
     min_amax = float(min_amax)
     use_pdl = bool(use_pdl)
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
-    cluster_sizes = (8, 4, 1) if cluster_size is None else (int(cluster_size),)
+    cluster_sizes = (4, 1) if cluster_size is None else (int(cluster_size),)
 
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),

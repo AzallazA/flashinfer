@@ -717,18 +717,15 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
 
 
 def test_cluster_allreduce_sizing_and_transport_policy():
-    """Verify AllReduce cluster sizing (4/1) and RSAG cutoff (M>=2) leave non-AR sizing at 8/4/1."""
+    """Verify AllReduce cluster sizing (4/1), RSAG cutoff (M>=2), and non-AR sizing (4 for M<=24, 1 for M>24)."""
     assert CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS == 1
     for m in (1, 2, 3, 4):
         assert cluster_allreduce_cluster_size(m) == 4
-        assert split_lagged_cluster_size(m) == 8
-    for m in (5, 8, 16):
-        assert cluster_allreduce_cluster_size(m) == 1
-        assert split_lagged_cluster_size(m) == 8
-    for m in (17, 32, 48):
+        assert split_lagged_cluster_size(m) == 4
+    for m in (5, 8, 16, 24):
         assert cluster_allreduce_cluster_size(m) == 1
         assert split_lagged_cluster_size(m) == 4
-    for m in (49, 64, 128):
+    for m in (25, 32, 47, 48, 49, 64, 128):
         assert cluster_allreduce_cluster_size(m) == 1
         assert split_lagged_cluster_size(m) == 1
 
