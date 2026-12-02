@@ -37,7 +37,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
-from ._dcp_cute_common import _fence_acquire_sys, _threadfence_sys
+from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys, _threadfence_sys
 from ._cute_intrinsics import (
     add_bf16x2,
     graph_epoch_arrive_serialized,
@@ -61,6 +61,7 @@ from ._twoshot_cute import (
     _st_generic_v4_u32,
     _st_global_u32,
     _st_relaxed_sys_u32,
+    _st_release_sys_u32,
 )
 
 _PACK_ELEMS = 8  # bf16 values per 16-byte pack
@@ -256,10 +257,9 @@ class _TwoShotBf16Launch:
         # Producer side: every warp drains its staging/peer stores to system
         # scope before the CTA barrier so Warp 0's flag publish cannot overtake
         # Warps 1..N on SM120.
-        _fence_sc_sys()
+        _fence_acq_rel_sys()
         cute.arch.barrier()
         if tidx < Int32(self._world_size):
-            _fence_sc_sys()
             if cutlass.const_expr(self._operation == "all_gather"):
                 self_base = Int64(signals[self._rank].toint())
             else:
@@ -292,7 +292,7 @@ class _TwoShotBf16Launch:
                 )
                 * Int64(4)
             )
-            _st_relaxed_sys_u32(peer_counter_address, value)
+            _st_release_sys_u32(peer_counter_address, value)
             # A relaxed load followed by the CTA barrier would not order this
             # block's later peer-data loads after the peer's release; the
             # system-scope acquire does, and the all-warp fence extends it to
@@ -506,7 +506,7 @@ class _TwoShotBf16Launch:
                     )
                 index += Int64(block_threads)
             if cutlass.const_expr(self._pairwise):
-                _threadfence_sys()
+                _fence_acq_rel_sys()
                 cute.arch.cluster_arrive()
                 cute.arch.cluster_wait()
             peer_index += Int32(1)
@@ -713,7 +713,7 @@ def get_twoshot_bf16_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             f"comm.pcie.twoshot_bf16.{operation}",
-            5,
+            6,
             cache_key,
         ),
     )
@@ -1298,7 +1298,7 @@ def _get_twoshot_bf16_allreduce_launcher_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.twoshot_bf16.all_reduce_pull",
-            9,
+            10,
             cache_key,
         ),
     )

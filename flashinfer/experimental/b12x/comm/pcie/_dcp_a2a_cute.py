@@ -29,11 +29,13 @@ from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import (
     _FLAG_STRIDE,
+    _fence_acq_rel_sys,
     _fence_acquire_sys,
     _load_acquire_sys_u32,
     _load_relaxed_sys_u32,
     _membar_sys,
     _store_relaxed_sys_u32,
+    _store_release_sys_u32,
     _threadfence_sys,
     block_pair_barrier,
 )
@@ -132,13 +134,12 @@ def _subset_pair_barrier(
     max_blocks: int,
 ) -> None:
     """Per-block double-buffered barrier over a fixed rank subset (all-warp release + acquire)."""
-    _membar_sys()
+    _fence_acq_rel_sys()
     cute.arch.sync_threads()
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     remote_peers = tuple(p for p in peers if p != rank)
     if Int32(tidx) == Int32(0):
-        _threadfence_sys()
         for i in cutlass.range_constexpr(len(remote_peers)):
             peer = remote_peers[i]
             self_index = Int64(bidx) * Int64(_MAX_RANKS) + Int64(peer)
@@ -151,7 +152,7 @@ def _subset_pair_barrier(
                 * Int64(_MAX_RANKS * _FLAG_STRIDE)
             )
             peer_index = common_index + Int64(rank * _FLAG_STRIDE)
-            _store_relaxed_sys_u32(signals[peer] + peer_index, value)
+            _store_release_sys_u32(signals[peer] + peer_index, value)
         for i in cutlass.range_constexpr(len(remote_peers)):
             peer = remote_peers[i]
             self_index = Int64(bidx) * Int64(_MAX_RANKS) + Int64(peer)
@@ -174,13 +175,12 @@ def _pair_signal_arrive(
     signals, self_signal: cute.Pointer, rank: int, partner: int, max_blocks: int
 ) -> Uint32:
     """Post per-block arrival to one cross-switch partner without waiting yet."""
-    _membar_sys()
+    _fence_acq_rel_sys()
     cute.arch.sync_threads()
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     value = Uint32(0)
     if Int32(tidx) == Int32(0):
-        _threadfence_sys()
         self_index = Int64(bidx) * Int64(_MAX_RANKS) + Int64(partner)
         self_ptr = self_signal + self_index
         value = Uint32(cute.arch.load(self_ptr, Uint32)) + Uint32(1)
@@ -190,7 +190,7 @@ def _pair_signal_arrive(
             (slot * Int64(max_blocks) + Int64(bidx)) * Int64(_MAX_RANKS * _FLAG_STRIDE)
         )
         peer_index = common_index + Int64(rank * _FLAG_STRIDE)
-        _store_relaxed_sys_u32(signals[partner] + peer_index, value)
+        _store_release_sys_u32(signals[partner] + peer_index, value)
     return value
 
 
@@ -1415,7 +1415,7 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                 row += warp_stride
             if cutlass.const_expr(self._pairwise):
                 # Fence every writer before any CTA targets the next XOR peer.
-                _threadfence_sys()
+                _fence_acq_rel_sys()
                 cute.arch.cluster_arrive()
                 cute.arch.cluster_wait()
 
@@ -1426,11 +1426,6 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
             world_size=self._world_size,
             max_blocks=_MAX_BLOCKS,
         )
-        if cutlass.const_expr(self._world_size in (2, 4, 8)):
-            # Acquire the peer's pushed partials before reading them locally.
-            if Int32(tidx) == Int32(0):
-                _membar_sys()
-            cute.arch.sync_threads()
 
         row = warp_first
         while row < rows:
@@ -3155,7 +3150,7 @@ def _get_compiled_lse_reduce_scatter(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            44,
+            45,
             cache_key,
             labels=(
                 "world_size",
@@ -3313,7 +3308,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            19,
+            20,
             key,
             labels=(
                 "world_size",
@@ -3472,7 +3467,7 @@ def _get_compiled_all_gather_pair(
                 if kimi_topk
                 else "comm.pcie.dcp_a2a.all_gather_pair"
             ),
-            4,
+            5,
             key,
             labels=(
                 "world_size",

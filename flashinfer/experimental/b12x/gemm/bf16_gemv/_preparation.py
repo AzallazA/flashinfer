@@ -81,6 +81,7 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.in_features,
             query.output_dtype,
             has_alpha=has_alpha,
+            prefill_tile=config.prefill_tile,
         )
     elif config.backend == "tc":
         from ._tensor_core import compile_tc_projection

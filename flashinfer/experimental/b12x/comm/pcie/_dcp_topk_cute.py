@@ -22,7 +22,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
-from ._dcp_cute_common import block_pair_barrier, _membar_sys
+from ._dcp_cute_common import _fence_acq_rel_sys, block_pair_barrier
 
 
 _MAX_BLOCKS = 128
@@ -457,9 +457,7 @@ class _TopKOwnerStageLaunch:
                     ):
                         # Order this CTA's peer batches before its warps target
                         # another GPU. Single-owner rows use the final peer barrier.
-                        cute.arch.sync_threads()
-                        if tidx == 0:
-                            _membar_sys()
+                        _fence_acq_rel_sys()
                         cute.arch.sync_threads()
                 runtime_step += Int32(1)
 
@@ -515,7 +513,7 @@ def _get_compiled_topk_stage(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_topk.owner_stage",
-            10,
+            11,
             key,
             labels=("world_size", "rank", "topk", "threads", "length_aware"),
         ),

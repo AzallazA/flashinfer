@@ -20,6 +20,7 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.utils import LayoutEnum
 
 from b12x._lib.compile_plan import attach_programs
+from b12x._lib.intrinsics.memory import create_l2_evict_first_policy
 from b12x._lib.program_cache import program_cache
 from b12x._lib.compiler import (
     DimKey,
@@ -97,16 +98,48 @@ def _warp_gemm(
         acc.store(total)
 
 
+@cute.jit
+def _warp_gemm_direct(
+    tiled_mma,
+    acc,
+    fragment_a,
+    fragment_b,
+    shared_a,
+    shared_b,
+    copy_a,
+    copy_b,
+):
+    target_a = copy_a.retile(fragment_a)
+    target_b = copy_b.retile(fragment_b)
+    cute.copy(copy_a, shared_a[None, None, 0], target_a[None, None, 0])
+    cute.copy(copy_b, shared_b[None, None, 0], target_b[None, None, 0])
+    for k in cutlass.range_constexpr(cute.size(shared_a.shape[2])):
+        if k < cute.size(shared_a.shape[2]) - 1:
+            cute.copy(copy_a, shared_a[None, None, k + 1], target_a[None, None, k + 1])
+            cute.copy(copy_b, shared_b[None, None, k + 1], target_b[None, None, k + 1])
+        cute.gemm(
+            tiled_mma,
+            acc,
+            fragment_a[None, None, k],
+            fragment_b[None, None, k],
+            acc,
+        )
+
+
 class Bf16PrefillKernel:
     """TMA-fed BF16 matrix product with FP32 accumulators and runtime rows."""
 
     num_compute_warps = 8
+    m_warps = 4
+    n_warps = 2
     producer_warp = 8
     num_threads = 288
     tile_m = 64
     tile_n = 64
     tile_k = 64
     num_stages = 3
+    evict_b = False
+    k_chunk_flush = 0
     # Keep the long K pipeline compact so register pressure stays low.
     unroll_k = False
     # 128B swizzled TMA layouts require 128B alignment; keeping alignment at
@@ -122,25 +155,56 @@ class Bf16PrefillKernel:
         has_alpha: bool = False,
         tile_m: int | None = None,
         num_stages: int | None = None,
+        *,
+        tile_n: int | None = None,
+        tile_k: int | None = None,
+        m_warps: int | None = None,
+        n_warps: int | None = None,
+        evict_b: bool | None = None,
+        k_chunk_flush: int | None = None,
     ):
         self.n, self.k = int(n), int(k)
-        if self.n <= 0 or self.k <= 0 or self.k % self.tile_k:
-            raise ValueError("BF16 prefill needs positive N and K divisible by 64")
         if tile_m is not None:
             self.tile_m = int(tile_m)
-        if self.tile_m not in (16, 32, 64):
-            raise ValueError("BF16 prefill supports tile_m in (16, 32, 64)")
+        if tile_n is not None:
+            self.tile_n = int(tile_n)
+        if tile_k is not None:
+            self.tile_k = int(tile_k)
         if num_stages is not None:
             self.num_stages = int(num_stages)
+        if self.n <= 0 or self.k <= 0 or self.k % self.tile_k:
+            raise ValueError(
+                f"BF16 prefill needs positive N and K divisible by {self.tile_k}"
+            )
+        if self.tile_m not in (16, 32, 64, 128):
+            raise ValueError("BF16 prefill supports tile_m in (16, 32, 64, 128)")
         if self.num_stages not in (2, 3):
             raise ValueError("BF16 prefill supports num_stages in (2, 3)")
-        self.m_warps = self.tile_m // 16
-        if self.num_compute_warps % self.m_warps != 0:
-            raise ValueError(
-                f"BF16 prefill requires num_compute_warps ({self.num_compute_warps}) "
-                f"divisible by m_warps ({self.m_warps})"
+        if m_warps is not None or n_warps is not None:
+            self.m_warps = (
+                int(m_warps) if m_warps is not None else min(4, self.tile_m // 16)
             )
-        self.n_warps = self.num_compute_warps // self.m_warps
+            self.n_warps = (
+                int(n_warps)
+                if n_warps is not None
+                else max(1, self.num_compute_warps // self.m_warps)
+            )
+            self.num_compute_warps = self.m_warps * self.n_warps
+        else:
+            self.m_warps = self.tile_m // 16
+            if self.num_compute_warps % self.m_warps != 0:
+                raise ValueError(
+                    f"BF16 prefill requires num_compute_warps ({self.num_compute_warps}) "
+                    f"divisible by m_warps ({self.m_warps})"
+                )
+            self.n_warps = self.num_compute_warps // self.m_warps
+        self.producer_warp = self.num_compute_warps
+        self.num_threads = (self.num_compute_warps + 1) * 32
+        self.evict_b = (
+            bool(evict_b) if evict_b is not None else (self.n * self.k * 2 >= (4 << 20))
+        )
+        if k_chunk_flush is not None:
+            self.k_chunk_flush = int(k_chunk_flush)
         self.k_tiles = self.k // self.tile_k
         if split_k < 1 or self.k_tiles % split_k:
             raise ValueError("split K must divide the number of reduction tiles")
@@ -153,7 +217,11 @@ class Bf16PrefillKernel:
         return cute.make_tiled_mma(
             warp.MmaF16BF16Op(cutlass.BFloat16, Float32, (16, 8, 16)),
             (self.m_warps, self.n_warps, 1),
-            permutation_mnk=(self.tile_m, self.tile_n, 16),
+            permutation_mnk=(
+                self.m_warps * 16,
+                self.tile_n if self.n_warps == 1 else self.n_warps * 8,
+                16,
+            ),
         )
 
     def _get_smem_layouts(self) -> tuple[cute.ComposedLayout, cute.ComposedLayout]:
@@ -392,8 +460,8 @@ class Bf16PrefillKernel:
             acc_shape = thr_mma.partition_shape_C((self.tile_m, self.tile_n))
             acc = cute.make_rmem_tensor(acc_shape, Float32)
             acc.fill(0.0)
-            correction = cute.make_rmem_tensor(acc_shape, Float32)
-            correction.fill(0.0)
+            accumulated = cute.make_rmem_tensor(acc_shape, Float32)
+            accumulated.fill(0.0)
             smem_copy_atom_A = cute.make_copy_atom(
                 warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
                 cutlass.BFloat16,
@@ -413,21 +481,40 @@ class Bf16PrefillKernel:
             tSsA = smem_thr_copy_A.partition_S(sA)
             tSsB = smem_thr_copy_B.partition_S(sB)
 
-            for _k_tile in cutlass.range(self.slice_k_tiles, unroll_full=self.unroll_k):
+            for k_tile in cutlass.range(self.slice_k_tiles, unroll_full=self.unroll_k):
                 load_pipeline.consumer_wait(consumer_state)
-                _warp_gemm(
-                    thr_mma,
-                    acc,
-                    correction,
-                    tCrA,
-                    tCrB,
-                    tSsA[None, None, None, consumer_state.index],
-                    tSsB[None, None, None, consumer_state.index],
-                    smem_thr_copy_A,
-                    smem_thr_copy_B,
-                )
+                if const_expr(self.k_chunk_flush > 0):
+                    _warp_gemm_direct(
+                        thr_mma,
+                        acc,
+                        tCrA,
+                        tCrB,
+                        tSsA[None, None, None, consumer_state.index],
+                        tSsB[None, None, None, consumer_state.index],
+                        smem_thr_copy_A,
+                        smem_thr_copy_B,
+                    )
+                else:
+                    _warp_gemm(
+                        thr_mma,
+                        acc,
+                        accumulated,
+                        tCrA,
+                        tCrB,
+                        tSsA[None, None, None, consumer_state.index],
+                        tSsB[None, None, None, consumer_state.index],
+                        smem_thr_copy_A,
+                        smem_thr_copy_B,
+                    )
                 load_pipeline.consumer_release(consumer_state)
                 consumer_state.advance()
+                if const_expr(self.k_chunk_flush > 0):
+                    if (
+                        k_tile + 1
+                    ) % self.k_chunk_flush == 0 or k_tile + 1 == self.slice_k_tiles:
+                        for idx in cutlass.range_constexpr(cute.size(acc)):
+                            accumulated[idx] = accumulated[idx] + acc[idx]
+                            acc[idx] = Float32(0.0)
 
             coordinates = thr_mma.partition_C(
                 cute.make_identity_tensor((self.tile_m, self.tile_n))
@@ -437,7 +524,11 @@ class Bf16PrefillKernel:
                 token = m_tile * Int32(self.tile_m) + coord[0]
                 column = n_tile * Int32(self.tile_n) + coord[1]
                 if token < num_tokens and column < Int32(self.n):
-                    val = acc[index]
+                    val = (
+                        accumulated[index]
+                        if const_expr(self.k_chunk_flush > 0)
+                        else acc[index]
+                    )
                     if const_expr(self.has_alpha):
                         val = val * alpha
                     output[Int64(k_slice * num_tokens + token), Int64(column)] = (
@@ -449,6 +540,7 @@ class Bf16PrefillKernel:
                 pipeline.PipelineUserType.Producer,
                 self.num_stages,
             )
+            cache_policy = create_l2_evict_first_policy().to(Int64)
             for k_tile in cutlass.range(self.slice_k_tiles, unroll_full=self.unroll_k):
                 load_pipeline.producer_acquire(producer_state)
                 # Consumers read a stage with ldmatrix (generic proxy) before
@@ -460,12 +552,21 @@ class Bf16PrefillKernel:
                     tAsA[(None, producer_state.index)],
                     tma_bar_ptr=load_pipeline.producer_get_barrier(producer_state),
                 )
-                cute.copy(
-                    tma_atom_B,
-                    tBgB[(None, n_tile, k_slice * self.slice_k_tiles + k_tile)],
-                    tBsB[(None, producer_state.index)],
-                    tma_bar_ptr=load_pipeline.producer_get_barrier(producer_state),
-                )
+                if const_expr(self.evict_b):
+                    cute.copy(
+                        tma_atom_B,
+                        tBgB[(None, n_tile, k_slice * self.slice_k_tiles + k_tile)],
+                        tBsB[(None, producer_state.index)],
+                        tma_bar_ptr=load_pipeline.producer_get_barrier(producer_state),
+                        cache_policy=cache_policy,
+                    )
+                else:
+                    cute.copy(
+                        tma_atom_B,
+                        tBgB[(None, n_tile, k_slice * self.slice_k_tiles + k_tile)],
+                        tBsB[(None, producer_state.index)],
+                        tma_bar_ptr=load_pipeline.producer_get_barrier(producer_state),
+                    )
                 load_pipeline.producer_commit(producer_state)
                 producer_state.advance()
             load_pipeline.producer_tail(producer_state)
@@ -483,9 +584,24 @@ def _select_tile_m(max_rows: int, n: int) -> int:
 
 
 @cache
-def _kernel(n, k, has_alpha=False, tile_m=64, num_stages=3):
+def _kernel(n, k, has_alpha=False, tile_m=64, num_stages=3, prefill_tile=None):
+    if prefill_tile is None:
+        return Bf16PrefillKernel(
+            n, k, has_alpha=has_alpha, tile_m=tile_m, num_stages=num_stages
+        )
+    t_m, t_n, t_k, m_w, n_w = prefill_tile
     return Bf16PrefillKernel(
-        n, k, has_alpha=has_alpha, tile_m=tile_m, num_stages=num_stages
+        n,
+        k,
+        has_alpha=has_alpha,
+        tile_m=t_m,
+        tile_n=t_n,
+        tile_k=t_k,
+        num_stages=2,
+        m_warps=m_w,
+        n_warps=n_w,
+        evict_b=True,
+        k_chunk_flush=16,
     )
 
 
@@ -550,7 +666,7 @@ def prefill_mm(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None
     launch(
         _kernel(weight.shape[0], weight.shape[1], tile_m=32),
         compile_spec=KernelCompileSpec.from_key(
-            "gemm.bf16_prefill", 6, (*key, ("tile_m", 32))
+            "gemm.bf16_prefill", 7, (*key, ("tile_m", 32))
         ),
         compile_args=args,
         runtime_args=args,
@@ -576,11 +692,21 @@ def _prepared_args(x, weight, out, alpha=1.0, *, has_alpha: bool = False):
 
 
 @program_cache
-def compile_prefill(ordinal, max_rows, n, k, output_dtype, has_alpha: bool = False):
+def compile_prefill(
+    ordinal,
+    max_rows,
+    n,
+    k,
+    output_dtype,
+    has_alpha: bool = False,
+    prefill_tile=None,
+):
     """Retain the native TMA prefill launcher without allocating CUDA operands."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     has_alpha = bool(has_alpha)
+    if prefill_tile is not None:
+        prefill_tile = tuple(int(v) for v in prefill_tile)
     with torch.cuda.device(ordinal), FakeTensorMode():
         device = torch.device("cuda", ordinal)
         x = torch.empty((max_rows, k), dtype=torch.bfloat16, device=device)
@@ -600,14 +726,19 @@ def compile_prefill(ordinal, max_rows, n, k, output_dtype, has_alpha: bool = Fal
             )
             for name, t in (("source", x), ("weight", weight), ("output", out))
         ) + (has_alpha,)
-        tile_m = _select_tile_m(max_rows, n)
-        kernel = _kernel(n, k, has_alpha=has_alpha, tile_m=tile_m)
+        if prefill_tile is None:
+            tile_m = _select_tile_m(max_rows, n)
+            kernel = _kernel(n, k, has_alpha=has_alpha, tile_m=tile_m)
+            spec_key = (*key, ("tile_m", tile_m))
+        else:
+            kernel = _kernel(n, k, has_alpha=has_alpha, prefill_tile=prefill_tile)
+            spec_key = (*key, ("prefill_tile", prefill_tile))
         entry = kernel.launch_alpha if has_alpha else kernel
         raw = b12x_compile(
             entry,
             *args,
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_prefill", 6, (*key, ("tile_m", tile_m))
+                "gemm.bf16_prefill", 7, spec_key
             ),
         )
 

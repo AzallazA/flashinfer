@@ -33,7 +33,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
-from ._dcp_cute_common import _fence_acquire_sys
+from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
 from ._cute_intrinsics import (
     graph_epoch_arrive_serialized,
     ld_generic_f32,
@@ -118,6 +118,26 @@ def _st_relaxed_sys_u32(address: Int64, value: Uint32, *, loc=None, ip=None) -> 
             Uint32(value).ir_value(loc=loc, ip=ip),
         ],
         "st.relaxed.sys.global.u32 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_release_sys_u32(address: Int64, value: Uint32, *, loc=None, ip=None) -> None:
+    """Release-ordered flag store used by the block-pair barrier."""
+
+    llvm.inline_asm(
+        None,
+        [
+            Int64(address).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+        ],
+        "st.release.sys.global.u32 [$0], $1;",
         "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -353,10 +373,9 @@ class _TwoShotLaunch:
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        _fence_sc_sys()
+        _fence_acq_rel_sys()
         cute.arch.barrier()
         if tidx < Int32(self._world_size):
-            _fence_sc_sys()
             if cutlass.const_expr(self._operation == "all_gather"):
                 self_base = Int64(signals[self._rank].toint())
             else:
@@ -389,7 +408,7 @@ class _TwoShotLaunch:
                 )
                 * Int64(4)
             )
-            _st_relaxed_sys_u32(peer_counter_address, value)
+            _st_release_sys_u32(peer_counter_address, value)
             observed = _ld_relaxed_sys_u32(self_counter_address)
             while observed != value:
                 observed = _ld_relaxed_sys_u32(self_counter_address)
@@ -791,7 +810,7 @@ def get_twoshot_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             f"comm.pcie.twoshot.{operation}",
-            3,
+            4,
             cache_key,
         ),
     )

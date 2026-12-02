@@ -32,7 +32,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
-from ._dcp_cute_common import _fence_acquire_sys, _membar_sys
+from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
 from ._cute_intrinsics import (
     add_bf16x2,
     add_rn_f32,
@@ -557,7 +557,7 @@ class _OneshotLaunch(_PackedMath):
     def _multi_gpu_barrier(self, signal_ptrs: cute.Pointer) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        _membar_sys()
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         if tidx < Int32(self._world_size):
             self_signal = Int64(signal_ptrs[self._rank])
@@ -989,7 +989,7 @@ class _OneshotLaunch(_PackedMath):
                 publish_index += stride
 
             if cutlass.const_expr(self._transport == "remote_push_simple"):
-                _membar_sys()
+                _fence_acq_rel_sys()
                 cute.arch.sync_threads()
                 if tidx == Int32(0):
                     for destination in cutlass.range_constexpr(self._world_size):
@@ -1208,7 +1208,7 @@ class _OneshotLaunch(_PackedMath):
                         words[3],
                     )
                     publish_index += stride
-                _membar_sys()
+                _fence_acq_rel_sys()
                 cute.arch.sync_threads()
                 if Int32(tidx) == Int32(0):
                     st_release_sys_global_v4_u32(
@@ -1662,7 +1662,7 @@ class _FusedOneshotLaunch(_PackedMath):
     @cute.jit
     def _multi_gpu_barrier(self, signal_ptrs: cute.Pointer) -> None:
         tidx, _, _ = cute.arch.thread_idx()
-        _membar_sys()
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         if tidx < Int32(self._world_size):
             self._pair_arrive_and_wait(signal_ptrs, Int32(tidx))
@@ -1675,7 +1675,7 @@ class _FusedOneshotLaunch(_PackedMath):
 
         tidx, _, _ = cute.arch.thread_idx()
         island_base = Int32(0 if self._rank < 4 else 4)
-        _membar_sys()
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         if tidx < Int32(4):
             peer_rank = island_base + Int32(tidx)
@@ -1695,7 +1695,7 @@ class _FusedOneshotLaunch(_PackedMath):
         """
 
         tidx, _, _ = cute.arch.thread_idx()
-        _membar_sys()
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         if Int32(tidx) == Int32(0):
             self._pair_arrive_and_wait(signal_ptrs, Int32(self._rank ^ 4))
@@ -2745,7 +2745,7 @@ def _get_oneshot_launcher_cached(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 11, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 12, cache_key),
     )
 
     def run(
@@ -3097,7 +3097,7 @@ def _get_fused_oneshot_launcher_cached(
         _dummy(cutlass.Uint32, 4),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_fused_rmsnorm", 13, cache_key
+            "comm.pcie.oneshot_fused_rmsnorm", 14, cache_key
         ),
     )
 

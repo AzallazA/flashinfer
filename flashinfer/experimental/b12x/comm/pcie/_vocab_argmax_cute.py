@@ -67,7 +67,7 @@ def _load_acquire_sys_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
             T.i32(),
             [Int64(address).ir_value(loc=loc, ip=ip)],
             "ld.acquire.sys.global.u32 $0, [$1];",
-            "=r,l",
+            "=r,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -86,7 +86,7 @@ def _store_release_sys_u32(address: Int64, value: Uint32, *, loc=None, ip=None) 
             Uint32(value).ir_value(loc=loc, ip=ip),
         ],
         "st.release.sys.global.u32 [$0], $1;",
-        "l,r",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -101,7 +101,7 @@ def _fence_sc_sys(*, loc=None, ip=None) -> None:
         None,
         [],
         "fence.sc.sys;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -427,7 +427,6 @@ class _VocabArgmaxLaunch:
                 assumed_align=8,
             )
             local_key_ptr[0] = block_key
-            _fence_sc_sys()
 
             island_base_rank = self._island * ISLAND_SIZE
             for peer_local in cutlass.range_constexpr(ISLAND_SIZE):
@@ -479,7 +478,6 @@ class _VocabArgmaxLaunch:
                 assumed_align=8,
             )
             island_key_ptr[0] = island_key
-            _fence_sc_sys()
 
             for peer_island in cutlass.range_constexpr(MAX_ISLANDS):
                 if cutlass.const_expr(peer_island < self._num_islands):
@@ -572,7 +570,7 @@ def get_vocab_argmax_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.vocab_argmax.bf16",
-            1,
+            2,
             cache_key,
             labels=("world_size", "rank", "wait_nanosleep_cycles"),
         ),

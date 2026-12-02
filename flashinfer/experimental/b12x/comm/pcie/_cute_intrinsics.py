@@ -493,7 +493,6 @@ def pcie_arrive_and_wait(
             .reg .pred done;
             .reg .b32 val, seen, parity;
             .reg .b64 slot_off, peer_addr, wait_addr;
-            fence.sc.sys;
             ld.global.u32 val, [$0];
             add.u32 val, val, 1;
             st.global.u32 [$0], val;
@@ -502,7 +501,7 @@ def pcie_arrive_and_wait(
             mul.lo.u64 slot_off, slot_off, $3;
             add.u64 peer_addr, $1, slot_off;
             add.u64 wait_addr, $2, slot_off;
-            st.relaxed.sys.global.u32 [peer_addr], val;
+            st.release.sys.global.u32 [peer_addr], val;
         wait_again:
             ld.acquire.sys.global.u32 seen, [wait_addr];
             setp.eq.u32 done, seen, val;

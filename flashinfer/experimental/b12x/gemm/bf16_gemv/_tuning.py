@@ -3,7 +3,13 @@
 import math
 from dataclasses import asdict, dataclass, field, fields
 
-from b12x.preparation import Knob, ParameterBinding, ParameterSpace, TuningContract
+from b12x.preparation import (
+    FrozenMapping,
+    Knob,
+    ParameterBinding,
+    ParameterSpace,
+    TuningContract,
+)
 from b12x.preparation._efficiency import (
     AutotuneEffort,
     capture_autotune_effort,
@@ -36,12 +42,26 @@ class GemvQuery:
             object.__setattr__(self, "alpha", float(self.alpha))
 
 
+_PREFILL_TK128_TILES = (
+    (16, 64, 128, 1, 2),
+    (64, 64, 128, 4, 2),
+    (128, 64, 128, 4, 2),
+)
+
+
 @dataclass(frozen=True, kw_only=True)
 class GemvConfig:
     backend: str
     rows_per_tile: int = 8
     block_threads: int = 128
     split_k: int = 1
+    prefill_tile: tuple[int, int, int, int, int] | None = None
+
+    def __post_init__(self):
+        if self.prefill_tile is not None and not isinstance(self.prefill_tile, tuple):
+            object.__setattr__(
+                self, "prefill_tile", tuple(int(v) for v in self.prefill_tile)
+            )
 
 
 def validate_query(query):
@@ -202,6 +222,8 @@ def validate_config(query, config, device):
 
     if not isinstance(config, GemvConfig):
         raise TypeError("projection config must be GemvConfig")
+    if config.backend != "prefill" and config.prefill_tile is not None:
+        raise ValueError("prefill_tile only configures prefill projection")
     if config.backend in ("simt", "mixed_vector"):
         if config.backend == "mixed_vector" and not (
             query.source_dtype == "bfloat16" and query.weight_dtype == "float32"
@@ -246,6 +268,11 @@ def validate_config(query, config, device):
     if config.backend == "torch" and _torch_eligible(query):
         return
     if config.backend == "prefill" and _prefill_eligible(query):
+        if config.prefill_tile is not None and (
+            config.prefill_tile not in _PREFILL_TK128_TILES
+            or query.in_features % config.prefill_tile[2] != 0
+        ):
+            raise ValueError("invalid prefill_tile for BF16 prefill projection")
         return
     raise ValueError(
         f"projection backend {config.backend!r} is ineligible for this query"
@@ -312,12 +339,28 @@ def _parameters(query, device):
         else 0
     )
 
+    prefill_large = (
+        query.max_rows >= 24
+        and query.out_features >= 8192
+        and query.in_features >= 1024
+    )
+    prefill_tiles = (
+        (None, *_PREFILL_TK128_TILES)
+        if (prefill_large and query.in_features % 128 == 0)
+        else (None,)
+    )
+
     return ParameterSpace.create(
         TUNING.knobs,
-        values={"backend": tuple(backends), "split_k": split_values},
+        values={
+            "backend": tuple(backends),
+            "split_k": split_values,
+            "prefill_tile": prefill_tiles,
+        },
         predicates=(eligible,),
-        # The prefill GEMM is raced only by the audit; it never came within 2%
-        # of a winner on the shapes it was preferred for.  Likewise, for
+        # Large-N prefill projections (M >= 24, N >= 8192, K >= 1024) expose
+        # compact tk=128 TMA configs alongside torch; smaller shapes prune the
+        # legacy tk=64 prefill kernel outside audit. Likewise, for
         # small-M decode shapes (M <= 16, weight_bytes <= 128 MiB L2) where
         # single-launch TC-GEMV is eligible, hot-L2 benchmarking over-favors
         # cuBLASLt two-kernel split-K which is slower in cold DRAM across
@@ -334,7 +377,17 @@ def _parameters(query, device):
         efficiency_predicates=(
             lambda choice: (
                 (choice["backend"] != "mma" or _mma_preferred(query))
-                and choice["backend"] != "prefill"
+                and (
+                    choice["backend"] != "prefill"
+                    or (
+                        prefill_large
+                        and (
+                            choice["prefill_tile"] is not None
+                            if query.in_features % 128 == 0
+                            else choice["prefill_tile"] is None
+                        )
+                    )
+                )
                 and not (
                     choice["backend"] == "torch"
                     and _tc_eligible(query)
@@ -367,7 +420,7 @@ def _parameters(query, device):
 TUNING = TuningContract(
     component_id="gemm.bf16_gemv",
     query_schema_version=24,
-    config_schema_version=24,
+    config_schema_version=25,
     query_fields=frozenset(field.name for field in fields(GemvQuery)),
     config_fields=frozenset(field.name for field in fields(GemvConfig)),
     encode_query=asdict,
@@ -387,8 +440,14 @@ TUNING = TuningContract(
             values=(1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 28, 40, 56, 80),
             binding=ParameterBinding.COMPILE,
         ),
+        Knob(
+            name="prefill_tile",
+            values=(None,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "prefill"}),
+        ),
     ),
-    candidate_contract_version=23,
+    candidate_contract_version=24,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
