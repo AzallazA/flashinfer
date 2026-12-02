@@ -1293,6 +1293,24 @@ def create_l2_evict_first_policy(*, loc=None, ip=None) -> Uint64:
 
 
 @dsl_user_op
+def create_l2_evict_normal_policy(*, loc=None, ip=None) -> Uint64:
+    """Create an L2 evict-normal policy for multi-tile reused cache lines."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_normal.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def cp_async_bulk_g2s_mbar_l2hint(
     smem_dst_u32: Int32,
     gmem_src_i64: Int64,

@@ -1329,6 +1329,7 @@ def _fused_moe_pdl_key(
 ):
     del query_payload, config_payload, weight_payload, scale_counts
     from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_l2_multitile_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_n128_enabled,
         w4a8_pdl_enabled,
@@ -1339,6 +1340,7 @@ def _fused_moe_pdl_key(
         w4a8_n256_tma_enabled(),
         w4a8_pdl_enabled(ordinal),
         w4a8_p1_n128_enabled(ordinal),
+        w4a8_l2_multitile_enabled(),
     )
 
 
@@ -1347,6 +1349,7 @@ def _fused_moe_split_phase_key(
 ):
     del query_payload, config_payload, weight_payload
     from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_l2_multitile_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_n128_enabled,
         w4a8_pdl_enabled,
@@ -1357,6 +1360,7 @@ def _fused_moe_split_phase_key(
         w4a8_n256_tma_enabled(),
         w4a8_pdl_enabled(ordinal),
         w4a8_p1_n128_enabled(ordinal),
+        w4a8_l2_multitile_enabled(),
     )
 
 

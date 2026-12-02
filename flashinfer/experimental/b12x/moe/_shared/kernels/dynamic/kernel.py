@@ -19,6 +19,7 @@ from cutlass.cutlass_dsl import Uint64
 from cutlass.cutlass_dsl import Uint8
 from b12x.moe._shared.kernels.w4a8_phase1 import (
     W4A8MaterializedPhase1Kernel,
+    w4a8_l2_multitile_enabled,
     w4a8_n256_tma_enabled,
     w4a8_p1_n128_enabled,
 )
@@ -189,6 +190,7 @@ class MoEDynamicKernelBackend:
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
         w4a8_n256_tma: bool | None = None,
+        w4a8_l2_multitile: bool | None = None,
         w4a8_p1_n128: bool | None = None,
         w4a8_pdl: bool = False,
         skip_zero_scatter: bool = False,
@@ -411,6 +413,11 @@ class MoEDynamicKernelBackend:
         self.w4a8_n256_tma = (
             w4a8_n256_tma_enabled() if w4a8_n256_tma is None else bool(w4a8_n256_tma)
         )
+        self.w4a8_l2_multitile = (
+            w4a8_l2_multitile_enabled()
+            if w4a8_l2_multitile is None
+            else bool(w4a8_l2_multitile)
+        )
         if self.w4a8_n64_repacked and not self.w4a8_repacked:
             raise ValueError("w4a8_n64_repacked requires w4a8_repacked")
         if self.w4a8_n64_tail and not self.w4a8_n64_repacked:
@@ -550,6 +557,7 @@ class MoEDynamicKernelBackend:
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
                 n256_tma_b=self.w4a8_n256_tma,
+                l2_multitile=self.w4a8_l2_multitile,
                 p1_n128=self.w4a8_p1_n128,
                 use_pdl=self.w4a8_pdl,
                 trellis_bits=(
@@ -578,6 +586,7 @@ class MoEDynamicKernelBackend:
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
                 n256_tma_b=self.w4a8_n256_tma,
+                l2_multitile=self.w4a8_l2_multitile,
                 use_pdl=self.w4a8_pdl,
                 trellis_bits=(
                     trellis_bits

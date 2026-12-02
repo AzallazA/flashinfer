@@ -14,7 +14,10 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from b12x.moe._shared.kernels.routing_ids import local_expert_id
-from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_n256_tma_enabled
+from b12x.moe._shared.kernels.w4a8_phase1 import (
+    w4a8_l2_multitile_enabled,
+    w4a8_n256_tma_enabled,
+)
 
 from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
 
@@ -25,6 +28,7 @@ from b12x._lib.intrinsics.memory import (
     cp_async_u32_shared_global,
     cp_async_u32_shared_global_zfill,
     create_l2_evict_first_policy,
+    create_l2_evict_normal_policy,
     get_ptr_as_int64,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
@@ -88,6 +92,7 @@ class W4A8MaterializedPhase2Kernel:
         n64_repacked: bool = False,
         n64_tail: bool = False,
         n256_tma_b: bool | None = None,
+        l2_multitile: bool | None = None,
         direct_routes: bool = False,
         fused_topk: int = 0,
         use_pdl: bool = False,
@@ -155,6 +160,11 @@ class W4A8MaterializedPhase2Kernel:
             and (self.n64_repacked or self.n256_tma_b)
             and trellis_bits is None
             and not self.direct_routes
+        )
+        self.l2_multitile = (
+            w4a8_l2_multitile_enabled()
+            if l2_multitile is None
+            else bool(l2_multitile)
         )
         self.sfb_storage_offset = self.b_storage_offset + self.b_storage_bytes
         self.sfb_stage_bytes = (self.tile_n // 8) * 8 * 4
@@ -1518,7 +1528,6 @@ class W4A8MaterializedPhase2Kernel:
             cute.arch.sync_threads()
 
             k_half = k64_slice & Int32(1)
-            scale_shift = Uint32(k_half) * Uint32(16)
             if k_half == Int32(0):
                 if cutlass.const_expr(self.csf_inline):
                     self.csf_reader.decode_compact_1bit_words(
@@ -1542,6 +1551,12 @@ class W4A8MaterializedPhase2Kernel:
                 for blk in cutlass.range_constexpr(m_blocks):
                     sf_row = Int32(blk * 16) + q + ((lane & Int32(1)) << Int32(3))
                     asc[blk] = ld_shared_u32(sfa_base + (sf_row << Int32(2)))
+            else:
+                # Hoist k_half=1 shift out of kb x m_blocks inner MMA loop (+0 regs).
+                for nt in cutlass.range_constexpr(n_fragments):
+                    sfb_reg[nt] = sfb_reg[nt] >> Uint32(16)
+                for blk in cutlass.range_constexpr(m_blocks):
+                    asc[blk] = asc[blk] >> Uint32(16)
 
             for kb in cutlass.range_constexpr(2):
                 w0, w1, w2, w3 = ld_shared_v4_u32(
@@ -1571,7 +1586,7 @@ class W4A8MaterializedPhase2Kernel:
                     )
                     a0, a2 = ld_shared_v2_u32(a_lo)
                     a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
-                    asc_val = asc[blk] >> scale_shift
+                    asc_val = asc[blk]
                     for nt in cutlass.range_constexpr(n_fragments):
                         fragment = facc[blk][nt]
                         d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1(
@@ -1586,7 +1601,7 @@ class W4A8MaterializedPhase2Kernel:
                             dn_b0[nt],
                             dn_b1[nt],
                             asc_val,
-                            sfb_reg[nt] >> scale_shift,
+                            sfb_reg[nt],
                             bid_a=kb,
                             bid_b=kb,
                         )
@@ -1979,7 +1994,8 @@ class W4A8MaterializedPhase2Kernel:
                 byte_alignment=16,
             )
         mbar_base = None
-        l2_policy = None
+        l2_policy_evict_first = None
+        l2_policy_normal = None
         if cutlass.const_expr(self.use_tma_b):
             mbar_base = cute.make_ptr(
                 cutlass.Int64,
@@ -1987,7 +2003,9 @@ class W4A8MaterializedPhase2Kernel:
                 cute.AddressSpace.smem,
                 assumed_align=8,
             )
-            l2_policy = create_l2_evict_first_policy()
+            l2_policy_evict_first = create_l2_evict_first_policy()
+            if cutlass.const_expr(self.l2_multitile):
+                l2_policy_normal = create_l2_evict_normal_policy()
             if tid == Int32(0):
                 for s in cutlass.range_constexpr(self.stages):
                     cute.arch.mbarrier_init(mbar_base + Int32(s), Int32(1))
@@ -2061,6 +2079,17 @@ class W4A8MaterializedPhase2Kernel:
             source_m_tile = source_half // Int32(self.source_halves)
             phase1_meta = source_m_tile * intermediate_tiles
             expert_idx = task_expert[phase1_meta].to(Int32)
+            l2_policy = l2_policy_evict_first
+            if cutlass.const_expr(self.use_tma_b and self.l2_multitile):
+                expert_tiles = (
+                    expert_tile_base[expert_idx + Int32(1)].to(Int32)
+                    - expert_tile_base[expert_idx].to(Int32)
+                )
+                l2_policy = (
+                    l2_policy_normal
+                    if expert_tiles > Int32(1)
+                    else l2_policy_evict_first
+                )
             valid_rows = task_valid_rows[phase1_meta].to(Int32) - m_half * Int32(
                 self.tile_m
             )

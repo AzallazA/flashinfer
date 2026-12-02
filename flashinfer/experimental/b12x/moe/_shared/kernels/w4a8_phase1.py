@@ -38,6 +38,7 @@ from b12x._lib.intrinsics.memory import (
     cp_async_u32_shared_global,
     cp_async_u32_shared_global_zfill,
     create_l2_evict_first_policy,
+    create_l2_evict_normal_policy,
     get_ptr_as_int64,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
@@ -78,6 +79,19 @@ from b12x.moe._shared.kernels.activations import (
 def w4a8_n256_tma_enabled() -> bool:
     """Return whether 1D TMA bulk copy + .L2::evict_first is enabled for N256 W4A8."""
     return os.getenv("B12X_W4A8_N256_TMA", "1") != "0"
+
+
+def w4a8_l2_multitile_enabled() -> bool:
+    """Use L2::evict_normal (instead of evict_first) on multi-tile experts (default ON).
+
+    Guarded by ``B12X_W4A8_L2_MULTITILE`` (default ``"1"``).
+    """
+    return os.getenv("B12X_W4A8_L2_MULTITILE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def w4a8_pdl_enabled(device=None) -> bool:
@@ -129,6 +143,7 @@ class W4A8MaterializedPhase1Kernel:
         n64_repacked: bool = False,
         n64_tail: bool = False,
         n256_tma_b: bool | None = None,
+        l2_multitile: bool | None = None,
         p1_n128: bool = False,
         use_pdl: bool = False,
     ):
@@ -204,6 +219,11 @@ class W4A8MaterializedPhase1Kernel:
         )
         self.use_tma_b = self.fast_m128_src and (
             self.n64_repacked or self.n256_tma_b
+        )
+        self.l2_multitile = (
+            w4a8_l2_multitile_enabled()
+            if l2_multitile is None
+            else bool(l2_multitile)
         )
         self.tok_smem_offset = ((self.shared_bytes + 15) // 16) * 16
         total_shared_bytes = (
@@ -1410,6 +1430,11 @@ class W4A8MaterializedPhase1Kernel:
                                 up_scale_words[nt] = ld_shared_u32(
                                     up_sfb_base + scale_offset
                                 )
+                    else:
+                        # Hoist k_half=1 shift out of kb x m_blocks inner MMA loop (+0 regs).
+                        for nt in cutlass.range_constexpr(n_fragments):
+                            gate_scale_words[nt] = gate_scale_words[nt] >> Uint32(16)
+                            up_scale_words[nt] = up_scale_words[nt] >> Uint32(16)
                 if cutlass.const_expr(cache_k128_scales):
                     if k64_slice & Int32(1) == Int32(0):
                         for blk in cutlass.range_constexpr(m_blocks):
@@ -1420,6 +1445,9 @@ class W4A8MaterializedPhase1Kernel:
                                 + ((lane & Int32(1)) << Int32(3))
                             )
                             asc[blk] = ld_shared_u32(sfa_base + (sf_row << Int32(2)))
+                    else:
+                        for blk in cutlass.range_constexpr(m_blocks):
+                            asc[blk] = asc[blk] >> Uint32(16)
                 else:
                     for blk in cutlass.range_constexpr(m_blocks):
                         sf_row = (
@@ -1541,10 +1569,10 @@ class W4A8MaterializedPhase1Kernel:
                             )
                             a0, a2 = ld_shared_v2_u32(a_lo)
                             a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
-                            asc_val = asc[blk] >> scale_shift
+                            asc_val = asc[blk]
                             for nt in cutlass.range_constexpr(n_fragments):
-                                gate_sfb = gate_scale_words[nt] >> scale_shift
-                                up_sfb = up_scale_words[nt] >> scale_shift
+                                gate_sfb = gate_scale_words[nt]
+                                up_sfb = up_scale_words[nt]
                                 gate_fragment = gate_acc[blk][nt]
                                 g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1(
                                     gate_fragment[0],
@@ -1636,8 +1664,8 @@ class W4A8MaterializedPhase1Kernel:
                             gate_sfb = Uint32(0x7F7F7F7F)
                             up_sfb = Uint32(0x7F7F7F7F)
                             if cutlass.const_expr(cache_sfb):
-                                gate_sfb = gate_scale_words[nt] >> scale_shift
-                                up_sfb = up_scale_words[nt] >> scale_shift
+                                gate_sfb = gate_scale_words[nt]
+                                up_sfb = up_scale_words[nt]
                             elif cutlass.const_expr(not self.w4a8_trellis):
                                 gate_sfb = (
                                     ld_shared_u32(
@@ -1653,11 +1681,7 @@ class W4A8MaterializedPhase1Kernel:
                                     >> scale_shift
                                 )
                             for blk in cutlass.range_constexpr(m_blocks):
-                                asc_val = (
-                                    asc[blk] >> scale_shift
-                                    if cutlass.const_expr(cache_k128_scales)
-                                    else asc[blk]
-                                )
+                                asc_val = asc[blk]
                                 gate_fragment = gate_acc[blk][nt]
                                 if cutlass.const_expr(transpose_grouped):
                                     g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
@@ -2444,7 +2468,8 @@ class W4A8MaterializedPhase1Kernel:
         use_dyn = self.fast_m128_src and task_head is not None
         slot_smem = smem_base + Int32(self.slot_smem_offset)
         mbar_base = None
-        l2_policy = None
+        l2_policy_evict_first = None
+        l2_policy_normal = None
         if cutlass.const_expr(self.use_tma_b):
             mbar_base = cute.make_ptr(
                 cutlass.Int64,
@@ -2452,7 +2477,9 @@ class W4A8MaterializedPhase1Kernel:
                 cute.AddressSpace.smem,
                 assumed_align=8,
             )
-            l2_policy = create_l2_evict_first_policy()
+            l2_policy_evict_first = create_l2_evict_first_policy()
+            if cutlass.const_expr(self.l2_multitile):
+                l2_policy_normal = create_l2_evict_normal_policy()
             if tid == Int32(0):
                 for s in cutlass.range_constexpr(self.stages):
                     cute.arch.mbarrier_init(mbar_base + Int32(s), Int32(1))
@@ -2534,6 +2561,17 @@ class W4A8MaterializedPhase1Kernel:
             source_m_tile = source_half // Int32(self.source_halves)
             phase1_meta = source_m_tile * intermediate_tiles
             expert_idx = task_expert[phase1_meta].to(Int32)
+            l2_policy = l2_policy_evict_first
+            if cutlass.const_expr(self.use_tma_b and self.l2_multitile):
+                expert_tiles = (
+                    expert_tile_base[expert_idx + Int32(1)].to(Int32)
+                    - expert_tile_base[expert_idx].to(Int32)
+                )
+                l2_policy = (
+                    l2_policy_normal
+                    if expert_tiles > Int32(1)
+                    else l2_policy_evict_first
+                )
             valid_rows = task_valid_rows[phase1_meta].to(Int32) - m_half * Int32(
                 self.tile_m
             )
@@ -2672,6 +2710,7 @@ class W4A8MaterializedPhase1Kernel:
 
 __all__ = [
     "W4A8MaterializedPhase1Kernel",
+    "w4a8_l2_multitile_enabled",
     "w4a8_n256_tma_enabled",
     "w4a8_p1_n128_enabled",
     "w4a8_pdl_enabled",
