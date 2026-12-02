@@ -398,7 +398,7 @@ def _lower_dense_gemm(
             raise ValueError(
                 "dependent RHS TMA policy requires provided MXFP8 TMA operands"
             )
-    if _evict_first and (load_path != "tma" or swap_ab):
+    if _evict_first and ((load_path is not None and load_path != "tma") or swap_ab is True):
         raise ValueError("evict-first RHS TMA policy requires unswapped TMA")
     if (x_bf16 is None) != (w_gscale is None):
         raise ValueError("x_bf16 and w_gscale must be provided together")
