@@ -95,6 +95,20 @@ def w4a8_l2_multitile_enabled() -> bool:
     )
 
 
+def w4a8_hoist_shifts_enabled() -> bool:
+    """Hoist k_half=1 ``>> 16`` scale shifts out of the W4A8 Phase 1 MMA loop.
+
+    Guarded by ``B12X_W4A8_HOIST_SHIFTS`` (default ``"0"`` to restore Wave 21's
+    ``reg=228`` schedule; opt-in via ``"1"`` for SM120 A/B).
+    """
+    return os.getenv("B12X_W4A8_HOIST_SHIFTS", "0").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def w4a8_pdl_enabled(device=None) -> bool:
     """Return whether SM120 PDL is enabled for split-materialized M128 W4A8 MoE.
 
@@ -145,6 +159,7 @@ class W4A8MaterializedPhase1Kernel:
         n64_tail: bool = False,
         n256_tma_b: bool | None = None,
         l2_multitile: bool | None = None,
+        hoist_shifts: bool | None = None,
         p1_n128: bool = False,
         use_pdl: bool = False,
     ):
@@ -225,6 +240,11 @@ class W4A8MaterializedPhase1Kernel:
             w4a8_l2_multitile_enabled()
             if l2_multitile is None
             else bool(l2_multitile)
+        )
+        self.hoist_shifts = (
+            w4a8_hoist_shifts_enabled()
+            if hoist_shifts is None
+            else bool(hoist_shifts)
         )
         self.tok_smem_offset = ((self.shared_bytes + 15) // 16) * 16
         total_shared_bytes = (
@@ -1431,8 +1451,8 @@ class W4A8MaterializedPhase1Kernel:
                                 up_scale_words[nt] = ld_shared_u32(
                                     up_sfb_base + scale_offset
                                 )
-                    else:
-                        # Hoist k_half=1 shift out of kb x m_blocks inner MMA loop (+0 regs).
+                    elif cutlass.const_expr(self.hoist_shifts):
+                        # Hoist k_half=1 shift out of kb x m_blocks inner MMA loop (opt-in via B12X_W4A8_HOIST_SHIFTS=1).
                         for nt in cutlass.range_constexpr(n_fragments):
                             gate_scale_words[nt] = gate_scale_words[nt] >> Uint32(16)
                             up_scale_words[nt] = up_scale_words[nt] >> Uint32(16)
@@ -1446,7 +1466,7 @@ class W4A8MaterializedPhase1Kernel:
                                 + ((lane & Int32(1)) << Int32(3))
                             )
                             asc[blk] = ld_shared_u32(sfa_base + (sf_row << Int32(2)))
-                    else:
+                    elif cutlass.const_expr(self.hoist_shifts):
                         for blk in cutlass.range_constexpr(m_blocks):
                             asc[blk] = asc[blk] >> Uint32(16)
                 else:
@@ -1570,10 +1590,22 @@ class W4A8MaterializedPhase1Kernel:
                             )
                             a0, a2 = ld_shared_v2_u32(a_lo)
                             a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
-                            asc_val = asc[blk]
+                            asc_val = (
+                                asc[blk]
+                                if cutlass.const_expr(self.hoist_shifts)
+                                else (asc[blk] >> scale_shift)
+                            )
                             for nt in cutlass.range_constexpr(n_fragments):
-                                gate_sfb = gate_scale_words[nt]
-                                up_sfb = up_scale_words[nt]
+                                gate_sfb = (
+                                    gate_scale_words[nt]
+                                    if cutlass.const_expr(self.hoist_shifts)
+                                    else (gate_scale_words[nt] >> scale_shift)
+                                )
+                                up_sfb = (
+                                    up_scale_words[nt]
+                                    if cutlass.const_expr(self.hoist_shifts)
+                                    else (up_scale_words[nt] >> scale_shift)
+                                )
                                 gate_fragment = gate_acc[blk][nt]
                                 g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1(
                                     gate_fragment[0],
@@ -1665,8 +1697,16 @@ class W4A8MaterializedPhase1Kernel:
                             gate_sfb = Uint32(0x7F7F7F7F)
                             up_sfb = Uint32(0x7F7F7F7F)
                             if cutlass.const_expr(cache_sfb):
-                                gate_sfb = gate_scale_words[nt]
-                                up_sfb = up_scale_words[nt]
+                                gate_sfb = (
+                                    gate_scale_words[nt]
+                                    if cutlass.const_expr(self.hoist_shifts)
+                                    else (gate_scale_words[nt] >> scale_shift)
+                                )
+                                up_sfb = (
+                                    up_scale_words[nt]
+                                    if cutlass.const_expr(self.hoist_shifts)
+                                    else (up_scale_words[nt] >> scale_shift)
+                                )
                             elif cutlass.const_expr(not self.w4a8_trellis):
                                 gate_sfb = (
                                     ld_shared_u32(
@@ -1682,7 +1722,13 @@ class W4A8MaterializedPhase1Kernel:
                                     >> scale_shift
                                 )
                             for blk in cutlass.range_constexpr(m_blocks):
-                                asc_val = asc[blk]
+                                asc_val = (
+                                    asc[blk]
+                                    if cutlass.const_expr(
+                                        self.hoist_shifts or not cache_k128_scales
+                                    )
+                                    else (asc[blk] >> scale_shift)
+                                )
                                 gate_fragment = gate_acc[blk][nt]
                                 if cutlass.const_expr(transpose_grouped):
                                     g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
@@ -2711,6 +2757,7 @@ class W4A8MaterializedPhase1Kernel:
 
 __all__ = [
     "W4A8MaterializedPhase1Kernel",
+    "w4a8_hoist_shifts_enabled",
     "w4a8_l2_multitile_enabled",
     "w4a8_n256_tma_enabled",
     "w4a8_p1_n128_enabled",

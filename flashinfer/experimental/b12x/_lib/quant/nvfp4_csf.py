@@ -9,6 +9,7 @@ serialized layer execution on one CUDA stream.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -29,6 +30,7 @@ from b12x._lib.program_cache import program_cache, register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
+from b12x._lib.quant.csf_blocks import csf_allow_shared_exceptions
 from b12x._lib.quant.csf_routing import mapped_expert_id
 
 _LAUNCH_PROGRAMS = {}
@@ -1202,8 +1204,17 @@ class Nvfp4CsfDecoder:
             ),
         )
 
-    def decode_all(self, out13, out2):
+    def decode_all(self, out13, out2, *, plane_select: int = 0):
         """Expand every expert on the current stream, as long prefills do."""
+        if plane_select not in (0, 1, 2):
+            raise ValueError("NVFP4-CSF plane_select must be 0, 1, or 2")
+        programs = (
+            self.plane1_programs
+            if plane_select == 1
+            else self.plane2_programs
+            if plane_select == 2
+            else self.programs
+        )
         decode_nvfp4_csf_pair(
             self.first,
             self.second,
@@ -1211,7 +1222,8 @@ class Nvfp4CsfDecoder:
             out13,
             out2,
             mode=3,
-            program=self.programs[0],
+            program=None if programs is None else programs[0],
+            plane_select=plane_select,
         )
 
     def decode(

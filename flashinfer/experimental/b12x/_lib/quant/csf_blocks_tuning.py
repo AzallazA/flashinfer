@@ -31,7 +31,11 @@ from b12x.preparation._efficiency import (
 )
 from b12x._lib.quant.csf_blocks import Nvfp4CompactBlockPlane
 from b12x._lib.quant.csf_routing import compile_csf_active_experts
-from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder, compile_nvfp4_csf_pair
+from b12x._lib.quant.nvfp4_csf import (
+    Nvfp4CsfDecoder,
+    compile_nvfp4_csf_pair,
+    csf_allow_shared_exceptions,
+)
 
 
 @dataclass(frozen=True)
@@ -46,7 +50,7 @@ class CsfExpansionQuery:
 @dataclass(frozen=True)
 class CsfExpansionConfig:
     groups_per_task: int = 8
-    shared_exceptions: bool = True
+    shared_exceptions: bool = False
     bitmap_routes: bool = False
     direct_routes: bool = False
 
@@ -112,9 +116,11 @@ def _validate_config(query, config, device):
 
 
 def _parameters(query, device):
+    allow_shared = csf_allow_shared_exceptions()
     return ParameterSpace.create(
         TUNING.knobs,
         values={
+            "shared_exceptions": (False, True) if allow_shared else (False,),
             "direct_routes": (False, True) if _uses_presence(query) else (False,),
             "bitmap_routes": (False, True) if _uses_presence(query) else (False,),
         },
@@ -130,7 +136,7 @@ TUNING = TuningContract(
     component_id="quantization.csf_block_expansion",
     query_schema_version=9,
     config_schema_version=2,
-    semantic_version=2,
+    semantic_version=3,
     query_fields=frozenset(CsfExpansionQuery.__dataclass_fields__),
     config_fields=frozenset(CsfExpansionConfig.__dataclass_fields__),
     encode_query=asdict,
@@ -139,7 +145,8 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=lambda query, device: CsfExpansionConfig(
-        bitmap_routes=_uses_presence(query)
+        shared_exceptions=csf_allow_shared_exceptions(),
+        bitmap_routes=_uses_presence(query),
     ),
     knobs=(
         Knob(name="groups_per_task", values=(1, 2, 4, 8, 16, 32, 64)),

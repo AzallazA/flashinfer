@@ -56,6 +56,7 @@ class MoEDynamicKernelSitu(MoEDynamicKernelBackend):
         mma_warps: int | None = None,
         dynamic_down_scale: bool = False,
         share_input_across_experts: bool = False,
+        prequantized_input: bool = False,
         deterministic_output: bool = False,
         raw_routes: bool = False,
         split_fc1_scales: bool = False,
@@ -68,6 +69,9 @@ class MoEDynamicKernelSitu(MoEDynamicKernelBackend):
         w4a8_n64_tail: bool = False,
         w4a8_n256_tma: bool | None = None,
         w4a8_l2_multitile: bool | None = None,
+        w4a8_hoist_shifts: bool | None = None,
+        w4a8_p1_n128: bool | None = None,
+        w4a8_pdl: bool = False,
         trellis_bits: int | None = None,
         trellis_intermediate_hadamard: bool = False,
         direct_routing: bool = False,
@@ -77,7 +81,10 @@ class MoEDynamicKernelSitu(MoEDynamicKernelBackend):
         swiglu_limit: float | None = None,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        csf_inline_scales: bool = False,
+        csf_inline_phase2: bool = False,
         split_phase_launch: int = 0,
+        skip_zero_scatter: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -87,6 +94,7 @@ class MoEDynamicKernelSitu(MoEDynamicKernelBackend):
             activation=SITU,
             dynamic_down_scale=dynamic_down_scale,
             share_input_across_experts=share_input_across_experts,
+            prequantized_input=prequantized_input,
             deterministic_output=deterministic_output,
             raw_routes=raw_routes,
             split_fc1_scales=split_fc1_scales,
@@ -99,6 +107,9 @@ class MoEDynamicKernelSitu(MoEDynamicKernelBackend):
             w4a8_n64_tail=w4a8_n64_tail,
             w4a8_n256_tma=w4a8_n256_tma,
             w4a8_l2_multitile=w4a8_l2_multitile,
+            w4a8_hoist_shifts=w4a8_hoist_shifts,
+            w4a8_p1_n128=w4a8_p1_n128,
+            w4a8_pdl=w4a8_pdl,
             trellis_bits=trellis_bits,
             trellis_intermediate_hadamard=trellis_intermediate_hadamard,
             direct_routing=direct_routing,
@@ -108,7 +119,10 @@ class MoEDynamicKernelSitu(MoEDynamicKernelBackend):
             swiglu_limit=swiglu_limit,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            csf_inline_scales=csf_inline_scales,
+            csf_inline_phase2=csf_inline_phase2,
             split_phase_launch=split_phase_launch,
+            skip_zero_scatter=skip_zero_scatter,
         )
 
 

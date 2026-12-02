@@ -19,6 +19,7 @@ from cutlass.cutlass_dsl import Uint64
 from cutlass.cutlass_dsl import Uint8
 from b12x.moe._shared.kernels.w4a8_phase1 import (
     W4A8MaterializedPhase1Kernel,
+    w4a8_hoist_shifts_enabled,
     w4a8_l2_multitile_enabled,
     w4a8_n256_tma_enabled,
     w4a8_p1_n128_enabled,
@@ -186,11 +187,13 @@ class MoEDynamicKernelBackend:
         separate_w13_halves: bool = False,
         quant_recipe: str = "nvfp4",
         csf_inline_scales: bool = False,
+        csf_inline_phase2: bool = False,
         w4a8_repacked: bool = False,
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
         w4a8_n256_tma: bool | None = None,
         w4a8_l2_multitile: bool | None = None,
+        w4a8_hoist_shifts: bool | None = None,
         w4a8_p1_n128: bool | None = None,
         w4a8_pdl: bool = False,
         skip_zero_scatter: bool = False,
@@ -249,11 +252,30 @@ class MoEDynamicKernelBackend:
         self.swiglu_alpha = float(swiglu_alpha)
         self.swiglu_beta = float(swiglu_beta)
         self.csf_inline_scales = bool(csf_inline_scales)
+        if self.csf_inline_scales and csf_inline_phase2:
+            raise ValueError(
+                "csf_inline_phase2 is mutually exclusive with csf_inline_scales"
+            )
+        self.csf_inline_phase2 = bool(csf_inline_phase2)
         self.nvfp4_csf_inline = bool(csf_inline_scales and quant_recipe == "nvfp4")
         self.csf_w13_reader = None
         self.csf_down_reader = None
         if self.csf_inline_scales and quant_recipe not in {"nvfp4", "w4a8_mx"}:
             raise ValueError("Inline CSF requires native FP4 weights")
+        if self.csf_inline_phase2 and not (
+            quant_recipe == "w4a8_mx"
+            and w4a8_repacked
+            and mma_tiler_mn[0] in {16, 32, 64, 128}
+            and (
+                mma_tiler_mn[0] in {16, 32}
+                or w4a8_n64_repacked
+                or materialize_intermediate
+            )
+        ):
+            raise ValueError(
+                "csf_inline_phase2 requires repacked W4A8 MX dynamic execution "
+                "with M16/M32 or materialized M64/M128 tiles"
+            )
         if (
             self.csf_inline_scales
             and mma_tiler_mn[0] not in {16, 32}
@@ -418,6 +440,11 @@ class MoEDynamicKernelBackend:
             if w4a8_l2_multitile is None
             else bool(w4a8_l2_multitile)
         )
+        self.w4a8_hoist_shifts = (
+            w4a8_hoist_shifts_enabled()
+            if w4a8_hoist_shifts is None
+            else bool(w4a8_hoist_shifts)
+        )
         if self.w4a8_n64_repacked and not self.w4a8_repacked:
             raise ValueError("w4a8_n64_repacked requires w4a8_repacked")
         if self.w4a8_n64_tail and not self.w4a8_n64_repacked:
@@ -558,6 +585,7 @@ class MoEDynamicKernelBackend:
                 n64_tail=self.w4a8_n64_tail,
                 n256_tma_b=self.w4a8_n256_tma,
                 l2_multitile=self.w4a8_l2_multitile,
+                hoist_shifts=self.w4a8_hoist_shifts,
                 p1_n128=self.w4a8_p1_n128,
                 use_pdl=self.w4a8_pdl,
                 trellis_bits=(
@@ -904,7 +932,9 @@ class MoEDynamicKernelBackend:
             barrier_id=10,
             num_threads=w4a8_stage_threads,
         )
-        self.load_register_requirement = 64 if self.csf_inline_scales else 32
+        self.load_register_requirement = (
+            64 if (self.csf_inline_scales or self.csf_inline_phase2) else 32
+        )
         self.mma_register_requirement = 232
 
     def _thrfrg_SFA(self, sfa_tensor, tiled_mma):
@@ -1635,7 +1665,9 @@ class MoEDynamicKernelBackend:
                 sfb_word_base,
                 copy_tid,
                 copy_threads,
-                self.csf_down_reader if self.csf_inline_scales else None,
+                self.csf_down_reader
+                if (self.csf_inline_scales or self.csf_inline_phase2)
+                else None,
             )
 
     @cute.jit
@@ -1743,7 +1775,9 @@ class MoEDynamicKernelBackend:
                 cute.arch.fence_proxy("async.shared", space="cta")
                 _w4a8_fc2_barrier(Int32(self.threads_per_cta))
 
-                if cutlass.const_expr(self.csf_inline_scales):
+                if cutlass.const_expr(
+                    self.csf_inline_scales or self.csf_inline_phase2
+                ):
                     self.csf_down_reader.expand_slots(
                         down_sfb_rp.iterator,
                         sfb_base,
@@ -1904,7 +1938,9 @@ class MoEDynamicKernelBackend:
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.fence_proxy("async.shared", space="cta")
                 _w4a8_fc2_barrier(Int32(self.threads_per_cta))
-                if cutlass.const_expr(self.csf_inline_scales):
+                if cutlass.const_expr(
+                    self.csf_inline_scales or self.csf_inline_phase2
+                ):
                     # Match the compute warps' scale reconstruction barrier.
                     _w4a8_fc2_barrier(Int32(self.threads_per_cta))
                 _w4a8_fc2_barrier(Int32(self.threads_per_cta))
@@ -2158,17 +2194,23 @@ class MoEDynamicKernelBackend:
                 b_down.shape[0], b_down.shape[1] // 16, b_down.shape[2]
             )
 
-        if cutlass.const_expr(self.csf_inline_scales and self.is_w4a8):
+        if cutlass.const_expr(
+            (self.csf_inline_scales or self.csf_inline_phase2) and self.is_w4a8
+        ):
             h, n, e = b_w13.shape[1], b_w13.shape[0] // 2, b_w13.shape[2]
             destination = 3 if self.w4a8_n64_repacked else 2
-            self.csf_w13_reader = CsfInlineReader(
-                (2 * n, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, 2)
-            )
+            if cutlass.const_expr(self.csf_inline_scales):
+                self.csf_w13_reader = CsfInlineReader(
+                    (2 * n, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, 2)
+                )
             self.csf_down_reader = CsfInlineReader(
                 (h, n // 32, 1, 9, h, n // 32, e, 8, 1, destination, 1)
             )
             if cutlass.const_expr(self.w4a8_repacked and not self.w4a8_trellis):
-                if cutlass.const_expr(self.materialized_phase1_kernel is not None):
+                if cutlass.const_expr(
+                    self.csf_inline_scales
+                    and self.materialized_phase1_kernel is not None
+                ):
                     self.materialized_phase1_kernel.csf_inline = True
                     self.materialized_phase1_kernel.csf_reader = self.csf_w13_reader
                 if cutlass.const_expr(self.materialized_phase2_kernel is not None):
@@ -7720,7 +7762,9 @@ class MoEDynamicKernelBackend:
                             else:
                                 sfb_buf = w4a8_sfbb + (par << Int32(9))
                                 res_buf = w4a8_res2 + (par << Int32(10))
-                            if cutlass.const_expr(self.csf_inline_scales):
+                            if cutlass.const_expr(
+                                self.csf_inline_scales or self.csf_inline_phase2
+                            ):
                                 self.csf_down_reader.expand_slots(
                                     down_sfb_rp.iterator,
                                     sfb_buf,
@@ -9333,7 +9377,10 @@ class MoEDynamicKernelBackend:
                                         Int32(lane_id),
                                         32,
                                         self.csf_down_reader
-                                        if self.csf_inline_scales
+                                        if (
+                                            self.csf_inline_scales
+                                            or self.csf_inline_phase2
+                                        )
                                         else None,
                                     )
                                 elif cutlass.const_expr(not self.w4a8_trellis):

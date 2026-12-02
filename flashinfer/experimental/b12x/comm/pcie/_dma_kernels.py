@@ -48,7 +48,7 @@ from b12x._lib.utils.pointers import make_ptr
 
 _THREADS = 256
 _MAX_GRID = 64
-_COPY_MAX_GRID = 64
+_COPY_MAX_GRID = 128
 _ADD3_MAX_GRID = 188
 
 

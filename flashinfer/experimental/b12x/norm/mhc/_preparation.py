@@ -299,7 +299,7 @@ def _prefill_fuse_proj_enabled(query, native) -> bool:
         or query.hidden_size % 64 != 0
     ):
         return False
-    raw = str(query.controls.get("B12X_MHC_PREFILL_FUSE_PROJ", "1")).strip().lower()
+    raw = str(query.controls.get("B12X_MHC_PREFILL_FUSE_PROJ", "0")).strip().lower()
     return raw not in ("0", "false", "no", "off")
 
 

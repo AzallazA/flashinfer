@@ -4271,6 +4271,7 @@ def s7_epilogue_mxfp8_inv_rope_mg(
     values_base_ptr = get_ptr_as_int64(out_mxfp8_values, Int64(0))
     scale_mma_base_ptr = get_ptr_as_int64(out_mxfp8_scale_mma, Int64(0))
 
+    warp_sc = Uint32(0)
     for hi in cutlass.range_constexpr(heads_per_warp):
         h_local = warp_id * Int32(heads_per_warp) + Int32(hi)
         h_global = head_base + h_local
@@ -4337,32 +4338,36 @@ def s7_epilogue_mxfp8_inv_rope_mg(
                 q_u32,
             )
 
-            sc0 = cute.arch.shuffle_sync(scale_u8, Int32(0))
-            sc1 = cute.arch.shuffle_sync(scale_u8, Int32(8))
-            sc2 = cute.arch.shuffle_sync(scale_u8, Int32(16))
-            sc3 = cute.arch.shuffle_sync(scale_u8, Int32(24))
-            if lane == Int32(0):
-                sc_packed = (
-                    sc0
-                    | (sc1 << Uint32(8))
-                    | (sc2 << Uint32(16))
-                    | (sc3 << Uint32(24))
+            # Pack all 4 block scales via 2 butterfly OR-shuffles and stage
+            # into lane (hi * 4 + tk_in_head) for a single warp-parallel store.
+            sc_b = scale_u8 << ((lane >> Int32(3)).to(Uint32) * Uint32(8))
+            sc_b = sc_b | cute.arch.shuffle_sync_bfly(sc_b, offset=16)
+            sc_packed = sc_b | cute.arch.shuffle_sync_bfly(sc_b, offset=8)
+            if lane == Int32(hi * 4 + tk_in_head):
+                warp_sc = sc_packed
+
+    n_scale_stores = heads_per_warp * 4
+    if lane < Int32(n_scale_stores):
+        hi_s = lane >> Int32(2)
+        tk_s = lane & Int32(3)
+        h_global_s = head_base + warp_id * Int32(heads_per_warp) + hi_s
+        group_s = h_global_s // Int32(heads_per_group)
+        head_in_group_s = h_global_s - group_s * Int32(heads_per_group)
+        tile_k_s = head_in_group_s * Int32(4) + tk_s
+        scale_off = (
+            (
+                (
+                    (group_s.to(Int64) * m_tiles.to(Int64) + tile_m.to(Int64))
+                    * k_tiles.to(Int64)
+                    + tile_k_s.to(Int64)
                 )
-                tile_k = head_in_group * Int32(4) + Int32(tk_in_head)
-                scale_off = (
-                    (
-                        (
-                            (group.to(Int64) * m_tiles.to(Int64) + tile_m.to(Int64))
-                            * k_tiles.to(Int64)
-                            + tile_k.to(Int64)
-                        )
-                        * Int64(32)
-                        + row32.to(Int64)
-                    )
-                    * Int64(4)
-                    + row4.to(Int64)
-                ) * Int64(4)
-                _st_global_cs_u32(scale_mma_base_ptr + scale_off, sc_packed)
+                * Int64(32)
+                + row32.to(Int64)
+            )
+            * Int64(4)
+            + row4.to(Int64)
+        ) * Int64(4)
+        _st_global_cs_u32(scale_mma_base_ptr + scale_off, warp_sc)
 
     if warp_id == Int32(0) and tid == Int32(0):
         _write_epilogue_lse_pair(
@@ -4447,27 +4452,30 @@ def s7_empty_row_zero_store_mg(
                     + lane.to(Int64) * Int64(4),
                     Uint32(0),
                 )
-                if lane == Int32(0):
-                    tile_k = head_in_group * Int32(4) + Int32(tk_in_head)
-                    scale_off = (
-                        (
-                            (
-                                (
-                                    group.to(Int64) * m_tiles.to(Int64)
-                                    + tile_m.to(Int64)
-                                )
-                                * k_tiles.to(Int64)
-                                + tile_k.to(Int64)
-                            )
-                            * Int64(32)
-                            + row32.to(Int64)
-                        )
-                        * Int64(4)
-                        + row4.to(Int64)
-                    ) * Int64(4)
-                    _st_global_cs_u32(
-                        scale_mma_base_ptr + scale_off, Uint32(0x7F7F7F7F)
+        n_scale_stores = heads_per_warp * 4
+        if lane < Int32(n_scale_stores):
+            hi_s = lane >> Int32(2)
+            tk_s = lane & Int32(3)
+            h_global_s = head_base + warp_id * Int32(heads_per_warp) + hi_s
+            group_s = h_global_s // Int32(heads_per_group)
+            head_in_group_s = h_global_s - group_s * Int32(heads_per_group)
+            tile_k_s = head_in_group_s * Int32(4) + tk_s
+            scale_off = (
+                (
+                    (
+                        (group_s.to(Int64) * m_tiles.to(Int64) + tile_m.to(Int64))
+                        * k_tiles.to(Int64)
+                        + tile_k_s.to(Int64)
                     )
+                    * Int64(32)
+                    + row32.to(Int64)
+                )
+                * Int64(4)
+                + row4.to(Int64)
+            ) * Int64(4)
+            _st_global_cs_u32(
+                scale_mma_base_ptr + scale_off, Uint32(0x7F7F7F7F)
+            )
     elif cutlass.const_expr(output_stride_dim == 1 and output_stride_head == d_v):
         out_base_ptr = get_ptr_as_int64(
             output,
@@ -12444,7 +12452,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         is_dsv41_bf16
         and int(mg_n_hg) == 2
         and layout.kv_fp8_buf_bytes < int(traits.bi) * 544
-        and os.environ.get("B12X_MLA_PREFILL_SWA32_PIPE", "1")
+        and os.environ.get("B12X_MLA_PREFILL_SWA32_PIPE", "0")
         not in ("0", "false", "False", "off")
     )
     # PTX setmaxnreg.dec.sync.aligned requires full 128-thread warpgroups (block_threads % 128 == 0);
@@ -12813,7 +12821,10 @@ def _sparse_mla_prefill_mg_flat_launch(
         # lock-free 2x32 conflict-free 528B SWA double-buffering on DSV4.1 mg2,
         # blk=320 (2 IO warps), direct is_empty_row zero-store exit, single-pass
         # s7_epilogue_h32, and opt-in fused inv-RoPE + MXFP8 TDG epilogue.
-        12,
+        # Version 13 (Wave 23 P2): default B12X_MLA_PREFILL_SWA32_PIPE=0 and
+        # warp-parallel coalesced MXFP8 scale stores in s7_epilogue_mxfp8_inv_rope_mg
+        # (and s7_empty_row_zero_store_mg) via 2x butterfly OR-shuffles (128->8 STG/CTA).
+        13,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

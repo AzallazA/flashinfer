@@ -208,6 +208,13 @@ def scale_buffers(binding):
         decoder = experts.nvfp4_csf
         if decoder is None or binding.execution_plan.decode_config.csf_inline_scales:
             return [], []
+        if _impl._binding_uses_asym_csf_phase2(binding):
+            asym_buffers = [
+                experts.w1_blockscale.view(torch.uint8),
+                decoder.active,
+            ]
+            writes = not binding.scales_expanded and not binding.skip_w1_csf_decode
+            return ([], asym_buffers) if writes else (asym_buffers, [])
         writes = not binding.scales_expanded or binding.implementation == "micro"
         if writes and _impl._binding_supports_split_csf_sfb(binding):
             return [], [
@@ -295,7 +302,10 @@ def _bind_scale_buffers(binding, buffers):
 
     if not buffers:
         return binding
-    if len(buffers) == 2 and _impl._binding_supports_split_csf_sfb(binding):
+    asym_p2 = _impl._binding_uses_asym_csf_phase2(binding)
+    if len(buffers) == 2 and (
+        asym_p2 or _impl._binding_supports_split_csf_sfb(binding)
+    ):
         experts = binding.experts
         metadata = _scale_templates(experts)
         active = metadata.active
@@ -306,12 +316,22 @@ def _bind_scale_buffers(binding, buffers):
             or buffers[1].device != active.device
         ):
             raise ValueError("CSF routing storage must preserve prepared tensor metadata")
-        resolved = _resolve_scale_buffers(experts, buffers)
+        w2_layout = metadata.planes[1]
+        w2_nbytes = math.prod(w2_layout.shape) * w2_layout.dtype.itemsize
+        w1_u8 = buffers[0].view(torch.uint8)
+        if asym_p2 and (not w1_u8.is_contiguous() or w1_u8.numel() < w2_nbytes):
+            resolved = [
+                buffers[0],
+                experts.w2_blockscale.view(torch.uint8),
+                buffers[1],
+            ]
+        else:
+            resolved = _resolve_scale_buffers(experts, buffers)
         decoder = replace(experts.nvfp4_csf, active=resolved[2])
         return replace(
             binding,
             experts=_scale_view(experts, resolved, decoder),
-            share_csf_sfb=True,
+            share_csf_sfb=not asym_p2,
         )
     if len(buffers) != 3:
         raise ValueError("CSF execution requires two scale planes and routing storage")
@@ -369,6 +389,7 @@ def prepared_moe_out(
     skip_zero_scatter: bool = False,
     pre_phase2_stream: int = 0,
     pre_phase2_event_slot: int = 0,
+    skip_w1_csf_decode: bool = False,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
     pre_phase2_event = (
@@ -388,6 +409,7 @@ def prepared_moe_out(
         route_expert_map=route_expert_map,
         output_expert_map=output_expert_map,
         scales_expanded=scales_expanded,
+        skip_w1_csf_decode=skip_w1_csf_decode,
         a4_prefill=a4_prefill,
         skip_zero_scatter=skip_zero_scatter,
         pre_phase2_event=pre_phase2_event,
@@ -419,6 +441,7 @@ def _fake(
     skip_zero_scatter=False,
     pre_phase2_stream=0,
     pre_phase2_event_slot=0,
+    skip_w1_csf_decode=False,
 ) -> None:
     pass
 
@@ -472,6 +495,7 @@ def prepared_moe_prequant_out(
     skip_zero_scatter: bool = False,
     pre_phase2_stream: int = 0,
     pre_phase2_event_slot: int = 0,
+    skip_w1_csf_decode: bool = False,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
     pre_phase2_event = (
@@ -512,6 +536,7 @@ def prepared_moe_prequant_out(
         route_expert_map=route_expert_map,
         output_expert_map=output_expert_map,
         scales_expanded=scales_expanded,
+        skip_w1_csf_decode=skip_w1_csf_decode,
         a4_prefill=a4_prefill,
         skip_zero_scatter=skip_zero_scatter,
         pre_phase2_event=pre_phase2_event,
@@ -545,6 +570,7 @@ def _fake_prequant(
     skip_zero_scatter=False,
     pre_phase2_stream=0,
     pre_phase2_event_slot=0,
+    skip_w1_csf_decode=False,
 ) -> None:
     pass
 
@@ -644,6 +670,7 @@ def prepared_moe_mxfp8_out(
     skip_zero_scatter: bool = False,
     pre_phase2_stream: int = 0,
     pre_phase2_event_slot: int = 0,
+    skip_w1_csf_decode: bool = False,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
     pre_phase2_event = (
@@ -664,6 +691,7 @@ def prepared_moe_mxfp8_out(
         route_expert_map=route_expert_map,
         output_expert_map=output_expert_map,
         scales_expanded=scales_expanded,
+        skip_w1_csf_decode=skip_w1_csf_decode,
         a4_prefill=a4_prefill,
         skip_zero_scatter=skip_zero_scatter,
         pre_phase2_event=pre_phase2_event,
@@ -696,5 +724,6 @@ def _fake_mxfp8(
     skip_zero_scatter=False,
     pre_phase2_stream=0,
     pre_phase2_event_slot=0,
+    skip_w1_csf_decode=False,
 ) -> None:
     pass

@@ -938,6 +938,43 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
             _impl._DYNAMIC_W4A8_SHARE_INPUT_ENV,
             default=dense or decode,
         )
+    csf_inline_scales = bool(
+        caps.weight_plan.csf_inline_scales and plan.decode_config.csf_inline_scales
+    )
+    csf_inline_phase2 = False
+    if (
+        caps.weight_plan.csf_inline_scales
+        and not csf_inline_scales
+        and (
+            getattr(plan.decode_config, "csf_inline_phase2", False)
+            or _impl.moe_asym_csf_phase2_enabled()
+        )
+        and quant_mode == "w4a8_mx"
+        and prepared_w4a8
+        and caps.weight_plan.source_format == "fp4_e8m0_k32"
+        and plan.activation in ("silu", _impl.SITU)
+        and (caps.weight_plan.trellis_bits or 0) == 0
+        and int(tile_m) in {16, 32, 64, 128}
+    ):
+        if int(tile_m) in {64, 128} and not n64_repacked:
+            exact_m = plan.routed_rows // plan.num_topk
+            csf_inline_phase2 = bool(
+                _impl._w4a8_dynamic_materialized_enabled(
+                    quant_mode=quant_mode,
+                    activation=plan.activation,
+                    num_tokens=exact_m,
+                    routed_rows=plan.routed_rows,
+                    num_experts=plan.weight_E,
+                    k=plan.k,
+                    n=n,
+                    w4a8_repacked=True,
+                    share_input_across_experts=share_input,
+                    deterministic_output=plan.deterministic_output,
+                    planned_tile_m=tile_m,
+                )
+            )
+        else:
+            csf_inline_phase2 = True
     return {
         "raw_routes": caps.output_layout == "routes",
         "n": n,
@@ -950,9 +987,8 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         "planned_tile_m": tile_m,
         "mma_warps": plan.decode_config.dynamic_mma_warps,
         "materialized_fc1_cta_budget": plan.decode_config.materialized_fc1_cta_budget,
-        "csf_inline_scales": bool(
-            caps.weight_plan.csf_inline_scales and plan.decode_config.csf_inline_scales
-        ),
+        "csf_inline_scales": csf_inline_scales,
+        "csf_inline_phase2": csf_inline_phase2,
     }
 
 
@@ -1001,6 +1037,13 @@ def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
     )
 
 
+def _plan_uses_asym_csf_phase2(plan, caps) -> bool:
+    """Return True when a prepared dynamic MoE plan uses asymmetric Phase-2 inline CSF."""
+    if plan.implementation != "dynamic":
+        return False
+    return bool(_dynamic_program_arguments(plan, caps)["csf_inline_phase2"])
+
+
 def _plan_shares_csf_sfb(plan, caps) -> bool:
     """Return True when a prepared dynamic MoE plan supports sequential CSF SFB sharing."""
     from . import _impl
@@ -1009,6 +1052,7 @@ def _plan_shares_csf_sfb(plan, caps) -> bool:
         not _impl.moe_share_csf_sfb_enabled()
         or plan.implementation != "dynamic"
         or plan.decode_config.csf_inline_scales
+        or _plan_uses_asym_csf_phase2(plan, caps)
     ):
         return False
     return _plan_uses_split_materialized_dynamic(plan, caps)
@@ -1197,6 +1241,7 @@ def _program_carriers(
                 w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
                 nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
                 csf_inline_scales=dynamic["csf_inline_scales"],
+                csf_inline_phase2=dynamic["csf_inline_phase2"],
                 separate_w13_halves=(
                     _impl._get_activation_kernel_spec(
                         plan.activation, quant_mode=plan.quant_mode
@@ -1328,7 +1373,9 @@ def _fused_moe_pdl_key(
     query_payload, config_payload, weight_payload, scale_counts, ordinal
 ):
     del query_payload, config_payload, weight_payload, scale_counts
+    from . import _impl
     from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_hoist_shifts_enabled,
         w4a8_l2_multitile_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_n128_enabled,
@@ -1341,6 +1388,8 @@ def _fused_moe_pdl_key(
         w4a8_pdl_enabled(ordinal),
         w4a8_p1_n128_enabled(ordinal),
         w4a8_l2_multitile_enabled(),
+        w4a8_hoist_shifts_enabled(),
+        _impl.moe_asym_csf_phase2_enabled(),
     )
 
 
@@ -1348,7 +1397,9 @@ def _fused_moe_split_phase_key(
     query_payload, config_payload, weight_payload, ordinal
 ):
     del query_payload, config_payload, weight_payload
+    from . import _impl
     from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_hoist_shifts_enabled,
         w4a8_l2_multitile_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_n128_enabled,
@@ -1361,6 +1412,8 @@ def _fused_moe_split_phase_key(
         w4a8_pdl_enabled(ordinal),
         w4a8_p1_n128_enabled(ordinal),
         w4a8_l2_multitile_enabled(),
+        w4a8_hoist_shifts_enabled(),
+        _impl.moe_asym_csf_phase2_enabled(),
     )
 
 
@@ -1406,6 +1459,7 @@ def compile_fused_moe_split_phases(
                 w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
                 nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
                 csf_inline_scales=dynamic["csf_inline_scales"],
+                csf_inline_phase2=dynamic["csf_inline_phase2"],
                 separate_w13_halves=(
                     _impl._get_activation_kernel_spec(
                         plan.activation, quant_mode=plan.quant_mode
@@ -1550,6 +1604,27 @@ class _FusedMoeState:
         decoder = self.experts._impl.nvfp4_csf
         return decoder is not None and not (
             self.config.csf_inline_scales and self.experts._impl.plan.csf_inline_scales
+        )
+
+    def uses_asym_csf_phase2(
+        self,
+        *,
+        num_tokens,
+        a4_prefill=None,
+        route_ids_dtype=torch.int32,
+        has_route_map=False,
+        collect_activation_amax=False,
+        scales_expanded=False,
+    ) -> bool:
+        del route_ids_dtype, has_route_map, collect_activation_amax, scales_expanded
+        self._precision_choice(a4_prefill)
+        if not 0 < int(num_tokens) <= self.scratch.caps.max_tokens:
+            raise ValueError("token count exceeds prepared MoE capacity")
+        decoder = self.experts._impl.nvfp4_csf
+        if decoder is None or getattr(decoder, "indexed_scales", None) is not None:
+            return False
+        return _plan_uses_asym_csf_phase2(
+            self.scratch.launch_plan, self.scratch.caps
         )
 
     def bind(self, **kwargs):
@@ -1935,16 +2010,19 @@ def plan(
                 return None
             caps = caps_for(config, device)
             launch_plan = plan_tp_moe_scratch(caps, prewarm_launches=False).launch_plan
-            if not _plan_shares_csf_sfb(launch_plan, caps):
+            shares_sfb = _plan_shares_csf_sfb(launch_plan, caps)
+            asym_p2 = _plan_uses_asym_csf_phase2(launch_plan, caps)
+            if not (shares_sfb or asym_p2):
                 return None
-            w1_scale = experts._impl.w1_blockscale
-            w2_scale = experts._impl.w2_blockscale
-            if (
-                not (w1_scale.is_contiguous() and w2_scale.is_contiguous())
-                or w1_scale.numel() * w1_scale.element_size()
-                < w2_scale.numel() * w2_scale.element_size()
-            ):
-                return None
+            if shares_sfb:
+                w1_scale = experts._impl.w1_blockscale
+                w2_scale = experts._impl.w2_blockscale
+                if (
+                    not (w1_scale.is_contiguous() and w2_scale.is_contiguous())
+                    or w1_scale.numel() * w1_scale.element_size()
+                    < w2_scale.numel() * w2_scale.element_size()
+                ):
+                    return None
             if scale_config is not None:
                 first, second = tuple(
                     replace(
@@ -1989,8 +2067,10 @@ def plan(
                         for scale_config in scale_configs
                     )
                 )
-            has_split_csf = any(item is not None for item in split_expansions)
-            needs_split_phases = has_split_csf or (
+            has_split_csf_sharing = any(
+                item is not None for item in split_expansions
+            ) and _plan_shares_csf_sfb(launch_plan, caps)
+            needs_split_phases = has_split_csf_sharing or (
                 caps.skip_zero_scatter
                 and _plan_uses_split_materialized_dynamic(launch_plan, caps)
             )
@@ -2118,16 +2198,12 @@ def plan(
                 launchers.extend(plane2)
                 launchers.extend(mapped_plane1)
                 launchers.extend(mapped_plane2)
-                launchers.extend(
-                    compile_fused_moe_split_phases(
-                        _program_query_payload(query),
-                        TUNING.encode_config(selection.config),
-                        weight_payload,
-                        device.ordinal,
-                    )
-                )
-            elif caps.skip_zero_scatter and _plan_uses_split_materialized_dynamic(
-                scratch.launch_plan, caps
+            if (
+                split_expansion is not None
+                and _plan_shares_csf_sfb(scratch.launch_plan, caps)
+            ) or (
+                caps.skip_zero_scatter
+                and _plan_uses_split_materialized_dynamic(scratch.launch_plan, caps)
             ):
                 launchers.extend(
                     compile_fused_moe_split_phases(

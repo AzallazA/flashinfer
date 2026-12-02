@@ -1,6 +1,7 @@
 """Shared block storage for FP4 scales and native NVFP4 scale expansion."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import os
 
 import cutlass
 import cutlass.cute as cute
@@ -657,12 +658,27 @@ class Nvfp4BlockStoragePlane:
             word += Int32(256)
 
 
+def csf_allow_shared_exceptions() -> bool:
+    """Whether ``nvfp4_csf_Pair`` may stage exceptions in SMEM (default OFF).
+
+    Guarded by ``B12X_CSF_ALLOW_SHARED_EXCEPTIONS`` (default ``"0"``). On SM120,
+    ``shared_exceptions=True`` allocates 1024 B SMEM and stretched concurrent
+    ``shared_up`` GEMM by +14.9 us.
+    """
+    return os.getenv("B12X_CSF_ALLOW_SHARED_EXCEPTIONS", "0").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 @dataclass(frozen=True)
 class Nvfp4CompactBlockPlane(Nvfp4BlockPlane):
     """Compact block records consumed by the cooperative native expander."""
 
     groups_per_task: int = 8
-    shared_exceptions: bool = True
+    shared_exceptions: bool = field(default_factory=csf_allow_shared_exceptions)
 
     @property
     def rows(self):

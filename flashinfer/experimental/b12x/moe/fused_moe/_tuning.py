@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
 from b12x.moe._shared.kernels.activations import moe_activation_w1_rows
 
@@ -120,6 +122,7 @@ class MoeDecodeConfig:
     nvfp4_share_input: bool = False
     nvfp4_materialize_intermediate: bool = False
     csf_inline_scales: bool = False
+    csf_inline_phase2: bool = False
     w4a16_tile_config: tuple[int, int, int, int] | None = None
     w4a16_block_size_m: int | None = None
     w4a16_pipeline_stages: int | None = None
@@ -156,7 +159,7 @@ class MoeDecodeConfig:
             "w4a16_fc1_pipeline_stages",
             "w4a16_direct_schedule",
         }
-        if set(payload) - {"w4a16_packed_schedule"} != expected:
+        if set(payload) - {"w4a16_packed_schedule", "csf_inline_phase2"} != expected:
             raise ValueError(
                 "MoE decode config fields must be exactly "
                 f"{sorted(expected)}; got {sorted(payload)}"
@@ -199,6 +202,9 @@ class MoeDecodeConfig:
             raise TypeError("w4a16_route_mode must be a string or null")
         if not isinstance(payload["w4a16_direct_schedule"], str):
             raise TypeError("w4a16_direct_schedule must be a string")
+        csf_inline_phase2 = payload.get("csf_inline_phase2", False)
+        if type(csf_inline_phase2) is not bool:
+            raise TypeError("csf_inline_phase2 must be boolean")
         if any(
             type(payload[name]) is not bool
             for name in (
@@ -240,6 +246,7 @@ class MoeDecodeConfig:
             nvfp4_share_input=payload["nvfp4_share_input"],
             nvfp4_materialize_intermediate=payload["nvfp4_materialize_intermediate"],
             csf_inline_scales=payload["csf_inline_scales"],
+            csf_inline_phase2=csf_inline_phase2,
             compact_fuse_input_quantization=payload["compact_fuse_input_quantization"],
             w4a16_tile_config=tiles,
             w4a16_block_size_m=payload["w4a16_block_size_m"],
@@ -266,6 +273,7 @@ class MoeDecodeConfig:
             "nvfp4_share_input": self.nvfp4_share_input,
             "nvfp4_materialize_intermediate": self.nvfp4_materialize_intermediate,
             "csf_inline_scales": self.csf_inline_scales,
+            "csf_inline_phase2": self.csf_inline_phase2,
             "w4a16_tile_config": self.w4a16_tile_config,
             "w4a16_block_size_m": self.w4a16_block_size_m,
             "w4a16_pipeline_stages": self.w4a16_pipeline_stages,
@@ -521,6 +529,61 @@ def _csf_inline_eligible(query, config):
     )
 
 
+def _csf_inline_phase2_eligible(query, config):
+    """Asymmetric CSF: Phase 2 decodes compact CSF inline while Phase 1 reads external w1_blockscale."""
+    if (
+        not query.csf_inline_scales
+        or config.backend != "dynamic"
+        or config.csf_inline_scales
+        or query.quant_mode != "w4a8_mx"
+        or query.source_format != "fp4_e8m0_k32"
+        or query.hidden_size % 256 != 0
+        or query.intermediate_size % 64 != 0
+        or query.activation not in {"silu", "situ"}
+        or config.dynamic_tile_m not in {16, 32, 64, 128}
+    ):
+        return False
+    tile = query.controls.get("dynamic_tile_mn")
+    if tile is not None and tuple(tile)[1] != 128:
+        return False
+    from ._impl import (
+        _DYNAMIC_W4A8_MATERIALIZED_ENV,
+        _DYNAMIC_W4A8_REPACKED_ENV,
+        _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+    )
+
+    repacked = "qmma_repacked" in query.weight_layouts and _w4a8_control_enabled(
+        query,
+        "dynamic_w4a8_repacked",
+        _DYNAMIC_W4A8_REPACKED_ENV,
+        default=True,
+    )
+    if not repacked:
+        return False
+    if config.dynamic_tile_m in {64, 128}:
+        n64_repacked = _compact_w4a8_query(query)
+        share_input = _w4a8_control_enabled(
+            query,
+            "dynamic_w4a8_share_input",
+            _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+            default=True,
+        )
+        materialized = n64_repacked or (
+            share_input
+            and _w4a8_control_enabled(
+                query,
+                "dynamic_w4a8_materialized",
+                _DYNAMIC_W4A8_MATERIALIZED_ENV,
+                default=True,
+            )
+        )
+        return bool(
+            materialized
+            and query.controls.get("dynamic_work_source") != "ready_queue"
+        )
+    return True
+
+
 def _compact_w4a8_query(query):
     return (
         query.quant_mode == "w4a8_mx"
@@ -683,6 +746,7 @@ def validate_moe_decode_config(
             config.nvfp4_share_input,
             config.nvfp4_materialize_intermediate,
             config.csf_inline_scales,
+            config.csf_inline_phase2,
             config.compact_fuse_input_quantization,
         )
     ):
@@ -711,6 +775,15 @@ def validate_moe_decode_config(
     if config.csf_inline_scales and not _csf_inline_eligible(query, config):
         raise ValueError(
             "Inline scales require prepared compressed planes and a compatible native FP4 kernel"
+        )
+    if config.csf_inline_phase2 and config.csf_inline_scales:
+        raise ValueError(
+            "csf_inline_phase2 cannot be combined with full csf_inline_scales"
+        )
+    if config.csf_inline_phase2 and not _csf_inline_phase2_eligible(query, config):
+        raise ValueError(
+            "Asymmetric Phase-2 inline CSF requires prepared compressed W4A8 MX "
+            "planes and a compatible repacked dynamic kernel"
         )
     if (
         query.quant_mode == "w4a8_mx"
@@ -955,7 +1028,7 @@ def _csf_default_config(query, config, device):
         if query.quant_mode == "w4a8_mx"
         else 16
     )
-    return replace(
+    result = replace(
         config,
         csf_inline_scales=bool(
             _csf_inline_eligible(query, config)
@@ -967,6 +1040,15 @@ def _csf_default_config(query, config, device):
             )
         ),
     )
+    from ._impl import moe_asym_csf_phase2_enabled
+
+    if (
+        not result.csf_inline_scales
+        and moe_asym_csf_phase2_enabled()
+        and _csf_inline_phase2_eligible(query, result)
+    ):
+        result = replace(result, csf_inline_phase2=True)
+    return result
 
 
 def _default_config(
@@ -1267,9 +1349,15 @@ def _tuning_parameters(query, device):
 
     grid_knob = next(knob for knob in space.knobs if knob.name == "max_active_clusters")
     top_cap = max((value for value in grid_knob.values if value is not None), default=0)
+    allow_triton_large_m = os.getenv(
+        "B12X_MOE_ALLOW_TRITON_PLANNER_LARGE_M", "1"
+    ).strip().lower() not in ("0", "false", "no", "off")
+    extra_values = dict(w4a16_values)
+    if not query.csf_inline_scales:
+        extra_values["csf_inline_phase2"] = (False,)
     return ParameterSpace.create(
         space.knobs,
-        values=w4a16_values,
+        values=extra_values,
         predicates=space.predicates
         + (
             lambda p: p["backend"] != "micro" or micro_supported,
@@ -1277,9 +1365,11 @@ def _tuning_parameters(query, device):
         ),
         efficiency_predicates=(
             compact_packed_search,
-            # External multi-CTA Triton route planning loses to the internal
-            # planner at M>=4096 due to launch overhead and unsorted scatter.
-            lambda p: not (
+            # Wave 23 P3: allow racing route_planner="triton" at M>=4096 by
+            # default (B12X_MOE_ALLOW_TRITON_PLANNER_LARGE_M=1) so M=6144/9216
+            # can race triton vs internal on SM120.
+            lambda p: allow_triton_large_m
+            or not (
                 query.prequantized_input
                 and query.num_tokens >= 4096
                 and p["route_planner"] == "triton"
@@ -1382,7 +1472,7 @@ FC2_TUNING = replace(FC2_TUNING, validate_query=_validate_fc2_query)
 TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=33,
-    config_schema_version=34,
+    config_schema_version=35,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
     encode_query=MoeDecodeQuery.to_dict,
@@ -1391,7 +1481,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=80,
+    candidate_contract_version=81,
     knobs=(
         Knob(
             name="backend",
@@ -1466,6 +1556,13 @@ TUNING = TuningContract(
             name="csf_inline_scales",
             values=(False, True),
             binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="csf_inline_phase2",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "dynamic", "csf_inline_scales": False}),
+            otherwise=False,
         ),
         Knob(
             name="compact_fuse_input_quantization",

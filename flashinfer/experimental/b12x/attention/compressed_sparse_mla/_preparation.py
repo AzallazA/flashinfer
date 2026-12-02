@@ -632,7 +632,7 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
         sm120_consumer_pdl_enabled(
             ordinal, env_var="B12X_MLA_PREFILL_PDL", default=True
         ),
-        os.environ.get("B12X_MLA_PREFILL_SWA32_PIPE", "1")
+        os.environ.get("B12X_MLA_PREFILL_SWA32_PIPE", "0")
         not in ("0", "false", "False", "off"),
         os.environ.get("B12X_MLA_PREFILL_DSV41_BLK320", "0")
         not in ("0", "false", "False", "off"),

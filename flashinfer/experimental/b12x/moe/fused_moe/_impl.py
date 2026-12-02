@@ -1064,6 +1064,7 @@ class TPMoEScratchPlan:
         output_expert_map: torch.Tensor | None = None,
         a_scales: torch.Tensor | None = None,
         scales_expanded: bool = False,
+        skip_w1_csf_decode: bool = False,
         a4_prefill: bool | None = None,
         skip_zero_scatter: bool | None = None,
         pre_phase2_event: torch.cuda.Event | None = None,
@@ -1321,6 +1322,7 @@ class TPMoEScratchPlan:
         return replace(
             binding,
             scales_expanded=bool(scales_expanded),
+            skip_w1_csf_decode=bool(skip_w1_csf_decode),
             skip_zero_scatter=resolved_skip_zero_scatter,
             pre_phase2_event=pre_phase2_event,
             pre_phase2_stream=int(pre_phase2_stream),
@@ -1427,6 +1429,8 @@ class TPMoEFP4Binding:
     a4_prefill_launches: object | None = None
     # The caller expanded every expert's NVFP4-CSF scales with expand_scales().
     scales_expanded: bool = False
+    # Half-B reuse under asymmetric Phase-2 CSF: skip plane-1 w1_blockscale decode.
+    skip_w1_csf_decode: bool = False
     a_scales: torch.Tensor | None = None
     csf_route_pack: bool = False
     mixed_trellis_binding: object | None = None
@@ -2507,11 +2511,118 @@ def _w4a8_dynamic_materialized_enabled(
 
 
 _MOE_SHARE_CSF_SFB_ENV = "B12X_MOE_SHARE_CSF_SFB"
+_MOE_ASYM_CSF_PHASE2_ENV = "B12X_MOE_ASYM_CSF_PHASE2"
 
 
 def moe_share_csf_sfb_enabled() -> bool:
     """Return whether split-materialized dynamic MoE shares w1_sfb/w2_sfb sequentially."""
     return _env_flag(_MOE_SHARE_CSF_SFB_ENV, default=True)
+
+
+def moe_asym_csf_phase2_enabled() -> bool:
+    """Return whether dynamic W4A8 MoE defaults to asymmetric Phase-2 inline CSF.
+
+    When enabled (``B12X_MOE_ASYM_CSF_PHASE2=1`` or ``MoeDecodeConfig.csf_inline_phase2=True``),
+    Phase 1 reads external ``w1_blockscale`` (decoded via ``plane_select=1``) while
+    Phase 2 decodes compact CSF inline from ``experts.nvfp4_csf.second.scales``
+    without overwriting ``w1_blockscale``.
+    """
+    return _env_flag(_MOE_ASYM_CSF_PHASE2_ENV, default=False)
+
+
+def _binding_uses_asym_csf_phase2(binding) -> bool:
+    """Return True when a dynamic W4A8 binding uses Phase-2 inline CSF + external w1_blockscale."""
+    if not hasattr(binding, "experts"):
+        return False
+    experts = binding.experts
+    decoder = getattr(experts, "nvfp4_csf", None)
+    if decoder is None or getattr(decoder, "indexed_scales", None) is not None:
+        return False
+    if binding.implementation != "dynamic":
+        return False
+    plan = binding.execution_plan
+    if plan is None or plan.decode_config.csf_inline_scales:
+        return False
+    if not (
+        getattr(plan.decode_config, "csf_inline_phase2", False)
+        or moe_asym_csf_phase2_enabled()
+    ):
+        return False
+    if (
+        binding.csf_route_pack
+        or getattr(binding, "a4_prefill_launches", None) is not None
+    ):
+        return False
+    quant_mode = _normalize_quant_mode(
+        _normalize_quant_mode_for_source(binding.quant_mode, experts.source_format)
+    )
+    if quant_mode != "w4a8_mx" or experts.source_format != "fp4_e8m0_k32":
+        return False
+    if experts.activation not in ("silu", SITU):
+        return False
+    prepared_payload = (
+        None if experts.representation is None else experts.representation.value
+    )
+    dynamic_w4a8_prepared = (
+        _w4a8_prepared_dict(prepared_payload)
+        if prepared_payload is not None
+        else None
+    )
+    if dynamic_w4a8_prepared is None:
+        return False
+    if getattr(prepared_payload, "weight_layout", None) == "trellis_t256":
+        return False
+    w4a8_n64_repacked = bool(getattr(prepared_payload, "n64_repack", False))
+    planned_tile_m = plan.execution.tile_m
+    if planned_tile_m is None or int(planned_tile_m) not in {16, 32, 64, 128}:
+        return False
+    if int(planned_tile_m) in {64, 128} and not w4a8_n64_repacked:
+        logical_n = int(binding.n)
+        dense_cand = _w4a8_dynamic_dense_candidate(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            k=binding.k,
+            n=logical_n,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        decode_cand = _w4a8_dynamic_decode_candidate(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            n=logical_n,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        share_input = _env_flag(
+            _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+            default=(dense_cand or decode_cand),
+        )
+        planned_num_tokens = plan.routed_rows // plan.num_topk
+        kernel_n = (
+            _dynamic_kernel_intermediate_size(logical_n, quant_mode)
+            if logical_n % 128 != 0
+            else logical_n
+        )
+        materialize = _w4a8_dynamic_materialized_enabled(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            num_tokens=planned_num_tokens,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            k=binding.k,
+            n=kernel_n,
+            w4a8_repacked=True,
+            share_input_across_experts=share_input,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        if not materialize:
+            return False
+    return True
 
 
 def _dynamic_uses_split_materialized(
@@ -2545,6 +2656,8 @@ def _binding_supports_split_csf_sfb(
         return False
     plan = binding.execution_plan
     if plan is None or plan.decode_config.csf_inline_scales:
+        return False
+    if _binding_uses_asym_csf_phase2(binding):
         return False
     if not ignore_scales_expanded and binding.scales_expanded:
         return False
@@ -12168,6 +12281,7 @@ def _get_dynamic_kernel(
     w4a8_n64_repacked: bool = False,
     nvfp4_materialize_intermediate: bool = False,
     csf_inline_scales: bool = False,
+    csf_inline_phase2: bool = False,
     separate_w13_halves: bool | None = None,
     mma_warps: int | None = None,
     materialized_fc1_cta_budget: int = 2,
@@ -12289,6 +12403,7 @@ def _get_dynamic_kernel(
         swap_ab = False
     dynamic_down_n = align_up(n, 32) if quant_mode == "nvfp4" and n % 32 == 16 else n
     from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_hoist_shifts_enabled,
         w4a8_l2_multitile_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_n128_enabled,
@@ -12315,6 +12430,14 @@ def _get_dynamic_kernel(
         and activation_spec.activation in ("silu", SITU)
         and (w4a8_n64_repacked or w4a8_n256_tma)
         and w4a8_l2_multitile_enabled()
+    )
+    w4a8_hoist_shifts = bool(
+        is_w4a8
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_hoist_shifts_enabled()
     )
     w4a8_p1_n128 = bool(
         is_w4a8
@@ -12378,9 +12501,11 @@ def _get_dynamic_kernel(
         int(trellis_bits),
         bool(trellis_intermediate_hadamard),
         *(("csf_inline_scales",) if csf_inline_scales else ()),
+        *(("csf_inline_phase2",) if csf_inline_phase2 else ()),
         *(("prequantized_input",) if prequantized_input else ()),
         *(("w4a8_n256_tma",) if w4a8_n256_tma else ()),
         *(("w4a8_l2_multitile",) if w4a8_l2_multitile else ()),
+        *(("w4a8_hoist_shifts",) if w4a8_hoist_shifts else ()),
         *(("w4a8_p1_n128",) if w4a8_p1_n128 else ()),
         *(("w4a8_pdl",) if w4a8_pdl else ()),
         *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
@@ -12457,6 +12582,7 @@ def _get_dynamic_kernel(
         if activation_spec.activation in ("silu", SITU):
             kernel_kwargs["w4a8_n256_tma"] = w4a8_n256_tma
             kernel_kwargs["w4a8_l2_multitile"] = w4a8_l2_multitile
+            kernel_kwargs["w4a8_hoist_shifts"] = w4a8_hoist_shifts
             kernel_kwargs["w4a8_p1_n128"] = w4a8_p1_n128
             kernel_kwargs["w4a8_pdl"] = w4a8_pdl
     elif is_w6a8 or is_w8a8:
@@ -12466,6 +12592,8 @@ def _get_dynamic_kernel(
         kernel_kwargs["quant_recipe"] = quant_mode
     if csf_inline_scales:
         kernel_kwargs["csf_inline_scales"] = True
+    if csf_inline_phase2:
+        kernel_kwargs["csf_inline_phase2"] = True
     if split_phase_launch:
         kernel_kwargs["split_phase_launch"] = int(split_phase_launch)
     kernel = activation_spec.make_dynamic_kernel(**kernel_kwargs)
@@ -12744,7 +12872,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            33,
+            34,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -12817,6 +12945,7 @@ def _launch_dynamic_flat(
     w4a8_n64_repacked: bool,
     nvfp4_materialize_intermediate: bool,
     csf_inline_scales: bool,
+    csf_inline_phase2: bool = False,
     mma_warps: int | None = None,
     materialized_fc1_cta_budget: int = 2,
     share_input_across_experts: bool,
@@ -13060,6 +13189,7 @@ def _launch_dynamic_flat(
         w4a8_n64_repacked=w4a8_n64_repacked,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         csf_inline_scales=csf_inline_scales,
+        csf_inline_phase2=csf_inline_phase2,
         separate_w13_halves=(
             sfb_w13_mx.dtype == torch.float8_e4m3fn if quant_mode == "nvfp4" else None
         ),
@@ -13310,18 +13440,20 @@ def _launch_dynamic_flat(
 
 _DYNAMIC_TILE_M_POLICY_CODES = {16: 0, 32: 1, 64: 2, 128: 3}
 _DYNAMIC_POLICY_TILE_MS = tuple(_DYNAMIC_TILE_M_POLICY_CODES)
-# Bits 10..41 encode the cluster limit (32 bits); bit 42 selects
-# skip_zero_scatter; bits 43..44 encode split_phase_launch (0 = fused,
-# 1 = frontend+FC1, 2 = FC2); bits 45..60 encode optional reserve_sms
-# (0 = unspecified, k+1 = reserve k SMs); bit 61 selects prequantized input;
-# bit 62 selects FC1 budget three; the signed high bit selects unweighted
-# route output storage.
+# Bits 10..40 encode the cluster limit (31 bits); bit 41 selects asymmetric
+# Phase-2 inline CSF (Phase 1 external w1_blockscale, Phase 2 inline CSF);
+# bit 42 selects skip_zero_scatter; bits 43..44 encode split_phase_launch
+# (0 = fused, 1 = frontend+FC1, 2 = FC2); bits 45..60 encode optional
+# reserve_sms (0 = unspecified, k+1 = reserve k SMs); bit 61 selects
+# prequantized input; bit 62 selects FC1 budget three; the signed high bit
+# selects unweighted route output storage.
+_DYNAMIC_CSF_INLINE_PHASE2_BIT = 1 << 41
 _DYNAMIC_SKIP_ZERO_SCATTER_BIT = 1 << 42
 _DYNAMIC_SPLIT_PHASE_SHIFT = 43
 _DYNAMIC_SPLIT_PHASE_MASK = 0x3
 _DYNAMIC_RESERVE_SMS_SHIFT = 45
 _DYNAMIC_RESERVE_SMS_MASK = 0xFFFF
-_DYNAMIC_CLUSTER_FIELD_LIMIT = _DYNAMIC_SKIP_ZERO_SCATTER_BIT
+_DYNAMIC_CLUSTER_FIELD_LIMIT = _DYNAMIC_CSF_INLINE_PHASE2_BIT
 _DYNAMIC_PREQUANTIZED_INPUT_BIT = 1 << 61
 _DYNAMIC_FC1_BUDGET3_BIT = 1 << 62
 _DYNAMIC_RAW_ROUTES_BIT = 1 << 63
@@ -13337,6 +13469,7 @@ def _encode_dynamic_launch_policy(
     w4a8_n64_repacked: bool,
     nvfp4_materialize_intermediate: bool = False,
     csf_inline_scales: bool = False,
+    csf_inline_phase2: bool = False,
     mma_warps: int | None = None,
     materialized_fc1_cta_budget: int = 2,
     swiglu_clamp_after_silu: bool = False,
@@ -13353,7 +13486,7 @@ def _encode_dynamic_launch_policy(
         ) from exc
     if policy_max_active_clusters < -1:
         raise ValueError("policy_max_active_clusters must be -1 or nonnegative")
-    if policy_max_active_clusters > (1 << (42 - 10)) - 2:
+    if policy_max_active_clusters > (1 << (41 - 10)) - 2:
         raise ValueError("policy_max_active_clusters exceeds the launch policy field")
     if type(
         materialized_fc1_cta_budget
@@ -13380,6 +13513,7 @@ def _encode_dynamic_launch_policy(
         | (int(bool(swiglu_clamp_after_silu)) << 8)
         | (int(bool(csf_inline_scales)) << 9)
         | ((int(policy_max_active_clusters) + 1) << 10)
+        | (_DYNAMIC_CSF_INLINE_PHASE2_BIT if csf_inline_phase2 else 0)
         | (_DYNAMIC_SKIP_ZERO_SCATTER_BIT if skip_zero_scatter else 0)
         | (int(split_phase_launch) << _DYNAMIC_SPLIT_PHASE_SHIFT)
         | (reserve_code << _DYNAMIC_RESERVE_SMS_SHIFT)
@@ -13402,6 +13536,10 @@ def _decode_dynamic_launch_policy(
         4 if value & 128 else None,
         ((value & (_DYNAMIC_CLUSTER_FIELD_LIMIT - 1)) >> 10) - 1,
     )
+
+
+def _decode_dynamic_csf_inline_phase2(value: int) -> bool:
+    return bool(int(value) & _DYNAMIC_CSF_INLINE_PHASE2_BIT)
 
 
 def _decode_dynamic_skip_zero_scatter(value: int) -> bool:
@@ -13589,6 +13727,7 @@ def _tp_moe_dynamic_launch_op(
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         raw_routes=bool(launch_policy & _DYNAMIC_RAW_ROUTES_BIT),
         csf_inline_scales=bool(launch_policy & 512),
+        csf_inline_phase2=_decode_dynamic_csf_inline_phase2(launch_policy),
         materialized_fc1_cta_budget=3
         if launch_policy & _DYNAMIC_FC1_BUDGET3_BIT
         else 2,
@@ -13712,6 +13851,7 @@ def _launch_dynamic(
     w4a8_n64_repacked: bool = False,
     nvfp4_materialize_intermediate: bool = False,
     csf_inline_scales: tuple | None = None,
+    csf_inline_phase2_scales: object | None = None,
     mma_warps: int | None = None,
     materialized_fc1_cta_budget: int = 2,
     share_input_across_experts: bool = False,
@@ -13744,6 +13884,9 @@ def _launch_dynamic(
         w4a8_n64_repacked=w4a8_n64_repacked,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         csf_inline_scales=csf_inline_scales is not None,
+        csf_inline_phase2=(
+            csf_inline_scales is None and csf_inline_phase2_scales is not None
+        ),
         mma_warps=mma_warps,
         materialized_fc1_cta_budget=materialized_fc1_cta_budget,
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
@@ -13788,6 +13931,10 @@ def _launch_dynamic(
         dynamic_w13_sf, dynamic_down_sf = (p.storage for p in csf_inline_scales)
         if w4a8_repacked:
             w13_sfb_rp, down_sfb_rp = dynamic_w13_sf, dynamic_down_sf
+    elif csf_inline_phase2_scales is not None:
+        dynamic_down_sf = csf_inline_phase2_scales.storage
+        if w4a8_repacked:
+            down_sfb_rp = dynamic_down_sf
     sfb_down_mx = weights.sfb_down_mx
     launch_packed_a_flat = workspace.packed_a_flat
     launch_scale_flat = (
@@ -14710,20 +14857,42 @@ def b12x_moe_fp4(
         and topk_ids.numel() > 0
     )
     inline_scales = None
+    asym_phase2_scales = None
     routes_packed = False
     if experts.nvfp4_csf is not None and plan.decode_config.csf_inline_scales:
         inline_scales = (
             experts.nvfp4_csf.first.scales,
             experts.nvfp4_csf.second.scales,
         )
-    split_dynamic_csf = bool(
-        binding.share_csf_sfb
-        or _binding_supports_split_csf_sfb(binding, ignore_scales_expanded=True)
+    asym_csf_phase2 = bool(
+        inline_scales is None and _binding_uses_asym_csf_phase2(binding)
     )
+    if asym_csf_phase2:
+        asym_phase2_scales = experts.nvfp4_csf.second.scales
+    split_dynamic_csf = bool(
+        not asym_csf_phase2
+        and (
+            binding.share_csf_sfb
+            or _binding_supports_split_csf_sfb(binding, ignore_scales_expanded=True)
+        )
+    )
+    if (
+        binding.skip_w1_csf_decode
+        and split_dynamic_csf
+        and experts.nvfp4_csf is not None
+        and inline_scales is None
+        and not binding.scales_expanded
+    ):
+        raise ValueError(
+            "skip_w1_csf_decode=True cannot be used with sequential CSF SFB "
+            "sharing because Phase 2 overwrites w1_blockscale; enable asymmetric "
+            "Phase-2 CSF (csf_inline_phase2 / B12X_MOE_ASYM_CSF_PHASE2=1)"
+        )
     need_csf_decode = bool(
         experts.nvfp4_csf is not None
         and inline_scales is None
         and not (binding.scales_expanded and not csf_reset_barriers)
+        and not (asym_csf_phase2 and binding.skip_w1_csf_decode)
     )
     if need_csf_decode:
         barriers = (
@@ -14734,7 +14903,7 @@ def b12x_moe_fp4(
             if csf_reset_barriers
             else None
         )
-        if split_dynamic_csf:
+        if asym_csf_phase2 or split_dynamic_csf:
             experts.nvfp4_csf.decode(
                 topk_ids,
                 w1_blockscale,
@@ -14742,6 +14911,15 @@ def b12x_moe_fp4(
                 barriers=barriers,
                 expert_map=binding.route_expert_map,
                 plane_select=1,
+            )
+        elif binding.skip_w1_csf_decode:
+            experts.nvfp4_csf.decode(
+                topk_ids,
+                w1_blockscale,
+                w2_blockscale,
+                barriers=barriers,
+                expert_map=binding.route_expert_map,
+                plane_select=2,
             )
         else:
             experts.nvfp4_csf.decode(
@@ -15389,6 +15567,7 @@ def b12x_moe_fp4(
             quant_mode=quant_mode,
             w4a8_prepared=dynamic_w4a8_prepared,
             csf_inline_scales=inline_scales,
+            csf_inline_phase2_scales=asym_phase2_scales,
             w4a8_n64_repacked=bool(getattr(prepared_payload, "n64_repack", False)),
             nvfp4_materialize_intermediate=decode_config.nvfp4_materialize_intermediate,
             mma_warps=decode_config.dynamic_mma_warps,
