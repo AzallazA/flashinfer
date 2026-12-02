@@ -26,9 +26,7 @@ import cutlass.utils as utils_basic
 
 from b12x.attention._shared.cute import copy as cute_copy
 from b12x.attention._shared.cute import ops as cute_ops
-from b12x.attention._shared.cute import (
-    pipeline as cute_pipeline,
-)
+from b12x._lib import pipeline as b12x_pipeline
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.cute_dsl_utils import (
     assume_tensor_aligned,
@@ -861,7 +859,7 @@ class ContiguousAttentionForwardKernel:
         pipeline_kv_producer_group = cutlass.pipeline.CooperativeGroup(
             cutlass.pipeline.Agent.Thread
         )
-        pipeline_k = cute_pipeline.PipelineTmaAsync.create(
+        pipeline_k = b12x_pipeline.PipelineTmaAsync.create(
             barrier_storage=storage.mbar_ptr_K.data_ptr(),
             num_stages=self.num_stages,
             producer_group=pipeline_kv_producer_group,
@@ -869,7 +867,7 @@ class ContiguousAttentionForwardKernel:
             tx_count=self.tma_copy_bytes["K"],
             defer_sync=True,
         )
-        pipeline_v = cute_pipeline.PipelineTmaAsync.create(
+        pipeline_v = b12x_pipeline.PipelineTmaAsync.create(
             barrier_storage=storage.mbar_ptr_V.data_ptr(),
             num_stages=self.num_stages,
             producer_group=pipeline_kv_producer_group,
@@ -972,14 +970,14 @@ class ContiguousAttentionForwardKernel:
         tma_atom_Q: cute.CopyAtom,
         tma_atom_K: cute.CopyAtom,
         tma_atom_V: cute.CopyAtom,
-        pipeline_k: cute_pipeline.PipelineTmaAsync,
-        pipeline_v: cute_pipeline.PipelineTmaAsync,
+        pipeline_k: b12x_pipeline.PipelineTmaAsync,
+        pipeline_v: b12x_pipeline.PipelineTmaAsync,
         mbar_ptr_Q: cutlass.Pointer,
         block_info: BlockInfo,
         SeqlenInfoCls: Callable,
         TileSchedulerCls: Callable,
     ):
-        kv_producer_state = cute_pipeline.make_pipeline_state(
+        kv_producer_state = b12x_pipeline.make_pipeline_state_simple(
             cutlass.pipeline.PipelineUserType.Producer, self.num_stages
         )
         tile_scheduler = TileSchedulerCls()
@@ -1096,8 +1094,8 @@ class ContiguousAttentionForwardKernel:
         tSsQ: cute.Tensor,
         tSsK: cute.Tensor,
         tOsVt: cute.Tensor,
-        pipeline_k: cutlass.pipeline.PipelineAsync,
-        pipeline_v: cutlass.pipeline.PipelineAsync,
+        pipeline_k: b12x_pipeline.PipelineAsync,
+        pipeline_v: b12x_pipeline.PipelineAsync,
         softmax: Softmax,
         seqlen: SeqlenInfoQK,
         batch_idx: Int32,
@@ -1188,8 +1186,8 @@ class ContiguousAttentionForwardKernel:
         sV: cute.Tensor,
         sVt: cute.Tensor,
         sO: cute.Tensor,
-        pipeline_k: cutlass.pipeline.PipelineAsync,
-        pipeline_v: cutlass.pipeline.PipelineAsync,
+        pipeline_k: b12x_pipeline.PipelineAsync,
+        pipeline_v: b12x_pipeline.PipelineAsync,
         mbar_ptr_Q: cutlass.Pointer,
         gmem_tiled_copy_Q: cute.TiledCopy,
         gmem_tiled_copy_O: cute.TiledCopy,
@@ -1258,10 +1256,14 @@ class ContiguousAttentionForwardKernel:
                 for r in cutlass.range_constexpr(softmax.num_rows):
                     normalization_row = m_block * self.tile_m + taccOcO_mn[r, 0][0]
                     if normalization_row < seqlen.seqlen_q:
-                        softmax.row_max[r] = aux_tensors[0][head_idx, seqlen.offset_q + normalization_row]
-                        softmax.row_sum[r] = aux_tensors[1][head_idx, seqlen.offset_q + normalization_row]
+                        softmax.row_max[r] = aux_tensors[0][
+                            head_idx, seqlen.offset_q + normalization_row
+                        ]
+                        softmax.row_sum[r] = aux_tensors[1][
+                            head_idx, seqlen.offset_q + normalization_row
+                        ]
             acc_O.fill(0.0)
-            kv_consumer_state = cute_pipeline.make_pipeline_state(
+            kv_consumer_state = b12x_pipeline.make_pipeline_state_simple(
                 cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
             )
 

@@ -77,7 +77,7 @@ from b12x._lib.fp6 import mx_gs_numerator
 from b12x._lib.utils.fp6_geometry import mxfp6_tile_k
 from b12x._lib.intrinsics.packed import mxfp8_pair_to_bf16x2_sm120
 from b12x._lib.intrinsics.packed import nvfp4_pair_to_bf16x2_sm120
-import cutlass.pipeline as pipeline
+from b12x._lib import pipeline
 from b12x._lib.intrinsics.conversion import pow2_ceil_ue8m0
 from b12x._lib.intrinsics.trellis import q8_0_pair_to_bf16x2
 from b12x._lib.intrinsics.quantization import quantize_block_fp8_mx

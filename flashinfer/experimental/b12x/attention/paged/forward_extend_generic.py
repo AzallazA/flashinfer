@@ -24,9 +24,7 @@ import cutlass.utils.hopper_helpers as sm90_utils_basic
 from cutlass import Float32, Int32, Uint32, const_expr
 from cutlass.cutlass_dsl import Int64, T, dsl_user_op
 from b12x.attention._shared.cute import copy as cute_copy
-from b12x.attention._shared.cute import (
-    pipeline as cute_pipeline,
-)
+from b12x._lib import pipeline as b12x_pipeline
 from b12x.attention._shared.cute import ops as attention_ops
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
@@ -5143,7 +5141,7 @@ class PagedForwardKernel:
                 cutlass.pipeline.Agent.Thread
             )
             pipeline_k = (
-                cute_pipeline.PipelineTmaAsync.create(
+                b12x_pipeline.PipelineTmaAsync.create(
                     barrier_storage=mbar_ptr_K,
                     num_stages=self.num_stages,
                     producer_group=pipeline_kv_producer_group,
@@ -5155,7 +5153,7 @@ class PagedForwardKernel:
                 else None
             )
             pipeline_v = (
-                cute_pipeline.PipelineTmaAsync.create(
+                b12x_pipeline.PipelineTmaAsync.create(
                     barrier_storage=mbar_ptr_V,
                     num_stages=self.num_stages,
                     producer_group=pipeline_kv_producer_group,
@@ -5697,10 +5695,10 @@ class PagedForwardKernel:
         preload_count = 0
         preload_stage_idx = Int32(0)
         if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
-            kv_producer_state = cute_pipeline.make_pipeline_state(
+            kv_producer_state = b12x_pipeline.make_pipeline_state_simple(
                 cutlass.pipeline.PipelineUserType.Producer, self.num_stages
             )
-            kv_consumer_state = cute_pipeline.make_pipeline_state(
+            kv_consumer_state = b12x_pipeline.make_pipeline_state_simple(
                 cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
             )
         else:

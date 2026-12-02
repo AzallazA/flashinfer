@@ -20,9 +20,7 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import Int64, T
 
 from b12x.attention._shared.cute import copy as cute_copy
-from b12x.attention._shared.cute import (
-    pipeline as cute_pipeline,
-)
+from b12x._lib import pipeline as b12x_pipeline
 from b12x.attention._shared.cute import ops as attention_ops
 from b12x._lib.compiler import (
     KernelCompileSpec,
@@ -1133,8 +1131,8 @@ class DSAContiguousLogitsKernel:
                 s_tile_live[Int32(0)] = ballot
         cute.arch.sync_threads()
         if s_tile_live[Int32(0)] != Int32(0):
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             if warp_idx == Int32(0):
                 cpasync.prefetch_descriptor(tma_atom_k)
             if warp_idx == Int32(0):
@@ -1717,8 +1715,8 @@ class DSAContiguousLogitsPrefillKernel:
                 _PREFILL_Q_STAGE_BYTES * _PREFILL_Q_HEADS_BATCH
             )
             # TMA load K-tile (256 rows x 128 bytes = 32 KB)
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             if warp_idx == Int32(0):
                 cpasync.prefetch_descriptor(tma_atom_k)
             if warp_idx == Int32(0):
@@ -2283,8 +2281,8 @@ class DSAContiguousLogitsPrefill512Kernel:
             q_smem_base = k_perm_base_addr + Int32(
                 _PREFILL512_BLOCK_K * _INDEX_HEAD_DIM
             )
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             if warp_idx == Int32(0):
                 cpasync.prefetch_descriptor(tma_atom_k)
             if warp_idx == Int32(0):

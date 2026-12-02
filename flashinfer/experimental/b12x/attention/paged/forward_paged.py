@@ -23,9 +23,7 @@ import cutlass.utils.hopper_helpers as sm90_utils_basic
 from cutlass import Float32, Int32, Uint32, const_expr
 from cutlass.cutlass_dsl import Int64, T, dsl_user_op
 from b12x.attention._shared.cute import copy as cute_copy
-from b12x.attention._shared.cute import (
-    pipeline as cute_pipeline,
-)
+from b12x._lib import pipeline as b12x_pipeline
 from b12x.attention._shared.cute import ops as attention_ops
 from b12x._lib.intrinsics.memory import get_ptr_as_int64, shared_ptr_to_u32
 from b12x._lib.smem import (
@@ -4898,7 +4896,7 @@ class PagedForwardKernel:
         pipeline_kv_producer_group = cutlass.pipeline.CooperativeGroup(
             cutlass.pipeline.Agent.Thread
         )
-        pipeline_k = cute_pipeline.PipelineTmaAsync.create(
+        pipeline_k = b12x_pipeline.PipelineTmaAsync.create(
             barrier_storage=mbar_ptr_K,
             num_stages=self.num_stages,
             producer_group=pipeline_kv_producer_group,
@@ -4906,7 +4904,7 @@ class PagedForwardKernel:
             tx_count=self.kv_tma_copy_bytes_k,
             defer_sync=True,
         )
-        pipeline_v = cute_pipeline.PipelineTmaAsync.create(
+        pipeline_v = b12x_pipeline.PipelineTmaAsync.create(
             barrier_storage=mbar_ptr_V,
             num_stages=self.num_stages,
             producer_group=pipeline_kv_producer_group,
@@ -5405,10 +5403,10 @@ class PagedForwardKernel:
                     cute.arch.setmaxregister_decrease(80)
                 else:
                     cute.arch.setmaxregister_decrease(80)
-                role_k_producer_state = cute_pipeline.make_pipeline_state(
+                role_k_producer_state = b12x_pipeline.make_pipeline_state_simple(
                     cutlass.pipeline.PipelineUserType.Producer, self.num_stages
                 )
-                role_v_producer_state = cute_pipeline.make_pipeline_state(
+                role_v_producer_state = b12x_pipeline.make_pipeline_state_simple(
                     cutlass.pipeline.PipelineUserType.Producer, self.num_stages
                 )
                 role_prefetch_base = chunk_start
@@ -5732,16 +5730,16 @@ class PagedForwardKernel:
                 d_frag[mma_q, row_slot] = Float32(1.0)
 
         prefetch_base = chunk_start
-        k_producer_state = cute_pipeline.make_pipeline_state(
+        k_producer_state = b12x_pipeline.make_pipeline_state_simple(
             cutlass.pipeline.PipelineUserType.Producer, self.num_stages
         )
-        k_consumer_state = cute_pipeline.make_pipeline_state(
+        k_consumer_state = b12x_pipeline.make_pipeline_state_simple(
             cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
         )
-        v_producer_state = cute_pipeline.make_pipeline_state(
+        v_producer_state = b12x_pipeline.make_pipeline_state_simple(
             cutlass.pipeline.PipelineUserType.Producer, self.num_stages
         )
-        v_consumer_state = cute_pipeline.make_pipeline_state(
+        v_consumer_state = b12x_pipeline.make_pipeline_state_simple(
             cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
         )
         initial_prefetch_stages = (
@@ -8616,8 +8614,8 @@ class PagedFp8DecodeRawForwardKernel:
             m_frag[0, row_slot] = Float32(-Float32.inf)
             d_frag[0, row_slot] = Float32(1.0)
 
-        producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-        consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+        producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+        consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
         tile_base = Int32(0)
         if warp_linear_idx == Int32(0):
             _issue_paged_kv_tma_copy_2planes_tma_single_stage(
@@ -9487,8 +9485,8 @@ class PagedBf16ExtendRawForwardKernel:
                 m_frag[mma_q, row_slot] = Float32(-Float32.inf)
                 d_frag[mma_q, row_slot] = Float32(1.0)
 
-        producer_state = cute_pipeline.PipelineStateSimple(self.num_stages, Int32(0))
-        consumer_state = cute_pipeline.PipelineStateSimple(self.num_stages, Int32(0))
+        producer_state = b12x_pipeline.PipelineStateSimple(self.num_stages, Int32(0))
+        consumer_state = b12x_pipeline.PipelineStateSimple(self.num_stages, Int32(0))
         tile_base = chunk_start
         if tile_base < chunk_end and warp_q_idx == Int32(0):
             _issue_paged_kv_tma_copy_4planes_tma_manual(
@@ -10630,8 +10628,8 @@ class PagedFp8ExtendRawForwardKernel:
             if const_expr(self.use_cooperative_bf16_stage)
             else self.softmax_scale_log2
         )
-        producer_state = cute_pipeline.PipelineStateSimple(self.num_stages, Int32(0))
-        consumer_state = cute_pipeline.PipelineStateSimple(self.num_stages, Int32(0))
+        producer_state = b12x_pipeline.PipelineStateSimple(self.num_stages, Int32(0))
+        consumer_state = b12x_pipeline.PipelineStateSimple(self.num_stages, Int32(0))
         tile_base = chunk_start
         if tile_base < chunk_end:
             if const_expr(self.use_cooperative_kv_load):

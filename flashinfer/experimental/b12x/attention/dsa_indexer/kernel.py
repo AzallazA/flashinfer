@@ -15,9 +15,7 @@ from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import from_dlpack
 
 from b12x.attention._shared.cute import copy as cute_copy
-from b12x.attention._shared.cute import (
-    pipeline as cute_pipeline,
-)
+from b12x._lib import pipeline as b12x_pipeline
 from b12x.attention._shared.cute import ops as attention_ops
 from b12x._lib.compiler import (
     KernelCompileSpec,
@@ -993,8 +991,8 @@ class DSAPagedLogitsKernel:
                 w_linear += Int32(_PAGED_THREADS_PER_CTA)
             cute.arch.sync_threads()
 
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             head_tile_slot = warp_idx % Int32(self.num_q_head_tiles)
             token_group = warp_idx // Int32(self.num_q_head_tiles)
             work_idx = cta_idx
@@ -1436,8 +1434,8 @@ class DSAScheduledSingleRowLogitsKernel:
                 w_linear += Int32(_PAGED_THREADS_PER_CTA)
             cute.arch.sync_threads()
 
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             head_tile_slot = warp_idx % Int32(self.num_q_head_tiles)
             token_group = warp_idx // Int32(self.num_q_head_tiles)
             page_col = interval_page_start + cta_lane_idx
@@ -1774,8 +1772,8 @@ class DSAScheduledMultiRowLogitsKernel:
                 cpasync.prefetch_descriptor(tma_atom_k)
 
             num_heads = Int32(self.num_heads_static)
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             head_tile_slot = warp_idx % Int32(self.num_q_head_tiles)
             token_group = warp_idx // Int32(self.num_q_head_tiles)
             current_q_idx = start_q_idx

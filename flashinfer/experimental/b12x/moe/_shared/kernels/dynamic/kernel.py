@@ -63,7 +63,7 @@ from b12x.moe._shared.kernels.activations import normalize_moe_activation
 from b12x.moe._shared.kernels.activations import normalize_swiglu_alpha_for_activation
 from b12x.moe._shared.kernels.activations import normalize_swiglu_beta_for_activation
 from b12x.moe._shared.kernels.activations import normalize_swiglu_limit_for_activation
-import cutlass.pipeline as pipeline
+from b12x._lib import pipeline
 from b12x._lib.intrinsics.quantization import quantize_block_fp4
 from b12x._lib.intrinsics.quantization import quantize_block_fp4_fast
 from b12x._lib.intrinsics.quantization import quantize_block_fp8_mx
