@@ -406,7 +406,12 @@ def _a16_default_config(query, device):
             )
     tile_m = 16 if iq2 else max(16, min(64, 1 << (m.bit_length() - 1)))
     if query.recipe == "nvfp4" and m > 16 and (n + 127) // 128 >= sms / 2:
-        tile_m = 32
+        if m <= 32:
+            tile_m = 32
+        elif m <= 64:
+            tile_m = 64
+        else:
+            tile_m = 128
     rows = (m + tile_m - 1) // tile_m
     wide = rows * ((n + 127) // 128) >= sms / 2
     tile_n = (
@@ -716,6 +721,8 @@ def _validate_config(query, config, device):
             if simt
             else (8, 16, 32, 64)
             if query.recipe in BLOCK_CODECS
+            else (16, 32, 64, 128)
+            if query.recipe == "nvfp4"
             else (16, 32, 64)
         )
         if (
@@ -724,6 +731,8 @@ def _validate_config(query, config, device):
             and (type(config.tile_m) is not int or config.tile_m not in row_tiles)
         ):
             raise ValueError("invalid A16 row tile")
+        if config.tile_m == 128 and config.tile_n != 128:
+            raise ValueError("NVFP4 A16 M128 tile requires N128")
         if query.recipe == "mxfp8" and config.tile_m not in (None, 16):
             raise ValueError("MXFP8 A16 requires a 16-row tile")
         if not simt and config.tile_m == 8 and config.split_k != 1:
@@ -931,7 +940,9 @@ def _tuning_parameters(query, device):
         if parameters["tile_m"] == 8:
             return query.recipe in BLOCK_CODECS and parameters["split_k"] == 1
         return (
-            parameters["tile_m"] in (16, 32, 64)
+            parameters["tile_m"]
+            in ((16, 32, 64, 128) if query.recipe == "nvfp4" else (16, 32, 64))
+            and (parameters["tile_m"] != 128 or parameters["tile_n"] == 128)
             and parameters["tile_k"]
             in (
                 (64, 128, 256)
@@ -947,10 +958,8 @@ def _tuning_parameters(query, device):
             or parameters["tile_m"] <= max(16, query.num_tokens)
             or (
                 query.recipe == "nvfp4"
-                and parameters["tile_m"] == 32
-                and query.num_tokens > 16
-                and device is not None
-                and (query.out_features + 127) // 128 >= device.sm_count / 2
+                and parameters["tile_m"] in (32, 64, 128)
+                and parameters["tile_m"] // 2 < query.num_tokens
             )
         )
 
@@ -1145,14 +1154,14 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=67,
+    candidate_contract_version=68,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
         ),
         Knob(
             name="tile_m",
-            values=(1, 2, 4, 8, 16, 32, 64),
+            values=(1, 2, 4, 8, 16, 32, 64, 128),
             when=FrozenMapping({"mode": "a16"}),
         ),
         Knob(

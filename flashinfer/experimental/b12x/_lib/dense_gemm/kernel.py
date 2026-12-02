@@ -5522,6 +5522,8 @@ class DenseGemmKernel:
                 and (
                     mma_tiler_mn
                     in ((16, 64), (16, 128), (32, 64), (32, 128), (64, 64), (64, 128))
+                    or weight_only == "nvfp4"
+                    and mma_tiler_mn == (128, 128)
                     or weight_only in ("mxfp8", "q8_0")
                     and mma_tiler_mn == (16, 32)
                     or weight_only in BLOCK_CODECS
