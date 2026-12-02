@@ -264,7 +264,11 @@ def _caps(
         indexed_page_size=query.indexed_page_size,
         use_cuda_graph=query.use_cuda_graph,
         compute_mode=query.compute_mode,
-        output_mode=query.output_mode,
+        output_mode=(
+            "provided"
+            if (query.mxfp8_inv_rope_heads_per_group > 0 and config.single_pass)
+            else query.output_mode
+        ),
     )
 
 
@@ -630,7 +634,7 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
         ),
         os.environ.get("B12X_MLA_PREFILL_SWA32_PIPE", "1")
         not in ("0", "false", "False", "off"),
-        os.environ.get("B12X_MLA_PREFILL_DSV41_BLK320", "1")
+        os.environ.get("B12X_MLA_PREFILL_DSV41_BLK320", "0")
         not in ("0", "false", "False", "off"),
     )
 

@@ -671,3 +671,58 @@ def test_wave22b_all_tuning_contracts_fingerprint_cleanly_cpu():
             f"{reg.component_id}: invalid source_fingerprint {fp!r}"
         )
         assert int(fp, 16) > 0
+
+
+def test_p6c_mxfp8_out_omits_unused_bf16_scratch_output_cpu():
+    """Wave 22B.1 regression test: fused MXFP8 inv-RoPE MLA must NOT allocate a dead BF16 output in scratch."""
+    from b12x.attention.compressed_sparse_mla import _preparation as prep
+
+    q = prep.SparseMlaQuery(
+        num_q_heads=64,
+        query_rows=3072,
+        qk_head_dim=512,
+        v_head_dim=512,
+        q_dtype="bfloat16",
+        kv_dtype="uint8",
+        q_shape=(3072, 64, 512),
+        q_stride=(32768, 512, 1),
+        q_alignment=16,
+        swa_cache_shape=(256, 64, 576),
+        swa_cache_stride=(36864, 576, 1),
+        swa_cache_alignment=16,
+        indexed_cache_present=True,
+        indexed_cache_shape=(256, 64, 576),
+        indexed_cache_stride=(36864, 576, 1),
+        indexed_cache_alignment=16,
+        attn_sink_present=True,
+        return_lse=False,
+        lse_scale="base2",
+        output_mode="internal",
+        max_batch=16,
+        max_kv_rows=16384,
+        max_page_table_width=2048,
+        max_q_chunks=None,
+        decode_row_capacity=None,
+        layout="compressed_dsv4",
+        cache_format="deepseek_v41",
+        mode="extend",
+        swa_width=128,
+        indexed_width=512,
+        swa_page_size=64,
+        indexed_page_size=64,
+        use_cuda_graph=True,
+        compute_mode="auto",
+        q_angles_present=True,
+        mxfp8_inv_rope_heads_per_group=16,
+    )
+    cfg = prep.SparseMlaConfig(single_pass=True, max_chunks_per_row=1, split_chunk_size=64)
+    caps = prep._caps(q, cfg, 0)
+    assert caps.output_mode == "provided"
+    sp = prep.plan_compressed_sparse_mla_scratch(caps, execution_config=cfg)
+    (spec,) = sp.scratch_specs()
+    # 3072 * 512 * 4B mapped_indices (6 MiB) + 3072 * 64 * 4B final_lse (0.75 MiB) = 6.75 MiB,
+    # NOT 198.75 MiB with a dead 192 MiB BF16 output buffer!
+    assert spec.shape[0] < 16 * 1024 * 1024, (
+        f"Dead BF16 output leaked into P6-C MLA scratch: {spec.shape[0] / 1048576:.2f} MiB"
+    )
+
