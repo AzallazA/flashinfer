@@ -438,8 +438,8 @@ def _quantized_layout(query, config, device):
         query.out_features,
         query.padded_in_features,
         query.recipe in ("nvfp4", "mxfp4"),
-        (64, 64, _quantized_workspace_slices(query, config, device)),
         group=16 if query.recipe == "nvfp4" else 32,
+        split_k=_quantized_workspace_slices(query, config, device),
     )
 
 
