@@ -159,7 +159,7 @@ def test_fix1_dcp_a2a_sm120_coherence_contracts_cpu():
     assert 'f"comm.pcie.twoshot.{operation}",\n            3,' in inspect.getsource(
         twoshot_fp8
     )
-    assert '"comm.pcie.oneshot", 10,' in inspect.getsource(oneshot)
+    assert '"comm.pcie.oneshot", 11,' in inspect.getsource(oneshot)
     assert '"comm.pcie.oneshot_fused_rmsnorm", 13,' in inspect.getsource(oneshot)
 
 
@@ -356,8 +356,8 @@ def test_p4_w4a8_moe_persistent_loop_and_smem_budgets_cpu():
     assert "epi_meta_offset" in p2_src
     assert "sync_warp_after=True" in p2_src
 
-    # Compile spec bumped to 31
-    assert re.search(r'"integration\.tp_moe\.dynamic",\s*31', inspect.getsource(moe_impl))
+    # Compile spec bumped to 32 (Wave 21 v31 -> Wave 22A S1 #200 v32)
+    assert re.search(r'"integration\.tp_moe\.dynamic",\s*32', inspect.getsource(moe_impl))
 
 
 # ---------------------------------------------------------------------------
@@ -527,7 +527,7 @@ def test_m1_m2_m3_p7_mla_and_pr198_war_audit_cpu():
     k_src = inspect.getsource(mla_kernel)
     assert "Int32(lc) + Int32(1) < active_chunks" in k_src
     assert "write_lse" in k_src
-    assert re.search(r'"attention\.mla\.sm120\.decode",[\s\S]*?\n\s*59,', k_src)
+    assert re.search(r'"attention\.mla\.sm120\.decode",[\s\S]*?\n\s*60,', k_src)
 
     # P7: io_mg single-load topk_indices, TMA before source_tag, 2 warp-leader arrives, spec v11
     iomg_src = inspect.getsource(mla_io_mg)

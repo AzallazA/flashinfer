@@ -92,8 +92,8 @@ def test_u1_pr191_csf_inline_zero_sts_and_local_guards_cpu():
     import re
 
     assert re.search(r'"moe\.w4a8\.compact_micro[^"]*",\s*43', inspect.getsource(w4a8_compact_micro)) or "43" in inspect.getsource(w4a8_compact_micro)
-    assert re.search(r'"integration\.tp_moe\.dynamic",\s*31', inspect.getsource(moe_impl))
-    assert moe_tuning.TUNING.candidate_contract_version == 76
+    assert re.search(r'"integration\.tp_moe\.dynamic",\s*32', inspect.getsource(moe_impl))
+    assert moe_tuning.TUNING.candidate_contract_version == 79
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +139,7 @@ def test_u5_pr193_tc_gemv_v8_splitk4_and_nvfp4_16mib_cpu():
     assert '"gemm.blockscaled.nvfp4_tc_gemv", 8' in inspect.getsource(
         _nvfp4_tc_gemv._compile_nvfp4_tc_gemv_cached
     )
-    assert bs_tuning.TUNING.candidate_contract_version == 66
+    assert bs_tuning.TUNING.candidate_contract_version == 68
 
 
 def test_u5_pr194_defect_fixes_pr196_cache_and_15945f89_guard_cpu():
@@ -299,10 +299,10 @@ def test_v5_p6_dense_gemm_vectorized_sc_and_wo_autotuning_cpu(monkeypatch):
     assert "bfloat2_habs2" in ksrc
     assert "bfloat2_hmax2" in ksrc
 
-    # Non-quantize_c compile_key stays untouched (spec v6), quantize_c appends quantize_c_v2
+    # Non-quantize_c compile_key stays untouched (Wave 22A spec v13), quantize_c appends quantize_c_v2
     csrc = inspect.getsource(dg_compile)
     assert "quantize_c_v2" in csrc
-    assert '"gemm.dense", 6' in csrc
+    assert '"gemm.dense", 13' in csrc
 
     # wo_mxfp8 uses no-scale_rows path when quantize_c=True
     wo_src = inspect.getsource(wo_mxfp8)
@@ -604,7 +604,7 @@ def test_p5_d5_dsa_indexer_tuning_smem_and_eff_ctas_cpu(monkeypatch):
     psrc = inspect.getsource(prep)
     assert '"attention.indexer.mxfp4_multiquery_local", 13' in psrc
     assert '"attention.indexer.mxfp4_multiquery_merge", 9' in psrc
-    assert '"attention.indexer.mxfp4_mq_hier_local", 13' in psrc
+    assert '"attention.indexer.mxfp4_mq_hier_local", 14' in psrc
     assert '"attention.indexer.mxfp4_mq_hier_merge_expand", 9' in psrc
 
     # Exhaustive eff_ctas partition tiling & packed red.shared.add.u32 arithmetic

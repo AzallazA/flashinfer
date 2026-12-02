@@ -67,7 +67,7 @@ def test_pr176_189_188_contracts_cpu(monkeypatch):
 
     # #189: lagged mHC TMA min tokens=256 + contract bump + split-lagged SM120+ PDL
     assert mhc_tuning._LAGGED_TMA_MIN_TOKENS == 256
-    assert mhc_tuning.TUNING.candidate_contract_version == 37
+    assert mhc_tuning.TUNING.candidate_contract_version == 38
 
     monkeypatch.setattr(
         b12x_compiler, "_device_arch_key", lambda _ord: ("sm_120a", (12, 0))
@@ -451,7 +451,7 @@ def test_dcp_gather_rank_major_out_contracts_cpu():
 
     # Compile spec bumped cleanly to v18 (Wave 21 FIX-1 coherence) with rank_major_out label.
     comp_src = inspect.getsource(dcp_cute._get_compiled_all_gather_heads)
-    assert '"comm.pcie.dcp_a2a.all_gather_heads",\n            18,' in comp_src
+    assert '"comm.pcie.dcp_a2a.all_gather_heads",\n            19,' in comp_src
     assert '"rank_major_out"' in comp_src
 
     # Preparation query_from_runtime + validation + selected/word_exchange guard.
@@ -579,8 +579,8 @@ def test_dense_gemm_contiguous_spec_v6_and_strided_a_spec_v8_cpu(monkeypatch):
     launch_s, spec_s, nargs_s = captured[1]
     assert type(launch_c) is dg_compile._DenseGemmLaunch
     assert type(launch_s) is dg_compile._StridedADenseGemmLaunch
-    assert spec_c.kernel_id == "gemm.dense" and spec_c.version == 6
-    assert spec_s.kernel_id == "gemm.dense" and spec_s.version == 8
+    assert spec_c.kernel_id == "gemm.dense" and spec_c.version == 13
+    assert spec_s.kernel_id == "gemm.dense" and spec_s.version == 14
     assert nargs_s == nargs_c + 1  # extra a_row_stride Int32 arg ONLY on strided_a=True!
 
     # Static 0 mode-2 stride on _StridedADenseGemmLaunch; untouched make_ordered_layout on _DenseGemmLaunch.
@@ -860,7 +860,7 @@ def test_multiquery_mxfp4_1024t_merge_and_actual_q_contracts_cpu():
     prep_src = inspect.getsource(prep)
     assert '"attention.indexer.mxfp4_multiquery_local", 13' in prep_src
     assert '"attention.indexer.mxfp4_multiquery_merge", 9' in prep_src
-    assert '"attention.indexer.mxfp4_mq_hier_local", 13' in prep_src
+    assert '"attention.indexer.mxfp4_mq_hier_local", 14' in prep_src
 
 
 @pytest.mark.parametrize("ctas", [1, 2, 3, 4, 8, 16])
