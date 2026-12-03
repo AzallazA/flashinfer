@@ -377,12 +377,17 @@ assert _MXFP4_SELF_RESET_ACTIVE_WORDS == 520 and _MXFP4_SELF_RESET_VECS == 130
 
 
 def dsa_fused_self_reset_enabled() -> bool:
-    """Return True when DSAFusedIndexerKernel self-resets row merge state (env B12X_DSA_FUSED_SELF_RESET)."""
-    return os.environ.get("B12X_DSA_FUSED_SELF_RESET", "1").strip().lower() not in (
-        "0",
-        "false",
-        "off",
-        "no",
+    """Return True when DSAFusedIndexerKernel self-resets row merge state (env B12X_DSA_FUSED_SELF_RESET).
+
+    Default OFF (0): Flare and b12x allocate ``merge_state`` inside shared ``ScratchArena``,
+    so non-zero bytes left by other operators/candidates can corrupt arrival/output counters
+    without an explicit ``_FusedStateReset`` launch.
+    """
+    return os.environ.get("B12X_DSA_FUSED_SELF_RESET", "0").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
     )
 
 
