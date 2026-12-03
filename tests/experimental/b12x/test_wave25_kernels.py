@@ -54,24 +54,20 @@ def _sm120_device(sm_count: int = 188):
 # ---------------------------------------------------------------------------
 
 
-def test_pf25_4_w4a8_csf_inline_phase2_env_and_tuning(monkeypatch):
-    from b12x.moe.fused_moe import _impl, _preparation, _tuning
+def test_pf25_4_w4a8_prefill_csf_inline_env_and_tuning(monkeypatch):
+    from b12x.moe.fused_moe import _impl, _tuning
 
-    monkeypatch.delenv("B12X_MOE_W4A8_CSF_INLINE_PHASE2", raising=False)
-    monkeypatch.delenv("B12X_MOE_ASYM_CSF_PHASE2", raising=False)
-    assert _impl.moe_w4a8_csf_inline_phase2_enabled() is False
+    monkeypatch.delenv("B12X_MOE_W4A8_PREFILL_CSF_INLINE", raising=False)
+    assert _impl.moe_w4a8_prefill_csf_inline_enabled() is False
 
-    # Explicit B12X_MOE_W4A8_CSF_INLINE_PHASE2=0 overrides legacy env=1.
-    monkeypatch.setenv("B12X_MOE_ASYM_CSF_PHASE2", "1")
-    assert _impl.moe_w4a8_csf_inline_phase2_enabled() is True
-    monkeypatch.setenv("B12X_MOE_W4A8_CSF_INLINE_PHASE2", "0")
-    assert _impl.moe_w4a8_csf_inline_phase2_enabled() is False
-    monkeypatch.setenv("B12X_MOE_W4A8_CSF_INLINE_PHASE2", "1")
-    assert _impl.moe_w4a8_csf_inline_phase2_enabled() is True
+    monkeypatch.setenv("B12X_MOE_W4A8_PREFILL_CSF_INLINE", "1")
+    assert _impl.moe_w4a8_prefill_csf_inline_enabled() is True
+    monkeypatch.setenv("B12X_MOE_W4A8_PREFILL_CSF_INLINE", "0")
+    assert _impl.moe_w4a8_prefill_csf_inline_enabled() is False
 
-    assert _tuning.TUNING.candidate_contract_version >= 83
+    assert _tuning.TUNING.candidate_contract_version >= 84
 
-    # Verify _csf_inline_phase2_eligible honors the gate on 18432 prefill.
+    # Verify both _csf_inline_eligible and _csf_inline_phase2_eligible honor the gate on prefill.
     from b12x.preparation import FrozenMapping
 
     q = _tuning.MoeDecodeQuery(
@@ -84,8 +80,8 @@ def test_pf25_4_w4a8_csf_inline_phase2_env_and_tuning(monkeypatch):
         hidden_size=5120,
         intermediate_size=1536,
         top_k=8,
-        num_tokens=18432,
-        routed_rows=18432 * 8,
+        num_tokens=9216,
+        routed_rows=9216 * 8,
         route_num_experts=None,
         route_logits_dtype=None,
         apply_router_weight_on_input=False,
@@ -106,22 +102,21 @@ def test_pf25_4_w4a8_csf_inline_phase2_env_and_tuning(monkeypatch):
     )
     cfg_dyn = _tuning.MoeDecodeConfig(
         backend="dynamic",
-        route_planner="auto",
+        route_planner="triton",
         max_active_clusters=None,
         dynamic_tile_m=128,
         csf_inline_scales=False,
     )
-    monkeypatch.setenv("B12X_MOE_W4A8_CSF_INLINE_PHASE2", "0")
+    monkeypatch.setenv("B12X_MOE_W4A8_PREFILL_CSF_INLINE", "0")
+    assert _tuning._csf_inline_eligible(q, cfg_dyn) is False
     assert _tuning._csf_inline_phase2_eligible(q, cfg_dyn) is False
     configs_off = [cfg for _, cfg in _tuning.TUNING.choices(q, _sm120_device())]
     assert configs_off
-    assert all(not c.csf_inline_phase2 for c in configs_off)
+    assert all(not c.csf_inline_scales and not c.csf_inline_phase2 for c in configs_off)
 
-    k_off = _preparation._fused_moe_split_phase_key({}, {}, {}, 0)
-    monkeypatch.setenv("B12X_MOE_W4A8_CSF_INLINE_PHASE2", "1")
+    monkeypatch.setenv("B12X_MOE_W4A8_PREFILL_CSF_INLINE", "1")
+    assert _tuning._csf_inline_eligible(q, cfg_dyn) is True
     assert _tuning._csf_inline_phase2_eligible(q, cfg_dyn) is True
-    k_on = _preparation._fused_moe_split_phase_key({}, {}, {}, 0)
-    assert k_off != k_on
 
 
 def test_pf25_4_war_fences_intact():

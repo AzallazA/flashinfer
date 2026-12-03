@@ -488,6 +488,16 @@ def _csf_inline_eligible(query, config):
         and config.backend in {"micro", "dynamic"}
         and query.quant_mode == "w4a8_mx"
     ):
+        from ._impl import (
+            _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
+            moe_w4a8_prefill_csf_inline_enabled,
+        )
+
+        if (
+            query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+            and not moe_w4a8_prefill_csf_inline_enabled()
+        ):
+            return False
         activation_ok = query.activation == "silu" or (
             config.backend == "dynamic"
             and config.dynamic_tile_m in {64, 128}
@@ -531,6 +541,17 @@ def _csf_inline_eligible(query, config):
 
 def _csf_inline_phase2_eligible(query, config):
     """Asymmetric CSF: Phase 2 decodes compact CSF inline while Phase 1 reads external w1_blockscale."""
+    from ._impl import (
+        _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
+        moe_w4a8_prefill_csf_inline_enabled,
+    )
+
+    if (
+        query.quant_mode == "w4a8_mx"
+        and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+        and not moe_w4a8_prefill_csf_inline_enabled()
+    ):
+        return False
     if (
         not query.csf_inline_scales
         or config.backend != "dynamic"
@@ -1353,7 +1374,19 @@ def _tuning_parameters(query, device):
         "B12X_MOE_ALLOW_TRITON_PLANNER_LARGE_M", "1"
     ).strip().lower() not in ("0", "false", "no", "off")
     extra_values = dict(w4a16_values)
-    if not query.csf_inline_scales:
+    from ._impl import (
+        _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
+        moe_w4a8_prefill_csf_inline_enabled,
+    )
+
+    if (
+        query.quant_mode == "w4a8_mx"
+        and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+        and not moe_w4a8_prefill_csf_inline_enabled()
+    ):
+        extra_values["csf_inline_scales"] = (False,)
+        extra_values["csf_inline_phase2"] = (False,)
+    elif not query.csf_inline_scales:
         extra_values["csf_inline_phase2"] = (False,)
     return ParameterSpace.create(
         space.knobs,
@@ -1481,7 +1514,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=82,
+    candidate_contract_version=84,
     knobs=(
         Knob(
             name="backend",
