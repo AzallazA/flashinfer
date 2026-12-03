@@ -141,6 +141,7 @@ def bind(
     score_width: int | None = None,
     request_ids: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
+    persistent_merge_state: torch.Tensor | None = None,
 ) -> Binding:
     """Bind real tensors to a prepared FP8 or MXFP4 plan.
 
@@ -181,6 +182,7 @@ def bind(
             score_width=score_width,
             request_ids=request_ids,
             query_start_loc=query_start_loc,
+            persistent_merge_state=persistent_merge_state,
         )
         return Binding(
             plan=plan,
@@ -197,6 +199,8 @@ def bind(
         raise ValueError("FP8 prepared plan requires q_fp8 only")
     if request_ids is not None or query_start_loc is not None:
         raise ValueError("request grouping metadata requires an MXFP4 prepared plan")
+    if persistent_merge_state is not None:
+        raise ValueError("persistent_merge_state requires an MXFP4 prepared plan")
     if (active_width is None) != (plan.query.operands["active_width"] is None):
         raise ValueError("active_width presence must match the prepared declaration")
     caps = state.layout.caps
@@ -280,6 +284,16 @@ def scratch_specs(plan: Plan, *, device: torch.device):
     return state.layout.scratch_specs()
 
 
+def merge_state_numel(plan: Plan, *, device: torch.device) -> int:
+    """Return int32 element count for caller-owned ``persistent_merge_state``, or 0 if unused."""
+    if not isinstance(plan, Plan):
+        raise TypeError("merge_state_numel requires a session-prepared Plan")
+    state = require_prepared(plan, "attention.dsa_indexer", device)
+    if isinstance(state, MXFP4PreparedState):
+        return state.merge_state_numel
+    return 0
+
+
 def run(binding: Binding) -> torch.Tensor:
     if not isinstance(binding, Binding):
         raise TypeError("binding must be dsa_indexer.Binding")
@@ -324,6 +338,7 @@ __all__ = [
     "bind",
     "run",
     "scratch_specs",
+    "merge_state_numel",
     "invocation_from_descriptors",
     "invocation_from_tensors",
     "quantize_q_mxfp4",

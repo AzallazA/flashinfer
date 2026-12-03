@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from types import MappingProxyType, SimpleNamespace
 
 import cutlass.cute as cute
@@ -41,17 +42,80 @@ class FusedMXFP4Layout:
     def shapes_and_dtypes(self):
         return tuple((spec.shape, spec.dtype) for spec in self.scratch_specs())
 
-    def bind(self, *, scratch, score_width=None, **kwargs):
+    def merge_state_numel(self) -> int:
+        """Return required int32 element count for ``merge_state``, or 0 if unused."""
+        for name, shape, _dtype, _offset, _size in self.views:
+            if name == "merge_state":
+                numel = 1
+                for dim in shape:
+                    numel *= int(dim)
+                return numel
+        return 0
+
+    def bind(
+        self,
+        *,
+        scratch,
+        score_width=None,
+        persistent_merge_state: torch.Tensor | None = None,
+        self_reset: bool | None = None,
+        **kwargs,
+    ):
         storage = scratch_tensor(scratch, self.scratch_specs(), owner="fused MXFP4")
         adjustment = 0 if hasattr(storage, "fake_mode") else (-storage.data_ptr()) % 256
         views = {
             name: storage.narrow(0, offset + adjustment, size).view(dtype).view(shape)
             for name, shape, dtype, offset, size in self.views
         }
-        if "merge_state" in views and not hasattr(storage, "fake_mode"):
-            # Zero-initialize merge_state once at bind time so self-resetting
-            # DSAFusedIndexerKernel starts clean on the very first CUDA graph replay.
-            views["merge_state"].zero_()
+        if "merge_state" in views:
+            if persistent_merge_state is not None:
+                expected = views["merge_state"]
+                if not isinstance(persistent_merge_state, torch.Tensor):
+                    raise TypeError("persistent_merge_state must be a torch.Tensor")
+                if persistent_merge_state.dtype != expected.dtype:
+                    raise TypeError(
+                        f"persistent_merge_state must have dtype {expected.dtype}, "
+                        f"got {persistent_merge_state.dtype}"
+                    )
+                if not persistent_merge_state.is_contiguous():
+                    raise ValueError("persistent_merge_state must be contiguous")
+                if persistent_merge_state.device != expected.device:
+                    raise ValueError(
+                        f"persistent_merge_state must be on {expected.device}, "
+                        f"got {persistent_merge_state.device}"
+                    )
+                if persistent_merge_state.numel() < expected.numel():
+                    raise ValueError(
+                        f"persistent_merge_state too small: need >= {expected.numel()} "
+                        f"int32 elements, got {persistent_merge_state.numel()}"
+                    )
+                if (
+                    not hasattr(persistent_merge_state, "fake_mode")
+                    and persistent_merge_state.data_ptr() % 16 != 0
+                ):
+                    raise ValueError(
+                        "persistent_merge_state requires 16-byte alignment"
+                    )
+                # Bind directly to caller-owned persistent buffer (outside ScratchArena);
+                # assumed pre-zeroed once at load/allocation so NO FillFunctor is captured.
+                views["merge_state"] = (
+                    persistent_merge_state.view(-1)
+                    .narrow(0, 0, expected.numel())
+                    .view(expected.shape)
+                )
+            elif not hasattr(storage, "fake_mode"):
+                from .fused_indexer import dsa_fused_self_reset_enabled
+
+                use_self_reset = (
+                    dsa_fused_self_reset_enabled()
+                    if self_reset is None
+                    else bool(self_reset)
+                )
+                if use_self_reset:
+                    # Zero-initialize merge_state only when self-resetting is enabled
+                    # without a persistent_merge_state buffer (never double-zero when
+                    # _FusedStateReset is active!).
+                    views["merge_state"].zero_()
         width = (
             self.caps.max_candidates
             or self.caps.max_page_table_width * self.caps.page_size
@@ -81,7 +145,13 @@ def resolve_fused_mxfp4_kwargs(query, config, device):
     from .fused_indexer import KV_LAYOUT_PAGED, dsa_fused_self_reset_enabled
 
     fused = config.mxfp4
-    self_reset = dsa_fused_self_reset_enabled()
+    has_persistent_merge_state = (
+        getattr(query, "operands", None) or {}
+    ).get("persistent_merge_state") is not None
+    raw_self_reset = os.environ.get("B12X_DSA_FUSED_SELF_RESET", "").strip()
+    self_reset = (
+        dsa_fused_self_reset_enabled() if raw_self_reset else has_persistent_merge_state
+    )
     width = query.max_candidates or query.max_page_table_width * query.page_size
     resident = (
         query.max_q_rows * fused.ctas_per_row
@@ -638,9 +708,14 @@ def _multiquery_hierarchical_arguments(values, views, width, ctas):
 
 
 def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = False):
-    from .mxfp4 import MultiQueryFusedMXFP4, dsa_indexer_min_keys_per_cta
+    from .mxfp4 import (
+        MultiQueryFusedMXFP4,
+        dsa_hier_prefilter_enabled,
+        dsa_indexer_min_keys_per_cta,
+    )
 
     min_keys_per_cta = dsa_indexer_min_keys_per_cta()
+    prefilter = dsa_hier_prefilter_enabled()
     obj = MultiQueryFusedMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -648,6 +723,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
         q_tile,
         use_pdl=use_pdl,
         min_keys_per_cta=min_keys_per_cta,
+        prefilter=prefilter,
     )
     dtypes = (
         Uint8,
@@ -668,8 +744,9 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
     pointers = tuple(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
-    merge_spec_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
-    local_spec_key = (*merge_spec_key, int(min_keys_per_cta))
+    base_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
+    local_spec_key = (*base_key, int(min_keys_per_cta))
+    merge_spec_key = (*base_key, bool(prefilter))
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -694,7 +771,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_multiquery_merge", 9, merge_spec_key
+                "attention.indexer.mxfp4_multiquery_merge", 10, merge_spec_key
             ),
         )
     return local, merge
@@ -707,12 +784,14 @@ def _compile_multiquery_hierarchical(
         MultiQueryHierarchicalMXFP4,
         dsa_hier_merge_ballot_emit_enabled,
         dsa_hier_merge_split2_enabled,
+        dsa_hier_prefilter_enabled,
     )
     from .mxfp4 import dsa_indexer_min_keys_per_cta
 
     min_keys_per_cta = dsa_indexer_min_keys_per_cta()
     split2 = dsa_hier_merge_split2_enabled()
     ballot_emit = dsa_hier_merge_ballot_emit_enabled()
+    prefilter = dsa_hier_prefilter_enabled()
     obj = MultiQueryHierarchicalMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -722,6 +801,7 @@ def _compile_multiquery_hierarchical(
         min_keys_per_cta=min_keys_per_cta,
         split2=split2,
         ballot_emit=ballot_emit,
+        prefilter=prefilter,
     )
     dtypes = (
         Uint8,
@@ -745,7 +825,7 @@ def _compile_multiquery_hierarchical(
     )
     base_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
     local_spec_key = (*base_key, int(min_keys_per_cta))
-    merge_spec_key = (*base_key, bool(split2), bool(ballot_emit))
+    merge_spec_key = (*base_key, bool(split2), bool(ballot_emit), bool(prefilter))
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -773,7 +853,7 @@ def _compile_multiquery_hierarchical(
         Int64(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_merge_expand", 10, merge_spec_key
+            "attention.indexer.mxfp4_mq_hier_merge_expand", 11, merge_spec_key
         ),
     )
     return local, merge_expand
@@ -843,13 +923,14 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_hier_merge_ballot_emit_enabled,
         dsa_hier_merge_split2_enabled,
     )
-    from .mxfp4 import dsa_indexer_min_keys_per_cta
+    from .mxfp4 import dsa_hier_prefilter_enabled, dsa_indexer_min_keys_per_cta
 
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
         dsa_indexer_min_keys_per_cta(),
         dsa_hier_merge_split2_enabled(),
         dsa_hier_merge_ballot_emit_enabled(),
+        dsa_hier_prefilter_enabled(),
         dsa_fused_self_reset_enabled(),
     )
 
@@ -1039,6 +1120,10 @@ class MXFP4PreparedState:
     def __b12x_programs__(self):
         return self.programs.__b12x_programs__
 
+    @property
+    def merge_state_numel(self) -> int:
+        return self.layout.merge_state_numel()
+
     def bind(
         self,
         *,
@@ -1059,10 +1144,19 @@ class MXFP4PreparedState:
         score_width=None,
         request_ids=None,
         query_start_loc=None,
+        persistent_merge_state: torch.Tensor | None = None,
         **_ignored,
     ):
         from .mxfp4 import bind_mxfp4
 
+        if (
+            self.query.operands.get("persistent_merge_state") is not None
+            and persistent_merge_state is None
+        ):
+            raise ValueError(
+                "MXFP4 plan was prepared with persistent_merge_state; "
+                "pass persistent_merge_state to bind() to avoid ScratchArena UB"
+            )
         rows = q_mxfp4.shape[0]
         if query_weights.ndim == 3 and query_weights.shape[-1] == 1:
             query_weights = query_weights.view(rows, self.caps.num_q_heads)
@@ -1083,7 +1177,15 @@ class MXFP4PreparedState:
             request_ids=request_ids,
             query_start_loc=query_start_loc,
         )
-        runtime = bind_mxfp4(self, scratch=scratch, score_width=score_width, **values)
+        compiled_self_reset = bool(self.programs.facts["constructor"]["self_reset"])
+        runtime = bind_mxfp4(
+            self,
+            scratch=scratch,
+            score_width=score_width,
+            persistent_merge_state=persistent_merge_state,
+            self_reset=compiled_self_reset,
+            **values,
+        )
         if output_scores is None:
             values["output_scores"] = runtime.scratch["selected_values"][:rows]
         fused = self.config.mxfp4

@@ -102,6 +102,7 @@ _MXFP4_OPERANDS = tuple(name for name in _OPERANDS if name != "q_fp8") + (
 _MXFP4_OPTIONAL_OPERANDS = (
     "request_ids",
     "query_start_loc",
+    "persistent_merge_state",
 )
 
 
