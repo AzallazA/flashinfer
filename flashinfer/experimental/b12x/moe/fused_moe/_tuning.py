@@ -531,6 +531,10 @@ def _csf_inline_eligible(query, config):
 
 def _csf_inline_phase2_eligible(query, config):
     """Asymmetric CSF: Phase 2 decodes compact CSF inline while Phase 1 reads external w1_blockscale."""
+    from ._impl import moe_w4a8_csf_inline_phase2_enabled
+
+    if not moe_w4a8_csf_inline_phase2_enabled():
+        return False
     if (
         not query.csf_inline_scales
         or config.backend != "dynamic"
@@ -1352,8 +1356,10 @@ def _tuning_parameters(query, device):
     allow_triton_large_m = os.getenv(
         "B12X_MOE_ALLOW_TRITON_PLANNER_LARGE_M", "1"
     ).strip().lower() not in ("0", "false", "no", "off")
+    from ._impl import moe_w4a8_csf_inline_phase2_enabled
+
     extra_values = dict(w4a16_values)
-    if not query.csf_inline_scales:
+    if not query.csf_inline_scales or not moe_w4a8_csf_inline_phase2_enabled():
         extra_values["csf_inline_phase2"] = (False,)
     return ParameterSpace.create(
         space.knobs,
@@ -1481,7 +1487,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=82,
+    candidate_contract_version=83,
     knobs=(
         Knob(
             name="backend",

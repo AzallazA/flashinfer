@@ -10,6 +10,7 @@ times the expert count expand every expert at every effort.
 """
 
 from dataclasses import asdict, dataclass, field, replace
+import os
 
 import torch
 
@@ -115,8 +116,30 @@ def _validate_config(query, config, device):
         raise ValueError("Expert-presence tuning requires a presence-routed capacity")
 
 
+def csf_prefill_min_groups_per_task() -> int:
+    """Return minimum ``groups_per_task`` for full-expert prefill CSF expansion.
+
+    Guarded by ``B12X_CSF_PREFILL_MIN_GROUPS_PER_TASK`` (default ``8``).
+    With ``groups_per_task >= 8``, ``CompactBlockStoragePlane`` launches full
+    8-warp (``b=256``) CTAs for both ``w1`` and ``w2`` on full-expert prefill
+    (``routes >= 16 * num_experts``, e.g. ``12288`` and ``18432``) instead of
+    over-fragmented ``b=64``/``b=128`` grids.
+    """
+    raw = os.getenv("B12X_CSF_PREFILL_MIN_GROUPS_PER_TASK", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return 8
+        if val in (1, 2, 4, 8, 16, 32):
+            return val
+    return 8
+
+
 def _parameters(query, device):
     allow_shared = csf_allow_shared_exceptions()
+    full_expert_prefill = query.routes >= 16 * query.first[6]
+    prefill_min_groups = csf_prefill_min_groups_per_task()
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -127,7 +150,13 @@ def _parameters(query, device):
         predicates=(
             lambda p: not p["direct_routes"] or query.routes <= query.first[6],
         ),
-        efficiency_predicates=(lambda p: p["groups_per_task"] not in (1, 64),),
+        efficiency_predicates=(
+            lambda p: p["groups_per_task"] not in (1, 64),
+            lambda p: (
+                not full_expert_prefill
+                or p["groups_per_task"] >= prefill_min_groups
+            ),
+        ),
         autotune_effort=query.autotune_effort,
     )
 
@@ -137,6 +166,7 @@ TUNING = TuningContract(
     query_schema_version=9,
     config_schema_version=2,
     semantic_version=3,
+    candidate_contract_version=2,
     query_fields=frozenset(CsfExpansionQuery.__dataclass_fields__),
     config_fields=frozenset(CsfExpansionConfig.__dataclass_fields__),
     encode_query=asdict,
