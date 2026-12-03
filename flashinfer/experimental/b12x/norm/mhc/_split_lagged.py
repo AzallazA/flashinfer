@@ -266,17 +266,59 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
     return "rsag"
 
 
+_DEFAULT_MHC_POST_YNORM_CLUSTER4_MAX_M = 40
+_DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M = 64
+
+
+def mhc_post_ynorm_cluster4_max_m() -> int:
+    """Return max tokens using 4-CTA DSM cluster for ``ClusterMhcPostYNorm``.
+
+    Guarded by ``B12X_MHC_POST_YNORM_CLUSTER4_MAX_M`` (default ``40``, so
+    ``M=36`` runs with ``cluster=4`` -> 144 <= 188 SMs on SM120).
+    """
+    raw = os.environ.get("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return _DEFAULT_MHC_POST_YNORM_CLUSTER4_MAX_M
+        if val >= 0:
+            return val
+    return _DEFAULT_MHC_POST_YNORM_CLUSTER4_MAX_M
+
+
+def mhc_post_ynorm_cluster2_max_m() -> int:
+    """Return max tokens using 2-CTA DSM cluster for ``ClusterMhcPostYNorm``.
+
+    Guarded by ``B12X_MHC_POST_YNORM_CLUSTER2_MAX_M`` (default ``64``, so
+    ``41..64`` runs with ``cluster=2`` -> <= 128 <= 188 SMs on SM120).
+    """
+    raw = os.environ.get("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return _DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M
+        if val >= 0:
+            return val
+    return _DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M
+
+
 def split_lagged_cluster_size(tokens: int) -> int:
     """Return the SM120 CTA-per-row cluster size for ``ClusterMhcPostYNorm``.
 
-    Small batches (``tokens <= 24``) split each hidden row across a 4-CTA DSM
-    cluster (at most 96 CTAs, avoiding 188-CTA 100%-GPU saturation alongside
-    concurrent Engram collectives); wider batches (``tokens > 24``) use one CTA
-    per row to prevent hardware cluster-slot starvation (e.g. ``M=47``).
+    By default:
+    - ``tokens <= 40`` (``B12X_MHC_POST_YNORM_CLUSTER4_MAX_M``): 4-CTA DSM cluster
+      (at ``M=36``, 144 CTAs <= 188 SMs).
+    - ``41 <= tokens <= 64`` (``B12X_MHC_POST_YNORM_CLUSTER2_MAX_M``): 2-CTA DSM
+      cluster (at most 128 CTAs <= 188 SMs, avoiding 188-CTA saturation).
+    - ``tokens > 64``: 1 CTA per row.
     """
     tokens = int(tokens)
-    if tokens <= 24:
+    if tokens <= mhc_post_ynorm_cluster4_max_m():
         return 4
+    if tokens <= mhc_post_ynorm_cluster2_max_m():
+        return 2
     return 1
 
 
@@ -1719,7 +1761,7 @@ def _compile_cluster_post_y_norm(
     min_amax = float(min_amax)
     use_pdl = bool(use_pdl)
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
-    cluster_sizes = (4, 1) if cluster_size is None else (int(cluster_size),)
+    cluster_sizes = (4, 2, 1) if cluster_size is None else (int(cluster_size),)
 
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -3335,6 +3377,8 @@ __all__ = [
     "compile_cluster_allreduce_post_y_norm",
     "compile_cluster_post_y_norm",
     "compile_readonly_fn_sinkhorn",
+    "mhc_post_ynorm_cluster2_max_m",
+    "mhc_post_ynorm_cluster4_max_m",
     "oneshot_channel_sentinel_params",
     "split_lagged_cluster_size",
     "split_lagged_partials_shape",

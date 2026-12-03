@@ -258,21 +258,63 @@ def _split_lse_head_view(
 _MERGE_THREADS = 128
 _REG_MERGE_THREADS = 256
 _REG_MERGE_WARPS = _REG_MERGE_THREADS // _MLA_WARP_THREADS
-_REG_MERGE_MAX_CHUNKS = 10
+_REG_MERGE_MAX_CHUNKS = 4
+_REG_MERGE_LARGE_M_MIN_M = 19
+_REG_MERGE_LARGE_M_MAX_CHUNKS = 5
 _REG_MERGE_HARD_MAX_CHUNKS = _MLA_WARP_THREADS
 
 
-def _mla_reg_merge_max_chunks() -> int:
-    """Return max static chunks eligible for zero-SMEM register-direct MLA merge."""
+def _mla_reg_merge_large_m_min_m() -> int:
+    """Return minimum M for large-M reg_direct chunk threshold (env B12X_MLA_REG_MERGE_LARGE_M_MIN_M, default 19)."""
+    raw = os.environ.get("B12X_MLA_REG_MERGE_LARGE_M_MIN_M", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return _REG_MERGE_LARGE_M_MIN_M
+        if val >= 1:
+            return val
+    return _REG_MERGE_LARGE_M_MIN_M
+
+
+def _mla_reg_merge_large_m_max_chunks(small_max: int | None = None) -> int:
+    """Return max static chunks for reg_direct when M >= min_large_m (env B12X_MLA_REG_MERGE_LARGE_M_MAX_CHUNKS, default 5)."""
+    raw = os.environ.get("B12X_MLA_REG_MERGE_LARGE_M_MAX_CHUNKS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            val = _REG_MERGE_LARGE_M_MAX_CHUNKS
+        if 0 <= val <= _REG_MERGE_HARD_MAX_CHUNKS:
+            return val
+        return _REG_MERGE_LARGE_M_MAX_CHUNKS
+    if small_max is None:
+        small_max = _mla_reg_merge_max_chunks()
+    if small_max == 0:
+        return 0
+    return max(small_max, _REG_MERGE_LARGE_M_MAX_CHUNKS)
+
+
+def _mla_reg_merge_max_chunks(m: int | None = None) -> int:
+    """Return max static chunks eligible for zero-SMEM register-direct MLA merge.
+
+    Small batches (``m < B12X_MLA_REG_MERGE_LARGE_M_MIN_M``, default 19) use
+    ``B12X_MLA_REG_MERGE_MAX_CHUNKS`` (default 4, protecting C=1 M=6 S=10).
+    Wider batches (``m >= min_large_m``, e.g. C=16 M=36 S=5) use
+    ``B12X_MLA_REG_MERGE_LARGE_M_MAX_CHUNKS`` (default 5).
+    """
+    small_max = _REG_MERGE_MAX_CHUNKS
     raw = os.environ.get("B12X_MLA_REG_MERGE_MAX_CHUNKS", "").strip()
     if raw:
         try:
             val = int(raw)
         except ValueError:
-            return _REG_MERGE_MAX_CHUNKS
+            val = _REG_MERGE_MAX_CHUNKS
         if 0 <= val <= _REG_MERGE_HARD_MAX_CHUNKS:
-            return val
-    return _REG_MERGE_MAX_CHUNKS
+            small_max = val
+    if m is not None and int(m) >= _mla_reg_merge_large_m_min_m():
+        return _mla_reg_merge_large_m_max_chunks(small_max)
+    return small_max
 
 
 def _reg_direct_reduction_plan(s_count: int) -> tuple[int, tuple[int, ...]]:
@@ -802,6 +844,7 @@ class SparseMLASplitDecodeMergeKernel:
         vector_partials: bool = True,
         use_pdl: bool = False,
         reg_direct: bool = False,
+        m_hint: int | None = None,
     ):
         self.static_num_chunks = static_num_chunks
         self.vector_output = bool(vector_output)
@@ -810,7 +853,7 @@ class SparseMLASplitDecodeMergeKernel:
         self.reg_direct = bool(
             reg_direct
             and static_num_chunks is not None
-            and 1 <= int(static_num_chunks) <= _mla_reg_merge_max_chunks()
+            and 1 <= int(static_num_chunks) <= _mla_reg_merge_max_chunks(m_hint)
         )
 
     @cute.jit
@@ -923,6 +966,7 @@ class SparseMLASplitDecodeSinkMergeKernel:
         vector_partials: bool = True,
         use_pdl: bool = False,
         reg_direct: bool = False,
+        m_hint: int | None = None,
     ):
         self.static_num_chunks = static_num_chunks
         self.vector_output = bool(vector_output)
@@ -931,7 +975,7 @@ class SparseMLASplitDecodeSinkMergeKernel:
         self.reg_direct = bool(
             reg_direct
             and static_num_chunks is not None
-            and 1 <= int(static_num_chunks) <= _mla_reg_merge_max_chunks()
+            and 1 <= int(static_num_chunks) <= _mla_reg_merge_max_chunks(m_hint)
         )
 
     @cute.jit
@@ -1046,6 +1090,7 @@ def _build_sparse_mla_split_merge_kernel(
     vector_partials: bool = True,
     use_pdl: bool = False,
     reg_direct: bool = False,
+    m_hint: int | None = None,
 ) -> SparseMLASplitDecodeMergeKernel:
     return SparseMLASplitDecodeMergeKernel(
         static_num_chunks,
@@ -1053,6 +1098,7 @@ def _build_sparse_mla_split_merge_kernel(
         vector_partials,
         use_pdl=use_pdl,
         reg_direct=reg_direct,
+        m_hint=m_hint,
     )
 
 
@@ -1063,6 +1109,7 @@ def _build_sparse_mla_split_sink_merge_kernel(
     vector_partials: bool = True,
     use_pdl: bool = False,
     reg_direct: bool = False,
+    m_hint: int | None = None,
 ) -> SparseMLASplitDecodeSinkMergeKernel:
     return SparseMLASplitDecodeSinkMergeKernel(
         static_num_chunks,
@@ -1070,6 +1117,7 @@ def _build_sparse_mla_split_sink_merge_kernel(
         vector_partials,
         use_pdl=use_pdl,
         reg_direct=reg_direct,
+        m_hint=m_hint,
     )
 
 
@@ -1107,9 +1155,12 @@ def _sparse_mla_split_decode_merge_flat_launch(
     vector_output = _merge_vector_tensor(output)
     vector_partials = _merge_vector_tensor(tmp_output)
     use_pdl = sm120_consumer_pdl_enabled(output.device, env_var="B12X_MLA_MERGE_PDL")
+    m_rows = int(output.shape[0])
+    large_min_m = _mla_reg_merge_large_m_min_m()
+    m_bucket = large_min_m if m_rows >= large_min_m else 0
     reg_direct = bool(
         static_num_chunks_or_none is not None
-        and 1 <= static_num_chunks_or_none <= _mla_reg_merge_max_chunks()
+        and 1 <= static_num_chunks_or_none <= _mla_reg_merge_max_chunks(m_rows)
         and int(contract_output.shape[2]) == _MLA_NOPE_DIM
     )
     if not has_attn_sink:
@@ -1128,6 +1179,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
             vector_partials,
             use_pdl=use_pdl,
             reg_direct=reg_direct,
+            m_hint=m_bucket,
         )
         merge_cache_key = (
             _tensor_compile_key(
@@ -1197,6 +1249,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         vector_partials,
         use_pdl=use_pdl,
         reg_direct=reg_direct,
+        m_hint=m_bucket,
     )
     merge_cache_key = (
         _tensor_compile_key(
