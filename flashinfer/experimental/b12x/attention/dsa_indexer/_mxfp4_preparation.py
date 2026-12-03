@@ -48,6 +48,10 @@ class FusedMXFP4Layout:
             name: storage.narrow(0, offset + adjustment, size).view(dtype).view(shape)
             for name, shape, dtype, offset, size in self.views
         }
+        if "merge_state" in views and not hasattr(storage, "fake_mode"):
+            # Zero-initialize merge_state once at bind time so self-resetting
+            # DSAFusedIndexerKernel starts clean on the very first CUDA graph replay.
+            views["merge_state"].zero_()
         width = (
             self.caps.max_candidates
             or self.caps.max_page_table_width * self.caps.page_size
@@ -74,9 +78,10 @@ class FusedMXFP4Runtime:
 
 def resolve_fused_mxfp4_kwargs(query, config, device):
     """Map the typed configuration to concrete kernel constructor choices."""
-    from .fused_indexer import KV_LAYOUT_PAGED
+    from .fused_indexer import KV_LAYOUT_PAGED, dsa_fused_self_reset_enabled
 
     fused = config.mxfp4
+    self_reset = dsa_fused_self_reset_enabled()
     width = query.max_candidates or query.max_page_table_width * query.page_size
     resident = (
         query.max_q_rows * fused.ctas_per_row
@@ -102,7 +107,8 @@ def resolve_fused_mxfp4_kwargs(query, config, device):
         grid_layout=fused.grid_layout,
         ordered_output=fused.ordered_output,
         output_position_capacity=query.max_page_table_width * query.page_size,
-        state_reset_pdl=fused.state_reset_pdl,
+        state_reset_pdl=bool(fused.state_reset_pdl) and not self_reset,
+        self_reset=self_reset,
         vector_output_pairs=fused.vector_output_pairs,
         mxfp4_warp_weights=fused.mxfp4_warp_weights,
         mxfp4_aligned_q=fused.mxfp4_aligned_q,
@@ -632,10 +638,16 @@ def _multiquery_hierarchical_arguments(values, views, width, ctas):
 
 
 def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = False):
-    from .mxfp4 import MultiQueryFusedMXFP4
+    from .mxfp4 import MultiQueryFusedMXFP4, dsa_indexer_min_keys_per_cta
 
+    min_keys_per_cta = dsa_indexer_min_keys_per_cta()
     obj = MultiQueryFusedMXFP4(
-        query.num_q_heads, query.page_size, ctas, q_tile, use_pdl=use_pdl
+        query.num_q_heads,
+        query.page_size,
+        ctas,
+        q_tile,
+        use_pdl=use_pdl,
+        min_keys_per_cta=min_keys_per_cta,
     )
     dtypes = (
         Uint8,
@@ -656,7 +668,8 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
     pointers = tuple(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
-    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
+    merge_spec_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
+    local_spec_key = (*merge_spec_key, int(min_keys_per_cta))
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -670,7 +683,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 13, spec_key
+            "attention.indexer.mxfp4_multiquery_local", 14, local_spec_key
         ),
     )
     merge = None
@@ -681,7 +694,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_multiquery_merge", 9, spec_key
+                "attention.indexer.mxfp4_multiquery_merge", 9, merge_spec_key
             ),
         )
     return local, merge
@@ -690,10 +703,25 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
 def _compile_multiquery_hierarchical(
     query, q_tile, ctas, facts, *, use_pdl: bool = False
 ):
-    from .hierarchical_fused import MultiQueryHierarchicalMXFP4
+    from .hierarchical_fused import (
+        MultiQueryHierarchicalMXFP4,
+        dsa_hier_merge_ballot_emit_enabled,
+        dsa_hier_merge_split2_enabled,
+    )
+    from .mxfp4 import dsa_indexer_min_keys_per_cta
 
+    min_keys_per_cta = dsa_indexer_min_keys_per_cta()
+    split2 = dsa_hier_merge_split2_enabled()
+    ballot_emit = dsa_hier_merge_ballot_emit_enabled()
     obj = MultiQueryHierarchicalMXFP4(
-        query.num_q_heads, query.page_size, ctas, q_tile, use_pdl=use_pdl
+        query.num_q_heads,
+        query.page_size,
+        ctas,
+        q_tile,
+        use_pdl=use_pdl,
+        min_keys_per_cta=min_keys_per_cta,
+        split2=split2,
+        ballot_emit=ballot_emit,
     )
     dtypes = (
         Uint8,
@@ -715,7 +743,9 @@ def _compile_multiquery_hierarchical(
     pointers = tuple(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
-    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
+    base_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
+    local_spec_key = (*base_key, int(min_keys_per_cta))
+    merge_spec_key = (*base_key, bool(split2), bool(ballot_emit))
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -730,7 +760,7 @@ def _compile_multiquery_hierarchical(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 14, spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 15, local_spec_key
         ),
     )
     merge_expand = b12x_compile(
@@ -743,7 +773,7 @@ def _compile_multiquery_hierarchical(
         Int64(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_merge_expand", 9, spec_key
+            "attention.indexer.mxfp4_mq_hier_merge_expand", 10, merge_spec_key
         ),
     )
     return local, merge_expand
@@ -806,7 +836,25 @@ def _compile_hierarchical(query, config, facts):
     return local, merge
 
 
-@program_cache(scope="preparation")
+def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
+    del query_payload, config_payload
+    from .fused_indexer import dsa_fused_self_reset_enabled
+    from .hierarchical_fused import (
+        dsa_hier_merge_ballot_emit_enabled,
+        dsa_hier_merge_split2_enabled,
+    )
+    from .mxfp4 import dsa_indexer_min_keys_per_cta
+
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
+        dsa_indexer_min_keys_per_cta(),
+        dsa_hier_merge_split2_enabled(),
+        dsa_hier_merge_ballot_emit_enabled(),
+        dsa_fused_self_reset_enabled(),
+    )
+
+
+@program_cache(scope="preparation", context_key=_fused_mxfp4_env_key)
 def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     """Compile selected programs from capacity metadata without live allocations."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -900,10 +948,10 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     values, runtime.scratch, width, config.mxfp4.ordered_output
                 ),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.indexer.fused_indexer", 12, (facts.to_dict(),)
+                    "attention.indexer.fused_indexer", 13, (facts.to_dict(),)
                 ),
             )
-            if kernel.merge_in_kernel:
+            if kernel.merge_in_kernel and not kernel.self_reset:
                 reset = b12x_compile(
                     _FusedStateReset(
                         rows,

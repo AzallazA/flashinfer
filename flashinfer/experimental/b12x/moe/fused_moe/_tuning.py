@@ -1481,7 +1481,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=81,
+    candidate_contract_version=82,
     knobs=(
         Knob(
             name="backend",

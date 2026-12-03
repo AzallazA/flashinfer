@@ -7,6 +7,7 @@ Hierarchical block selection retains its mandatory newest scored block.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -1407,6 +1408,7 @@ def prepare_fused_mxfp4(
         _COOP_STATE_WORDS,
         _FUSED_COARSE1,
         _FUSED_STATE_ARRIVAL,
+        dsa_fused_self_reset_enabled,
     )
     from .kernel import _to_kernel_tensor
 
@@ -1523,6 +1525,7 @@ def prepare_fused_mxfp4(
             "paired MXFP4 output stores require position capacity <=65536 "
             "and eight-byte-aligned output buffers"
         )
+    self_reset = dsa_fused_self_reset_enabled()
     kernel = DSAFusedIndexerKernel(
         num_heads_static=heads,
         topk=512,
@@ -1539,8 +1542,9 @@ def prepare_fused_mxfp4(
         score_width=width,
         ordered_output=True,
         output_position_capacity=max_width,
-        state_reset_pdl=ctas_per_row > 1,
+        state_reset_pdl=(ctas_per_row > 1 and not self_reset),
         vector_output_pairs=vector_output_pairs,
+        self_reset=self_reset,
     )
     pack_elements, state_elements = kernel.merge_scratch_elements(rows)
     pack_v = torch.empty(pack_elements, dtype=torch.float32, device=device)
@@ -1626,13 +1630,13 @@ def prepare_fused_mxfp4(
             kernel,
             *args,
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.fused_indexer", 15, key
+                "attention.indexer.fused_indexer", 16, key
             ),
         )
         _check_mxfp4_cooperative_residency(kernel, launcher, num_rows=rows, num_sms=sms)
         reset_launcher = None
         reset_args = ()
-        if kernel.merge_in_kernel:
+        if kernel.merge_in_kernel and not kernel.self_reset:
             reset_args = (
                 _to_kernel_tensor(state, Int32, assumed_align=16),
                 Int32(rows),
@@ -2530,6 +2534,42 @@ def multiquery_scratch_shapes(rows: int, ctas: int) -> dict:
 
 _MULTIQUERY_MAX_SMEM_BYTES = 101_376
 _MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+_DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA = 512
+_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP = 64
+
+
+def dsa_indexer_min_keys_per_cta() -> int:
+    """Return min keys per active K-split CTA (env B12X_DSA_INDEXER_MIN_KEYS_PER_CTA, default 512)."""
+    raw = os.environ.get("B12X_DSA_INDEXER_MIN_KEYS_PER_CTA", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return _DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA
+        if val >= 1:
+            return val
+    return _DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA
+
+
+def compute_multiquery_eff_ctas(
+    ctas: int,
+    max_extent: int,
+    num_groups: int,
+    min_keys_per_cta: int = _DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA,
+) -> int:
+    """Compute active K-split CTAs matching MultiQuery local_kernel's eff_ctas formula."""
+    if int(ctas) <= 1:
+        return 1
+    eff_cap = int(ctas)
+    if int(min_keys_per_cta) < 2048 and int(num_groups) <= 2:
+        eff_cap = min(eff_cap, _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+    return max(
+        1,
+        min(
+            eff_cap,
+            (int(max_extent) + int(min_keys_per_cta) - 1) // int(min_keys_per_cta),
+        ),
+    )
 
 
 def _multiquery_dense_threads(q_tile: int, threads: int | None = None) -> int:
@@ -2608,6 +2648,7 @@ class MultiQueryFusedMXFP4:
         q_tile: int = 8,
         use_pdl: bool = False,
         threads: int | None = None,
+        min_keys_per_cta: int | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -2619,6 +2660,13 @@ class MultiQueryFusedMXFP4:
             raise ValueError(
                 f"multiquery q_tile must be in {_MULTIQUERY_VALID_Q_TILES}"
             )
+        eff_min_keys = (
+            dsa_indexer_min_keys_per_cta()
+            if min_keys_per_cta is None
+            else int(min_keys_per_cta)
+        )
+        if eff_min_keys < 1:
+            raise ValueError("min_keys_per_cta must be positive")
         eff_threads = _multiquery_dense_threads(q_tile, threads)
         smem_bytes = _multiquery_dense_smem_bytes(heads, q_tile, eff_threads)
         if smem_bytes > _MULTIQUERY_MAX_SMEM_BYTES:
@@ -2634,6 +2682,7 @@ class MultiQueryFusedMXFP4:
         self.use_pdl = bool(use_pdl)
         self.threads = eff_threads
         self.tile_keys = (eff_threads // 32) * 16
+        self.min_keys_per_cta = eff_min_keys
 
     @cute.jit
     def local(
@@ -2887,11 +2936,18 @@ class MultiQueryFusedMXFP4:
             for ql in cutlass.range(actual_q, unroll=1):
                 max_extent = cutlass.max(max_extent, Int32(q_extents[ql]))
             if cutlass.const_expr(self.ctas > 1):
+                eff_cap = Int32(self.ctas)
+                if cutlass.const_expr(self.min_keys_per_cta < 2048):
+                    if num_groups <= Int32(2):
+                        eff_cap = cutlass.min(
+                            eff_cap, Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+                        )
                 eff_ctas = cutlass.max(
                     Int32(1),
                     cutlass.min(
-                        Int32(self.ctas),
-                        (max_extent + Int32(2047)) // Int32(2048),
+                        eff_cap,
+                        (max_extent + Int32(self.min_keys_per_cta - 1))
+                        // Int32(self.min_keys_per_cta),
                     ),
                 )
             else:

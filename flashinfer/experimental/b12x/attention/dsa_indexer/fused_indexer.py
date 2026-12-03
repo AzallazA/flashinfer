@@ -93,6 +93,7 @@ from b12x._lib.intrinsics.memory import (
     ld_shared_v4_u32,
     st_shared_u8,
     st_shared_v4_u32,
+    st_global_relaxed_gpu_v4_u32,
     st_global_v4_u32,
     st_global_v2_u32,
     u32_as_f32,
@@ -368,8 +369,48 @@ _FUSED_STATE_OUTPUT = _FUSED_STATE_ARRIVAL + 2
 _FUSED_STATE_TIES = _FUSED_STATE_ARRIVAL + 3
 _FUSED_STATE_CLEANUP = _FUSED_STATE_ARRIVAL + 4
 _COOP_STATE_WORDS = _FUSED_STATE_ARRIVAL + 8
+_MXFP4_SELF_RESET_ACTIVE_WORDS = 520  # 256 (COARSE0) + 256 (COARSE1) + 8 (ARRIVAL..+7)
+_MXFP4_SELF_RESET_VECS = _MXFP4_SELF_RESET_ACTIVE_WORDS // 4
 assert (_FUSED_STATE_OUTPUT % 2 == 0) and (_COOP_STATE_WORDS % 4 == 0)
 assert _FUSED_WIDE_RADIX == 4 * _RADIX_THREADS
+assert _MXFP4_SELF_RESET_ACTIVE_WORDS == 520 and _MXFP4_SELF_RESET_VECS == 130
+
+
+def dsa_fused_self_reset_enabled() -> bool:
+    """Return True when DSAFusedIndexerKernel self-resets row merge state (env B12X_DSA_FUSED_SELF_RESET)."""
+    return os.environ.get("B12X_DSA_FUSED_SELF_RESET", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+@cute.jit
+def _mxfp4_self_reset_row_state(
+    merge_state: cute.Tensor,
+    group_id: Int32,
+    tx: Int32,
+):
+    """Zero the 520 active MXFP4 merge-state words (2,080 B) for ``group_id`` across 130 threads."""
+    if tx < Int32(_MXFP4_SELF_RESET_VECS):
+        slot = tx * Int32(4)
+        physical = slot
+        if slot >= Int32(512):
+            physical = slot - Int32(512) + Int32(_FUSED_STATE_ARRIVAL)
+        elif slot >= Int32(256):
+            physical = slot - Int32(256) + Int32(_FUSED_COARSE1)
+        st_global_relaxed_gpu_v4_u32(
+            _fused_state_ptr(merge_state, group_id, physical),
+            Uint32(0),
+            Uint32(0),
+            Uint32(0),
+            Uint32(0),
+        )
+    cute.arch.sync_threads()
+    if tx == Int32(0):
+        threadfence()
+    cute.arch.sync_threads()
 
 
 @cute.jit
@@ -2794,7 +2835,17 @@ class DSAFusedIndexerKernel:
         mxfp4_score_passes: int = 1,
         mxfp4_coop_residency: int = 1,
         mxfp4_compact_shared: bool = False,
+        self_reset: bool | None = None,
     ):
+        self_reset = bool(
+            mxfp4
+            and (
+                dsa_fused_self_reset_enabled()
+                if self_reset is None
+                else bool(self_reset)
+            )
+        )
+        state_reset_pdl = bool(state_reset_pdl) and not self_reset
         self.constructor_config = tuple(
             (name, value) for name, value in locals().items() if name != "self"
         )
@@ -2843,6 +2894,7 @@ class DSAFusedIndexerKernel:
         self.ordered_output = bool(ordered_output)
         self.output_position_capacity = int(output_position_capacity)
         self.state_reset_pdl = bool(state_reset_pdl)
+        self.self_reset = bool(self_reset)
         self.vector_output_pairs = bool(vector_output_pairs)
         self.mxfp4_merge_bits = int(mxfp4_merge_bits)
         self.mxfp4_histogram_count_bits = int(mxfp4_histogram_count_bits)
@@ -5272,6 +5324,12 @@ class DSAFusedIndexerKernel:
                             self.vector_output_pairs,
                             threads=self.radix_threads,
                         )
+                if cutlass.const_expr(self.self_reset):
+                    if last_departure:
+                        cute.arch.sync_threads()
+                        if tx == Int32(0):
+                            threadfence()
+                        cute.arch.sync_threads()
             elif (seq_len > Int32(self.merge_threshold)) & (coop_possible != Int32(0)):
                 # ---- cooperative grid-barrier radix merge ----
                 # MXFP4 refines the high sixteen BF16 key bits in two byte rounds.
@@ -5570,11 +5628,17 @@ class DSAFusedIndexerKernel:
                             Int32(512),
                             False,
                             merge_state,
-                            _COOP_STATE_WORDS,
+                            0 if self.self_reset else _COOP_STATE_WORDS,
                             self.output_position_capacity,
                             self.vector_output_pairs,
                             threads=self.radix_threads,
                         )
+                        if cutlass.const_expr(self.self_reset):
+                            cute.arch.sync_threads()
+                            _mxfp4_self_reset_row_state(merge_state, group_id, tx)
+                    elif cutlass.const_expr(self.mxfp4 and self.self_reset):
+                        cute.arch.sync_threads()
+                        _mxfp4_self_reset_row_state(merge_state, group_id, tx)
                     else:
                         i = Int32(tx)
                         while i < Int32(_COOP_STATE_WORDS):
@@ -5678,8 +5742,13 @@ class DSAFusedIndexerKernel:
                             False,
                             merge_state,
                             0
-                            if self.mxfp4_serial_state_words == 2
-                            and not self.coop_merge_possible
+                            if (
+                                (
+                                    self.mxfp4_serial_state_words == 2
+                                    and not self.coop_merge_possible
+                                )
+                                or self.self_reset
+                            )
                             else _COOP_STATE_WORDS,
                             self.output_position_capacity,
                             self.vector_output_pairs,
@@ -5687,9 +5756,24 @@ class DSAFusedIndexerKernel:
                         )
                     # reset the group's counters so the next launch / graph replay starts clean
                     cute.arch.sync_threads()
-                    if tx == Int32(0):
-                        merge_state[output_offset] = Int32(0)
-                        merge_state[arrival_offset] = Int32(0)
+                    if cutlass.const_expr(
+                        self.mxfp4
+                        and self.self_reset
+                        and (
+                            self.coop_merge_possible
+                            or self.mxfp4_serial_state_words != 2
+                        )
+                    ):
+                        _mxfp4_self_reset_row_state(merge_state, group_id, tx)
+                    else:
+                        if tx == Int32(0):
+                            merge_state[output_offset] = Int32(0)
+                            merge_state[arrival_offset] = Int32(0)
+                        if cutlass.const_expr(self.self_reset):
+                            cute.arch.sync_threads()
+                            if tx == Int32(0):
+                                threadfence()
+                            cute.arch.sync_threads()
 
 
 @lru_cache(maxsize=64)

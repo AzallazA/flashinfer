@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -42,8 +43,33 @@ from b12x._lib.utils.pointers import make_ptr
 
 
 _THREADS = 256
+_SWIGLU_DEFAULT_THREADS = 128
 _GRID_CTAS_PER_SM = 4
 _WARP_SUBGROUP_WIDTH = 4
+
+
+def swiglu_mxfp8_threads() -> int:
+    """Return block size for SwiGLU MXFP8 quantizer (env B12X_SWIGLU_MXFP8_THREADS, default 128).
+
+    Using 128 threads/CTA (4 warps x 40 regs x 32 lanes = 5,120 regs/CTA <= 6,144 free regs/SM
+    alongside W4A8MaterializedPhase1's 59,392 regs/SM) allows immediate co-scheduling without
+    register-file starvation.
+    """
+    raw = os.environ.get("B12X_SWIGLU_MXFP8_THREADS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return _SWIGLU_DEFAULT_THREADS
+        if 32 <= val <= 512 and val % 32 == 0:
+            return val
+    return _SWIGLU_DEFAULT_THREADS
+
+
+def swiglu_mxfp8_rows_quant_launch_options(planned_rows: int) -> tuple[int, int]:
+    """Return ``(subgroup_width, threads)`` for SwiGLU MXFP8 row quantization."""
+    subgroup_width, _ = mxfp8_rows_quant_launch_options(planned_rows, "linear")
+    return subgroup_width, swiglu_mxfp8_threads()
 
 
 class _MXFP8RowsQuantLaunch:
@@ -675,6 +701,7 @@ class _SwiGLUMXFP8RowsQuantLaunch:
         swiglu_beta: float,
         min_amax: float,
         release_dependents: bool = False,
+        write_scale_rows: bool = True,
     ) -> None:
         self._width = int(width)
         self._k = int(physical_k)
@@ -691,6 +718,7 @@ class _SwiGLUMXFP8RowsQuantLaunch:
         self._swiglu_beta = float(swiglu_beta)
         self._min_amax = float(min_amax)
         self._release_dependents = bool(release_dependents)
+        self._write_scale_rows = bool(write_scale_rows)
         self._vec_loads = (self._width % 8) == 0 and (self._k % 8) == 0
 
     @cute.jit
@@ -726,7 +754,8 @@ class _SwiGLUMXFP8RowsQuantLaunch:
         scale_byte: Uint32,
     ) -> None:
         scale_u8 = Uint8(scale_byte)
-        scale_rows[row, group] = scale_u8
+        if cutlass.const_expr(self._write_scale_rows):
+            scale_rows[row, group] = scale_u8
         row32 = row % Int32(32)
         row4 = (row // Int32(32)) % Int32(4)
         tile_m = row // Int32(128)
@@ -956,6 +985,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
     swiglu_beta: float,
     min_amax: float = 0.0,
     release_dependents: bool = False,
+    write_scale_rows: bool = True,
     *,
     device_ordinal: int | None = None,
     sm_count: int | None = None,
@@ -993,6 +1023,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
         swiglu_beta,
         min_amax,
         release_dependents,
+        write_scale_rows=write_scale_rows,
     )
     cache_key = (
         width,
@@ -1006,6 +1037,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
         float(swiglu_beta),
         float(min_amax),
         bool(release_dependents),
+        bool(write_scale_rows),
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile",
@@ -1024,7 +1056,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.swiglu_mxfp8_quant_cute",
-                2,
+                3,
                 cache_key,
             ),
         )
@@ -1032,7 +1064,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
     def launch_tensors(
         gate_up: torch.Tensor,
         values: torch.Tensor,
-        scale_rows: torch.Tensor,
+        scale_rows: torch.Tensor | None,
         scale_mma: torch.Tensor,
     ) -> None:
         if subgroup_width == 4:
@@ -1048,6 +1080,11 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
             warps_per_cta = threads // 32
             natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
             grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
+        if write_scale_rows and scale_rows is None:
+            raise ValueError(
+                "write_scale_rows=True requires scale_rows to be allocated"
+            )
+        scale_rows_tensor = scale_rows if scale_rows is not None else scale_mma
         raw(
             make_ptr(
                 cutlass.BFloat16,
@@ -1063,7 +1100,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
             ),
             make_ptr(
                 cutlass.Uint8,
-                scale_rows.data_ptr(),
+                scale_rows_tensor.data_ptr(),
                 cute.AddressSpace.gmem,
                 assumed_align=16,
             ),
@@ -1084,7 +1121,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
 def swiglu_quantize_mxfp8_rows_cute(
     gate_up: torch.Tensor,
     values: torch.Tensor,
-    scale_rows: torch.Tensor,
+    scale_rows: torch.Tensor | None,
     scale_mma: torch.Tensor,
     *,
     limit: float = float("inf"),
@@ -1095,6 +1132,7 @@ def swiglu_quantize_mxfp8_rows_cute(
     expected_m: int | None = None,
     min_amax: float = 0.0,
     release_dependents: bool = False,
+    write_scale_rows: bool | None = None,
 ) -> None:
     """Fused SwiGLU -> BF16 round -> MXFP8 E4M3 + UE8M0 quantization."""
     if gate_up.dtype != torch.bfloat16:
@@ -1122,8 +1160,15 @@ def swiglu_quantize_mxfp8_rows_cute(
         raise ValueError(
             f"SwiGLU MXFP8 values K={physical_k} must be >= {width} and divisible by 32"
         )
+    eff_write_scale_rows = (
+        scale_rows is not None
+        if write_scale_rows is None
+        else bool(write_scale_rows)
+    )
+    if eff_write_scale_rows and scale_rows is None:
+        raise ValueError("write_scale_rows=True requires scale_rows to be allocated")
     planned_rows = rows if expected_m is None else int(expected_m)
-    subgroup_width, threads = mxfp8_rows_quant_launch_options(planned_rows, "linear")
+    subgroup_width, threads = swiglu_mxfp8_rows_quant_launch_options(planned_rows)
     _get_compiled_swiglu_mxfp8_rows_quant(
         width,
         physical_k,
@@ -1136,5 +1181,6 @@ def swiglu_quantize_mxfp8_rows_cute(
         swiglu_beta,
         min_amax,
         release_dependents,
+        write_scale_rows=eff_write_scale_rows,
         device_ordinal=gate_up.device.index,
     )(gate_up, values, scale_rows, scale_mma)

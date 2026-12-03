@@ -276,15 +276,16 @@ def test_p1_p2_ix1_ix2_ix3_dsa_indexer_contracts_cpu(monkeypatch):
     assert "trim_flag" in hier_src
     assert "blk_smem" in hier_src
 
-    # Compile spec bumps across all modified dsa_indexer kernels
+    # Compile spec bumps across all modified dsa_indexer kernels (monotonic >= Wave 21)
     mxfp4_src = inspect.getsource(mxfp4)
-    assert '"attention.indexer.mxfp4", 12' in mxfp4_src
-    assert '"attention.indexer.fused_indexer", 15' in mxfp4_src
+    assert re.search(r'"attention\.indexer\.mxfp4",\s*(\d+)', mxfp4_src)
+    assert int(re.search(r'"attention\.indexer\.mxfp4",\s*(\d+)', mxfp4_src).group(1)) >= 12
+    assert int(re.search(r'"attention\.indexer\.fused_indexer",\s*(\d+)', mxfp4_src).group(1)) >= 15
     prep_src = inspect.getsource(prep)
-    assert '"attention.indexer.fused_indexer", 12' in prep_src
-    assert '"attention.indexer.mxfp4_multiquery_local", 13' in prep_src
-    assert '"attention.indexer.mxfp4_mq_hier_local", 14' in prep_src
-    assert '"attention.indexer.mxfp4_hierarchical_local", 5' in prep_src
+    assert int(re.search(r'"attention\.indexer\.fused_indexer",\s*(\d+)', prep_src).group(1)) >= 12
+    assert int(re.search(r'"attention\.indexer\.mxfp4_multiquery_local",\s*(\d+)', prep_src).group(1)) >= 13
+    assert int(re.search(r'"attention\.indexer\.mxfp4_mq_hier_local",\s*(\d+)', prep_src).group(1)) >= 14
+    assert int(re.search(r'"attention\.indexer\.mxfp4_hierarchical_local",\s*(\d+)', prep_src).group(1)) >= 5
 
 
 # ---------------------------------------------------------------------------
@@ -352,9 +353,10 @@ def test_p4_w4a8_moe_persistent_loop_and_smem_budgets_cpu():
         assert "slot_smem" in src or "slot_buf" in src
         assert "claim_tid" in src
 
-    # 3b: Phase 1 vectorized st_global_v2_u32 + even group_n=4
+    # 3b: Phase 1 vectorized st_global_v2_u32 + even default group_n=4 (Wave 24 adds env B12X_W4A8_P1_GROUP_N)
     assert "st_global_v2_u32" in p1_src
-    assert "group_n = Int32(4)" in p1_src
+    assert "group_n = Int32(self.p1_group_n)" in p1_src
+    assert w4a8_phase1.W4A8MaterializedPhase1Kernel().p1_group_n == 4
 
     # 3c: Phase 2 cp.async epilogue metadata preload into disjoint epi_meta_offset
     assert "epi_meta_offset" in p2_src
@@ -506,20 +508,24 @@ def test_m1_m2_m3_p7_mla_and_pr198_war_audit_cpu():
         prefill_mg as mla_prefill_mg,
     )
 
-    # M1: register-direct multi-head merge for S <= 4, specs bumped to 10
+    # M1: register-direct multi-head merge (Wave 21: S <= 4, specs >= 10; Wave 24 DN-4 lifts to S <= 10, specs 11)
+    max_reg_chunks = mla_merge._mla_reg_merge_max_chunks()
+    assert max_reg_chunks >= 4
     for cls in (
         mla_merge.SparseMLASplitDecodeMergeKernel,
         mla_merge.SparseMLASplitDecodeSinkMergeKernel,
     ):
         for s in (1, 2, 3, 4):
             assert cls(static_num_chunks=s, reg_direct=True).reg_direct is True
-        assert cls(static_num_chunks=5, reg_direct=True).reg_direct is False
+        assert cls(static_num_chunks=max_reg_chunks + 1, reg_direct=True).reg_direct is False
         assert cls(static_num_chunks=None, reg_direct=True).reg_direct is False
         assert cls(static_num_chunks=4, reg_direct=False).reg_direct is False
     merge_src = inspect.getsource(mla_merge)
     assert "_merge_split_partials_reg_direct" in merge_src
-    assert re.search(r'"attention\.mla\.merge",\s*10,', merge_src)
-    assert re.search(r'"attention\.mla\.sink_merge",\s*10,', merge_src)
+    m_merge = re.search(r'"attention\.mla\.merge",\s*(\d+),', merge_src)
+    m_sink = re.search(r'"attention\.mla\.sink_merge",\s*(\d+),', merge_src)
+    assert m_merge is not None and int(m_merge.group(1)) >= 10
+    assert m_sink is not None and int(m_sink.group(1)) >= 10
 
     # M2: DSV4.1 decode IO single-load topk_indices + <0 sentinel skip with exact expect_tx
     io_src = inspect.getsource(mla_io)

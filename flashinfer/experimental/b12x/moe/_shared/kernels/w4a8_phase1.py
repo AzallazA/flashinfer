@@ -109,6 +109,26 @@ def w4a8_hoist_shifts_enabled() -> bool:
     )
 
 
+_W4A8_P1_VALID_GROUP_N = (4, 6, 12)
+
+
+def w4a8_p1_group_n() -> int:
+    """Return the N64 output-tile strip width for fast_m128_src W4A8 Phase 1.
+
+    Guarded by ``B12X_W4A8_P1_GROUP_N`` (valid values ``4, 6, 12``; default ``4``,
+    allowing SM120 A/B of ``6`` and ``12`` for N=768 -> 12 N64 tiles).
+    """
+    raw = os.getenv("B12X_W4A8_P1_GROUP_N", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return 4
+        if val in _W4A8_P1_VALID_GROUP_N:
+            return val
+    return 4
+
+
 def w4a8_pdl_enabled(device=None) -> bool:
     """Return whether SM120 PDL is enabled for split-materialized M128 W4A8 MoE.
 
@@ -160,6 +180,7 @@ class W4A8MaterializedPhase1Kernel:
         n256_tma_b: bool | None = None,
         l2_multitile: bool | None = None,
         hoist_shifts: bool | None = None,
+        p1_group_n: int | None = None,
         p1_n128: bool = False,
         use_pdl: bool = False,
     ):
@@ -246,6 +267,13 @@ class W4A8MaterializedPhase1Kernel:
             if hoist_shifts is None
             else bool(hoist_shifts)
         )
+        eff_group_n = w4a8_p1_group_n() if p1_group_n is None else int(p1_group_n)
+        if eff_group_n not in _W4A8_P1_VALID_GROUP_N:
+            raise ValueError(
+                f"W4A8 Phase 1 p1_group_n must be in {_W4A8_P1_VALID_GROUP_N}, "
+                f"got {eff_group_n}"
+            )
+        self.p1_group_n = eff_group_n
         self.tok_smem_offset = ((self.shared_bytes + 15) // 16) * 16
         total_shared_bytes = (
             self.tok_smem_offset + self.tile_m * 4
@@ -1337,6 +1365,9 @@ class W4A8MaterializedPhase1Kernel:
             cute.arch.cp_async_wait_group(preload_slices)
             if cutlass.const_expr(self.use_tma_b):
                 cute.arch.mbarrier_wait(mbar_base + stage, phase=stage_phase)
+                # Formal #200 TMA WAR fence: order generic-proxy LDS reads of the
+                # previous stage before sync_threads() allows TMA to overwrite it.
+                cute.arch.fence_view_async_shared()
             cute.arch.sync_threads()
 
             scale_shift = Uint32(k64_slice & Int32(1)) * Uint32(16)
@@ -1843,6 +1874,8 @@ class W4A8MaterializedPhase1Kernel:
                                 up_fragment[3] = u3
 
             if cutlass.const_expr(not no_tail_barrier):
+                if cutlass.const_expr(self.use_tma_b):
+                    cute.arch.fence_view_async_shared()
                 cute.arch.sync_threads()
             k64_slice += Int32(1)
             stage += Int32(1)
@@ -2446,6 +2479,8 @@ class W4A8MaterializedPhase1Kernel:
         # Only row-owning threads perform the row-wise quantize/store. The
         # other warps must not advance the persistent task loop and overwrite
         # the aliased shared activation tile while those threads still read it.
+        if cutlass.const_expr(self.use_tma_b):
+            cute.arch.fence_view_async_shared()
         cute.arch.sync_threads()
         return stage, stage_phase
 
@@ -2584,10 +2619,9 @@ class W4A8MaterializedPhase1Kernel:
             output_tile = Int32(0)
             source_half = Int32(0)
             if cutlass.const_expr(self.fast_m128_src):
-                # Strip N64 output tiles in even groups of 4 (2 complete physical
-                # N128 tiles) so paired u16 scale halves never split across strips
-                # and N=512/1024/1536/2048 have zero remainder strips.
-                group_n = Int32(4)
+                # Strip N64 output tiles in even groups (default 4; env B12X_W4A8_P1_GROUP_N
+                # allows 4, 6, 12) so paired u16 scale halves never split across strips.
+                group_n = Int32(self.p1_group_n)
                 full_strips = output_tiles // group_n
                 strip_tasks = total_source_halves * group_n
                 full_strip_tasks = full_strips * strip_tasks
@@ -2760,6 +2794,7 @@ __all__ = [
     "w4a8_hoist_shifts_enabled",
     "w4a8_l2_multitile_enabled",
     "w4a8_n256_tma_enabled",
+    "w4a8_p1_group_n",
     "w4a8_p1_n128_enabled",
     "w4a8_pdl_enabled",
 ]

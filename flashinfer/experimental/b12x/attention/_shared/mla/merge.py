@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -257,7 +258,60 @@ def _split_lse_head_view(
 _MERGE_THREADS = 128
 _REG_MERGE_THREADS = 256
 _REG_MERGE_WARPS = _REG_MERGE_THREADS // _MLA_WARP_THREADS
-_REG_MERGE_MAX_CHUNKS = 4
+_REG_MERGE_MAX_CHUNKS = 10
+_REG_MERGE_HARD_MAX_CHUNKS = _MLA_WARP_THREADS
+
+
+def _mla_reg_merge_max_chunks() -> int:
+    """Return max static chunks eligible for zero-SMEM register-direct MLA merge."""
+    raw = os.environ.get("B12X_MLA_REG_MERGE_MAX_CHUNKS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return _REG_MERGE_MAX_CHUNKS
+        if 0 <= val <= _REG_MERGE_HARD_MAX_CHUNKS:
+            return val
+    return _REG_MERGE_MAX_CHUNKS
+
+
+def _reg_direct_reduction_plan(s_count: int) -> tuple[int, tuple[int, ...]]:
+    """Return ``(red_width, red_offsets)`` for warp-butterfly reduction over ``s_count`` chunks."""
+    s = int(s_count)
+    if s <= 1:
+        return 1, ()
+    if s == 2:
+        return 2, (1,)
+    if s <= 4:
+        return 4, (2, 1)
+    if s <= 8:
+        return 8, (4, 2, 1)
+    if s <= 16:
+        return 16, (8, 4, 2, 1)
+    return 32, (16, 8, 4, 2, 1)
+
+
+def _reg_direct_heads_per_cta(m: int, num_heads: int) -> int:
+    """Adaptive heads_per_cta balancing SM120 wave fill across decode/verify/prefill."""
+    if int(m) <= 16:
+        return 1
+    if int(m) <= 48:
+        return 4
+    if int(m) >= 64 and int(num_heads) >= 24:
+        return 24
+    return 8
+
+
+@cute.jit
+def _select_reg_direct_heads_per_cta(m: Int32, num_heads: Int32) -> Int32:
+    heads_per_cta = Int32(8)
+    if m <= Int32(16):
+        heads_per_cta = Int32(1)
+    elif m <= Int32(48):
+        heads_per_cta = Int32(4)
+    elif m >= Int32(64) and num_heads >= Int32(24):
+        heads_per_cta = Int32(24)
+    return heads_per_cta
 _MERGE_VECTORS = _MLA_GROUP_SIZE // 8
 _MERGE_SLOT_LANES = _MERGE_THREADS // _MERGE_VECTORS
 _MERGE_SLOTS_PER_LANE = 8
@@ -595,11 +649,12 @@ def _merge_split_partials_reg_direct(
     vector_output: cutlass.Constexpr,
     vector_partials: cutlass.Constexpr,
 ):
-    """Register-direct multi-head merge for S <= 4 with ZERO SMEM and ZERO bar.sync.
+    """Register-direct multi-head merge for S <= 32 (default S <= 10) with ZERO SMEM and ZERO bar.sync.
 
-    Each warp (32 lanes) owns 1 head at a time (up to 8 or 24 heads per 256-thread CTA).
+    Each warp (32 lanes) owns 1 head at a time (1, 4, 8, or 24 heads per 256-thread CTA).
     Lanes compute the head's normalized split weights via a next_pow2(S)-bounded
-    warp butterfly reduction (0 shuffles for S=1, 1 for S=2, 2 for S=3..4),
+    warp butterfly reduction (0 shuffles for S=1, 1 for S=2, 2 for S=3..4,
+    3 for S=5..8, 4 for S=9..16, 5 for S=17..32),
     broadcast weights via register shuffle_sync, and accumulate two 8-BF16 vectors
     per lane (64 vectors = 512 dims) directly in registers before coalesced 16B stores.
     """
@@ -612,8 +667,7 @@ def _merge_split_partials_reg_direct(
     num_heads = Int32(output.shape[1])
 
     s_count = int(static_num_chunks)
-    red_width = 1 if s_count <= 1 else (2 if s_count == 2 else 4)
-    red_offsets = () if red_width == 1 else ((1,) if red_width == 2 else (2, 1))
+    red_width, red_offsets = _reg_direct_reduction_plan(s_count)
 
     dim0 = lane * Int32(8)
     dim1 = (lane + Int32(32)) * Int32(8)
@@ -756,7 +810,7 @@ class SparseMLASplitDecodeMergeKernel:
         self.reg_direct = bool(
             reg_direct
             and static_num_chunks is not None
-            and 1 <= int(static_num_chunks) <= _REG_MERGE_MAX_CHUNKS
+            and 1 <= int(static_num_chunks) <= _mla_reg_merge_max_chunks()
         )
 
     @cute.jit
@@ -769,9 +823,9 @@ class SparseMLASplitDecodeMergeKernel:
         stream: cuda.CUstream,
     ):
         if cutlass.const_expr(self.reg_direct):
-            heads_per_cta = Int32(8)
-            if output.shape[0] >= Int32(64) and output.shape[1] >= Int32(24):
-                heads_per_cta = Int32(24)
+            heads_per_cta = _select_reg_direct_heads_per_cta(
+                output.shape[0], output.shape[1]
+            )
             grid_y = (output.shape[1] + heads_per_cta - Int32(1)) // heads_per_cta
             self.kernel_reg_direct(
                 tmp_output,
@@ -877,7 +931,7 @@ class SparseMLASplitDecodeSinkMergeKernel:
         self.reg_direct = bool(
             reg_direct
             and static_num_chunks is not None
-            and 1 <= int(static_num_chunks) <= _REG_MERGE_MAX_CHUNKS
+            and 1 <= int(static_num_chunks) <= _mla_reg_merge_max_chunks()
         )
 
     @cute.jit
@@ -891,9 +945,9 @@ class SparseMLASplitDecodeSinkMergeKernel:
         stream: cuda.CUstream,
     ):
         if cutlass.const_expr(self.reg_direct):
-            heads_per_cta = Int32(8)
-            if output.shape[0] >= Int32(64) and output.shape[1] >= Int32(24):
-                heads_per_cta = Int32(24)
+            heads_per_cta = _select_reg_direct_heads_per_cta(
+                output.shape[0], output.shape[1]
+            )
             grid_y = (output.shape[1] + heads_per_cta - Int32(1)) // heads_per_cta
             self.kernel_reg_direct(
                 tmp_output,
@@ -1055,7 +1109,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
     use_pdl = sm120_consumer_pdl_enabled(output.device, env_var="B12X_MLA_MERGE_PDL")
     reg_direct = bool(
         static_num_chunks_or_none is not None
-        and 1 <= static_num_chunks_or_none <= _REG_MERGE_MAX_CHUNKS
+        and 1 <= static_num_chunks_or_none <= _mla_reg_merge_max_chunks()
         and int(contract_output.shape[2]) == _MLA_NOPE_DIM
     )
     if not has_attn_sink:
@@ -1104,7 +1158,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         )
         merge_spec = KernelCompileSpec.from_key(
             "attention.mla.merge",
-            10,
+            11,
             merge_cache_key,
             labels=(
                 "tmp_output",
@@ -1175,7 +1229,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.mla.sink_merge",
-        10,
+        11,
         merge_cache_key,
         labels=(
             "tmp_output",

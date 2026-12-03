@@ -12406,6 +12406,7 @@ def _get_dynamic_kernel(
         w4a8_hoist_shifts_enabled,
         w4a8_l2_multitile_enabled,
         w4a8_n256_tma_enabled,
+        w4a8_p1_group_n,
         w4a8_p1_n128_enabled,
         w4a8_pdl_enabled,
     )
@@ -12438,6 +12439,18 @@ def _get_dynamic_kernel(
         and materialize_intermediate
         and activation_spec.activation in ("silu", SITU)
         and w4a8_hoist_shifts_enabled()
+    )
+    w4a8_p1_group_n_val = (
+        w4a8_p1_group_n()
+        if (
+            is_w4a8
+            and w4a8_repacked
+            and int(trellis_bits) == 0
+            and materialize_intermediate
+            and int(mma_tiler_mn[0]) == 128
+            and activation_spec.activation in ("silu", SITU)
+        )
+        else 4
     )
     w4a8_p1_n128 = bool(
         is_w4a8
@@ -12506,6 +12519,11 @@ def _get_dynamic_kernel(
         *(("w4a8_n256_tma",) if w4a8_n256_tma else ()),
         *(("w4a8_l2_multitile",) if w4a8_l2_multitile else ()),
         *(("w4a8_hoist_shifts",) if w4a8_hoist_shifts else ()),
+        *(
+            (("w4a8_p1_group_n", int(w4a8_p1_group_n_val)),)
+            if w4a8_p1_group_n_val != 4
+            else ()
+        ),
         *(("w4a8_p1_n128",) if w4a8_p1_n128 else ()),
         *(("w4a8_pdl",) if w4a8_pdl else ()),
         *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
@@ -12583,6 +12601,7 @@ def _get_dynamic_kernel(
             kernel_kwargs["w4a8_n256_tma"] = w4a8_n256_tma
             kernel_kwargs["w4a8_l2_multitile"] = w4a8_l2_multitile
             kernel_kwargs["w4a8_hoist_shifts"] = w4a8_hoist_shifts
+            kernel_kwargs["w4a8_p1_group_n"] = w4a8_p1_group_n_val
             kernel_kwargs["w4a8_p1_n128"] = w4a8_p1_n128
             kernel_kwargs["w4a8_pdl"] = w4a8_pdl
     elif is_w6a8 or is_w8a8:
@@ -12872,7 +12891,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            34,
+            35,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,

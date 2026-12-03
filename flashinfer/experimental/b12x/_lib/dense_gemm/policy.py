@@ -28,6 +28,7 @@
 
 """Dense GEMM tile and scheduling selection."""
 
+import os
 from typing import Optional
 from typing import Tuple
 from b12x._lib.dense_gemm.config import (
@@ -255,6 +256,16 @@ def _select_default_mma_tiler_mn(
     return coarse_tile
 
 
+def _engram_bk64_enabled() -> bool:
+    """Return True when Engram (N=6400, K in {2048, 6144}) uses high-SM BK=64 prefill."""
+    return os.environ.get("B12X_DENSE_GEMM_ENGRAM_BK64", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
 def _use_high_sm_mxfp8_bk64_prefill(
     expected_m: Optional[int],
     n: int,
@@ -276,6 +287,7 @@ def _use_high_sm_mxfp8_bk64_prefill(
         or (n == 4096 and 4096 <= k <= 6144)
         or (n >= 8192 and k <= 6144)
         or (n == 5120 and k in (2048, 4096, 8192))
+        or (n == 6400 and k in (2048, 6144) and _engram_bk64_enabled())
         or (n == 2048 and k == 5120)
         or (is_wo_a and batch >= 2)
         or (expected_m >= 4096 and n == 1792 and k == 5120)

@@ -1525,6 +1525,9 @@ class W4A8MaterializedPhase2Kernel:
             cute.arch.cp_async_wait_group(preload_slices)
             if cutlass.const_expr(self.use_tma_b):
                 cute.arch.mbarrier_wait(mbar_base + stage, phase=stage_phase)
+                # Formal #200 TMA WAR fence: order generic-proxy LDS reads of the
+                # previous stage before sync_threads() allows TMA to overwrite it.
+                cute.arch.fence_view_async_shared()
             cute.arch.sync_threads()
 
             k_half = k64_slice & Int32(1)
@@ -1611,6 +1614,8 @@ class W4A8MaterializedPhase2Kernel:
                         fragment[3] = d3
 
             if cutlass.const_expr(not no_tail_barrier):
+                if cutlass.const_expr(self.use_tma_b):
+                    cute.arch.fence_view_async_shared()
                 cute.arch.sync_threads()
             k64_slice += Int32(1)
             stage += Int32(1)
@@ -1742,6 +1747,8 @@ class W4A8MaterializedPhase2Kernel:
                         red_add_global_bf16x2(addr + Int64(4), v1)
                         red_add_global_bf16x2(addr + Int64(8), v2)
                         red_add_global_bf16x2(addr + Int64(12), v3)
+        if cutlass.const_expr(self.use_tma_b):
+            cute.arch.fence_view_async_shared()
         cute.arch.sync_threads()
         return stage, stage_phase
 

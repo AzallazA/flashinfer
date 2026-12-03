@@ -7,6 +7,8 @@ materialized. Block maxima consume the scorer's final BF16-rounded values.
 
 from __future__ import annotations
 
+import os
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -27,6 +29,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from .fused_indexer import _mxfp4_order_small_output, _mxfp4_radix_select
 from .mxfp4 import (
+    _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP,
     _bf16_bits_to_ordered,
     _bitonic_sort_512_u16_to_out,
     _flat,
@@ -39,10 +42,13 @@ from .mxfp4 import (
     _radix_select_u16_to_slots,
     _resolve_request_row,
     _smem_ld_i32,
+    _smem_red_i32,
     _smem_st_i32,
     _smem_xadd_i32,
     _TensorCorePagedScore,
     _trim_smem_u16_512,
+    _warp_suffix_pivot_256,
+    dsa_indexer_min_keys_per_cta,
 )
 
 
@@ -902,6 +908,288 @@ def _bitonic_sort_2048_and_expand(
         candidate_output[row_base + Int64(s)] = val
 
 
+@cute.jit
+def _radix_select_u16_sorted_slots(
+    vals_u16,
+    base_offset: Int64,
+    n_total: Int32,
+    topk: cutlass.Constexpr[int],
+    tx: Int32,
+    hist,
+    out_slots,
+    scalars,
+    threads: cutlass.Constexpr[int] = 1024,
+    priority_index: Int32 | None = None,
+):
+    """Select exact top-k valid (> -inf) slots sorted ascending via 1-pass warp-ballot emit.
+
+    Uses 4-bank replicated 256-bin histograms for high/low bytes to find the exact
+    16-bit cutoff and tie quota, then sweeps ``0..n_total-1`` once in ascending
+    order with warp-ballot prefix sums so emitted indices are sorted ascending by
+    construction (eliminating the 66-stage / 30-barrier bitonic sort).
+    """
+    hist_addr = shared_ptr_to_u32(hist.iterator)
+    scalars_addr = shared_ptr_to_u32(scalars.iterator)
+    warp = tx >> Int32(5)
+    lane = tx & Int32(31)
+    num_warps = threads // 32
+    bank = warp & Int32(3)
+    bank_addr = hist_addr + bank * Int32(1024)
+    lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
+
+    for z in cutlass.range_constexpr(1024 // threads):
+        hist[tx + Int32(z * threads)] = Int32(0)
+    if tx == Int32(0):
+        hist[Int32(1024)] = Int32(0)
+        _smem_st_i32(scalars_addr, Int32(0), Int32(0))
+        _smem_st_i32(scalars_addr, Int32(3), Int32(0))
+    cute.arch.sync_threads()
+
+    # Round 1: 4-bank histogram on high byte of valid ordered keys (> 0x007F).
+    base = Int32(0)
+    while base < n_total:
+        i = base + tx
+        if i < n_total:
+            key = _bf16_bits_to_ordered(Uint32(vals_u16[base_offset + Int64(i)]))
+            if cutlass.const_expr(priority_index is not None):
+                if i == priority_index:
+                    key = Uint32(0xFFFF)
+            if key > Uint32(0x007F):
+                _smem_red_i32(bank_addr, Int32(key >> Uint32(8)), Int32(1))
+        base += Int32(threads)
+    cute.arch.sync_threads()
+
+    if tx < Int32(256):
+        hist[tx] = (
+            Int32(hist[tx])
+            + Int32(hist[Int32(256) + tx])
+            + Int32(hist[Int32(512) + tx])
+            + Int32(hist[Int32(768) + tx])
+        )
+    cute.arch.sync_threads()
+
+    _warp_suffix_pivot_256(
+        hist_addr,
+        tx,
+        Int32(topk),
+        scalars_addr,
+        record_total=True,
+        hist_u16=False,
+    )
+    cute.arch.sync_threads()
+
+    valid_total = _smem_ld_i32(scalars_addr, Int32(3))
+    out_count = Int32(topk)
+    cutoff_key = Uint32(0x007F)
+    if valid_total <= Int32(topk):
+        buf = Int32(0)
+        base = Int32(0)
+        while base < n_total:
+            i = base + tx
+            sel = False
+            if i < n_total:
+                key = _bf16_bits_to_ordered(Uint32(vals_u16[base_offset + Int64(i)]))
+                if cutlass.const_expr(priority_index is not None):
+                    if i == priority_index:
+                        key = Uint32(0xFFFF)
+                sel = key > Uint32(0x007F)
+            m = cute.arch.vote_ballot_sync(sel)
+            w_cnt = Int32(cute.arch.popc(m))
+            h_base = buf * Int32(num_warps)
+            if lane == Int32(0):
+                hist[h_base + warp] = w_cnt
+            cute.arch.sync_threads()
+            if tx == Int32(0):
+                acc = _smem_ld_i32(scalars_addr, Int32(0))
+                for w in cutlass.range_constexpr(num_warps):
+                    wc = Int32(hist[h_base + Int32(w)])
+                    hist[h_base + Int32(w)] = acc
+                    acc += wc
+                _smem_st_i32(scalars_addr, Int32(0), acc)
+            cute.arch.sync_threads()
+            w_base = Int32(hist[h_base + warp])
+            if sel:
+                pos = w_base + Int32(cute.arch.popc(m & lt_mask))
+                if pos < Int32(topk):
+                    out_slots[pos] = i
+            buf = Int32(1) - buf
+            base += Int32(threads)
+        cute.arch.sync_threads()
+        out_count = valid_total
+    else:
+        pivot_hi = _smem_ld_i32(scalars_addr, Int32(1))
+        rem_hi = _smem_ld_i32(scalars_addr, Int32(2))
+        for z in cutlass.range_constexpr(1024 // threads):
+            hist[tx + Int32(z * threads)] = Int32(0)
+        cute.arch.sync_threads()
+
+        # Round 2: 4-bank histogram on low byte for hi == pivot_hi.
+        base = Int32(0)
+        while base < n_total:
+            i = base + tx
+            if i < n_total:
+                key = _bf16_bits_to_ordered(Uint32(vals_u16[base_offset + Int64(i)]))
+                if cutlass.const_expr(priority_index is not None):
+                    if i == priority_index:
+                        key = Uint32(0xFFFF)
+                if (key > Uint32(0x007F)) & (Int32(key >> Uint32(8)) == pivot_hi):
+                    _smem_red_i32(bank_addr, Int32(key & Uint32(0xFF)), Int32(1))
+            base += Int32(threads)
+        cute.arch.sync_threads()
+
+        if tx < Int32(256):
+            hist[tx] = (
+                Int32(hist[tx])
+                + Int32(hist[Int32(256) + tx])
+                + Int32(hist[Int32(512) + tx])
+                + Int32(hist[Int32(768) + tx])
+            )
+        cute.arch.sync_threads()
+
+        _warp_suffix_pivot_256(
+            hist_addr,
+            tx,
+            rem_hi,
+            scalars_addr,
+            record_total=False,
+            hist_u16=False,
+        )
+        cute.arch.sync_threads()
+
+        pivot_lo = _smem_ld_i32(scalars_addr, Int32(1))
+        cutoff_key = (Uint32(pivot_hi) << Uint32(8)) | Uint32(pivot_lo)
+        # Single ascending pass emits exact top-k (all > cutoff + first eq_quota ties)
+        # strictly sorted by index via warp-ballot prefix sums.
+        buf = Int32(0)
+        base = Int32(0)
+        while base < n_total:
+            i = base + tx
+            is_gt = False
+            is_eq = False
+            if i < n_total:
+                key = _bf16_bits_to_ordered(Uint32(vals_u16[base_offset + Int64(i)]))
+                if cutlass.const_expr(priority_index is not None):
+                    if i == priority_index:
+                        key = Uint32(0xFFFF)
+                if key > cutoff_key:
+                    is_gt = True
+                elif key == cutoff_key:
+                    is_eq = True
+            m_gt = cute.arch.vote_ballot_sync(is_gt)
+            m_eq = cute.arch.vote_ballot_sync(is_eq)
+            w_gt = Int32(cute.arch.popc(m_gt))
+            w_eq = Int32(cute.arch.popc(m_eq))
+            h_base = buf * Int32(2 * num_warps)
+            if lane == Int32(0):
+                hist[h_base + warp] = w_gt
+                hist[h_base + Int32(num_warps) + warp] = w_eq
+            cute.arch.sync_threads()
+            if tx == Int32(0):
+                acc = _smem_ld_i32(scalars_addr, Int32(0))
+                eq_rem = _smem_ld_i32(scalars_addr, Int32(2))
+                for w in cutlass.range_constexpr(num_warps):
+                    wg = Int32(hist[h_base + Int32(w)])
+                    we = Int32(hist[h_base + Int32(num_warps) + Int32(w)])
+                    we_take = cutlass.min(we, eq_rem)
+                    hist[h_base + Int32(w)] = acc
+                    hist[h_base + Int32(num_warps) + Int32(w)] = we_take
+                    acc += wg + we_take
+                    eq_rem -= we_take
+                _smem_st_i32(scalars_addr, Int32(0), acc)
+                _smem_st_i32(scalars_addr, Int32(2), eq_rem)
+            cute.arch.sync_threads()
+            w_base = Int32(hist[h_base + warp])
+            w_eq_take = Int32(hist[h_base + Int32(num_warps) + warp])
+            take_eq = is_eq & (Int32(cute.arch.popc(m_eq & lt_mask)) < w_eq_take)
+            sel = is_gt | take_eq
+            m_sel = cute.arch.vote_ballot_sync(sel)
+            if sel:
+                pos = w_base + Int32(cute.arch.popc(m_sel & lt_mask))
+                if pos < Int32(topk):
+                    out_slots[pos] = i
+            if _smem_ld_i32(scalars_addr, Int32(0)) >= Int32(topk):
+                base = n_total
+            else:
+                buf = Int32(1) - buf
+                base += Int32(threads)
+        cute.arch.sync_threads()
+    return out_count, cutoff_key
+
+
+@cute.jit
+def _expand_sorted_2048(
+    out_blocks,
+    sel_count: Int32,
+    visible: Int32,
+    row: Int32,
+    candidate_output,
+    candidate_output_lengths,
+    hist,
+    tx: Int32,
+):
+    """Expand up to 2048 already-ascending block IDs 8x coalesced (1 barrier)."""
+    i0 = tx * Int32(2)
+    i1 = i0 + Int32(1)
+    p0 = Int32(out_blocks[i0]) if i0 < sel_count else Int32(2147483647)
+    p1 = Int32(out_blocks[i1]) if i1 < sel_count else Int32(2147483647)
+    if i0 >= sel_count:
+        out_blocks[i0] = Int32(2147483647)
+    if i1 >= sel_count:
+        out_blocks[i1] = Int32(2147483647)
+    local_count = Int32(0)
+    vis64 = Int64(visible)
+    if p0 != Int32(2147483647):
+        rem0 = vis64 - Int64(p0) * Int64(8)
+        if rem0 > Int64(0):
+            local_count += Int32(cutlass.min(Int64(8), rem0))
+    if p1 != Int32(2147483647):
+        rem1 = vis64 - Int64(p1) * Int64(8)
+        if rem1 > Int64(0):
+            local_count += Int32(cutlass.min(Int64(8), rem1))
+    for delta in cutlass.range_constexpr(5):
+        local_count += cute.arch.shuffle_sync_bfly(local_count, offset=1 << delta)
+    warp = tx >> Int32(5)
+    lane = tx & Int32(31)
+    if lane == Int32(0):
+        hist[warp] = local_count
+    cute.arch.sync_threads()
+
+    if warp == Int32(0):
+        total = Int32(hist[lane])
+        for delta in cutlass.range_constexpr(5):
+            total += cute.arch.shuffle_sync_bfly(total, offset=1 << delta)
+        if lane == Int32(0):
+            candidate_output_lengths[row] = total
+
+    row_base = Int64(row) * Int64(16384)
+    for k in cutlass.range_constexpr(16):
+        s = tx + Int32(k * 1024)
+        blk = Int32(out_blocks[s >> Int32(3)])
+        val = Int32(-1)
+        if blk != Int32(2147483647):
+            tok = Int64(blk) * Int64(8) + Int64(s & Int32(7))
+            if tok < vis64:
+                val = Int32(tok)
+        candidate_output[row_base + Int64(s)] = val
+
+
+def dsa_hier_merge_split2_enabled() -> bool:
+    """Return True when MultiQueryHierarchicalMXFP4.merge_expand splits Phase 1/2 across grid.y=2."""
+    return os.environ.get("B12X_DSA_HIER_MERGE_SPLIT2", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def dsa_hier_merge_ballot_emit_enabled() -> bool:
+    """Return True when Phase 2 replaces bitonic sort with 1-pass ascending warp-ballot emit."""
+    return os.environ.get(
+        "B12X_DSA_HIER_MERGE_BALLOT_EMIT", "1"
+    ).strip().lower() not in ("0", "false", "off", "no")
+
+
 _MULTIQUERY_MAX_SMEM_BYTES = 101_376
 _MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 
@@ -979,6 +1267,9 @@ class MultiQueryHierarchicalMXFP4:
         q_tile: int = 8,
         use_pdl: bool = False,
         threads: int | None = None,
+        min_keys_per_cta: int | None = None,
+        split2: bool | None = None,
+        ballot_emit: bool | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -990,6 +1281,13 @@ class MultiQueryHierarchicalMXFP4:
             raise ValueError(
                 f"multiquery q_tile must be in {_MULTIQUERY_VALID_Q_TILES}"
             )
+        eff_min_keys = (
+            dsa_indexer_min_keys_per_cta()
+            if min_keys_per_cta is None
+            else int(min_keys_per_cta)
+        )
+        if eff_min_keys < 1:
+            raise ValueError("min_keys_per_cta must be positive")
         eff_threads = _multiquery_hierarchical_threads(q_tile, threads)
         smem_bytes = _multiquery_hierarchical_smem_bytes(heads, q_tile, eff_threads)
         if smem_bytes > _MULTIQUERY_MAX_SMEM_BYTES:
@@ -1006,6 +1304,16 @@ class MultiQueryHierarchicalMXFP4:
         self.threads = eff_threads
         self.tile_keys = (eff_threads // 32) * 16
         self.tile_blocks = self.tile_keys // 8
+        self.min_keys_per_cta = eff_min_keys
+        self.split2 = (
+            dsa_hier_merge_split2_enabled() if split2 is None else bool(split2)
+        )
+        self.ballot_emit = (
+            dsa_hier_merge_ballot_emit_enabled()
+            if ballot_emit is None
+            else bool(ballot_emit)
+        )
+        self.split2_active = bool(self.split2 and self.ctas > 1)
 
     @cute.jit
     def local(
@@ -1114,7 +1422,7 @@ class MultiQueryHierarchicalMXFP4:
             width,
             block_row_stride,
         ).launch(
-            grid=(Int64(rows), 1, 1),
+            grid=(Int64(rows), 2 if self.split2_active else 1, 1),
             block=(1024, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
@@ -1305,11 +1613,18 @@ class MultiQueryHierarchicalMXFP4:
             for ql in cutlass.range(actual_q, unroll=1):
                 max_extent = cutlass.max(max_extent, Int32(q_extents[ql]))
             if cutlass.const_expr(self.ctas > 1):
+                eff_cap = Int32(self.ctas)
+                if cutlass.const_expr(self.min_keys_per_cta < 2048):
+                    if num_groups <= Int32(2):
+                        eff_cap = cutlass.min(
+                            eff_cap, Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+                        )
                 eff_ctas = cutlass.max(
                     Int32(1),
                     cutlass.min(
-                        Int32(self.ctas),
-                        (max_extent + Int32(2047)) // Int32(2048),
+                        eff_cap,
+                        (max_extent + Int32(self.min_keys_per_cta - 1))
+                        // Int32(self.min_keys_per_cta),
                     ),
                 )
             else:
@@ -2114,161 +2429,140 @@ class MultiQueryHierarchicalMXFP4:
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
-    @cute.kernel
-    def merge_expand_kernel(
+    @cute.jit
+    def _merge_expand_phase1(
         self,
-        lengths,
-        active,
         out_indices,
         out_values,
         partial_indices,
         partial_values,
         partial_counts,
+        carry_val,
+        carry_idx,
+        hist,
+        out_slots,
+        scalars,
+        scalars_addr: Int32,
+        row: Int32,
+        extent: Int32,
+        tx: Int32,
+        lane: Int32,
+        lt_mask: Uint32,
+    ):
+        if tx == Int32(0):
+            _smem_st_i32(scalars_addr, Int32(4), Int32(0))
+        cute.arch.sync_threads()
+        cutoff = Uint32(0x007F)
+        half = tx >> Int32(9)
+        t512 = tx & Int32(511)
+        if extent > Int32(0):
+            raw0 = Int32(partial_counts[Int64(row) * Int64(self.ctas)])
+            cnt_part0 = raw0 & Int32(0xFFFF)
+            eff_raw = Int32(Uint32(raw0) >> Uint32(16))
+            eff_ctas = (
+                eff_raw
+                if (eff_raw > Int32(0)) & (eff_raw <= Int32(self.ctas))
+                else Int32(self.ctas)
+            )
+            num_pairs = (eff_ctas + Int32(1)) // Int32(2)
+            pair = Int32(0)
+            while pair < num_pairs:
+                part0 = pair * Int32(2)
+                part1 = part0 + Int32(1)
+                cnt0 = (
+                    cnt_part0
+                    if pair == Int32(0)
+                    else Int32(
+                        partial_counts[
+                            Int64(row) * Int64(self.ctas) + Int64(part0)
+                        ]
+                    )
+                )
+                cnt1 = Int32(0)
+                if part1 < eff_ctas:
+                    cnt1 = Int32(
+                        partial_counts[
+                            Int64(row) * Int64(self.ctas) + Int64(part1)
+                        ]
+                    )
+                if cnt0 + cnt1 > Int32(0):
+                    on = _smem_ld_i32(scalars_addr, Int32(4))
+                    if on + cnt0 + cnt1 > Int32(2048):
+                        on, cutoff = _trim_smem_u16_512(
+                            carry_val,
+                            carry_idx,
+                            Int32(0),
+                            on,
+                            tx,
+                            hist,
+                            out_slots,
+                            scalars,
+                            threads=1024,
+                        )
+                        if tx == Int32(0):
+                            _smem_st_i32(scalars_addr, Int32(4), on)
+                    cute.arch.sync_threads()
+                    my_part = part0 + half
+                    my_cnt = cnt0 if half == Int32(0) else cnt1
+                    u = Uint32(0xFF80)
+                    idx_v = Int32(-1)
+                    acc = False
+                    if t512 < my_cnt:
+                        pbase = (
+                            Int64(row) * Int64(self.ctas) + Int64(my_part)
+                        ) * Int64(512)
+                        u = Uint32(partial_values[pbase + Int64(t512)])
+                        idx_v = Int32(partial_indices[pbase + Int64(t512)])
+                        acc = _bf16_bits_to_ordered(u) > cutoff
+                    mask = cute.arch.vote_ballot_sync(acc)
+                    wn = Int32(cute.arch.popc(mask))
+                    if wn > Int32(0):
+                        wbase = Int32(0)
+                        if lane == Int32(0):
+                            wbase = _smem_xadd_i32(scalars_addr, Int32(4), wn)
+                        wbase = cute.arch.shuffle_sync(wbase, Int32(0))
+                        if acc:
+                            slot = wbase + Int32(cute.arch.popc(mask & lt_mask))
+                            carry_val[slot] = Uint16(u)
+                            carry_idx[slot] = idx_v
+                    cute.arch.sync_threads()
+                pair += Int32(1)
+
+        on = _smem_ld_i32(scalars_addr, Int32(4))
+        if on > Int32(512):
+            on, _ = _trim_smem_u16_512(
+                carry_val,
+                carry_idx,
+                Int32(0),
+                on,
+                tx,
+                hist,
+                out_slots,
+                scalars,
+                threads=1024,
+            )
+        _bitonic_sort_512_u16_to_out(
+            out_indices, out_values, row, carry_idx, carry_val, Int32(0), on, tx
+        )
+
+    @cute.jit
+    def _merge_expand_phase2(
+        self,
         block_values_u16,
         candidate_output,
         candidate_output_lengths,
-        rows: Int32,
-        width: Int32,
+        bvals_smem,
+        hist,
+        out_slots,
+        scalars,
+        row: Int32,
+        visible: Int32,
+        extent: Int32,
         block_row_stride: Int64,
+        tx: Int32,
+        lane: Int32,
+        lt_mask: Uint32,
     ):
-        tx_u, _, _ = cute.arch.thread_idx()
-        bx_u, _, _ = cute.arch.block_idx()
-        tx = Int32(tx_u)
-        row = Int32(bx_u)
-        lane = tx % Int32(32)
-        lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
-
-        smem = cutlass.utils.SmemAllocator()
-        # Phase 1 (carry_val/carry_idx, 12 KiB) and Phase 2 (bvals_smem, 64 KiB)
-        # are barrier-separated; alias Phase 1 carries inside bvals_smem so
-        # total SMEM stays at 76 KiB (<= 96 KiB) while staging up to 256K tokens.
-        bvals_smem = smem.allocate_tensor(
-            Uint16, cute.make_layout((32768,)), byte_alignment=16
-        )
-        carry_val = cute.make_tensor(
-            bvals_smem.iterator, cute.make_layout((2048,))
-        )
-        carry_idx = cute.make_tensor(
-            cute.recast_ptr(bvals_smem.iterator + Int32(2048), dtype=Int32),
-            cute.make_layout((2048,)),
-        )
-        hist = smem.allocate_tensor(Int32, cute.make_layout((1025,)), byte_alignment=16)
-        out_slots = smem.allocate_tensor(
-            Int32, cute.make_layout((2048,)), byte_alignment=16
-        )
-        scalars = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
-        scalars_addr = shared_ptr_to_u32(scalars.iterator)
-
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-
-        visible = cutlass.min(
-            cutlass.max(Int32(lengths[row]), Int32(0)),
-            cutlass.max(Int32(active[0]), Int32(0)),
-        )
-        extent = cutlass.min(visible, width)
-
-        # Phase 1: merge cross-CTA token top-512 partials (if ctas > 1),
-        # processing two partitions per step across all 1024 threads.
-        if cutlass.const_expr(self.ctas > 1):
-            if tx == Int32(0):
-                _smem_st_i32(scalars_addr, Int32(4), Int32(0))
-            cute.arch.sync_threads()
-            cutoff = Uint32(0x007F)
-            half = tx >> Int32(9)
-            t512 = tx & Int32(511)
-            if extent > Int32(0):
-                raw0 = Int32(partial_counts[Int64(row) * Int64(self.ctas)])
-                cnt_part0 = raw0 & Int32(0xFFFF)
-                eff_raw = Int32(Uint32(raw0) >> Uint32(16))
-                eff_ctas = (
-                    eff_raw
-                    if (eff_raw > Int32(0)) & (eff_raw <= Int32(self.ctas))
-                    else Int32(self.ctas)
-                )
-                num_pairs = (eff_ctas + Int32(1)) // Int32(2)
-                pair = Int32(0)
-                while pair < num_pairs:
-                    part0 = pair * Int32(2)
-                    part1 = part0 + Int32(1)
-                    cnt0 = (
-                        cnt_part0
-                        if pair == Int32(0)
-                        else Int32(
-                            partial_counts[
-                                Int64(row) * Int64(self.ctas) + Int64(part0)
-                            ]
-                        )
-                    )
-                    cnt1 = Int32(0)
-                    if part1 < eff_ctas:
-                        cnt1 = Int32(
-                            partial_counts[
-                                Int64(row) * Int64(self.ctas) + Int64(part1)
-                            ]
-                        )
-                    if cnt0 + cnt1 > Int32(0):
-                        on = _smem_ld_i32(scalars_addr, Int32(4))
-                        if on + cnt0 + cnt1 > Int32(2048):
-                            on, cutoff = _trim_smem_u16_512(
-                                carry_val,
-                                carry_idx,
-                                Int32(0),
-                                on,
-                                tx,
-                                hist,
-                                out_slots,
-                                scalars,
-                                threads=1024,
-                            )
-                            if tx == Int32(0):
-                                _smem_st_i32(scalars_addr, Int32(4), on)
-                        cute.arch.sync_threads()
-                        my_part = part0 + half
-                        my_cnt = cnt0 if half == Int32(0) else cnt1
-                        u = Uint32(0xFF80)
-                        idx_v = Int32(-1)
-                        acc = False
-                        if t512 < my_cnt:
-                            pbase = (
-                                Int64(row) * Int64(self.ctas) + Int64(my_part)
-                            ) * Int64(512)
-                            u = Uint32(partial_values[pbase + Int64(t512)])
-                            idx_v = Int32(partial_indices[pbase + Int64(t512)])
-                            acc = _bf16_bits_to_ordered(u) > cutoff
-                        mask = cute.arch.vote_ballot_sync(acc)
-                        wn = Int32(cute.arch.popc(mask))
-                        if wn > Int32(0):
-                            wbase = Int32(0)
-                            if lane == Int32(0):
-                                wbase = _smem_xadd_i32(scalars_addr, Int32(4), wn)
-                            wbase = cute.arch.shuffle_sync(wbase, Int32(0))
-                            if acc:
-                                slot = wbase + Int32(cute.arch.popc(mask & lt_mask))
-                                carry_val[slot] = Uint16(u)
-                                carry_idx[slot] = idx_v
-                        cute.arch.sync_threads()
-                    pair += Int32(1)
-
-            on = _smem_ld_i32(scalars_addr, Int32(4))
-            if on > Int32(512):
-                on, _ = _trim_smem_u16_512(
-                    carry_val,
-                    carry_idx,
-                    Int32(0),
-                    on,
-                    tx,
-                    hist,
-                    out_slots,
-                    scalars,
-                    threads=1024,
-                )
-            _bitonic_sort_512_u16_to_out(
-                out_indices, out_values, row, carry_idx, carry_val, Int32(0), on, tx
-            )
-            cute.arch.sync_threads()
-
-        # Phase 2: select top-2048 valid blocks, bitonic sort, and expand 8x coalesced.
         num_blocks = (extent + Int32(7)) // Int32(8)
         newest = (visible - Int32(1)) // Int32(8) if visible > Int32(0) else Int32(-1)
         if num_blocks <= Int32(0):
@@ -2369,50 +2663,229 @@ class MultiQueryHierarchicalMXFP4:
                     bvals_smem[b] = Uint16(block_values_u16[brow + Int64(b)])
                     b += Int32(1024)
             cute.arch.sync_threads()
-            sel_count, _ = _radix_select_u16_to_slots(
-                bvals_smem,
-                Int64(0),
-                num_blocks,
-                2048,
-                tx,
-                hist,
-                out_slots,
-                scalars,
-                threads=1024,
-                priority_index=newest,
-            )
-            _bitonic_sort_2048_and_expand(
-                out_slots,
-                sel_count,
-                visible,
-                row,
-                candidate_output,
-                candidate_output_lengths,
-                hist,
-                tx,
-            )
+            if cutlass.const_expr(self.ballot_emit):
+                sel_count, _ = _radix_select_u16_sorted_slots(
+                    bvals_smem,
+                    Int64(0),
+                    num_blocks,
+                    2048,
+                    tx,
+                    hist,
+                    out_slots,
+                    scalars,
+                    threads=1024,
+                    priority_index=newest,
+                )
+                _expand_sorted_2048(
+                    out_slots,
+                    sel_count,
+                    visible,
+                    row,
+                    candidate_output,
+                    candidate_output_lengths,
+                    hist,
+                    tx,
+                )
+            else:
+                sel_count, _ = _radix_select_u16_to_slots(
+                    bvals_smem,
+                    Int64(0),
+                    num_blocks,
+                    2048,
+                    tx,
+                    hist,
+                    out_slots,
+                    scalars,
+                    threads=1024,
+                    priority_index=newest,
+                )
+                _bitonic_sort_2048_and_expand(
+                    out_slots,
+                    sel_count,
+                    visible,
+                    row,
+                    candidate_output,
+                    candidate_output_lengths,
+                    hist,
+                    tx,
+                )
         else:
-            sel_count, _ = _radix_select_u16_to_slots(
+            if cutlass.const_expr(self.ballot_emit):
+                sel_count, _ = _radix_select_u16_sorted_slots(
+                    block_values_u16,
+                    Int64(row) * block_row_stride,
+                    num_blocks,
+                    2048,
+                    tx,
+                    hist,
+                    out_slots,
+                    scalars,
+                    threads=1024,
+                    priority_index=newest,
+                )
+                _expand_sorted_2048(
+                    out_slots,
+                    sel_count,
+                    visible,
+                    row,
+                    candidate_output,
+                    candidate_output_lengths,
+                    hist,
+                    tx,
+                )
+            else:
+                sel_count, _ = _radix_select_u16_to_slots(
+                    block_values_u16,
+                    Int64(row) * block_row_stride,
+                    num_blocks,
+                    2048,
+                    tx,
+                    hist,
+                    out_slots,
+                    scalars,
+                    threads=1024,
+                    priority_index=newest,
+                )
+                _bitonic_sort_2048_and_expand(
+                    out_slots,
+                    sel_count,
+                    visible,
+                    row,
+                    candidate_output,
+                    candidate_output_lengths,
+                    hist,
+                    tx,
+                )
+
+    @cute.kernel
+    def merge_expand_kernel(
+        self,
+        lengths,
+        active,
+        out_indices,
+        out_values,
+        partial_indices,
+        partial_values,
+        partial_counts,
+        block_values_u16,
+        candidate_output,
+        candidate_output_lengths,
+        rows: Int32,
+        width: Int32,
+        block_row_stride: Int64,
+    ):
+        tx_u, _, _ = cute.arch.thread_idx()
+        bx_u, by_u, _ = cute.arch.block_idx()
+        tx = Int32(tx_u)
+        row = Int32(bx_u)
+        by = Int32(by_u)
+        lane = tx % Int32(32)
+        lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
+
+        smem = cutlass.utils.SmemAllocator()
+        # Phase 1 (carry_val/carry_idx, 12 KiB) and Phase 2 (bvals_smem, 64 KiB)
+        # are barrier-separated (or run on disjoint CTAs when split2_active=True);
+        # alias Phase 1 carries inside bvals_smem so total SMEM stays at 76 KiB
+        # (<= 78 KiB) while staging up to 256K tokens.
+        bvals_smem = smem.allocate_tensor(
+            Uint16, cute.make_layout((32768,)), byte_alignment=16
+        )
+        carry_val = cute.make_tensor(
+            bvals_smem.iterator, cute.make_layout((2048,))
+        )
+        carry_idx = cute.make_tensor(
+            cute.recast_ptr(bvals_smem.iterator + Int32(2048), dtype=Int32),
+            cute.make_layout((2048,)),
+        )
+        hist = smem.allocate_tensor(Int32, cute.make_layout((1025,)), byte_alignment=16)
+        out_slots = smem.allocate_tensor(
+            Int32, cute.make_layout((2048,)), byte_alignment=16
+        )
+        scalars = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
+        scalars_addr = shared_ptr_to_u32(scalars.iterator)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        visible = cutlass.min(
+            cutlass.max(Int32(lengths[row]), Int32(0)),
+            cutlass.max(Int32(active[0]), Int32(0)),
+        )
+        extent = cutlass.min(visible, width)
+
+        if cutlass.const_expr(self.split2_active):
+            if by == Int32(0):
+                self._merge_expand_phase1(
+                    out_indices,
+                    out_values,
+                    partial_indices,
+                    partial_values,
+                    partial_counts,
+                    carry_val,
+                    carry_idx,
+                    hist,
+                    out_slots,
+                    scalars,
+                    scalars_addr,
+                    row,
+                    extent,
+                    tx,
+                    lane,
+                    lt_mask,
+                )
+            else:
+                self._merge_expand_phase2(
+                    block_values_u16,
+                    candidate_output,
+                    candidate_output_lengths,
+                    bvals_smem,
+                    hist,
+                    out_slots,
+                    scalars,
+                    row,
+                    visible,
+                    extent,
+                    block_row_stride,
+                    tx,
+                    lane,
+                    lt_mask,
+                )
+        else:
+            if cutlass.const_expr(self.ctas > 1):
+                self._merge_expand_phase1(
+                    out_indices,
+                    out_values,
+                    partial_indices,
+                    partial_values,
+                    partial_counts,
+                    carry_val,
+                    carry_idx,
+                    hist,
+                    out_slots,
+                    scalars,
+                    scalars_addr,
+                    row,
+                    extent,
+                    tx,
+                    lane,
+                    lt_mask,
+                )
+                cute.arch.sync_threads()
+            self._merge_expand_phase2(
                 block_values_u16,
-                Int64(row) * block_row_stride,
-                num_blocks,
-                2048,
-                tx,
+                candidate_output,
+                candidate_output_lengths,
+                bvals_smem,
                 hist,
                 out_slots,
                 scalars,
-                threads=1024,
-                priority_index=newest,
-            )
-            _bitonic_sort_2048_and_expand(
-                out_slots,
-                sel_count,
-                visible,
                 row,
-                candidate_output,
-                candidate_output_lengths,
-                hist,
+                visible,
+                extent,
+                block_row_stride,
                 tx,
+                lane,
+                lt_mask,
             )
 
         if cutlass.const_expr(self.use_pdl):

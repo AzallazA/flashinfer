@@ -22,6 +22,7 @@ from b12x.moe._shared.kernels.w4a8_phase1 import (
     w4a8_hoist_shifts_enabled,
     w4a8_l2_multitile_enabled,
     w4a8_n256_tma_enabled,
+    w4a8_p1_group_n as _w4a8_p1_group_n_default,
     w4a8_p1_n128_enabled,
 )
 from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
@@ -194,6 +195,7 @@ class MoEDynamicKernelBackend:
         w4a8_n256_tma: bool | None = None,
         w4a8_l2_multitile: bool | None = None,
         w4a8_hoist_shifts: bool | None = None,
+        w4a8_p1_group_n: int | None = None,
         w4a8_p1_n128: bool | None = None,
         w4a8_pdl: bool = False,
         skip_zero_scatter: bool = False,
@@ -445,6 +447,11 @@ class MoEDynamicKernelBackend:
             if w4a8_hoist_shifts is None
             else bool(w4a8_hoist_shifts)
         )
+        self.w4a8_p1_group_n = (
+            _w4a8_p1_group_n_default()
+            if w4a8_p1_group_n is None
+            else int(w4a8_p1_group_n)
+        )
         if self.w4a8_n64_repacked and not self.w4a8_repacked:
             raise ValueError("w4a8_n64_repacked requires w4a8_repacked")
         if self.w4a8_n64_tail and not self.w4a8_n64_repacked:
@@ -586,6 +593,7 @@ class MoEDynamicKernelBackend:
                 n256_tma_b=self.w4a8_n256_tma,
                 l2_multitile=self.w4a8_l2_multitile,
                 hoist_shifts=self.w4a8_hoist_shifts,
+                p1_group_n=self.w4a8_p1_group_n,
                 p1_n128=self.w4a8_p1_n128,
                 use_pdl=self.w4a8_pdl,
                 trellis_bits=(
