@@ -340,7 +340,7 @@ def _nvfp4_tc_gemv_default_config(query):
     else:
         sk = splits[0]
     if n_per_cta == 64:
-        warps = 4
+        warps = 8 if m > 32 else 4
     else:
         chunks_per_split = (k // 64) // sk
         warps = 2 if chunks_per_split <= 4 else 4
@@ -550,13 +550,15 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16):
 
 
 def nvfp4_a16_tc_gemv_eligible(query, device):
-    from ._nvfp4_tc_gemv import NVFP4_TC_GEMV_MAX_ROWS
+    from ._nvfp4_tc_gemv import nvfp4_tc_gemv_max_rows
 
+    max_rows = nvfp4_tc_gemv_max_rows()
     return (
         device is not None
         and device.compute_capability in ((12, 0), (12, 1))
         and query.recipe == "nvfp4"
-        and query.num_tokens <= NVFP4_TC_GEMV_MAX_ROWS
+        and query.num_tokens <= max_rows
+        and (query.num_tokens <= 32 or query.out_features >= 1024)
         and query.in_features % 8 == 0
         and query.padded_in_features % 64 == 0
         and query.out_features % 8 == 0
@@ -653,7 +655,14 @@ def _validate_config(query, config, device):
                 query.in_features, query.padded_in_features
             )
             valid_splits = (1, 2, 3, 4, 5, 7, 8, 10, 16)
-        valid_tile_n = (16, 32, 64) if query.recipe == "nvfp4" else (16, 32)
+        valid_tile_n = (
+            (64,)
+            if query.recipe == "nvfp4" and query.num_tokens > 32
+            else (16, 32, 64)
+            if query.recipe == "nvfp4"
+            else (16, 32)
+        )
+        valid_n64_warps = (4, 8) if query.num_tokens > 8 else (4,)
         if (
             config.tile_m not in (None, 16)
             or config.tile_n not in valid_tile_n
@@ -663,7 +672,7 @@ def _validate_config(query, config, device):
             or (active_k // 64) % config.split_k != 0
             or type(config.mma_warps) is not int
             or (
-                config.mma_warps != 4
+                config.mma_warps not in valid_n64_warps
                 if config.tile_n == 64
                 else config.mma_warps not in (2, 4, 8)
             )
@@ -857,9 +866,14 @@ def _tuning_parameters(query, device):
             query.in_features, query.padded_in_features
         )
     elif nvfp4_tc_gemv:
-        tc_splits_16 = nvfp4_a16_tc_gemv_splits(query, 16)
-        tc_n32_ok = query.out_features >= 512
-        tc_splits_32 = nvfp4_a16_tc_gemv_splits(query, 32) if tc_n32_ok else ()
+        if query.num_tokens > 32:
+            tc_splits_16 = ()
+            tc_n32_ok = False
+            tc_splits_32 = ()
+        else:
+            tc_splits_16 = nvfp4_a16_tc_gemv_splits(query, 16)
+            tc_n32_ok = query.out_features >= 512
+            tc_splits_32 = nvfp4_a16_tc_gemv_splits(query, 32) if tc_n32_ok else ()
         tc_n64_ok = query.out_features >= 1024
         tc_splits_64 = nvfp4_a16_tc_gemv_splits(query, 64) if tc_n64_ok else ()
         tc_active_k = query.padded_in_features
@@ -900,6 +914,8 @@ def _tuning_parameters(query, device):
             elif parameters["tile_n"] == 64 and tc_n64_ok:
                 if parameters["split_k"] not in tc_splits_64:
                     return False
+                if query.num_tokens > 32:
+                    return parameters["mma_warps"] in (4, 8)
                 return parameters["mma_warps"] == 4
             else:
                 return False
@@ -1023,6 +1039,8 @@ def _tuning_parameters(query, device):
                     )
             return False
         if nvfp4_tc_gemv:
+            if query.num_tokens > 32:
+                return True
             return parameters["mode"] != "a16" or parameters["a16_backend"] == "tc_gemv"
         return True
 
@@ -1104,12 +1122,14 @@ def _equivalence(query, device, config):
                     config.split_k,
                     config.mma_warps or 4,
                     config.tile_n or 16,
+                    max_rows=query.num_tokens,
                 ),
                 "warps": effective_nvfp4_tc_gemv_warps(
                     query.padded_in_features,
                     config.split_k,
                     config.mma_warps or 4,
                     config.tile_n or 16,
+                    max_rows=query.num_tokens,
                 ),
             }
         from ._mxfp8_tc_gemv import (
@@ -1154,7 +1174,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=68,
+    candidate_contract_version=69,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

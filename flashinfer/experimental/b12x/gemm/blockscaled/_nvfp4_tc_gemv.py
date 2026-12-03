@@ -1,20 +1,22 @@
-"""Single-launch SM120a NVFP4 A16 Tensor-Core GEMV for up to 32 BF16 rows.
+"""Single-launch SM120a NVFP4 A16 Tensor-Core GEMV for up to 80 BF16 rows (configurable up to 128).
 
 Streams packed E2M1 weights (`[N, K // 2]` uint8) + F8_128x4 E4M3 block scales
 (group=16) directly from global memory without repacking, dequantizes 8 weights
 per quarter-step on-the-fly with native SM120a PTX (``cvt.rn.bf16x2.e2m1x2`` +
 ``cvt.rn.bf16x2.e4m3x2`` + ``mul.bf16x2`` — lossless in BF16 because every
-finite E2M1 * E4M3 product is exact in BF16), and contracts against up to
-4×8 = 32 BF16 activation rows via ``bf16_mma_m16n8k16_f32``.
+finite E2M1 * E4M3 product is exact in BF16), and contracts against BF16
+activation rows in 8-row tiles via ``bf16_mma_m16n8k16_f32``.
 
 Two CTA layouts share the same launch/epilogue contract:
 - ``n_per_cta in (16, 32)``: K-warp layout (zero barriers in the K-loop) with
   256-bit (``chunk_k=256``), 128-bit (``chunk_k=128``), or 64-bit
   (``chunk_k=64``) weight loads, optimal for small/medium ``N`` and large-vocab
   ``M <= 8`` projections.
-- ``n_per_cta == 64``: 4-N-warp CTA (128 threads, 16 output rows per warp) with
-  2-stage bank-conflict-free shared-memory activation staging, cutting L2
-  activation traffic 4× and keeping register pressure low across ``M = 1..32``.
+- ``n_per_cta == 64``: 4-N-warp CTA (128 threads = 1 M-warp × 4 N-warps, or
+  256 threads = 2 M-warps × 4 N-warps for larger M, 16 output rows per N-warp)
+  with SMEM-budgeted 2-stage bank-conflict-free shared-memory activation
+  staging, cutting L2 activation traffic 4× and keeping register pressure and
+  SMEM <= 48 KiB (2+ CTAs/SM on SM120) across ``M = 1..80``.
 
 The scalar FP32 ``global_scale`` (or its reciprocal when
 ``alpha_reciprocal=True``) is applied in FP32 in the epilogue before rounding to
@@ -28,6 +30,8 @@ flag memsets.
 """
 
 from __future__ import annotations
+
+import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -57,8 +61,25 @@ from b12x._lib.utils.device import (
 )
 from b12x._lib.utils.pointers import make_ptr
 
-NVFP4_TC_GEMV_MAX_ROWS = 32
+NVFP4_TC_GEMV_DEFAULT_MAX_ROWS = 80
+NVFP4_TC_GEMV_MAX_ROWS = NVFP4_TC_GEMV_DEFAULT_MAX_ROWS
+_NVFP4_TC_GEMV_HARD_MAX_ROWS = 128
+_NVFP4_TC_GEMV_MAX_ROWS_ENV = "B12X_NVFP4_TC_GEMV_MAX_ROWS"
+# Keep 2-stage x_smem <= 48 KiB so SM120 (101,376 B SMEM/SM) stays >= 2 CTAs/SM.
+_NVFP4_TC_GEMV_NWARP_MAX_SMEM_BYTES = 49152
 _LANES = 32
+
+
+def nvfp4_tc_gemv_max_rows() -> int:
+    """Return active row limit for NVFP4 TC-GEMV (B12X_NVFP4_TC_GEMV_MAX_ROWS)."""
+    raw = os.environ.get(_NVFP4_TC_GEMV_MAX_ROWS_ENV)
+    if raw is None or not raw.strip():
+        return NVFP4_TC_GEMV_DEFAULT_MAX_ROWS
+    try:
+        value = int(raw.strip(), 0)
+    except ValueError:
+        return NVFP4_TC_GEMV_DEFAULT_MAX_ROWS
+    return max(0, min(_NVFP4_TC_GEMV_HARD_MAX_ROWS, value))
 
 
 def _smem_allocator():
@@ -107,17 +128,30 @@ def nvfp4_tc_gemv_workspace_bytes(
 
 
 def effective_nvfp4_tc_gemv_chunk_k(
-    padded_k: int, split_k: int, mma_warps: int, n_per_cta: int = 16
+    padded_k: int,
+    split_k: int,
+    mma_warps: int,
+    n_per_cta: int = 16,
+    max_rows: int | None = None,
 ) -> int:
     padded_k = int(padded_k)
     split_k = int(split_k)
     mma_warps = int(mma_warps)
     n_per_cta = int(n_per_cta)
     if n_per_cta == 64:
-        if padded_k % (256 * split_k) == 0:
-            return 256
-        if padded_k % (128 * split_k) == 0:
-            return 128
+        max_m = (
+            ((int(max_rows) + 7) // 8) * 8 if max_rows is not None else None
+        )
+        for ck in (256, 128, 64):
+            if padded_k % (ck * split_k) != 0:
+                continue
+            # 2-stage x_smem bytes = 2 * (ck // 32) * max_m * 16 * 4 = 4 * ck * max_m.
+            if (
+                ck == 64
+                or max_m is None
+                or 4 * ck * max_m <= _NVFP4_TC_GEMV_NWARP_MAX_SMEM_BYTES
+            ):
+                return ck
         return 64
     if padded_k % (256 * split_k) == 0:
         chunks_256 = (padded_k // 256) // split_k
@@ -131,12 +165,22 @@ def effective_nvfp4_tc_gemv_chunk_k(
 
 
 def effective_nvfp4_tc_gemv_warps(
-    padded_k: int, split_k: int, mma_warps: int, n_per_cta: int = 16
+    padded_k: int,
+    split_k: int,
+    mma_warps: int,
+    n_per_cta: int = 16,
+    max_rows: int | None = None,
 ) -> int:
     n_per_cta = int(n_per_cta)
     if n_per_cta == 64:
+        if int(mma_warps) >= 8 and (
+            max_rows is None or ((int(max_rows) + 7) // 8) >= 2
+        ):
+            return 8
         return 4
-    chunk_k = effective_nvfp4_tc_gemv_chunk_k(padded_k, split_k, mma_warps, n_per_cta)
+    chunk_k = effective_nvfp4_tc_gemv_chunk_k(
+        padded_k, split_k, mma_warps, n_per_cta, max_rows=max_rows
+    )
     chunks_per_split = (int(padded_k) // chunk_k) // int(split_k)
     w = min(int(mma_warps), chunks_per_split)
     while chunks_per_split % w != 0:
@@ -687,7 +731,7 @@ def _load_scale_chunk(
 
 
 class NVFP4MultiRowTCGemvKernel:
-    """Single-launch SM120a NVFP4 A16 Tensor-Core GEMV for M <= 32 (N=16, 32, or 64/CTA)."""
+    """Single-launch SM120a NVFP4 A16 Tensor-Core GEMV (N=16, 32, or 64/CTA)."""
 
     def __init__(
         self,
@@ -724,12 +768,18 @@ class NVFP4MultiRowTCGemvKernel:
         if self.in_features % 8 != 0 or self.in_features > self.k:
             raise ValueError("NVFP4 TC-GEMV requires 8-aligned in_features <= padded_k")
         self.chunk_k = effective_nvfp4_tc_gemv_chunk_k(
-            self.k, self.split_k, warps, self.n_per_cta
+            self.k, self.split_k, warps, self.n_per_cta, max_rows=self.max_m
         )
         self.quarters = self.chunk_k // 32
         self.n_warp_mode = self.n_per_cta == 64
         self.warps = effective_nvfp4_tc_gemv_warps(
-            self.k, self.split_k, warps, self.n_per_cta
+            self.k, self.split_k, warps, self.n_per_cta, max_rows=self.max_m
+        )
+        self.m_warps = (self.warps // 4) if self.n_warp_mode else 1
+        self.m_tiles_per_warp = (
+            (self.max_m_tiles + self.m_warps - 1) // self.m_warps
+            if self.n_warp_mode
+            else self.max_m_tiles
         )
         self.chunks_per_split = (self.k // self.chunk_k) // self.split_k
         self.chunks_per_warp = (
@@ -834,6 +884,8 @@ class NVFP4MultiRowTCGemvKernel:
         tid, _, _ = cute.arch.thread_idx()
         n_tile, k_split, _ = cute.arch.block_idx()
         warp = Int32(tid) // _LANES
+        n_warp = warp & Int32(3)
+        m_warp = warp >> Int32(2)
         lane = Int32(tid) % _LANES
         group = lane // 4
         quad = lane % 4
@@ -849,13 +901,13 @@ class NVFP4MultiRowTCGemvKernel:
         x_smem_ptr = shared_ptr_to_u32(storage.x_smem.data_ptr())
         stage_bytes = Uint32(self.stage_u32s * 4)
 
-        acc = cute.make_rmem_tensor((self.max_m_tiles, 4), Float32)
-        for mt in cutlass.range_constexpr(self.max_m_tiles):
+        acc = cute.make_rmem_tensor((self.m_tiles_per_warp, 4), Float32)
+        for mt_local in cutlass.range_constexpr(self.m_tiles_per_warp):
             for e in cutlass.range_constexpr(4):
-                acc[mt, e] = Float32(0.0)
+                acc[mt_local, e] = Float32(0.0)
 
-        row_a = cutlass.min(first_n + warp * Int32(16) + group, Int32(self.n - 1))
-        row_b = cutlass.min(first_n + warp * Int32(16) + group + 8, Int32(self.n - 1))
+        row_a = cutlass.min(first_n + n_warp * Int32(16) + group, Int32(self.n - 1))
+        row_b = cutlass.min(first_n + n_warp * Int32(16) + group + 8, Int32(self.n - 1))
         row_a_off = Int64(row_a) * Int64(self.packed_k)
         row_b_off = Int64(row_b) * Int64(self.packed_k)
 
@@ -950,60 +1002,98 @@ class NVFP4MultiRowTCGemvKernel:
                             Uint32(0),
                             Uint32(0),
                         )
-                for mt in cutlass.range_constexpr(self.max_m_tiles):
-                    xr = Int32(mt * 8) + group
-                    sm_off = Uint32(
-                        ((Int32(q) * Int32(self.max_m) + xr) * Int32(4) + quad)
-                        * Int32(16)
+                for mt_local in cutlass.range_constexpr(self.m_tiles_per_warp):
+                    mt = (
+                        Int32(mt_local)
+                        if cutlass.const_expr(self.m_warps == 1)
+                        else m_warp + Int32(mt_local * self.m_warps)
                     )
-                    x0, x1, x2, x3 = _ld_shared_v4_u32(s_off_base + sm_off)
-                    a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
-                        acc[mt, 0],
-                        acc[mt, 1],
-                        acc[mt, 2],
-                        acc[mt, 3],
-                        wa0,
-                        wb0,
-                        wa1,
-                        wb1,
-                        x0,
-                        x1,
-                    )
-                    a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
-                        a0,
-                        a1,
-                        a2,
-                        a3,
-                        wa2,
-                        wb2,
-                        wa3,
-                        wb3,
-                        x2,
-                        x3,
-                    )
-                    acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+                    if cutlass.const_expr(
+                        self.m_warps == 1
+                        or (mt_local + 1) * self.m_warps <= self.max_m_tiles
+                    ) or mt < Int32(self.max_m_tiles):
+                        xr = mt * Int32(8) + group
+                        sm_off = Uint32(
+                            ((Int32(q) * Int32(self.max_m) + xr) * Int32(4) + quad)
+                            * Int32(16)
+                        )
+                        x0, x1, x2, x3 = _ld_shared_v4_u32(s_off_base + sm_off)
+                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                            acc[mt_local, 0],
+                            acc[mt_local, 1],
+                            acc[mt_local, 2],
+                            acc[mt_local, 3],
+                            wa0,
+                            wb0,
+                            wa1,
+                            wb1,
+                            x0,
+                            x1,
+                        )
+                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            wa2,
+                            wb2,
+                            wa3,
+                            wb3,
+                            x2,
+                            x3,
+                        )
+                        (
+                            acc[mt_local, 0],
+                            acc[mt_local, 1],
+                            acc[mt_local, 2],
+                            acc[mt_local, 3],
+                        ) = a0, a1, a2, a3
 
         if cutlass.const_expr(self.split_k == 1):
-            for mt in cutlass.range_constexpr(self.max_m_tiles):
-                for e in cutlass.range_constexpr(4):
-                    feature = first_n + warp * Int32(16) + group + (8 if e >= 2 else 0)
-                    row = Int32(mt * 8) + quad * 2 + (e % 2)
-                    if feature < self.n and row < rows:
-                        out[Int64(row) * Int64(self.n) + Int64(feature)] = (
-                            acc[mt, e] * alpha_val
-                        ).to(BFloat16)
+            for mt_local in cutlass.range_constexpr(self.m_tiles_per_warp):
+                mt = (
+                    Int32(mt_local)
+                    if cutlass.const_expr(self.m_warps == 1)
+                    else m_warp + Int32(mt_local * self.m_warps)
+                )
+                if cutlass.const_expr(
+                    self.m_warps == 1
+                    or (mt_local + 1) * self.m_warps <= self.max_m_tiles
+                ) or mt < Int32(self.max_m_tiles):
+                    for e in cutlass.range_constexpr(4):
+                        feature = (
+                            first_n + n_warp * Int32(16) + group + (8 if e >= 2 else 0)
+                        )
+                        row = mt * Int32(8) + quad * 2 + (e % 2)
+                        if feature < self.n and row < rows:
+                            out[Int64(row) * Int64(self.n) + Int64(feature)] = (
+                                acc[mt_local, e] * alpha_val
+                            ).to(BFloat16)
         else:
             tile_elems = self.n_tiles * self.max_m_tiles * 128
             scratch_base = Int64(scratch.toint())
             sbase = (Int64(n_tile) * self.split_k + Int64(k_split)) * tile_elems
-            for mt in cutlass.range_constexpr(self.max_m_tiles):
-                slot_idx = warp * Int32(self.max_m_tiles) + Int32(mt)
-                vaddr = scratch_base + (
-                    sbase + Int64((slot_idx * _LANES + lane) * 4)
-                ) * Int64(4)
-                _st_global_wb_v4_f32(
-                    vaddr, acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
+            for mt_local in cutlass.range_constexpr(self.m_tiles_per_warp):
+                mt = (
+                    Int32(mt_local)
+                    if cutlass.const_expr(self.m_warps == 1)
+                    else m_warp + Int32(mt_local * self.m_warps)
                 )
+                if cutlass.const_expr(
+                    self.m_warps == 1
+                    or (mt_local + 1) * self.m_warps <= self.max_m_tiles
+                ) or mt < Int32(self.max_m_tiles):
+                    slot_idx = n_warp * Int32(self.max_m_tiles) + mt
+                    vaddr = scratch_base + (
+                        sbase + Int64((slot_idx * _LANES + lane) * 4)
+                    ) * Int64(4)
+                    _st_global_wb_v4_f32(
+                        vaddr,
+                        acc[mt_local, 0],
+                        acc[mt_local, 1],
+                        acc[mt_local, 2],
+                        acc[mt_local, 3],
+                    )
             cute.arch.sync_threads()
             last_flag = storage.last.get_tensor(cute.make_layout((1,)))
             flag_addr = Int64(flags.toint()) + Int64(n_tile) * Int64(4)
@@ -1015,44 +1105,53 @@ class NVFP4MultiRowTCGemvKernel:
             cute.arch.sync_threads()
             if last_flag[Int32(0)] == Uint32(1):
                 tbase = Int64(n_tile) * self.split_k * tile_elems
-                f_lo = first_n + warp * Int32(16) + group
+                f_lo = first_n + n_warp * Int32(16) + group
                 f_hi = f_lo + Int32(8)
-                for mt in cutlass.range_constexpr(self.max_m_tiles):
-                    slot_idx = warp * Int32(self.max_m_tiles) + Int32(mt)
-                    s0 = Float32(0.0)
-                    s1 = Float32(0.0)
-                    s2 = Float32(0.0)
-                    s3 = Float32(0.0)
-                    lane_off = Int64((slot_idx * _LANES + lane) * 4)
-                    for sp in cutlass.range_constexpr(self.split_k):
-                        raddr = scratch_base + (
-                            tbase + Int64(sp) * tile_elems + lane_off
-                        ) * Int64(4)
-                        v0, v1, v2, v3 = _ld_global_cg_v4_f32(raddr)
-                        s0 = s0 + v0
-                        s1 = s1 + v1
-                        s2 = s2 + v2
-                        s3 = s3 + v3
-                    r0 = Int32(mt * 8) + quad * 2
-                    r1 = r0 + 1
-                    if f_lo < self.n:
-                        if r0 < rows:
-                            out[Int64(r0) * Int64(self.n) + Int64(f_lo)] = (
-                                s0 * alpha_val
-                            ).to(BFloat16)
-                        if r1 < rows:
-                            out[Int64(r1) * Int64(self.n) + Int64(f_lo)] = (
-                                s1 * alpha_val
-                            ).to(BFloat16)
-                    if f_hi < self.n:
-                        if r0 < rows:
-                            out[Int64(r0) * Int64(self.n) + Int64(f_hi)] = (
-                                s2 * alpha_val
-                            ).to(BFloat16)
-                        if r1 < rows:
-                            out[Int64(r1) * Int64(self.n) + Int64(f_hi)] = (
-                                s3 * alpha_val
-                            ).to(BFloat16)
+                for mt_local in cutlass.range_constexpr(self.m_tiles_per_warp):
+                    mt = (
+                        Int32(mt_local)
+                        if cutlass.const_expr(self.m_warps == 1)
+                        else m_warp + Int32(mt_local * self.m_warps)
+                    )
+                    if cutlass.const_expr(
+                        self.m_warps == 1
+                        or (mt_local + 1) * self.m_warps <= self.max_m_tiles
+                    ) or mt < Int32(self.max_m_tiles):
+                        slot_idx = n_warp * Int32(self.max_m_tiles) + mt
+                        s0 = Float32(0.0)
+                        s1 = Float32(0.0)
+                        s2 = Float32(0.0)
+                        s3 = Float32(0.0)
+                        lane_off = Int64((slot_idx * _LANES + lane) * 4)
+                        for sp in cutlass.range_constexpr(self.split_k):
+                            raddr = scratch_base + (
+                                tbase + Int64(sp) * tile_elems + lane_off
+                            ) * Int64(4)
+                            v0, v1, v2, v3 = _ld_global_cg_v4_f32(raddr)
+                            s0 = s0 + v0
+                            s1 = s1 + v1
+                            s2 = s2 + v2
+                            s3 = s3 + v3
+                        r0 = mt * Int32(8) + quad * 2
+                        r1 = r0 + 1
+                        if f_lo < self.n:
+                            if r0 < rows:
+                                out[Int64(r0) * Int64(self.n) + Int64(f_lo)] = (
+                                    s0 * alpha_val
+                                ).to(BFloat16)
+                            if r1 < rows:
+                                out[Int64(r1) * Int64(self.n) + Int64(f_lo)] = (
+                                    s1 * alpha_val
+                                ).to(BFloat16)
+                        if f_hi < self.n:
+                            if r0 < rows:
+                                out[Int64(r0) * Int64(self.n) + Int64(f_hi)] = (
+                                    s2 * alpha_val
+                                ).to(BFloat16)
+                            if r1 < rows:
+                                out[Int64(r1) * Int64(self.n) + Int64(f_hi)] = (
+                                    s3 * alpha_val
+                                ).to(BFloat16)
                 cute.arch.sync_threads()
                 if Int32(tid) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
@@ -1551,8 +1650,12 @@ def _compile_nvfp4_tc_gemv_cached(
 ):
     max_m_tiles = (int(max_rows) + 7) // 8
     n_per_cta = int(n_per_cta)
-    chunk_k = effective_nvfp4_tc_gemv_chunk_k(padded_k, split_k, warps, n_per_cta)
-    eff_warps = effective_nvfp4_tc_gemv_warps(padded_k, split_k, warps, n_per_cta)
+    chunk_k = effective_nvfp4_tc_gemv_chunk_k(
+        padded_k, split_k, warps, n_per_cta, max_rows=max_rows
+    )
+    eff_warps = effective_nvfp4_tc_gemv_warps(
+        padded_k, split_k, warps, n_per_cta, max_rows=max_rows
+    )
     alpha_reciprocal = bool(alpha_reciprocal)
     use_pdl = bool(use_pdl)
     kernel = NVFP4MultiRowTCGemvKernel(
@@ -1595,7 +1698,7 @@ def _compile_nvfp4_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.nvfp4_tc_gemv", 8, key
+                "gemm.blockscaled.nvfp4_tc_gemv", 9, key
             ),
         )
 
