@@ -2513,7 +2513,7 @@ def _w4a8_dynamic_materialized_enabled(
 _MOE_SHARE_CSF_SFB_ENV = "B12X_MOE_SHARE_CSF_SFB"
 _MOE_ASYM_CSF_PHASE2_ENV = "B12X_MOE_ASYM_CSF_PHASE2"
 _MOE_W4A8_PREFILL_CSF_INLINE_ENV = "B12X_MOE_W4A8_PREFILL_CSF_INLINE"
-_MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS = 1536
+_MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS = 3072
 
 
 def moe_share_csf_sfb_enabled() -> bool:
@@ -2522,14 +2522,16 @@ def moe_share_csf_sfb_enabled() -> bool:
 
 
 def moe_w4a8_prefill_csf_inline_enabled() -> bool:
-    """Return whether wide-M W4A8 prefill (num_tokens >= 1536) allows inline CSF decode.
+    """Return whether wide-M W4A8 prefill (num_tokens >= 3072) allows full Phase-1 inline CSF.
 
-    Default ``False`` (Wave 25 PF25-4 SM120 nsys finding): inline CSF raises
-    W4A8 Phase-1 from ``reg=232, smem=40 KiB`` to ``reg=238, smem=42 KiB`` and
-    Phase-2 to ``reg=241``, winning slightly solo but losing ``+7.04 ms`` per
-    18432 chunk (``+56 ms`` / 128K) in the real overlapped prefill graph by
-    starving concurrent shared-expert ``DenseGemm``. Keeping external
-    ``nvfp4_csf_Pair`` (``b=256``) preserves full SM120 co-scheduling.
+    Default ``False`` (Wave 25 PF25-4 SM120 nsys finding): full inline CSF
+    raises W4A8 Phase-1 from ``reg=232, smem=40 KiB`` to ``reg=238, smem=42 KiB``,
+    winning marginally solo but losing ``+7.04 ms`` per 18432 chunk in the real
+    overlapped prefill graph by starving concurrent shared-expert ``DenseGemm``.
+    Asymmetric mode (``csf_inline_scales=False, csf_inline_phase2=True,
+    dynamic_tile_m=128, route_planner="triton"``) keeps Phase-1 at ``reg=232``
+    with external ``b=256`` ``nvfp4_csf_Pair`` (``w1`` only, ``1.4 ms/chunk``)
+    and Phase-2 inline CSF (``0 B`` ``w2_sfb`` VRAM, ``2.59M`` KV tokens).
     """
     return _env_flag(_MOE_W4A8_PREFILL_CSF_INLINE_ENV, default=False)
 

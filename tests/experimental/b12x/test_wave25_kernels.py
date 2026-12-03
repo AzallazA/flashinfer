@@ -109,10 +109,13 @@ def test_pf25_4_w4a8_prefill_csf_inline_env_and_tuning(monkeypatch):
     )
     monkeypatch.setenv("B12X_MOE_W4A8_PREFILL_CSF_INLINE", "0")
     assert _tuning._csf_inline_eligible(q, cfg_dyn) is False
-    assert _tuning._csf_inline_phase2_eligible(q, cfg_dyn) is False
+    assert _tuning._csf_inline_phase2_eligible(q, cfg_dyn) is True
     configs_off = [cfg for _, cfg in _tuning.TUNING.choices(q, _sm120_device())]
     assert configs_off
-    assert all(not c.csf_inline_scales and not c.csf_inline_phase2 for c in configs_off)
+    assert all(
+        (not c.csf_inline_scales) and c.csf_inline_phase2 and c.dynamic_tile_m == 128
+        for c in configs_off
+    )
 
     monkeypatch.setenv("B12X_MOE_W4A8_PREFILL_CSF_INLINE", "1")
     assert _tuning._csf_inline_eligible(q, cfg_dyn) is True
