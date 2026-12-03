@@ -2512,7 +2512,6 @@ def _w4a8_dynamic_materialized_enabled(
 
 _MOE_SHARE_CSF_SFB_ENV = "B12X_MOE_SHARE_CSF_SFB"
 _MOE_ASYM_CSF_PHASE2_ENV = "B12X_MOE_ASYM_CSF_PHASE2"
-_MOE_W4A8_CSF_INLINE_PHASE2_ENV = "B12X_MOE_W4A8_CSF_INLINE_PHASE2"
 
 
 def moe_share_csf_sfb_enabled() -> bool:
@@ -2531,26 +2530,8 @@ def moe_asym_csf_phase2_enabled() -> bool:
     return _env_flag(_MOE_ASYM_CSF_PHASE2_ENV, default=False)
 
 
-def moe_w4a8_csf_inline_phase2_enabled() -> bool:
-    """Return whether W4A8 dynamic MoE permits ``csf_inline_phase2`` (PF25-4).
-
-    Guarded by ``B12X_MOE_W4A8_CSF_INLINE_PHASE2`` (default ``"0"``).
-    Disabling ``csf_inline_phase2`` keeps ``W4A8_Phase2`` on its external-SFB
-    path (``REG:232``, 12,336 insns with ``#200`` WAR fences intact) instead of
-    inlining CSF decode (``REG:241``, 17,200 insns) on wide-M prefill.
-    When ``B12X_MOE_W4A8_CSF_INLINE_PHASE2`` is unset, falls back to
-    ``B12X_MOE_ASYM_CSF_PHASE2`` (also default ``"0"``).
-    """
-    raw = os.getenv(_MOE_W4A8_CSF_INLINE_PHASE2_ENV)
-    if raw is not None and raw.strip() != "":
-        return _env_flag(_MOE_W4A8_CSF_INLINE_PHASE2_ENV, default=False)
-    return moe_asym_csf_phase2_enabled()
-
-
 def _binding_uses_asym_csf_phase2(binding) -> bool:
     """Return True when a dynamic W4A8 binding uses Phase-2 inline CSF + external w1_blockscale."""
-    if not moe_w4a8_csf_inline_phase2_enabled():
-        return False
     if not hasattr(binding, "experts"):
         return False
     experts = binding.experts

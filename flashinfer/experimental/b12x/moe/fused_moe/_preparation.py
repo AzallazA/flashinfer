@@ -945,7 +945,6 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
     if (
         caps.weight_plan.csf_inline_scales
         and not csf_inline_scales
-        and _impl.moe_w4a8_csf_inline_phase2_enabled()
         and (
             getattr(plan.decode_config, "csf_inline_phase2", False)
             or _impl.moe_asym_csf_phase2_enabled()
@@ -1393,7 +1392,6 @@ def _fused_moe_pdl_key(
         w4a8_hoist_shifts_enabled(),
         w4a8_p1_group_n(),
         _impl.moe_asym_csf_phase2_enabled(),
-        _impl.moe_w4a8_csf_inline_phase2_enabled(),
     )
 
 
@@ -1420,7 +1418,6 @@ def _fused_moe_split_phase_key(
         w4a8_hoist_shifts_enabled(),
         w4a8_p1_group_n(),
         _impl.moe_asym_csf_phase2_enabled(),
-        _impl.moe_w4a8_csf_inline_phase2_enabled(),
     )
 
 
