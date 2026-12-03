@@ -48,7 +48,26 @@ AUTOTUNE_CEILING = 1 * 1024 * 1024
 AUTOTUNE_FINE_STEP = 8 * 1024
 IPC_SLAB_ALIGNMENT = 256
 ONESHOT_REQUIRED_SMS = 36
+_PAYLOAD_READY_HARD_MAX_BLOCKS = 64
+_PAYLOAD_READY_DEFAULT_BLOCK_LIMIT = 24
+_ONESHOT_BLOCK_LIMIT_ENV = "B12X_PCIE_ONESHOT_BLOCK_LIMIT"
 _SINGLE_CHANNEL_ID = "__single__"
+
+
+def pcie_oneshot_block_limit(
+    default: int = _PAYLOAD_READY_DEFAULT_BLOCK_LIMIT,
+) -> int:
+    """Return active CTA cap for PCIe oneshot all-reduce (B12X_PCIE_ONESHOT_BLOCK_LIMIT)."""
+    raw = os.getenv(_ONESHOT_BLOCK_LIMIT_ENV)
+    if raw is None or not raw.strip():
+        value = int(default)
+    else:
+        value = int(raw.strip(), 0)
+    if value <= 0 or value > _PAYLOAD_READY_HARD_MAX_BLOCKS:
+        raise ValueError(
+            f"{_ONESHOT_BLOCK_LIMIT_ENV} must be in [1, {_PAYLOAD_READY_HARD_MAX_BLOCKS}]"
+        )
+    return value
 
 # CUDA graph nodes and the native runtime retain raw pointers into rank_data.
 # GC cannot synchronize arbitrary streams, so an abandoned runtime must keep
@@ -228,8 +247,12 @@ def _payload_ready_capability(
     )
     if not supported:
         return False, ONESHOT_REQUIRED_SMS
-    max_blocks = min(64, min(int(sms) for _major, _minor, sms in capabilities))
-    return True, max(ONESHOT_REQUIRED_SMS, max_blocks)
+    hw_max_blocks = min(
+        _PAYLOAD_READY_HARD_MAX_BLOCKS,
+        min(int(sms) for _major, _minor, sms in capabilities),
+    )
+    cap = pcie_oneshot_block_limit(_PAYLOAD_READY_DEFAULT_BLOCK_LIMIT)
+    return True, max(1, min(hw_max_blocks, cap))
 
 
 def _payload_ready_supported(*, device, exchange_group, world_size):
@@ -1638,13 +1661,12 @@ class _CuTeOneshotBackend:
         bulk = size_packs >= 2048
         threads = int(os.getenv("B12X_PCIE_ONESHOT_THREADS", "512" if bulk else "256"))
         threads = min(512, max(64, (threads // 32) * 32))
-        block_limit = int(
-            os.getenv("B12X_PCIE_ONESHOT_BLOCK_LIMIT", "32" if bulk else "8")
+        block_limit = min(
+            pcie_oneshot_block_limit(
+                _PAYLOAD_READY_DEFAULT_BLOCK_LIMIT if bulk else 8
+            ),
+            _MAX_BLOCKS,
         )
-        if block_limit <= 0 or block_limit > _MAX_BLOCKS:
-            raise ValueError(
-                f"B12X_PCIE_ONESHOT_BLOCK_LIMIT must be in [1, {_MAX_BLOCKS}]"
-            )
         blocks = max(1, min(block_limit, (size_packs + threads - 1) // threads))
         return threads, blocks
 
@@ -1723,7 +1745,7 @@ class _CuTeOneshotBackend:
             transport = tp4_bf16_transport(
                 nbytes, payload_ready=True, twoshot_available=False
             )
-            return transport, 256, 16
+            return transport, 256, min(16, pcie_oneshot_block_limit())
         return "pull", threads, blocks
 
     @classmethod

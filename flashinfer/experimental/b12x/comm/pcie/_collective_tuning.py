@@ -167,7 +167,13 @@ def _configs(query, device=None):
                         active_blocks=active,
                     )
             continue
-        yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
+        if name in ("remote_push_full", "remote_push_rsag"):
+            pr_max = int(payload["setup"].get("payload_ready_max_blocks", blocks))
+            yield CollectiveConfig(
+                implementation=name, threads=threads, blocks=min(blocks, pr_max)
+            )
+        else:
+            yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
         if (
             query.world_size in (2, 3, 4, 6, 8, 10)
             and query.operation == "all_reduce"
@@ -188,12 +194,13 @@ def _configs(query, device=None):
 
             max_blocks = _MAX_BLOCKS
             if name in ("remote_push_full", "remote_push_rsag"):
-                max_blocks = max(
-                    _MAX_BLOCKS,
-                    int(payload["setup"].get("payload_ready_max_blocks", _MAX_BLOCKS)),
+                max_blocks = int(
+                    payload["setup"].get("payload_ready_max_blocks", _MAX_BLOCKS)
                 )
-            base_grids = (1, 2, 4, 8, 16, 32, _MAX_BLOCKS)
-            if max_blocks > _MAX_BLOCKS:
+            base_grids = tuple(
+                g for g in (1, 2, 4, 8, 16, 32, _MAX_BLOCKS) if g <= max_blocks
+            )
+            if max_blocks not in base_grids:
                 base_grids = (*base_grids, max_blocks)
             units = int(call["size_packs"]) * (2 if name == "tp2_remote_push" else 1)
             for count_threads in (32, 64, 128, 256, 512):
@@ -286,13 +293,10 @@ def _efficient_plain_grid(query, value):
 
     max_blocks = _MAX_BLOCKS
     if name in ("remote_push_full", "remote_push_rsag"):
-        max_blocks = max(
-            _MAX_BLOCKS,
-            int(
-                query.alternatives[name]["setup"].get(
-                    "payload_ready_max_blocks", _MAX_BLOCKS
-                )
-            ),
+        max_blocks = int(
+            query.alternatives[name]["setup"].get(
+                "payload_ready_max_blocks", _MAX_BLOCKS
+            )
         )
     # Retain maximum grids at every thread count even for arbitrarily large payloads.
     if value["blocks"] == max_blocks:
@@ -591,7 +595,7 @@ def _bucket(query):
         )
         if call.get("has_addend", False):
             alternatives[name]["has_addend"] = True
-        if setup.get("payload_ready_max_blocks", 36) > 36:
+        if setup.get("payload_ready_max_blocks", 36) != 36:
             alternatives[name]["payload_ready_max_blocks"] = int(
                 setup["payload_ready_max_blocks"]
             )
@@ -615,7 +619,7 @@ def _bucket(query):
 TUNING = TuningContract(
     component_id="comm.pcie",
     query_schema_version=8,
-    candidate_contract_version=14,
+    candidate_contract_version=15,
     config_schema_version=2,
     query_fields=frozenset(
         ("operation", "world_size", "rank", "alternatives", "default", "inplace")
@@ -798,7 +802,8 @@ def oneshot_alternatives(query, runtime):
         ):
             call.update(threads=128, blocks=min(36, -(-call["size_packs"] // 128)))
         if field == "transport" and mode in ("remote_push_full", "remote_push_rsag"):
-            call.update(threads=256, blocks=16)
+            pr_max = int(query.setup.get("payload_ready_max_blocks", 36))
+            call.update(threads=256, blocks=min(16, pr_max))
         if mode not in alternatives:
             alternatives[mode] = (replace(query, call=FrozenMapping(call)), runtime)
     return alternatives

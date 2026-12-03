@@ -791,6 +791,16 @@ def _parameters(query, device):
 
     def reuse_rows(p):
         row_tile = p["tile_n"] if p["swap_ab"] else p["tile_m"]
+        if (
+            query.recipe == "mxfp8"
+            and 25 <= query.max_rows <= 48
+            and query.in_features == 2048
+            and query.out_features >= 20480
+            and _module__lib_dense_gemm_policy.engram_m32_policy_enabled()
+        ):
+            # Exclude tile_m=16 (b=96, 3x weight reload at M=36) while keeping
+            # tile_m=32 (b=160) and tile_m=64 (b=288, 1x weight load) raced.
+            return row_tile >= 32
         return query.recipe != "mxfp8" or query.max_rows <= 128 or row_tile >= 32
 
     def valid_split_k(p):
@@ -866,7 +876,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=44,
+    candidate_contract_version=45,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

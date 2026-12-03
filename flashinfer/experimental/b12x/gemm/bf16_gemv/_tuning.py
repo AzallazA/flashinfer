@@ -1,6 +1,7 @@
 """Startup selection for unquantized BF16 and FP32 projections."""
 
 import math
+import os
 from dataclasses import asdict, dataclass, field, fields
 
 from b12x.preparation import (
@@ -160,6 +161,19 @@ def _device_sm_count(device) -> int | None:
     return sm_count
 
 
+_BF16_GEMV_LARGE_M_OPT_ENV = "B12X_BF16_GEMV_LARGE_M_OPT"
+
+
+def bf16_gemv_large_m_opt_enabled() -> bool:
+    """Opt-in SM120 Bf16PrefillKernel default for non-16-aligned large-N M>=24."""
+    return os.environ.get(_BF16_GEMV_LARGE_M_OPT_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+
 def _weight_bytes(query) -> int:
     elem_bytes = 4 if query.weight_dtype == "float32" else 2
     return query.in_features * query.out_features * elem_bytes
@@ -220,6 +234,16 @@ def default_config(query, device):
                 return GemvConfig(backend="tc", split_k=best_sk)
         if 1 in tc_splits and query.max_rows > 8:
             return GemvConfig(backend="tc", split_k=1)
+    if (
+        bf16_gemv_large_m_opt_enabled()
+        and _prefill_eligible(query)
+        and query.max_rows >= 24
+        and query.max_rows % 16 != 0
+        and query.out_features >= 8192
+        and query.in_features >= 1024
+        and query.in_features % 128 == 0
+    ):
+        return GemvConfig(backend="prefill", prefill_tile=(64, 64, 128, 4, 2))
     if _torch_eligible(query) and query.max_rows > 8 and not tc_excludes_torch:
         return GemvConfig(backend="torch")
     n_tiles = (query.out_features + 63) // 64

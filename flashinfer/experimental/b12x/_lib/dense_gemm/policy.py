@@ -122,6 +122,18 @@ def _select_default_mma_tiler_mn(
                 return (16, 64)
             if expected_m <= 8 or (expected_m <= 16 and (n, k) == (16384, 1024)):
                 return (16, 128)
+            if (
+                25 <= expected_m <= 48
+                and k == 2048
+                and n >= 20480
+                and not _use_low_sm_dense_tactics(sm_count)
+                and engram_m32_policy_enabled()
+            ):
+                # DenseGemmKernel has no tile_m=32 / b=288 tactic (tile_m=32 is
+                # 4 MMA warps => b=160 with 2x weight reload at M=36; swap_ab on
+                # (32, 128) is illegal). (64, 64) gives b=288 (8 MMA warps + 1
+                # TMA warp), 1x weight load across M=25..48, and 400 CTAs at N=25600.
+                return (64, 64)
             if expected_m <= 128:
                 return (32, 128)
             return (64, 128)
@@ -259,6 +271,18 @@ def _select_default_mma_tiler_mn(
 def _engram_bk64_enabled() -> bool:
     """Return True when Engram (N=6400, K in {2048, 6144}) uses high-SM BK=64 prefill."""
     return os.environ.get("B12X_DENSE_GEMM_ENGRAM_BK64", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def engram_m32_policy_enabled() -> bool:
+    """Return True when Engram [M=25..48, K=2048, N>=20480] uses the Wave 25 policy."""
+    return os.environ.get(
+        "B12X_DENSE_GEMM_ENGRAM_M32_POLICY", "1"
+    ).strip().lower() not in (
         "0",
         "false",
         "off",
