@@ -347,13 +347,13 @@ def test_dn25_3_mhc_post_ynorm_cluster_cliff(monkeypatch):
 
     monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", raising=False)
     monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", raising=False)
-    assert sl.mhc_post_ynorm_cluster4_max_m() == 40
+    assert sl.mhc_post_ynorm_cluster4_max_m() == 47
     assert sl.mhc_post_ynorm_cluster2_max_m() == 64
 
-    # Default cliff: <=40 -> 4, 41..64 -> 2, >64 -> 1.
-    for m in (1, 16, 24, 25, 36, 40):
+    # Default cliff (Wave 26 DN26-6): <=47 -> 4 (4*47=188 SMs), 48..64 -> 2, >64 -> 1.
+    for m in (1, 16, 24, 25, 36, 40, 41, 47):
         assert sl.split_lagged_cluster_size(m) == 4
-    for m in (41, 48, 64):
+    for m in (48, 64):
         assert sl.split_lagged_cluster_size(m) == 2
     for m in (65, 96, 128):
         assert sl.split_lagged_cluster_size(m) == 1
@@ -808,8 +808,12 @@ def test_dn25_12_bf16_gemv_large_m_opt(monkeypatch):
         q = _lm_head_q(m)
         cfg = bf16_tuning.default_config(q, dev)
         assert cfg.backend == "prefill"
-        assert cfg.prefill_tile == (64, 64, 128, 4, 2)
+        assert cfg.prefill_tile == (48, 64, 128, 3, 2)
         bf16_tuning.validate_config(q, cfg, dev)
+    # Larger non-16-aligned M (>48) keeps (64, 64, 128, 4, 2).
+    q52 = _lm_head_q(52)
+    cfg52 = bf16_tuning.default_config(q52, dev)
+    assert cfg52.backend == "prefill" and cfg52.prefill_tile == (64, 64, 128, 4, 2)
 
     # 16-aligned M stays on torch (nvjet fast path).
     for m in (32, 48):

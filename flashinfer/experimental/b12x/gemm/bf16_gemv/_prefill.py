@@ -176,8 +176,8 @@ class Bf16PrefillKernel:
             raise ValueError(
                 f"BF16 prefill needs positive N and K divisible by {self.tile_k}"
             )
-        if self.tile_m not in (16, 32, 64, 128):
-            raise ValueError("BF16 prefill supports tile_m in (16, 32, 64, 128)")
+        if self.tile_m not in (16, 32, 48, 64, 128):
+            raise ValueError("BF16 prefill supports tile_m in (16, 32, 48, 64, 128)")
         if self.num_stages not in (2, 3):
             raise ValueError("BF16 prefill supports num_stages in (2, 3)")
         if m_warps is not None or n_warps is not None:
@@ -190,6 +190,10 @@ class Bf16PrefillKernel:
                 else max(1, self.num_compute_warps // self.m_warps)
             )
             self.num_compute_warps = self.m_warps * self.n_warps
+        elif self.tile_m == 48:
+            self.m_warps = 3
+            self.n_warps = 2
+            self.num_compute_warps = 6
         else:
             self.m_warps = self.tile_m // 16
             if self.num_compute_warps % self.m_warps != 0:
@@ -329,7 +333,9 @@ class Bf16PrefillKernel:
             grid=(grid_m, self.n_tiles, self.split_k),
             block=[self.num_threads, 1, 1],
             stream=stream,
-            min_blocks_per_mp=2 if self.tile_m == 32 else 1,
+            min_blocks_per_mp=2
+            if (self.tile_m in (32, 48) and self.tile_k == 64)
+            else 1,
         )
 
     @cute.jit
@@ -577,10 +583,15 @@ class Bf16PrefillKernel:
 
 
 def _select_tile_m(max_rows: int, n: int) -> int:
-    # 64x64x64 (8 compute warps, 3 stages) beats 32x64x64 on M>=1024 (avoids
+    # 48x64x64 (6 compute warps, 3 stages, 43.1 KB -> 2 CTAs/SM) covers
+    # M=33..48 in 1 M-tile without 64-row padding overhead on large-N LM head.
+    # 64x64x64 (8 compute warps, 3 stages) beats 32x64x64 on M>=512 (avoids
     # 192-CTA wave-2 spill on 188 SMs while doubling FLOPs/TMA-byte); smaller
     # shapes retain 32x64x64 for wider SM coverage.
-    return 32 if int(max_rows) < 512 else 64
+    rows = int(max_rows)
+    if 33 <= rows <= 48 and int(n) >= 8192:
+        return 48
+    return 32 if rows < 512 else 64
 
 
 @cache

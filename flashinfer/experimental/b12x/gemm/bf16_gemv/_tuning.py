@@ -45,6 +45,7 @@ class GemvQuery:
 
 _PREFILL_TK128_TILES = (
     (16, 64, 128, 1, 2),
+    (48, 64, 128, 3, 2),
     (64, 64, 128, 4, 2),
     (128, 64, 128, 4, 2),
 )
@@ -243,7 +244,10 @@ def default_config(query, device):
         and query.in_features >= 1024
         and query.in_features % 128 == 0
     ):
-        return GemvConfig(backend="prefill", prefill_tile=(64, 64, 128, 4, 2))
+        opt_tile = (
+            (48, 64, 128, 3, 2) if query.max_rows <= 48 else (64, 64, 128, 4, 2)
+        )
+        return GemvConfig(backend="prefill", prefill_tile=opt_tile)
     if _torch_eligible(query) and query.max_rows > 8 and not tc_excludes_torch:
         return GemvConfig(backend="torch")
     n_tiles = (query.out_features + 63) // 64
@@ -528,7 +532,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=25,
+    candidate_contract_version=26,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
