@@ -1187,7 +1187,7 @@ def _compile_attention(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "attention.contiguous.forward",
-            2,
+            3,
             (
                 q_shape,
                 k_shape,
@@ -1271,7 +1271,7 @@ def _compile_varlen_attention(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "attention.contiguous.varlen_forward",
-            4,
+            5,
             (
                 q_shape,
                 k_shape,

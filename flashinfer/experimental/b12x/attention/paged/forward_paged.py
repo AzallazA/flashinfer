@@ -2018,18 +2018,16 @@ def _max_nan_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @cute.jit
-def _mask_pv_bf16_pair(word, key, valid_rows):
-    # A zero softmax weight does not suppress NaNs in unused V rows.
-    # Mask B fragments by K coordinate while preserving every live value bit.
-    mask = cutlass.select_(key < valid_rows, Uint32(0xFFFF), Uint32(0))
-    mask |= cutlass.select_(key + Int32(1) < valid_rows, Uint32(0xFFFF0000), Uint32(0))
-    return word & mask
-
-
-@cute.jit
-def _mask_pv_bf16_pair_windowed(word, key, valid_rows, window_lo):
-    # Same contract as _mask_pv_bf16_pair, with a window lower bound: keys
-    # below window_lo are unattended by every row this warp fragment covers.
+def _pv_bf16_pair_mask(key, valid_rows, window_lo=None):
+    # A zero softmax weight does not suppress NaNs in unused/out-of-window V rows.
+    # Build a 2-row 16-bit-pair bitmask (0xFFFF = keep, 0 = +0.0) so callers can
+    # hoist mask construction outside mma_d/mma_q loops and apply one AND per reg.
+    if const_expr(window_lo is None):
+        mask = cutlass.select_(key < valid_rows, Uint32(0xFFFF), Uint32(0))
+        mask |= cutlass.select_(
+            key + Int32(1) < valid_rows, Uint32(0xFFFF0000), Uint32(0)
+        )
+        return mask
     mask = cutlass.select_(
         key < valid_rows and key >= window_lo, Uint32(0xFFFF), Uint32(0)
     )
@@ -2038,7 +2036,17 @@ def _mask_pv_bf16_pair_windowed(word, key, valid_rows, window_lo):
         Uint32(0xFFFF0000),
         Uint32(0),
     )
-    return word & mask
+    return mask
+
+
+@cute.jit
+def _mask_pv_bf16_pair(word, key, valid_rows):
+    return word & _pv_bf16_pair_mask(key, valid_rows)
+
+
+@cute.jit
+def _mask_pv_bf16_pair_windowed(word, key, valid_rows, window_lo):
+    return word & _pv_bf16_pair_mask(key, valid_rows, window_lo)
 
 
 @cute.jit
@@ -2060,7 +2068,7 @@ def _literal_pv_mma_into_ofrag_plane_bf16_packed(
     debug_regs: cute.Tensor | None = None,
     *,
     valid_rows,
-    window_lo,
+    window_lo=None,
 ):
     v_scale_bf2 = broadcast_f32_to_bfloat2(v_scale)
     for mma_kv in cutlass.range_constexpr(num_mma_kv):
@@ -2074,6 +2082,9 @@ def _literal_pv_mma_into_ofrag_plane_bf16_packed(
             a_regs[mma_q, 2] = bfloat2_mul(p_frag[mma_q, mma_kv, 2], v_scale_bf2)
             a_regs[mma_q, 3] = bfloat2_mul(p_frag[mma_q, mma_kv, 3], v_scale_bf2)
 
+        key = row_base + warp_kv_idx * num_mma_kv * 16 + mma_kv * 16 + (lane % 4) * 2
+        mask_lo = _pv_bf16_pair_mask(key, valid_rows, window_lo)
+        mask_hi = _pv_bf16_pair_mask(key + Int32(8), valid_rows, window_lo)
         v_row = row_base + warp_kv_idx * num_mma_kv * 16 + mma_kv * 16 + lane % 16
         for mma_d in cutlass.range_constexpr(num_mma_d_vo):
             plane_idx = mma_d // 4
@@ -2103,21 +2114,11 @@ def _literal_pv_mma_into_ofrag_plane_bf16_packed(
                     debug_regs[dst_idx + 2] = b2
                 if dst_idx + 3 < dst_words:
                     debug_regs[dst_idx + 3] = b3
+            b0 = b0 & mask_lo
+            b1 = b1 & mask_hi
+            b2 = b2 & mask_lo
+            b3 = b3 & mask_hi
             for mma_q in cutlass.range_constexpr(num_mma_q):
-                key = (
-                    row_base
-                    + warp_kv_idx * num_mma_kv * 16
-                    + mma_kv * 16
-                    + (lane % 4) * 2
-                )
-                b0 = _mask_pv_bf16_pair_windowed(b0, key, valid_rows, window_lo)
-                b1 = _mask_pv_bf16_pair_windowed(
-                    b1, key + Int32(8), valid_rows, window_lo
-                )
-                b2 = _mask_pv_bf16_pair_windowed(b2, key, valid_rows, window_lo)
-                b3 = _mask_pv_bf16_pair_windowed(
-                    b3, key + Int32(8), valid_rows, window_lo
-                )
                 d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
                     o_frag[mma_q, mma_d, 0],
                     o_frag[mma_q, mma_d, 1],
@@ -2162,9 +2163,13 @@ def _literal_pv_mma_into_ofrag_plane_bf16_row0_1x1(
     v_scale,
     *,
     valid_rows,
+    window_lo=None,
 ):
     v_scale_bf2 = broadcast_f32_to_bfloat2(v_scale)
     v_row = row_base + warp_kv_idx * 16 + lane % 16
+    key = row_base + warp_kv_idx * 16 + (lane % 4) * 2
+    mask_lo = _pv_bf16_pair_mask(key, valid_rows, window_lo)
+    mask_hi = _pv_bf16_pair_mask(key + Int32(8), valid_rows, window_lo)
     a0 = bfloat2_mul(p_frag[0, 0, 0], v_scale_bf2)
     a1 = Uint32(0)
     a2 = bfloat2_mul(p_frag[0, 0, 2], v_scale_bf2)
@@ -2205,15 +2210,14 @@ def _literal_pv_mma_into_ofrag_plane_bf16_row0_1x1(
             _smem_addr_from_b128_offset(v_plane_base_addr1, v_offset1)
         )
 
-        key = row_base + warp_kv_idx * 16 + (lane % 4) * 2
-        b0 = _mask_pv_bf16_pair(b0, key, valid_rows)
-        b1 = _mask_pv_bf16_pair(b1, key + Int32(8), valid_rows)
-        b2 = _mask_pv_bf16_pair(b2, key, valid_rows)
-        b3 = _mask_pv_bf16_pair(b3, key + Int32(8), valid_rows)
-        b4 = _mask_pv_bf16_pair(b4, key, valid_rows)
-        b5 = _mask_pv_bf16_pair(b5, key + Int32(8), valid_rows)
-        b6 = _mask_pv_bf16_pair(b6, key, valid_rows)
-        b7 = _mask_pv_bf16_pair(b7, key + Int32(8), valid_rows)
+        b0 = b0 & mask_lo
+        b1 = b1 & mask_hi
+        b2 = b2 & mask_lo
+        b3 = b3 & mask_hi
+        b4 = b4 & mask_lo
+        b5 = b5 & mask_hi
+        b6 = b6 & mask_lo
+        b7 = b7 & mask_hi
         d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
             o_frag[0, mma_d0, 0],
             o_frag[0, mma_d0, 1],
@@ -2286,6 +2290,7 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw(
     debug_regs: cute.Tensor | None = None,
     *,
     valid_rows,
+    window_lo=None,
 ):
     v_scale_bf2 = broadcast_f32_to_bfloat2(v_scale)
     upcast_stride_full = upcast_stride_plane * Int32(2)
@@ -2305,6 +2310,9 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw(
             a_regs[mma_q, 2] = bfloat2_mul(p_frag[mma_q, mma_kv, 2], v_scale_bf2)
             a_regs[mma_q, 3] = bfloat2_mul(p_frag[mma_q, mma_kv, 3], v_scale_bf2)
 
+        key = row_base + warp_kv_idx * num_mma_kv * 16 + mma_kv * 16 + (lane % 4) * 2
+        mask_lo = _pv_bf16_pair_mask(key, valid_rows, window_lo)
+        mask_hi = _pv_bf16_pair_mask(key + Int32(8), valid_rows, window_lo)
         v_offset_cur = v_offset
         for mma_d in cutlass.range_constexpr(num_mma_d_vo):
             v_addr = _smem_addr_from_split_planes_128b(
@@ -2340,17 +2348,11 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw(
                 v_offset_cur = _advance_offset_by_column_128b_2(
                     v_offset_cur, mma_d // 2
                 )
+            b0 = b0 & mask_lo
+            b1 = b1 & mask_hi
+            b2 = b2 & mask_lo
+            b3 = b3 & mask_hi
             for mma_q in cutlass.range_constexpr(num_mma_q):
-                key = (
-                    row_base
-                    + warp_kv_idx * num_mma_kv * 16
-                    + mma_kv * 16
-                    + (lane % 4) * 2
-                )
-                b0 = _mask_pv_bf16_pair(b0, key, valid_rows)
-                b1 = _mask_pv_bf16_pair(b1, key + Int32(8), valid_rows)
-                b2 = _mask_pv_bf16_pair(b2, key, valid_rows)
-                b3 = _mask_pv_bf16_pair(b3, key + Int32(8), valid_rows)
                 d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
                     o_frag[mma_q, mma_d, 0],
                     o_frag[mma_q, mma_d, 1],
@@ -2400,6 +2402,7 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw_row0(
     debug_regs: cute.Tensor | None = None,
     *,
     valid_rows,
+    window_lo=None,
 ):
     v_scale_bf2 = broadcast_f32_to_bfloat2(v_scale)
     upcast_stride_full = upcast_stride_plane * Int32(2)
@@ -2419,6 +2422,9 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw_row0(
             a_regs[mma_q, 2] = bfloat2_mul(p_frag[mma_q, mma_kv, 2], v_scale_bf2)
             a_regs[mma_q, 3] = Uint32(0)
 
+        key = row_base + warp_kv_idx * num_mma_kv * 16 + mma_kv * 16 + (lane % 4) * 2
+        mask_lo = _pv_bf16_pair_mask(key, valid_rows, window_lo)
+        mask_hi = _pv_bf16_pair_mask(key + Int32(8), valid_rows, window_lo)
         v_offset_cur = v_offset
         for mma_d in cutlass.range_constexpr(num_mma_d_vo):
             v_addr = _smem_addr_from_split_planes_128b(
@@ -2454,17 +2460,11 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw_row0(
                 v_offset_cur = _advance_offset_by_column_128b_2(
                     v_offset_cur, mma_d // 2
                 )
+            b0 = b0 & mask_lo
+            b1 = b1 & mask_hi
+            b2 = b2 & mask_lo
+            b3 = b3 & mask_hi
             for mma_q in cutlass.range_constexpr(num_mma_q):
-                key = (
-                    row_base
-                    + warp_kv_idx * num_mma_kv * 16
-                    + mma_kv * 16
-                    + (lane % 4) * 2
-                )
-                b0 = _mask_pv_bf16_pair(b0, key, valid_rows)
-                b1 = _mask_pv_bf16_pair(b1, key + Int32(8), valid_rows)
-                b2 = _mask_pv_bf16_pair(b2, key, valid_rows)
-                b3 = _mask_pv_bf16_pair(b3, key + Int32(8), valid_rows)
                 d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
                     o_frag[mma_q, mma_d, 0],
                     o_frag[mma_q, mma_d, 1],
@@ -2515,6 +2515,7 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw_row0_1x1(
     wide_fp8_plane: cutlass.Constexpr = False,
     *,
     valid_rows,
+    window_lo=None,
 ):
     v_scale_bf2 = broadcast_f32_to_bfloat2(v_scale)
     upcast_stride_full = upcast_stride_plane * Int32(2)
@@ -2529,6 +2530,9 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw_row0_1x1(
             upcast_stride_full,
         )
     )
+    key = row_base + warp_kv_idx * 16 + (lane % 4) * 2
+    mask_lo = _pv_bf16_pair_mask(key, valid_rows, window_lo)
+    mask_hi = _pv_bf16_pair_mask(key + Int32(8), valid_rows, window_lo)
     a0 = bfloat2_mul(p_frag[0, 0, 0], v_scale_bf2)
     a1 = Uint32(0)
     a2 = bfloat2_mul(p_frag[0, 0, 2], v_scale_bf2)
@@ -2568,11 +2572,10 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw_row0_1x1(
                 if const_expr(wide_fp8_plane)
                 else _advance_offset_by_column_128b_2(v_offset_cur, mma_d // 2)
             )
-        key = row_base + warp_kv_idx * 16 + (lane % 4) * 2
-        b0 = _mask_pv_bf16_pair(b0, key, valid_rows)
-        b1 = _mask_pv_bf16_pair(b1, key + Int32(8), valid_rows)
-        b2 = _mask_pv_bf16_pair(b2, key, valid_rows)
-        b3 = _mask_pv_bf16_pair(b3, key + Int32(8), valid_rows)
+        b0 = b0 & mask_lo
+        b1 = b1 & mask_hi
+        b2 = b2 & mask_lo
+        b3 = b3 & mask_hi
         d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
             o_frag[0, mma_d, 0],
             o_frag[0, mma_d, 1],
@@ -2615,6 +2618,7 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw_row0_1x1_m16n16_b8(
     v_scale,
     *,
     valid_rows,
+    window_lo=None,
 ):
     """Load exact FP8 decode PV fragments with SM120 byte ldmatrix."""
     v_scale_bf2 = broadcast_f32_to_bfloat2(v_scale)
@@ -2627,6 +2631,9 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw_row0_1x1_m16n16_b8(
         | ((lane_row & Int32(0x2)) << Int32(2))
     )
     v_row = row_base + warp_kv_idx * 16 + lane_row
+    key = row_base + warp_kv_idx * 16 + (lane % 4) * 2
+    mask_lo = _pv_bf16_pair_mask(key, valid_rows, window_lo)
+    mask_hi = _pv_bf16_pair_mask(key + Int32(8), valid_rows, window_lo)
     a0 = bfloat2_mul(p_frag[0, 0, 0], v_scale_bf2)
     a1 = Uint32(0)
     a2 = bfloat2_mul(p_frag[0, 0, 2], v_scale_bf2)
@@ -2646,11 +2653,10 @@ def _literal_pv_mma_into_ofrag_plane_fp8_raw_row0_1x1_m16n16_b8(
         b_f8_0, b_f8_1 = ldmatrix_m16n16x1_trans_b8(v_addr)
         b0, b1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(b_f8_0)
         b2, b3 = fp8x4_e4m3_to_bfloat2x2_native_sm120(b_f8_1)
-        key = row_base + warp_kv_idx * 16 + (lane % 4) * 2
-        b0 = _mask_pv_bf16_pair(b0, key, valid_rows)
-        b1 = _mask_pv_bf16_pair(b1, key + Int32(8), valid_rows)
-        b2 = _mask_pv_bf16_pair(b2, key, valid_rows)
-        b3 = _mask_pv_bf16_pair(b3, key + Int32(8), valid_rows)
+        b0 = b0 & mask_lo
+        b1 = b1 & mask_hi
+        b2 = b2 & mask_lo
+        b3 = b3 & mask_hi
         d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
             o_frag[0, mma_d, 0],
             o_frag[0, mma_d, 1],
@@ -2694,6 +2700,7 @@ def _literal_pv_mma_into_ofrag_mxfp8_raw(
     v_scale,
     *,
     valid_rows,
+    window_lo=None,
 ):
     unit_scale = Uint32(0x7F7F7F7F)
     mask16 = Uint32(0xFFFF)
@@ -2769,6 +2776,11 @@ def _literal_pv_mma_into_ofrag_mxfp8_raw(
                 << shift16
             )
 
+        key = row_base + warp_kv_idx * num_mma_kv * 16 + mma_pair * 32 + (lane % 4) * 2
+        mask_k0_lo = _pv_bf16_pair_mask(key, valid_rows, window_lo)
+        mask_k0_hi = _pv_bf16_pair_mask(key + Int32(8), valid_rows, window_lo)
+        mask_k1_lo = _pv_bf16_pair_mask(key + Int32(16), valid_rows, window_lo)
+        mask_k1_hi = _pv_bf16_pair_mask(key + Int32(24), valid_rows, window_lo)
         v_offset_k0 = v_offset
         v_offset_k1 = _advance_offset_by_row_128b(v_offset, 16, upcast_stride_v)
         for mma_d in cutlass.range_constexpr(num_mma_d_vo):
@@ -2786,16 +2798,10 @@ def _literal_pv_mma_into_ofrag_mxfp8_raw(
                 b0_k1, b1_k1 = ldmatrix_m8n8x4_trans_right_half_b16(
                     _smem_addr_from_b128_offset(v_base_addr, v_offset_k1)
                 )
-            key = (
-                row_base
-                + warp_kv_idx * num_mma_kv * 16
-                + mma_pair * 32
-                + (lane % 4) * 2
-            )
-            b0_k0 = _mask_pv_bf16_pair(b0_k0, key, valid_rows)
-            b1_k0 = _mask_pv_bf16_pair(b1_k0, key + Int32(8), valid_rows)
-            b0_k1 = _mask_pv_bf16_pair(b0_k1, key + Int32(16), valid_rows)
-            b1_k1 = _mask_pv_bf16_pair(b1_k1, key + Int32(24), valid_rows)
+            b0_k0 = b0_k0 & mask_k0_lo
+            b1_k0 = b1_k0 & mask_k0_hi
+            b0_k1 = b0_k1 & mask_k1_lo
+            b1_k1 = b1_k1 & mask_k1_hi
             b0_k0 = frag_layout_swizzle_16b_to_8b_trans(b0_k0)
             b1_k0 = frag_layout_swizzle_16b_to_8b_trans(b1_k0)
             b0_k1 = frag_layout_swizzle_16b_to_8b_trans(b0_k1)
@@ -5886,6 +5892,20 @@ class PagedForwardKernel:
                 v_producer_state.advance()
                 prefetch_base += stage_tile_rows
 
+        exact_window_start = Int32(0)
+        if const_expr(self.window_left >= 0):
+            tile_first_q_token = (
+                Int32(0)
+                if const_expr(self.decode_only)
+                else packed_tile_start // group_size
+            )
+            exact_window_start = (
+                cache_len - qo_len + tile_first_q_token - Int32(self.window_left)
+            )
+            exact_window_start = cutlass.select_(
+                exact_window_start > Int32(0), exact_window_start, Int32(0)
+            )
+
         consume_stage_idx = Int32(0)
         tile_base = chunk_start
         while tile_base < chunk_end:
@@ -5909,6 +5929,15 @@ class PagedForwardKernel:
                 tile_tokens = cutlass.select_(
                     live_tokens < tile_tokens, live_tokens, tile_tokens
                 )
+            tile_window_lo = (
+                cutlass.select_(
+                    exact_window_start > tile_key_base,
+                    exact_window_start - tile_key_base,
+                    Int32(0),
+                )
+                if const_expr(self.window_left >= 0)
+                else None
+            )
             pipeline_k.consumer_wait(
                 k_consumer_state,
                 pipeline_k.consumer_try_wait(k_consumer_state),
@@ -6764,6 +6793,7 @@ class PagedForwardKernel:
                                 v_scale,
                                 mDebugU32,
                                 valid_rows=tile_tokens,
+                                window_lo=tile_window_lo,
                             )
                         else:
                             v_stage_plane_offset = (
@@ -6808,7 +6838,7 @@ class PagedForwardKernel:
                                 v_scale,
                                 mDebugU32,
                                 valid_rows=tile_tokens,
-                                window_lo=Int32(0),
+                                window_lo=tile_window_lo,
                             )
                     _exit_thread()
 
@@ -6847,6 +6877,7 @@ class PagedForwardKernel:
                         self.traits.upcast_stride_v,
                         v_scale,
                         valid_rows=tile_tokens,
+                        window_lo=tile_window_lo,
                     )
                 elif const_expr(self.kv_is_fp8):
                     v_stage_plane_offset = (
@@ -6896,6 +6927,7 @@ class PagedForwardKernel:
                                         tc_upcast_stride_plane,
                                         v_scale,
                                         valid_rows=tile_tokens,
+                                        window_lo=tile_window_lo,
                                     )
                                 else:
                                     _literal_pv_mma_into_ofrag_plane_fp8_raw_row0_1x1(
@@ -6924,6 +6956,7 @@ class PagedForwardKernel:
                                         consume_stage_idx,
                                         self.laguna_fp8_head_pair_wide_math,
                                         valid_rows=tile_tokens,
+                                        window_lo=tile_window_lo,
                                     )
                             else:
                                 _literal_pv_mma_into_ofrag_plane_fp8_raw_row0(
@@ -6950,6 +6983,7 @@ class PagedForwardKernel:
                                     tc_upcast_stride_plane,
                                     v_scale,
                                     valid_rows=tile_tokens,
+                                    window_lo=tile_window_lo,
                                 )
                         else:
                             _literal_pv_mma_into_ofrag_plane_fp8_raw(
@@ -6976,6 +7010,7 @@ class PagedForwardKernel:
                                 tc_upcast_stride_plane,
                                 v_scale,
                                 valid_rows=tile_tokens,
+                                window_lo=tile_window_lo,
                             )
                     else:
                         _literal_pv_mma_into_ofrag_plane_fp8_raw(
@@ -7002,6 +7037,7 @@ class PagedForwardKernel:
                             tc_upcast_stride_plane,
                             v_scale,
                             valid_rows=tile_tokens,
+                            window_lo=tile_window_lo,
                         )
                 else:
                     v_stage_plane_offset = (
@@ -7046,6 +7082,7 @@ class PagedForwardKernel:
                             tc_upcast_stride_plane,
                             v_scale,
                             valid_rows=tile_tokens,
+                            window_lo=tile_window_lo,
                         )
                     else:
                         _literal_pv_mma_into_ofrag_plane_bf16_packed(
@@ -7082,7 +7119,7 @@ class PagedForwardKernel:
                             tc_upcast_stride_plane,
                             v_scale,
                             valid_rows=tile_tokens,
-                            window_lo=Int32(0),
+                            window_lo=tile_window_lo,
                         )
 
                 pipeline_v.consumer_release(v_consumer_state)
@@ -9727,7 +9764,6 @@ class PagedBf16ExtendRawForwardKernel:
                             tc_upcast_stride_plane,
                             Float32(1.0),
                             valid_rows=tile_tokens,
-                            window_lo=Int32(0),
                         )
                         _literal_pv_mma_into_ofrag_plane_bf16_packed(
                             o_frag,
@@ -9745,7 +9781,6 @@ class PagedBf16ExtendRawForwardKernel:
                             tc_upcast_stride_plane,
                             Float32(1.0),
                             valid_rows=tile_tokens,
-                            window_lo=Int32(0),
                         )
                     else:
                         _literal_update_mdo_states_fp32_pack_p(
@@ -9776,7 +9811,6 @@ class PagedBf16ExtendRawForwardKernel:
                             tc_upcast_stride_plane,
                             Float32(1.0),
                             valid_rows=tile_tokens,
-                            window_lo=Int32(0),
                         )
 
             consumer_state.advance()
@@ -10920,7 +10954,6 @@ class PagedFp8ExtendRawForwardKernel:
                         Int32(8),
                         v_scale,
                         valid_rows=tile_tokens,
-                        window_lo=Int32(0),
                     )
                     _literal_pv_mma_into_ofrag_plane_bf16_packed(
                         o_frag,
@@ -10938,7 +10971,6 @@ class PagedFp8ExtendRawForwardKernel:
                         Int32(8),
                         v_scale,
                         valid_rows=tile_tokens,
-                        window_lo=Int32(0),
                     )
                 cute.arch.sync_threads()
 
