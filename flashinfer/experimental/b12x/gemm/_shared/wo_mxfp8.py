@@ -109,7 +109,7 @@ class _WOProjectionScratchViews:
     x_q: MXFP8Rows
     tmp: torch.Tensor | None
     tmp_q: MXFP8Rows
-    output: torch.Tensor
+    output: torch.Tensor | None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -276,6 +276,7 @@ class _WOProjectionState:
         scratch: torch.Tensor | Mapping[str, torch.Tensor] | Sequence[torch.Tensor],
         tokens: int | None = None,
         out: torch.Tensor | None = None,
+        allocate_output: bool = True,
     ) -> _WOProjectionScratchViews:
         max_tokens = int(self.caps.max_tokens)
         tokens = max_tokens if tokens is None else int(tokens)
@@ -393,17 +394,20 @@ class _WOProjectionState:
             k=rank * groups,
             num_groups=1,
         )
-        if out is None:
-            out = torch.empty(
-                (tokens, hidden), dtype=torch.bfloat16, device=scratch_storage.device
-            )
-        if out.device != scratch_storage.device or not out.is_contiguous():
-            raise ValueError("WO output must be contiguous on the scratch device")
-        if out.shape not in ((tokens, hidden), (tokens, hidden, 1)):
-            raise ValueError(
-                "WO output must have shape [tokens, hidden] or [tokens, hidden, 1]"
-            )
-        output = out.as_strided((tokens, hidden, 1), (hidden, 1, tokens * hidden))
+        if out is None and not allocate_output:
+            output = None
+        else:
+            if out is None:
+                out = torch.empty(
+                    (tokens, hidden), dtype=torch.bfloat16, device=scratch_storage.device
+                )
+            if out.device != scratch_storage.device or not out.is_contiguous():
+                raise ValueError("WO output must be contiguous on the scratch device")
+            if out.shape not in ((tokens, hidden), (tokens, hidden, 1)):
+                raise ValueError(
+                    "WO output must have shape [tokens, hidden] or [tokens, hidden, 1]"
+                )
+            output = out.as_strided((tokens, hidden, 1), (hidden, 1, tokens * hidden))
         return _WOProjectionScratchViews(
             x_q=x_q,
             tmp=tmp,

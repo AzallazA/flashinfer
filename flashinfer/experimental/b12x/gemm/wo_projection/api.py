@@ -288,6 +288,7 @@ def quantize_input_b(tmp_trg, *, plan: Plan, out=None):
 
 
 WO_PROJECTION_SUPPORTS_PREQUANTIZED_OUT = True
+WO_PROJECTION_SUPPORTS_SPLIT_WO_AB = True
 
 
 @torch.library.custom_op(
@@ -409,6 +410,360 @@ def run_prequantized_out(
     return out
 
 
+def _single_matrix_parts(
+    values: torch.Tensor,
+    scale_mma: torch.Tensor,
+    scale_rows: torch.Tensor | None,
+    tiled: torch.Tensor | None,
+) -> MXFP8Rows:
+    return MXFP8Rows(
+        values,
+        None if scale_rows is None else scale_rows.view(torch.float8_e8m0fnu),
+        scale_mma.view(torch.float8_e8m0fnu),
+        tiled,
+    )
+
+
+@torch.library.custom_op(
+    "b12x::wo_projection_prequantized_wo_a", mutates_args=("scratch",)
+)
+def _run_prequantized_wo_a(
+    x_q_values: torch.Tensor,
+    x_q_scale_mma: torch.Tensor,
+    wo_a_values: torch.Tensor,
+    wo_a_scale_mma: torch.Tensor,
+    scale_rows_a: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    scratch: torch.Tensor,
+    handle: int,
+) -> None:
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", x_q_values.device)
+    wo_a = _single_matrix_parts(wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a)
+    state.run_prequantized_wo_a(
+        x_q_values=x_q_values,
+        x_q_scale_mma=x_q_scale_mma,
+        wo_a=wo_a,
+        scratch=scratch,
+    )
+
+
+@_run_prequantized_wo_a.register_fake
+def _run_prequantized_wo_a_fake(
+    x_q_values,
+    x_q_scale_mma,
+    wo_a_values,
+    wo_a_scale_mma,
+    scale_rows_a,
+    tiled_a,
+    scratch,
+    handle,
+) -> None:
+    pass
+
+
+def run_prequantized_wo_a(
+    x_q_values: torch.Tensor,
+    x_q_scale_mma: torch.Tensor,
+    wo_a: MXFP8Rows,
+    *,
+    scratch: torch.Tensor,
+    plan: Plan,
+) -> torch.Tensor:
+    """Run ONLY WO-A from pre-quantized MXFP8 into ``scratch`` and return a scratch-backed FX dep token."""
+    scale_rows_a = (
+        None if wo_a.scale_rows is None else wo_a.scale_rows.view(torch.uint8)
+    )
+    _run_prequantized_wo_a(
+        x_q_values,
+        x_q_scale_mma.view(torch.uint8),
+        wo_a.values,
+        wo_a.scale_mma.view(torch.uint8),
+        scale_rows_a,
+        wo_a.values_tiled,
+        scratch,
+        plan.handle,
+    )
+    return scratch[:1]
+
+
+@torch.library.custom_op(
+    "b12x::wo_projection_prequantized_wo_b", mutates_args=("out",)
+)
+def _run_prequantized_wo_b(
+    wo_a_dep: torch.Tensor,
+    wo_b_values: torch.Tensor,
+    wo_b_scale_mma: torch.Tensor,
+    scale_rows_b: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    handle: int,
+) -> None:
+    require_disjoint(
+        out,
+        (
+            wo_a_dep,
+            scratch,
+            wo_b_values,
+            wo_b_scale_mma,
+            scale_rows_b,
+            tiled_b,
+        ),
+        owner="WO prequantized wo_b output",
+    )
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", out.device)
+    q = plan.query
+    wo_b = _single_matrix_parts(wo_b_values, wo_b_scale_mma, scale_rows_b, tiled_b)
+    state.run_prequantized_wo_b(
+        wo_b=wo_b,
+        out=out,
+        scratch=scratch,
+        return_3d=q.return_3d,
+    )
+
+
+@_run_prequantized_wo_b.register_fake
+def _run_prequantized_wo_b_fake(
+    wo_a_dep,
+    wo_b_values,
+    wo_b_scale_mma,
+    scale_rows_b,
+    tiled_b,
+    out,
+    scratch,
+    handle,
+) -> None:
+    pass
+
+
+def run_prequantized_wo_b(
+    wo_a_dep: torch.Tensor,
+    wo_b: MXFP8Rows,
+    *,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    plan: Plan,
+) -> torch.Tensor:
+    """Run ONLY WO-B into ``out`` after ``run_prequantized_wo_a`` (ordered via ``wo_a_dep``)."""
+    scale_rows_b = (
+        None if wo_b.scale_rows is None else wo_b.scale_rows.view(torch.uint8)
+    )
+    _run_prequantized_wo_b(
+        wo_a_dep,
+        wo_b.values,
+        wo_b.scale_mma.view(torch.uint8),
+        scale_rows_b,
+        wo_b.values_tiled,
+        out,
+        scratch,
+        plan.handle,
+    )
+    return out
+
+
+@torch.library.custom_op("b12x::wo_projection_wo_a", mutates_args=("scratch",))
+def _run_wo_a(
+    source: torch.Tensor,
+    wo_a_values: torch.Tensor,
+    wo_a_scale_mma: torch.Tensor,
+    scale_rows_a: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    scratch: torch.Tensor,
+    handle: int,
+) -> None:
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", source.device)
+    wo_a = _single_matrix_parts(wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a)
+    state.run_wo_a(source_tgd=source, wo_a=wo_a, scratch=scratch)
+
+
+@_run_wo_a.register_fake
+def _run_wo_a_fake(
+    source,
+    wo_a_values,
+    wo_a_scale_mma,
+    scale_rows_a,
+    tiled_a,
+    scratch,
+    handle,
+) -> None:
+    pass
+
+
+def run_wo_a(
+    source: torch.Tensor,
+    wo_a: MXFP8Rows,
+    *,
+    scratch: torch.Tensor,
+    plan: Plan,
+) -> torch.Tensor:
+    """Run ONLY plain BF16 WO-A into ``scratch`` and return a scratch-backed FX dep token."""
+    scale_rows_a = (
+        None if wo_a.scale_rows is None else wo_a.scale_rows.view(torch.uint8)
+    )
+    _run_wo_a(
+        source,
+        wo_a.values,
+        wo_a.scale_mma.view(torch.uint8),
+        scale_rows_a,
+        wo_a.values_tiled,
+        scratch,
+        plan.handle,
+    )
+    return scratch[:1]
+
+
+@torch.library.custom_op(
+    "b12x::wo_projection_inv_rope_wo_a", mutates_args=("scratch",)
+)
+def _run_inv_rope_wo_a(
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    wo_a_values: torch.Tensor,
+    wo_a_scale_mma: torch.Tensor,
+    scale_rows_a: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    scratch: torch.Tensor,
+    handle: int,
+) -> None:
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", o.device)
+    q = plan.query
+    wo_a = _single_matrix_parts(wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a)
+    state.run_inv_rope_wo_a(
+        o=o,
+        positions=positions,
+        cos_sin_cache=cos_sin_cache,
+        wo_a=wo_a,
+        heads_per_group=q.heads_per_group,
+        nope_dim=q.nope_dim,
+        rope_dim=q.rope_dim,
+        scratch=scratch,
+    )
+
+
+@_run_inv_rope_wo_a.register_fake
+def _run_inv_rope_wo_a_fake(
+    o,
+    positions,
+    cos_sin_cache,
+    wo_a_values,
+    wo_a_scale_mma,
+    scale_rows_a,
+    tiled_a,
+    scratch,
+    handle,
+) -> None:
+    pass
+
+
+def run_inv_rope_wo_a(
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    wo_a: MXFP8Rows,
+    *,
+    scratch: torch.Tensor,
+    plan: Plan,
+) -> torch.Tensor:
+    """Run ONLY inverse-RoPE WO-A into ``scratch`` and return a scratch-backed FX dep token."""
+    scale_rows_a = (
+        None if wo_a.scale_rows is None else wo_a.scale_rows.view(torch.uint8)
+    )
+    _run_inv_rope_wo_a(
+        o,
+        positions,
+        cos_sin_cache,
+        wo_a.values,
+        wo_a.scale_mma.view(torch.uint8),
+        scale_rows_a,
+        wo_a.values_tiled,
+        scratch,
+        plan.handle,
+    )
+    return scratch[:1]
+
+
+@torch.library.custom_op("b12x::wo_projection_wo_b", mutates_args=("out",))
+def _run_wo_b(
+    wo_a_dep: torch.Tensor,
+    wo_b_values: torch.Tensor,
+    wo_b_scale_mma: torch.Tensor,
+    scale_rows_b: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    handle: int,
+) -> None:
+    require_disjoint(
+        out,
+        (
+            wo_a_dep,
+            scratch,
+            wo_b_values,
+            wo_b_scale_mma,
+            scale_rows_b,
+            tiled_b,
+        ),
+        owner="WO wo_b output",
+    )
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", out.device)
+    q = plan.query
+    wo_b = _single_matrix_parts(wo_b_values, wo_b_scale_mma, scale_rows_b, tiled_b)
+    state.run_wo_b(
+        wo_b=wo_b,
+        out=out,
+        scratch=scratch,
+        return_3d=q.return_3d,
+    )
+
+
+@_run_wo_b.register_fake
+def _run_wo_b_fake(
+    wo_a_dep,
+    wo_b_values,
+    wo_b_scale_mma,
+    scale_rows_b,
+    tiled_b,
+    out,
+    scratch,
+    handle,
+) -> None:
+    pass
+
+
+def run_wo_b(
+    wo_a_dep: torch.Tensor,
+    wo_b: MXFP8Rows,
+    *,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    plan: Plan,
+) -> torch.Tensor:
+    """Run ONLY WO-B into ``out`` after ``run_wo_a`` or ``run_inv_rope_wo_a``."""
+    scale_rows_b = (
+        None if wo_b.scale_rows is None else wo_b.scale_rows.view(torch.uint8)
+    )
+    _run_wo_b(
+        wo_a_dep,
+        wo_b.values,
+        wo_b.scale_mma.view(torch.uint8),
+        scale_rows_b,
+        wo_b.values_tiled,
+        out,
+        scratch,
+        plan.handle,
+    )
+    return out
+
+
+run_inv_rope_wo_b = run_wo_b
+
+
 def prequantized_x_q_views(
     plan: Plan, *, scratch: torch.Tensor, tokens: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -435,6 +790,7 @@ __all__ = [
     "Weights",
     "MXFP8Rows",
     "WO_PROJECTION_SUPPORTS_PREQUANTIZED_OUT",
+    "WO_PROJECTION_SUPPORTS_SPLIT_WO_AB",
     "WoProjectionConfig",
     "WoProjectionQuery",
     "plan",
@@ -442,9 +798,15 @@ __all__ = [
     "bind_inv_rope",
     "run",
     "run_out",
+    "run_wo_a",
+    "run_wo_b",
     "run_inv_rope",
     "run_inv_rope_out",
+    "run_inv_rope_wo_a",
+    "run_inv_rope_wo_b",
     "run_prequantized_out",
+    "run_prequantized_wo_a",
+    "run_prequantized_wo_b",
     "prequantized_x_q_views",
     "supports_prequantized",
     "pack_weights",
