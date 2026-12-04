@@ -180,13 +180,33 @@ def _weight_bytes(query) -> int:
     return query.in_features * query.out_features * elem_bytes
 
 
+def _small_n_excludes_torch(query, weight_bytes: int) -> bool:
+    """Block cuBLASLt 2-kernel split-K on small-N BF16 decode/verify shapes (DN27-7)."""
+    return (
+        query.source_dtype == query.weight_dtype == "bfloat16"
+        and query.out_features <= 512
+        and query.max_rows <= 64
+        and weight_bytes <= (16 << 20)
+    )
+
+
+def _wide_lm_head_excludes_torch(query) -> bool:
+    """Prune cuBLASLt Kernel2 for wide-N LM head M=17..64 when Bf16PrefillKernel is eligible (DN27-8)."""
+    return (
+        _prefill_eligible(query)
+        and query.out_features >= 32768
+        and 17 <= query.max_rows <= 64
+        and query.in_features >= 1024
+    )
+
+
 def default_config(query, device):
     sm_count = _device_sm_count(device)
     weight_bytes = _weight_bytes(query)
-    tc_excludes_torch = (
-        _tc_eligible(query)
-        and query.max_rows <= 16
-        and weight_bytes <= (128 << 20)
+    small_n_no_torch = _small_n_excludes_torch(query, weight_bytes)
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query)
+    tc_excludes_torch = _tc_eligible(query) and (
+        (query.max_rows <= 16 and weight_bytes <= (128 << 20)) or small_n_no_torch
     )
     if tc_excludes_torch:
         n_blocks = (query.out_features + 15) // 16
@@ -235,10 +255,17 @@ def default_config(query, device):
                 return GemvConfig(backend="tc", split_k=best_sk)
         if 1 in tc_splits and query.max_rows > 8:
             return GemvConfig(backend="tc", split_k=1)
+    if wide_lm_no_torch:
+        if query.in_features % 128 == 0:
+            opt_tile = (
+                (48, 64, 128, 3, 2) if query.max_rows <= 48 else (64, 64, 128, 4, 2)
+            )
+            return GemvConfig(backend="prefill", prefill_tile=opt_tile)
+        return GemvConfig(backend="prefill", prefill_tile=None)
     if (
         bf16_gemv_large_m_opt_enabled()
         and _prefill_eligible(query)
-        and query.max_rows >= 24
+        and query.max_rows >= 17
         and query.max_rows % 16 != 0
         and query.out_features >= 8192
         and query.in_features >= 1024
@@ -248,7 +275,12 @@ def default_config(query, device):
             (48, 64, 128, 3, 2) if query.max_rows <= 48 else (64, 64, 128, 4, 2)
         )
         return GemvConfig(backend="prefill", prefill_tile=opt_tile)
-    if _torch_eligible(query) and query.max_rows > 8 and not tc_excludes_torch:
+    if (
+        _torch_eligible(query)
+        and query.max_rows > 8
+        and not tc_excludes_torch
+        and not small_n_no_torch
+    ):
         return GemvConfig(backend="torch")
     n_tiles = (query.out_features + 63) // 64
     minimum_mma_rows = 24 if n_tiles >= 64 else ((64 + n_tiles - 1) // n_tiles) * 32
@@ -420,8 +452,11 @@ def _parameters(query, device):
         else 0
     )
 
+    small_n_no_torch = _small_n_excludes_torch(query, weight_bytes)
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query)
+    small_n_mid_m_tc_fallback = small_n_no_torch and query.max_rows > 32
     prefill_large = (
-        query.max_rows >= 24
+        query.max_rows >= 17
         and query.out_features >= 8192
         and query.in_features >= 1024
     )
@@ -439,28 +474,24 @@ def _parameters(query, device):
             "prefill_tile": prefill_tiles,
         },
         predicates=(eligible,),
-        # Large-N prefill projections (M >= 24, N >= 8192, K >= 1024) expose
+        # Large-N prefill projections (M >= 17, N >= 8192, K >= 1024) expose
         # compact tk=128 TMA configs alongside torch; smaller shapes prune the
-        # legacy tk=64 prefill kernel outside audit. Likewise, for
-        # small-M decode shapes (M <= 16, weight_bytes <= 128 MiB L2) where
-        # single-launch TC-GEMV is eligible, hot-L2 benchmarking over-favors
+        # legacy tk=64 prefill kernel outside audit (except small-N M=33..64
+        # where cuBLASLt split-K is blocked and tc_gemv max_rows=32 is exceeded).
+        # Likewise, for small-M decode shapes (M <= 16, weight_bytes <= 128 MiB L2)
+        # where single-launch TC-GEMV is eligible, hot-L2 benchmarking over-favors
         # cuBLASLt two-kernel split-K which is slower in cold DRAM across
-        # model layers (e.g., N=8192/12288/12448 projections fit in L2 when
-        # raced in isolation but stream from DRAM in live decode).  Weights
-        # exceeding L2 (>128 MiB, e.g., lm_head) already race cold-DRAM.
-        # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM.
-        # Similarly, on >=96-SM GPUs (e.g. RTX PRO 5000 110 SMs, RTX PRO 6000
-        # 188 SMs), DRAM-bound weights (>=1 MiB) need at least 96 CTAs when
-        # using split-K (`split_k > 1`) to hide GDDR7 latency; hot-L2 tuning
-        # otherwise picks under-occupied split_k (e.g. 42 CTAs for N=336 or
-        # 48 CTAs for N=384). Single-launch `split_k == 1` is exempt because
-        # it avoids the extra `cuMemsetD32Async` + gmem partial reduction.
-        # Conversely, when n_blocks >= 96 (N >= 1536), split_k=1 already fills
-        # DRAM bandwidth in a single kernel launch without atomic partial
-        # reduction traffic, which hot-L2 tuning can otherwise lose to split_k>1.
+        # model layers. Small-N shapes (N <= 512, M <= 64, weight <= 16 MiB) also
+        # block cuBLASLt 2-kernel split-K (DN27-7). For wide LM head shapes
+        # (N >= 32768, 17 <= M <= 64) when Bf16PrefillKernel is eligible, cuBLASLt
+        # Kernel2 is pruned (DN27-8).
         efficiency_predicates=(
             lambda choice: (
-                (choice["backend"] != "mma" or _mma_preferred(query))
+                (
+                    choice["backend"] != "mma"
+                    or _mma_preferred(query)
+                    or small_n_mid_m_tc_fallback
+                )
                 and (
                     choice["backend"] != "prefill"
                     or (
@@ -471,12 +502,19 @@ def _parameters(query, device):
                             else choice["prefill_tile"] is None
                         )
                     )
+                    or (small_n_mid_m_tc_fallback and choice["prefill_tile"] is None)
                 )
                 and not (
                     choice["backend"] == "torch"
-                    and _tc_eligible(query)
-                    and query.max_rows <= 16
-                    and weight_bytes <= (128 << 20)
+                    and (
+                        (
+                            _tc_eligible(query)
+                            and query.max_rows <= 16
+                            and weight_bytes <= (128 << 20)
+                        )
+                        or small_n_no_torch
+                        or wide_lm_no_torch
+                    )
                 )
                 and not (
                     choice["backend"] == "tc"
@@ -532,7 +570,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=26,
+    candidate_contract_version=27,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
