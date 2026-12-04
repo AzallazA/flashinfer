@@ -375,6 +375,7 @@ def _multiquery_dispatch_plan(
     from .mxfp4 import (
         _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP,
         dsa_indexer_min_keys_per_cta,
+        multiquery_merge_splits,
         weighted_multiquery_grid,
     )
 
@@ -393,6 +394,11 @@ def _multiquery_dispatch_plan(
             num_requests,
             base_ctas,
         )
+    if not hierarchical:
+        merge_splits = multiquery_merge_splits(
+            query.max_q_rows, eff_ctas, device.identity.sm_count
+        )
+        return eff_ctas, weighted_split, launch_ctas, merge_splits
     p1_splits = 1
     if hierarchical and not weighted_split:
         num_groups = (
@@ -447,13 +453,13 @@ def workspace_layout(caps, query, config, device):
             from .mxfp4 import multiquery_scratch_shapes
 
             q_tile, ctas = mq_dense
-            eff_ctas, _, _, _ = _multiquery_dispatch_plan(
+            eff_ctas, _, _, merge_splits = _multiquery_dispatch_plan(
                 query, device, q_tile, ctas, hierarchical=False
             )
             shapes = {
                 name: (shape, dtype)
                 for name, (dtype, shape) in multiquery_scratch_shapes(
-                    rows, eff_ctas
+                    rows, eff_ctas, merge_splits=merge_splits
                 ).items()
             }
         else:
@@ -777,6 +783,7 @@ def _compile_multiquery_dense(
     use_pdl: bool = False,
     weighted_split: bool = False,
     launch_ctas: int = 0,
+    merge_splits: int = 1,
 ):
     from .mxfp4 import (
         MultiQueryFusedMXFP4,
@@ -796,6 +803,7 @@ def _compile_multiquery_dense(
         prefilter=prefilter,
         weighted_split=weighted_split,
         launch_ctas=launch_ctas,
+        merge_splits=merge_splits,
     )
     dtypes = (
         Uint8,
@@ -822,8 +830,9 @@ def _compile_multiquery_dense(
         int(min_keys_per_cta),
         bool(obj.weighted_split),
         int(obj.launch_ctas),
+        int(obj.merge_splits_active),
     )
-    merge_spec_key = (*base_key, bool(prefilter))
+    merge_spec_key = (*base_key, bool(prefilter), int(obj.merge_splits_active))
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -837,7 +846,7 @@ def _compile_multiquery_dense(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 15, local_spec_key
+            "attention.indexer.mxfp4_multiquery_local", 16, local_spec_key
         ),
     )
     merge = None
@@ -848,7 +857,7 @@ def _compile_multiquery_dense(
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_multiquery_merge", 10, merge_spec_key
+                "attention.indexer.mxfp4_multiquery_merge", 11, merge_spec_key
             ),
         )
     return local, merge
@@ -940,7 +949,7 @@ def _compile_multiquery_hierarchical(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 16, local_spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 17, local_spec_key
         ),
     )
     merge_expand = b12x_compile(
@@ -1027,6 +1036,7 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
     from .mxfp4 import (
         dsa_hier_prefilter_enabled,
         dsa_indexer_min_keys_per_cta,
+        dsa_mq_merge_split_enabled,
         dsa_straggler_balance_enabled,
     )
 
@@ -1039,6 +1049,7 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_fused_self_reset_enabled(),
         dsa_straggler_balance_enabled(),
         dsa_hier_merge_p1_splits(),
+        dsa_mq_merge_split_enabled(),
     )
 
 
@@ -1107,7 +1118,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 sort = _compile("sort", (2048, True), ordinal)
         elif mq_dense is not None:
             q_tile, _ = mq_dense
-            eff_ctas, weighted_split, launch_ctas, _ = mq_dispatch
+            eff_ctas, weighted_split, launch_ctas, merge_splits = mq_dispatch
             local, merge = _compile_multiquery_dense(
                 query,
                 q_tile,
@@ -1116,6 +1127,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 use_pdl=use_pdl,
                 weighted_split=weighted_split,
                 launch_ctas=launch_ctas,
+                merge_splits=merge_splits,
             )
         else:
             from .kernel import _to_kernel_tensor
