@@ -411,6 +411,10 @@ def query_from_metadata(
         "variants": variants,
     }
     payload_ready_max_blocks = int(getattr(runtime, "_payload_ready_max_blocks", 36))
+    from .pcie_oneshot import pcie_oneshot_wide_exempt_packs
+    exempt_packs = pcie_oneshot_wide_exempt_packs()
+    if exempt_packs > 0 and int(launcher.get("size_packs", 0)) >= exempt_packs:
+        payload_ready_max_blocks = max(payload_ready_max_blocks, 36)
     if payload_ready_max_blocks != 36:
         setup["payload_ready_max_blocks"] = payload_ready_max_blocks
     return PcieQuery(
@@ -536,6 +540,10 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         "variants": variants,
     }
     payload_ready_max_blocks = int(getattr(runtime, "_payload_ready_max_blocks", 36))
+    from .pcie_oneshot import pcie_oneshot_wide_exempt_packs
+    exempt_packs = pcie_oneshot_wide_exempt_packs()
+    if exempt_packs > 0 and int(launcher.get("size_packs", 0)) >= exempt_packs:
+        payload_ready_max_blocks = max(payload_ready_max_blocks, 36)
     if payload_ready_max_blocks != 36:
         setup["payload_ready_max_blocks"] = payload_ready_max_blocks
     return PcieQuery(
