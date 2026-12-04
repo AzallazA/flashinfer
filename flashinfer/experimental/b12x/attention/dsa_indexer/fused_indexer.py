@@ -1252,20 +1252,6 @@ def _resolve_fused_batch_slack(
     return _BATCH_SLACK
 
 
-def dsa_fused_indexer_compact_smem_enabled() -> bool:
-    """Return True when ``DSAFusedIndexerKernel`` uses compact SMEM layout (<= 49,152 B).
-
-    Guarded by ``B12X_DSA_FUSED_INDEXER_COMPACT_SMEM`` (default ``"1"``).
-    Drops dead 16 KiB ``wide_hist`` buffers on 8-bit MXFP4 cooperative merges
-    and packs scalar/placeholder fields to 16 B alignment in compact mode,
-    trimming SMEM from 50,176 B down to 31,232 B (47,104 B for 16-bit merge)
-    to unlock 2+ CTAs/SM = 1 wave at M=47 on SM120.
-    """
-    return os.environ.get(
-        "B12X_DSA_FUSED_INDEXER_COMPACT_SMEM", "1"
-    ).strip().lower() not in ("0", "false", "off", "no")
-
-
 @lru_cache(maxsize=64)
 def _fused_indexer_shared_storage_cls(
     padded_q_heads: int,
@@ -1278,7 +1264,6 @@ def _fused_indexer_shared_storage_cls(
     score_batch_tiles: int = 1,
     compact: bool = False,
     preserve_histogram: bool = False,
-    tight_layout: bool = False,
 ):
     class SharedStorage:
         pass
@@ -1290,49 +1275,11 @@ def _fused_indexer_shared_storage_cls(
             1024 if full_page else 16,
         ]
 
-    def _i32(n, align=128):
-        return cute.struct.Align[cute.struct.MemRange[cutlass.Int32, int(n)], align]
+    def _i32(n):
+        return cute.struct.Align[cute.struct.MemRange[cutlass.Int32, int(n)], 128]
 
-    def _f32(n, align=128):
-        return cute.struct.Align[cute.struct.MemRange[cutlass.Float32, int(n)], align]
-
-    if compact and tight_layout:
-        # Put 1024B-aligned histogram pages first (0 B leading gap when preserved),
-        # and pack 1-element dummy & scalar fields at 16B alignment (reclaiming
-        # > 2.3 KiB of pure padding even with preserve_histogram=True).
-        annotations = {
-            "k_page": _u8_page(histogram=True),
-            "k_page_perm": _u8_page(histogram=True),
-            "hist0": _i32(384 * selection_groups),
-            "hist1": _i32(384 * selection_groups),
-            "out_idx": _i32(int(topk) * selection_groups),
-            "coop_suffix": _i32(int(_RADIX)),
-            "cand0": _i32(cands),
-            "cand1": _i32(cands),
-            "carry0_values": _f32(int(carry_cap)),
-            "carry0_gindex": _i32(int(carry_cap)),
-            "carry1_values": _f32(int(topk) * selection_groups),
-            "carry1_gindex": _i32(int(topk) * selection_groups),
-            "mbar_ptr_k": cute.struct.MemRange[cutlass.Int64, 1],
-            "q_bytes": cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, 1], 16],
-            "weights": _f32(1, align=16),
-            "k_page3": _u8_page(),
-            "scales": _f32(1, align=16),
-            "partial_logits": _f32(1, align=16),
-            "partial_logits2": _f32(1, align=16),
-            "counter": _i32(selection_groups, align=16),
-            "thr_id": _i32(selection_groups, align=16),
-            "ni0": _i32(1, align=16),
-            "ni1": _i32(1, align=16),
-            "last_rem": _i32(selection_groups, align=16),
-            "relay": _i32(max(2, selection_groups), align=16),
-            "coop_scalars": cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint32, 8], 16
-            ],
-            "coop_counters": _i32(2, align=16),
-        }
-        SharedStorage.__annotations__ = annotations
-        return cute.struct(SharedStorage)
+    def _f32(n):
+        return cute.struct.Align[cute.struct.MemRange[cutlass.Float32, int(n)], 128]
 
     annotations = {
         # --- scorer fields (mirror _paged_indexer_shared_storage_cls) ---
@@ -2893,7 +2840,6 @@ class DSAFusedIndexerKernel:
         mxfp4_score_passes: int = 1,
         mxfp4_coop_residency: int = 1,
         mxfp4_compact_shared: bool = False,
-        mxfp4_compact_smem_v2: bool | None = None,
         self_reset: bool | None = None,
     ):
         self_reset = bool(
@@ -2902,15 +2848,6 @@ class DSAFusedIndexerKernel:
                 dsa_fused_self_reset_enabled()
                 if self_reset is None
                 else bool(self_reset)
-            )
-        )
-        mxfp4_compact_smem_v2 = bool(
-            mxfp4
-            and mxfp4_compact_shared
-            and (
-                dsa_fused_indexer_compact_smem_enabled()
-                if mxfp4_compact_smem_v2 is None
-                else bool(mxfp4_compact_smem_v2)
             )
         )
         state_reset_pdl = bool(state_reset_pdl) and not self_reset
@@ -2945,7 +2882,6 @@ class DSAFusedIndexerKernel:
         self.mxfp4_score_passes = int(mxfp4_score_passes) if self.mxfp4 else 1
         self.coop_resident_blocks = int(mxfp4_coop_residency) if self.mxfp4 else 1
         self.mxfp4_compact_shared = self.mxfp4 and bool(mxfp4_compact_shared)
-        self.mxfp4_compact_smem_v2 = bool(mxfp4_compact_smem_v2)
         if self.mxfp4:
             if self.radix_threads not in (512, 1024):
                 raise ValueError("MXFP4 block size must be 512 or 1024 threads")
@@ -3203,15 +3139,6 @@ class DSAFusedIndexerKernel:
         ) * self.state_words_per_group
 
     def _get_shared_storage_cls(self):
-        preserve_hist = (
-            self.mxfp4_compact_shared
-            and self.coop_merge_possible
-            and (
-                (self.mxfp4_merge_bits == 16)
-                if self.mxfp4_compact_smem_v2
-                else True
-            )
-        )
         return _fused_indexer_shared_storage_cls(
             self.padded_q_heads,
             self.tokens_per_work,
@@ -3222,8 +3149,7 @@ class DSAFusedIndexerKernel:
             self.selection_groups,
             self.mxfp4_score_batch_tiles,
             compact=self.mxfp4_compact_shared,
-            preserve_histogram=preserve_hist,
-            tight_layout=self.mxfp4_compact_smem_v2,
+            preserve_histogram=self.mxfp4_compact_shared and self.coop_merge_possible,
         )
 
     @cute.jit
@@ -5436,18 +5362,15 @@ class DSAFusedIndexerKernel:
                     )
                 cute.arch.cp_async_wait_group(0)
                 wide_hist_addr = k_page_base_addr
-                if cutlass.const_expr(not self.mxfp4):
-                    for hist_pass in cutlass.range_constexpr(
-                        1024 // self.radix_threads
-                    ):
-                        st_shared_v4_u32(
-                            wide_hist_addr
-                            + (tx + Int32(hist_pass * self.radix_threads)) * Int32(16),
-                            Uint32(0),
-                            Uint32(0),
-                            Uint32(0),
-                            Uint32(0),
-                        )
+                for hist_pass in cutlass.range_constexpr(1024 // self.radix_threads):
+                    st_shared_v4_u32(
+                        wide_hist_addr
+                        + (tx + Int32(hist_pass * self.radix_threads)) * Int32(16),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
                 if tx < Int32(_RADIX):
                     s_hist0[tx] = Int32(0)
                 cute.arch.sync_threads()
