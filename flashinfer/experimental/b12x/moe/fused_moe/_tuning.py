@@ -1379,6 +1379,7 @@ def _tuning_parameters(query, device):
         extra_values["dynamic_tile_m"] = (128,)
         if query.prequantized_input:
             extra_values["route_planner"] = ("triton",)
+            extra_values["max_active_clusters"] = (None,)
     elif not query.csf_inline_scales:
         extra_values["csf_inline_phase2"] = (False,)
     return ParameterSpace.create(
@@ -1507,7 +1508,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=85,
+    candidate_contract_version=86,
     knobs=(
         Knob(
             name="backend",

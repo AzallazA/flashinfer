@@ -113,7 +113,10 @@ def test_pf25_4_w4a8_prefill_csf_inline_env_and_tuning(monkeypatch):
     configs_off = [cfg for _, cfg in _tuning.TUNING.choices(q, _sm120_device())]
     assert configs_off
     assert all(
-        (not c.csf_inline_scales) and c.csf_inline_phase2 and c.dynamic_tile_m == 128
+        (not c.csf_inline_scales)
+        and c.csf_inline_phase2
+        and c.dynamic_tile_m == 128
+        and c.max_active_clusters is None
         for c in configs_off
     )
 
