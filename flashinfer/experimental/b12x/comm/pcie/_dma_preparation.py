@@ -173,8 +173,10 @@ class _DmaExecutionState:
     def release_all_gather_scratch(self):
         return self.runtime._release_prepared_all_gather_scratch(state=self)
 
-    def run_reduce_scatter(self, inp, *, out=None):
-        return self.runtime._run_prepared_reduce_scatter(inp, out=out, state=self)
+    def run_reduce_scatter(self, inp, *, out=None, piece_slice=None):
+        return self.runtime._run_prepared_reduce_scatter(
+            inp, out=out, state=self, piece_slice=piece_slice
+        )
 
     def run_all_to_all(self, inp, *, out=None):
         return self.runtime._run_prepared_all_to_all(inp, out=out, state=self)
