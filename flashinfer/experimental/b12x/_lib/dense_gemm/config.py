@@ -416,7 +416,7 @@ def _dense_gemm_policy_for(
         and tile_k == 64
         and expected_m is not None
         and expected_m >= 1024
-        and k >= 2048
+        and k >= 1280
     )
     if high_sm_bk64_unroll:
         use_large_m_unroll = True

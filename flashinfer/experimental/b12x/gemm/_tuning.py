@@ -1,5 +1,7 @@
 """Native three-dimensional dense GEMM host launch contract."""
 
+import os
+
 import b12x._lib.utils.dtypes as _module__lib_utils_dtypes
 
 
@@ -837,6 +839,40 @@ def _parameters(query, device):
             )
         )
 
+    def bk64_force_unroll(p):
+        # Wave 26 PF26-5: On SM120 high-SM wide-M MXFP8 prefill (M >= 3072,
+        # K >= 1280, N >= 4096, tile=(128,128,64)), large_m_unroll=True yields
+        # reg=130 vs reg=157 for False (-23.3 us/call on DG_o1280 q_b_proj).
+        if os.environ.get("B12X_DENSE_GEMM_BK64_FORCE_UNROLL", "1").strip().lower() in (
+            "0",
+            "false",
+            "off",
+            "no",
+        ):
+            return True
+        if (
+            query.recipe != "mxfp8"
+            or query.batch != 1
+            or query.max_rows < 3072
+            or query.in_features < 1280
+            or query.out_features < 4096
+            or (
+                device is not None
+                and _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
+                    device.sm_count
+                )
+            )
+        ):
+            return True
+        if (
+            p["tile_m"] == 128
+            and p["tile_n"] == 128
+            and p["tile_k"] == 64
+            and not p["swap_ab"]
+        ):
+            return p["large_m_unroll"] is True
+        return True
+
     constrained = not query.overrides and query.batch == 1
     return ParameterSpace.create(
         TUNING.knobs,
@@ -850,7 +886,12 @@ def _parameters(query, device):
         )
         if constrained
         else (valid_split_k, dependent_loads),
-        efficiency_predicates=(bounded_row_padding, narrow_output_swap, reuse_rows)
+        efficiency_predicates=(
+            bounded_row_padding,
+            narrow_output_swap,
+            reuse_rows,
+            bk64_force_unroll,
+        )
         if constrained
         else (),
     )
@@ -876,7 +917,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=45,
+    candidate_contract_version=46,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

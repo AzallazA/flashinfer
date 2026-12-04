@@ -1375,7 +1375,14 @@ def _tuning_parameters(query, device):
         and not moe_w4a8_prefill_csf_inline_enabled()
     ):
         extra_values["csf_inline_scales"] = (False,)
-        extra_values["csf_inline_phase2"] = (True,)
+        # Wave 26 PF26-5: allow csf_inline_phase2=False (reg=232) to participate
+        # in tuning at M=3072..6144 (fixing 64K prefill), while keeping wide-M
+        # (M > 6144, e.g. M=9216) locked to Phase-2 inline CSF + max_active_clusters=None
+        # (preserving Wave 25 v5 e1c9d28a).
+        if query.num_tokens <= 6144:
+            extra_values["csf_inline_phase2"] = (False, True)
+        else:
+            extra_values["csf_inline_phase2"] = (True,)
         extra_values["dynamic_tile_m"] = (128,)
         if query.prequantized_input:
             extra_values["route_planner"] = ("triton",)
@@ -1508,7 +1515,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=86,
+    candidate_contract_version=87,
     knobs=(
         Knob(
             name="backend",
