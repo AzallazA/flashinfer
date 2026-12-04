@@ -79,6 +79,8 @@ def _lower_native(query, config, device):
     route = query.operation
     if config.backend == "tf32_fused":
         return _NativeLaunch("tf32_fused")
+    if config.backend == "tf32_gram_proj":
+        return _NativeLaunch("tf32_gram_proj")
     if query.operation == "pre" and query.lagged_mix and config.backend == "tf32_tma":
         route = "lagged_tf32"
     elif route == "post_pre" and config.lagged_prepare:
@@ -289,10 +291,12 @@ def _fake_operands(query_payload, ordinal, fused_splits=0):
 
 
 def _lagged_prefill_y_fused(query, native):
-    return query.lagged_mix and native.route in ("tf32", "lagged_tf32")
+    return query.lagged_mix and native.route in ("tf32", "tf32_gram_proj", "lagged_tf32")
 
 
 def _prefill_fuse_proj_enabled(query, native) -> bool:
+    if native.route == "tf32_gram_proj":
+        return query.operation == "post_pre" and query.hidden_size % 64 == 0
     if (
         native.route != "tf32"
         or query.operation != "post_pre"
@@ -300,7 +304,7 @@ def _prefill_fuse_proj_enabled(query, native) -> bool:
     ):
         return False
     raw = str(query.controls.get("B12X_MHC_PREFILL_FUSE_PROJ", "0")).strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    return raw not in ("0", "false", "no", "off", "auto", "race")
 
 
 @program_cache(scope="preparation")
@@ -386,7 +390,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 partials=partials,
                 out=out,
             )
-            if native.route in ("tf32", "bf16_tma", "bf16_mma"):
+            if native.route in ("tf32", "tf32_gram_proj", "bf16_tma", "bf16_mma"):
                 gram_args = dict(args)
                 if _lagged_prefill_y_fused(query, native):
                     gram_args.update(
@@ -492,7 +496,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                     partials_per_cta=native.partials_per_cta,
                 )
             else:
-                lagged_y_fused = native.route == "tf32"
+                lagged_y_fused = native.route in ("tf32", "tf32_gram_proj")
                 post_pre_programs(
                     mix if (config.lagged_prepare or lagged_y_fused) else None,
                     y if (config.lagged_prepare or lagged_y_fused) else None,
@@ -559,7 +563,14 @@ def _projection_options(config):
 
 
 def _finalize_options(query, config, native):
-    compact = native.route in ("tf32", "bf16_tma", "bf16_mma", "block_m", "compact")
+    compact = native.route in (
+        "tf32",
+        "tf32_gram_proj",
+        "bf16_tma",
+        "bf16_mma",
+        "block_m",
+        "compact",
+    )
     fuse_proj = _prefill_fuse_proj_enabled(query, native)
     return dict(
         rms_eps=query.rms_eps,
@@ -586,7 +597,15 @@ def _lagged_finalize_options(query, config, native):
         norm_eps=query.norm_eps,
         fuse_norm=query.has_norm_weight,
         compact_partials=native.route
-        in ("lagged_tf32", "tf32", "bf16_tma", "bf16_mma", "block_m", "compact"),
+        in (
+            "lagged_tf32",
+            "tf32",
+            "tf32_gram_proj",
+            "bf16_tma",
+            "bf16_mma",
+            "block_m",
+            "compact",
+        ),
         compact_projection_splits=1
         if fuse_proj
         else (
@@ -603,7 +622,7 @@ def _lagged_finalize_options(query, config, native):
 def _post_pre_primary(query, config, native, programs):
     from . import _kernels as kernels
 
-    if native.route in ("tf32", "bf16_tma", "bf16_mma"):
+    if native.route in ("tf32", "tf32_gram_proj", "bf16_tma", "bf16_mma"):
         gram_fused = _lagged_prefill_y_fused(query, native)
         if _prefill_fuse_proj_enabled(query, native):
             gram = partial(

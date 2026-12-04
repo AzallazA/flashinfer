@@ -200,7 +200,50 @@ def _tf32_eligible(query):
     )
 
 
+def _gram_proj_eligible(query: MhcQuery) -> bool:
+    return (
+        _tf32_eligible(query)
+        and query.operation == "post_pre"
+        and query.hidden_size % 64 == 0
+    )
+
+
+def _gram_proj_config() -> MhcConfig:
+    return MhcConfig(
+        backend="tf32_gram_proj",
+        projection_tile_m=32,
+        projection_tile_n=24,
+        projection_tile_k=128,
+        projection_num_stages=2,
+        projection_num_m_warps=2,
+        projection_num_n_warps=3,
+        projection_k_splits=1,
+    )
+
+
+def _gram_proj_mode(query: MhcQuery) -> str:
+    raw = query.controls.get("B12X_MHC_PREFILL_FUSE_PROJ")
+    if raw is None:
+        return "race"
+    norm = str(raw).strip().lower()
+    if norm in ("", "auto", "race"):
+        return "race"
+    if norm in ("0", "false", "no", "off"):
+        return "off"
+    if norm in ("1", "true", "yes", "on", "only", "force"):
+        return "force"
+    raise ValueError(
+        f"unsupported B12X_MHC_PREFILL_FUSE_PROJ value {raw!r}; expected auto/0/1"
+    )
+
+
 def _default_config(query, device):
+    if (
+        _gram_proj_mode(query) == "force"
+        and _gram_proj_eligible(query)
+        and _tf32_pin(query) is not False
+    ):
+        return _gram_proj_config()
     if _fused_eligible(query) and _tf32_pin(query) is None:
         if query.lagged_mix and (
             not _tf32_eligible(query) or query.max_tokens < _LAGGED_TMA_MIN_TOKENS
@@ -262,7 +305,7 @@ def _validate(
         if field not in ("backend", "lagged_prepare")
     ):
         raise TypeError("projection geometry fields must be integers")
-    if config.backend not in {"native", "tf32_tma", "tf32_fused"}:
+    if config.backend not in {"native", "tf32_tma", "tf32_fused", "tf32_gram_proj"}:
         raise ValueError(f"unsupported mHC backend {config.backend!r}")
     if type(config.lagged_prepare) is not bool:
         raise TypeError("lagged_prepare must be a boolean")
@@ -272,6 +315,16 @@ def _validate(
         raise ValueError("partials_per_cta must be in [1, 25]")
     if not config.lagged_prepare and config.partials_per_cta != 4:
         raise ValueError("partial grouping requires the fused lagged producer")
+    if config.backend == "tf32_gram_proj":
+        if not _gram_proj_eligible(query):
+            raise ValueError(
+                "tf32_gram_proj requires post_pre mHC with norm and hidden_size % 64 == 0"
+            )
+        if config != _gram_proj_config():
+            raise ValueError(
+                "tf32_gram_proj requires its canonical fused Gram+Proj geometry"
+            )
+        return
     if config.backend == "tf32_fused":
         total_steps = query.hidden_size // 32
         if (
@@ -448,19 +501,36 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
     total_k = _MHC_MULT * query.hidden_size
     tf32 = _tf32_eligible(query)
     pin = _tf32_pin(query)
+    gram_proj_mode = _gram_proj_mode(query)
+    gram_proj_ok = _gram_proj_eligible(query) and gram_proj_mode != "off"
     if _fused_eligible(query) and pin is None:
         if query.lagged_mix:
             backends = ("tf32_fused",)
             if tf32 and query.max_tokens >= _LAGGED_TMA_MIN_TOKENS:
                 backends += ("tf32_tma",)
+                if gram_proj_ok:
+                    backends += ("tf32_gram_proj",)
         elif query.max_tokens >= _TF32_MIN_TOKENS:
             backends = ("native", "tf32_fused")
+            if gram_proj_ok:
+                backends += ("tf32_gram_proj",)
         else:
             backends = ("native",)
     else:
         backends = ("native", "tf32_tma") if tf32 else ("native",)
+        if tf32 and gram_proj_ok and query.max_tokens >= _TF32_MIN_TOKENS:
+            backends += ("tf32_gram_proj",)
         if tf32 and pin is not None:
-            backends = ("tf32_tma",) if pin else ("native",)
+            if pin:
+                backends = (
+                    ("tf32_tma", "tf32_gram_proj")
+                    if gram_proj_ok and query.max_tokens >= _TF32_MIN_TOKENS
+                    else ("tf32_tma",)
+                )
+            else:
+                backends = ("native",)
+    if gram_proj_mode == "force" and _gram_proj_eligible(query) and pin is not False:
+        backends = ("tf32_gram_proj",)
     partials = query.controls.get("B12X_MHC_PARTIALS_PER_CTA")
     values = {
         "backend": backends,
@@ -644,6 +714,8 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
 
 
 def _materialize_tuning(query, device, choice):
+    if choice["backend"] == "tf32_gram_proj":
+        return _gram_proj_config()
     if choice["backend"] == "tf32_fused":
         return _fused_config(query, choice["fused_tile_m"], choice["fused_k_splits"])
     values = dict(choice)
@@ -658,7 +730,7 @@ def _materialize_tuning(query, device, choice):
 TUNING = TuningContract(
     component_id="norm.mhc",
     query_schema_version=23,
-    config_schema_version=22,
+    config_schema_version=23,
     query_fields=frozenset(MhcQuery.__dataclass_fields__),
     config_fields=frozenset(MhcConfig.__dataclass_fields__),
     encode_query=_encode,
@@ -667,11 +739,11 @@ TUNING = TuningContract(
     default_config=_default_config,
     validate_query=_validate_query,
     validate_config=_validate,
-    candidate_contract_version=39,
+    candidate_contract_version=40,
     knobs=(
         Knob(
             name="backend",
-            values=("native", "tf32_tma", "tf32_fused"),
+            values=("native", "tf32_tma", "tf32_fused", "tf32_gram_proj"),
             binding=ParameterBinding.COMPILE,
         ),
         Knob(
