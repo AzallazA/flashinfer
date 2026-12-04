@@ -3137,6 +3137,8 @@ class MultiQueryFusedMXFP4:
 
         use_weighted = cutlass.Boolean(False)
         assigned_ctas = Int32(0)
+        group_start = Int32(0)
+        group_end = Int32(0)
         if cutlass.const_expr(self.q_tile <= 6):
             use_req_aligned = (
                 (request_mode == Int32(2))
@@ -3169,13 +3171,25 @@ class MultiQueryFusedMXFP4:
                         max_req_ctas=self.ctas,
                         min_keys_per_cta=self.min_keys_per_cta,
                     )
-            if use_weighted:
-                if group >= Int32(0):
-                    group_start = Int32(request_meta[group])
-                    group_end = cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
+                    if group >= Int32(0):
+                        group_start = Int32(request_meta[group])
+                        group_end = cutlass.min(
+                            Int32(request_meta[group + Int32(1)]), rows
+                        )
+                    else:
+                        group_start = Int32(0)
+                        group_end = Int32(0)
                 else:
-                    group_start = Int32(0)
-                    group_end = Int32(0)
+                    group_start = (
+                        Int32(request_meta[group])
+                        if use_req_aligned
+                        else group * Int32(self.q_tile)
+                    )
+                    group_end = (
+                        cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
+                        if use_req_aligned
+                        else cutlass.min(group_start + Int32(self.q_tile), rows)
+                    )
             else:
                 group_start = (
                     Int32(request_meta[group])
@@ -3232,9 +3246,26 @@ class MultiQueryFusedMXFP4:
             max_extent = Int32(0)
             for ql in cutlass.range(actual_q, unroll=1):
                 max_extent = cutlass.max(max_extent, Int32(q_extents[ql]))
+            eff_ctas = Int32(1)
             if cutlass.const_expr(self.ctas > 1):
-                if use_weighted:
-                    eff_ctas = assigned_ctas
+                if cutlass.const_expr(self.weighted_split):
+                    if use_weighted:
+                        eff_ctas = assigned_ctas
+                    else:
+                        eff_cap = Int32(self.ctas)
+                        if cutlass.const_expr(self.min_keys_per_cta < 2048):
+                            if num_groups <= Int32(2):
+                                eff_cap = cutlass.min(
+                                    eff_cap, Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+                                )
+                        eff_ctas = cutlass.max(
+                            Int32(1),
+                            cutlass.min(
+                                eff_cap,
+                                (max_extent + Int32(self.min_keys_per_cta - 1))
+                                // Int32(self.min_keys_per_cta),
+                            ),
+                        )
                 else:
                     eff_cap = Int32(self.ctas)
                     if cutlass.const_expr(self.min_keys_per_cta < 2048):
@@ -3250,8 +3281,6 @@ class MultiQueryFusedMXFP4:
                             // Int32(self.min_keys_per_cta),
                         ),
                     )
-            else:
-                eff_ctas = Int32(1)
 
             if partition >= eff_ctas:
                 if cutlass.const_expr(self.ctas > 1):

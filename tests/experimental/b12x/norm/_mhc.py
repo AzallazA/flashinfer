@@ -6,7 +6,7 @@ import torch
 
 from b12x.norm import mhc
 from b12x.norm.mhc import _impl
-from b12x.norm.mhc._tuning import TUNING, _fused_config
+from b12x.norm.mhc._tuning import TUNING, _fused_config, _gram_proj_config
 from b12x.preparation import FrozenMapping, PreparedCall
 
 
@@ -57,6 +57,8 @@ def declaration(
             )
         if backend == "tf32_fused":
             config = _fused_config(plan.query, fused_tile_m)
+        elif backend == "tf32_gram_proj":
+            config = _gram_proj_config()
         if lagged_prepare is not None:
             config = replace(
                 config,
