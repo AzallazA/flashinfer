@@ -296,7 +296,14 @@ def _lagged_prefill_y_fused(query, native):
 
 def _prefill_fuse_proj_enabled(query, native) -> bool:
     if native.route == "tf32_gram_proj":
-        return query.operation == "post_pre" and query.hidden_size % 64 == 0
+        return (
+            query.operation == "post_pre"
+            or (
+                query.operation == "pre"
+                and query.expanded_residual
+                and query.lagged_mix
+            )
+        ) and query.hidden_size % 64 == 0
     if (
         native.route != "tf32"
         or query.operation != "post_pre"
@@ -401,7 +408,12 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                         fuse_norm=query.has_norm_weight,
                     )
                 if _prefill_fuse_proj_enabled(query, native):
-                    gram_args.update(fn=fn, fuse_proj=True)
+                    gram_tile_m = (
+                        config.projection_tile_m
+                        if native.route == "tf32_gram_proj"
+                        else 128
+                    )
+                    gram_args.update(fn=fn, fuse_proj=True, tile_m=gram_tile_m)
                     programs["gram"] = kernels._run_mhc_post_pre_prefill_gram_launch(
                         **gram_args
                     )
@@ -483,6 +495,19 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                     partials=partials,
                     split_fp32_fn=True,
                     **_projection_options(config),
+                )
+            elif query.operation == "pre" and native.route == "tf32_gram_proj":
+                programs["gram"] = kernels._run_mhc_pre_prefill_gram_proj_launch(
+                    residual=residual,
+                    fn=fn,
+                    partials=partials,
+                    out=out,
+                    pre_mix=mix,
+                    y=y,
+                    norm_weight=norm if query.has_norm_weight else None,
+                    norm_eps=query.norm_eps,
+                    fuse_norm=query.has_norm_weight,
+                    tile_m=config.projection_tile_m,
                 )
             elif query.operation == "pre":
                 programs["partial"] = kernels._run_mhc_pre_partial_launch(
@@ -625,15 +650,20 @@ def _post_pre_primary(query, config, native, programs):
     if native.route in ("tf32", "tf32_gram_proj", "bf16_tma", "bf16_mma"):
         gram_fused = _lagged_prefill_y_fused(query, native)
         if _prefill_fuse_proj_enabled(query, native):
+            gram_tile_m = (
+                config.projection_tile_m if native.route == "tf32_gram_proj" else 128
+            )
             gram = partial(
                 kernels._run_mhc_post_pre_prefill_gram_launch,
                 norm_eps=query.norm_eps if gram_fused else 0.0,
                 fuse_norm=query.has_norm_weight if gram_fused else False,
                 fuse_proj=True,
+                tile_m=gram_tile_m,
                 _prepared=programs["gram"],
             )
 
             def primary(*, fn, fn_bf16=None, **args):
+                kernels._require_tma_aligned(fn, name="fn")
                 gram(fn=fn, **args)
         else:
             gram = partial(
@@ -765,6 +795,26 @@ def _launchers(query, config, native, programs):
                     norm_eps=query.norm_eps,
                 )
                 project(out=out, fn=fn, partials=partials)
+        elif query.operation == "pre" and native.route == "tf32_gram_proj":
+            gram = partial(
+                kernels._run_mhc_pre_prefill_gram_proj_launch,
+                norm_eps=query.norm_eps,
+                fuse_norm=query.has_norm_weight,
+                tile_m=config.projection_tile_m,
+                _prepared=programs["gram"],
+            )
+
+            def primary(*, residual, fn, partials, out, pre_mix, y, norm_weight=None):
+                kernels._require_tma_aligned(fn, name="fn")
+                gram(
+                    residual=residual,
+                    fn=fn,
+                    partials=partials,
+                    out=out,
+                    pre_mix=pre_mix,
+                    y=y,
+                    norm_weight=norm_weight if query.has_norm_weight else None,
+                )
         elif query.operation == "post_pre":
             entry = _post_pre_primary(query, config, native, programs)
             if config.lagged_prepare or _lagged_prefill_y_fused(query, native):

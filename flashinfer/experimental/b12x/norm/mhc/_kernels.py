@@ -2778,29 +2778,182 @@ class MHCPostPrePrefillGramKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
-class MHCPostPrePrefillGramProjKernel:
-    """Fused post + Gram/lagged-y (+ RMSNorm) + 24-col compensated-TF32 projection.
+@cute.jit
+def _scale_bf16x2_bf16x2(yw: Uint32, ww: Uint32, inv_y: Float32) -> Uint32:
+    v0 = u32_as_f32(yw << Uint32(16))
+    v1 = u32_as_f32(yw & Uint32(0xFFFF0000))
+    w0 = u32_as_f32(ww << Uint32(16))
+    w1 = u32_as_f32(ww & Uint32(0xFFFF0000))
+    return pack_f32x2_to_bfloat2(v0 * inv_y * w0, v1 * inv_y * w1)
 
-    Eliminates the separate MHCPrefillTf32ProjectTmaKernel pass (and its redundant
-    HBM re-read of the 4-stream output residual) while keeping 128-byte coalesced
-    row transfers (8 lanes x 16 B = 128 B full cache lines) and 2 CTAs/SM occupancy
-    (42.8 KiB SMEM, 256 threads = 8 warps, tile_m = 32, k_splits = 1).
+
+@cute.jit
+def _scale_bf16x2_f32x2(
+    yw: Uint32, w0: Float32, w1: Float32, inv_y: Float32
+) -> Uint32:
+    v0 = u32_as_f32(yw << Uint32(16))
+    v1 = u32_as_f32(yw & Uint32(0xFFFF0000))
+    return pack_f32x2_to_bfloat2(v0 * inv_y * w0, v1 * inv_y * w1)
+
+
+@cute.jit
+def _mix_post_word(
+    xw: Uint32,
+    rw0: Uint32,
+    rw1: Uint32,
+    rw2: Uint32,
+    rw3: Uint32,
+    p0: Float32,
+    p1: Float32,
+    p2: Float32,
+    p3: Float32,
+    c00: Float32,
+    c01: Float32,
+    c02: Float32,
+    c03: Float32,
+    c10: Float32,
+    c11: Float32,
+    c12: Float32,
+    c13: Float32,
+    c20: Float32,
+    c21: Float32,
+    c22: Float32,
+    c23: Float32,
+    c30: Float32,
+    c31: Float32,
+    c32: Float32,
+    c33: Float32,
+):
+    x_lo = u32_as_f32(xw << Uint32(16))
+    x_hi = u32_as_f32(xw & Uint32(0xFFFF0000))
+    r0_lo = u32_as_f32(rw0 << Uint32(16))
+    r0_hi = u32_as_f32(rw0 & Uint32(0xFFFF0000))
+    r1_lo = u32_as_f32(rw1 << Uint32(16))
+    r1_hi = u32_as_f32(rw1 & Uint32(0xFFFF0000))
+    r2_lo = u32_as_f32(rw2 << Uint32(16))
+    r2_hi = u32_as_f32(rw2 & Uint32(0xFFFF0000))
+    r3_lo = u32_as_f32(rw3 << Uint32(16))
+    r3_hi = u32_as_f32(rw3 & Uint32(0xFFFF0000))
+    o0 = pack_f32x2_to_bfloat2(
+        p0 * x_lo + c00 * r0_lo + c01 * r1_lo + c02 * r2_lo + c03 * r3_lo,
+        p0 * x_hi + c00 * r0_hi + c01 * r1_hi + c02 * r2_hi + c03 * r3_hi,
+    )
+    o1 = pack_f32x2_to_bfloat2(
+        p1 * x_lo + c10 * r0_lo + c11 * r1_lo + c12 * r2_lo + c13 * r3_lo,
+        p1 * x_hi + c10 * r0_hi + c11 * r1_hi + c12 * r2_hi + c13 * r3_hi,
+    )
+    o2 = pack_f32x2_to_bfloat2(
+        p2 * x_lo + c20 * r0_lo + c21 * r1_lo + c22 * r2_lo + c23 * r3_lo,
+        p2 * x_hi + c20 * r0_hi + c21 * r1_hi + c22 * r2_hi + c23 * r3_hi,
+    )
+    o3 = pack_f32x2_to_bfloat2(
+        p3 * x_lo + c30 * r0_lo + c31 * r1_lo + c32 * r2_lo + c33 * r3_lo,
+        p3 * x_hi + c30 * r0_hi + c31 * r1_hi + c32 * r2_hi + c33 * r3_hi,
+    )
+    return o0, o1, o2, o3
+
+
+@cute.jit
+def _accumulate_lagged_word(
+    o0: Uint32,
+    o1: Uint32,
+    o2: Uint32,
+    o3: Uint32,
+    in0: Float32,
+    in1: Float32,
+    in2: Float32,
+    in3: Float32,
+    fuse_norm: cutlass.Constexpr,
+):
+    ro00 = u32_as_f32(o0 << Uint32(16))
+    ro01 = u32_as_f32(o0 & Uint32(0xFFFF0000))
+    ro10 = u32_as_f32(o1 << Uint32(16))
+    ro11 = u32_as_f32(o1 & Uint32(0xFFFF0000))
+    ro20 = u32_as_f32(o2 << Uint32(16))
+    ro21 = u32_as_f32(o2 & Uint32(0xFFFF0000))
+    ro30 = u32_as_f32(o3 << Uint32(16))
+    ro31 = u32_as_f32(o3 & Uint32(0xFFFF0000))
+    sq_r = (
+        ro00 * ro00
+        + ro10 * ro10
+        + ro20 * ro20
+        + ro30 * ro30
+        + ro01 * ro01
+        + ro11 * ro11
+        + ro21 * ro21
+        + ro31 * ro31
+    )
+    yw = pack_f32x2_to_bfloat2(
+        _contract_four(in0, in1, in2, in3, ro00, ro10, ro20, ro30),
+        _contract_four(in0, in1, in2, in3, ro01, ro11, ro21, ro31),
+    )
+    sq_y = Float32(0.0)
+    if const_expr(fuse_norm):
+        yl = u32_as_f32(yw << Uint32(16))
+        yh = u32_as_f32(yw & Uint32(0xFFFF0000))
+        sq_y = yl * yl + yh * yh
+    return yw, sq_r, sq_y
+
+
+@cute.jit
+def _accumulate_gram_word(
+    o0: Uint32,
+    o1: Uint32,
+    o2: Uint32,
+    o3: Uint32,
+    gvals: cute.Tensor,
+    p_idx: cutlass.Constexpr,
+):
+    ro00 = u32_as_f32(o0 << Uint32(16))
+    ro01 = u32_as_f32(o0 & Uint32(0xFFFF0000))
+    ro10 = u32_as_f32(o1 << Uint32(16))
+    ro11 = u32_as_f32(o1 & Uint32(0xFFFF0000))
+    ro20 = u32_as_f32(o2 << Uint32(16))
+    ro21 = u32_as_f32(o2 & Uint32(0xFFFF0000))
+    ro30 = u32_as_f32(o3 << Uint32(16))
+    ro31 = u32_as_f32(o3 & Uint32(0xFFFF0000))
+    gvals[p_idx, 0] += ro00 * ro00 + ro01 * ro01
+    gvals[p_idx, 1] += ro10 * ro10 + ro11 * ro11
+    gvals[p_idx, 2] += ro20 * ro20 + ro21 * ro21
+    gvals[p_idx, 3] += ro30 * ro30 + ro31 * ro31
+    gvals[p_idx, 4] += ro00 * ro10 + ro01 * ro11
+    gvals[p_idx, 5] += ro00 * ro20 + ro01 * ro21
+    gvals[p_idx, 6] += ro00 * ro30 + ro01 * ro31
+    gvals[p_idx, 7] += ro10 * ro20 + ro11 * ro21
+    gvals[p_idx, 8] += ro10 * ro30 + ro11 * ro31
+    gvals[p_idx, 9] += ro20 * ro30 + ro21 * ro31
+
+
+class MHCPostPrePrefillGramProjKernel:
+    """True TMA-pipelined fused post/pre + Gram/lagged-y (+ RMSNorm) + 24-col
+    lossless 2-pass compensated-TF32 projection for SM120 prefill.
+
+    Uses a dedicated TMA producer warp loading 4-stage swizzled FP32 ``fn``
+    tiles ``(24, 32)`` (``12 KiB``) and ``tile_m // 16`` compute warps
+    (``tile_m=128`` -> 8 compute + 1 TMA = 9 warps = 288 threads, 46,080 B SMEM
+    -> 2 CTAs/SM; ``tile_m=64`` -> 4 compute + 1 TMA = 5 warps = 160 threads,
+    29,696 B SMEM -> 3 CTAs/SM). Eliminates the separate
+    ``MHCPrefillTf32ProjectTmaKernel`` pass and its redundant HBM re-read of
+    the 4-stream output residual, uses ZERO ``__syncthreads()`` inside the
+    ``H // 32`` K loop, uses streaming ``.cs`` stores for ``out``, and keeps
+    pure-scalar compensated-TF32 accumulators (<= 32 B stack).
     """
 
-    tile_m = 32
-    num_warps = 8
-    num_threads = 256
-    mma_warps = 6
-    b_iters = (_MIXES * 128) // (256 * 4)
+    tile_n = _MIXES
+    tile_k_stream = 32
+    num_stages = 4
+    buffer_align_bytes = 1024
 
     def __init__(
         self,
         *,
         hidden_size: int = _HIDDEN,
         split_k: int | None = None,
+        tile_m: int = 128,
         lagged_mix: bool = False,
         fuse_norm: bool = False,
         norm_eps: float = 0.0,
+        pre_only: bool = False,
     ):
         self.hidden_size = int(hidden_size)
         self.split_k = (
@@ -2811,10 +2964,73 @@ class MHCPostPrePrefillGramProjKernel:
             raise ValueError(
                 f"hidden_size={self.hidden_size} must be divisible by 64 for fused projection"
             )
+        self.tile_m = int(tile_m)
+        if self.tile_m not in (64, 128):
+            raise ValueError(
+                f"tile_m={self.tile_m} must be 64 or 128 for TMA-pipelined fused projection"
+            )
+        self.pre_only = bool(pre_only)
         self.lagged_mix = bool(lagged_mix)
+        if self.pre_only and not self.lagged_mix:
+            raise ValueError("pre_only fused Gram+Proj requires lagged_mix=True")
         self.fuse_norm = bool(fuse_norm) and self.lagged_mix
         self.norm_eps = float(norm_eps)
-        self.num_macro = self.hidden_size // 64
+        self.num_steps = self.hidden_size // self.tile_k_stream
+        self.num_m_warps = self.tile_m // 16
+        self.num_n_warps = 1
+        self.num_compute_warps = self.num_m_warps
+        self.producer_warp = self.num_compute_warps
+        self.num_warps = self.num_compute_warps + 1
+        self.num_threads = self.num_warps * 32
+
+    @classmethod
+    def smem_bytes_for_tile_m(cls, tile_m: int) -> int:
+        align = cls.buffer_align_bytes
+        mbar_bytes = ((cls.num_stages * 2 * 8 + align - 1) // align) * align
+        sb_bytes = (
+            (_MIXES * cls.tile_k_stream * cls.num_stages * 4 + align - 1) // align
+        ) * align
+        sa_bytes = (
+            (_MHC_MULT * int(tile_m) * cls.tile_k_stream * 2 + align - 1) // align
+        ) * align
+        return mbar_bytes + sb_bytes + sa_bytes
+
+    def _get_sB_layout(self) -> cute.ComposedLayout:
+        b_layout_atom = warpgroup.make_smem_layout_atom(
+            sm90_utils_basic.get_smem_layout_atom(
+                LayoutEnum.ROW_MAJOR,
+                cutlass.Float32,
+                self.tile_k_stream,
+            ),
+            cutlass.Float32,
+        )
+        return cute.tile_to_shape(
+            b_layout_atom,
+            (_MIXES, self.tile_k_stream, self.num_stages),
+            order=(0, 1, 2),
+        )
+
+    def _get_shared_storage_cls(self, sB_layout: cute.ComposedLayout):
+        class SharedStorage:
+            pass
+
+        SharedStorage.__annotations__ = {
+            "mbar_ptr": cute.struct.MemRange[
+                cutlass.Int64,
+                self.num_stages * 2,
+            ],
+            "sB": cute.struct.Align[
+                cute.struct.MemRange[cutlass.Float32, cute.cosize(sB_layout)],
+                self.buffer_align_bytes,
+            ],
+            "sA": cute.struct.Align[
+                cute.struct.MemRange[
+                    cutlass.BFloat16, _MHC_MULT * self.tile_m * self.tile_k_stream
+                ],
+                self.buffer_align_bytes,
+            ],
+        }
+        return cute.struct(SharedStorage)
 
     @cute.jit
     def __call__(
@@ -2832,14 +3048,15 @@ class MHCPostPrePrefillGramProjKernel:
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
-        if const_expr(x.element_type != cutlass.BFloat16):
-            raise TypeError("x must be BFloat16")
+        if const_expr(not self.pre_only):
+            if const_expr(x.element_type != cutlass.BFloat16):
+                raise TypeError("x must be BFloat16")
+            if const_expr(prev_post.element_type != cutlass.Float32):
+                raise TypeError("prev_post must be Float32")
+            if const_expr(prev_comb.element_type != cutlass.Float32):
+                raise TypeError("prev_comb must be Float32")
         if const_expr(residual.element_type != cutlass.BFloat16):
             raise TypeError("residual must be BFloat16")
-        if const_expr(prev_post.element_type != cutlass.Float32):
-            raise TypeError("prev_post must be Float32")
-        if const_expr(prev_comb.element_type != cutlass.Float32):
-            raise TypeError("prev_comb must be Float32")
         if const_expr(fn.element_type != cutlass.Float32):
             raise TypeError("fn must be Float32")
         if const_expr(partials.element_type != cutlass.Float32):
@@ -2857,107 +3074,381 @@ class MHCPostPrePrefillGramProjKernel:
                 and norm_weight.element_type != cutlass.Float32
             ):
                 raise TypeError("norm_weight must be BFloat16 or Float32")
+
+        sB_layout = self._get_sB_layout()
+        SharedStorage = self._get_shared_storage_cls(sB_layout)
+        sB_tma_layout = cute.slice_(sB_layout, (None, None, 0))
+        fn_tma = _assume_tma_source_aligned(fn)
+        tma_atom_B, tma_tensor_B = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(),
+            fn_tma,
+            sB_tma_layout,
+            (_MIXES, self.tile_k_stream),
+            num_multicast=1,
+        )
         grid_m = (num_tokens + Int32(self.tile_m - 1)) // Int32(self.tile_m)
         self.kernel(
             x,
             residual,
             prev_post,
             prev_comb,
-            fn,
+            tma_tensor_B,
             partials,
             out,
             pre_mix,
             y,
             norm_weight,
+            tma_atom_B,
+            sB_layout,
+            SharedStorage,
             num_tokens,
         ).launch(
             grid=(grid_m, 1, 1),
             block=[self.num_threads, 1, 1],
             stream=stream,
+            min_blocks_per_mp=1,
             use_pdl=_MHC_PDL,
         )
 
     @cute.jit
-    def _load_b(
+    def _process_pass_step(
         self,
-        fn_base: Int64,
-        fn_aligned: cutlass.Boolean,
-        bbase: Uint32,
-        hbase: Int32,
-        stage: Int32,
+        p_idx: cutlass.Constexpr,
+        step: Int32,
+        row: Int32,
+        local_row: Int32,
+        in_bounds: cutlass.Boolean,
+        qcol: Int32,
+        gbase: Int32,
+        x_base: Int64,
+        res_base: Int64,
+        out_base: Int64,
+        y_base: Int64,
+        row_bytes: Int64,
+        a_base_u32: Uint32,
+        prev_post: cute.Tensor,
+        prev_comb: cute.Tensor,
+        pre_mix: cute.Tensor,
+        gvals: cute.Tensor,
     ):
-        tidx = Int32(cute.arch.thread_idx()[0])
-        stage_off = Uint32(stage) * Uint32(_MIXES * 132 * 4)
-        for i in cutlass.range_constexpr(self.b_iters):
-            linear = i * (self.num_threads * 4) + tidx * Int32(4)
-            n = linear // Int32(128)
-            k = linear % Int32(128)
-            src = (
-                Int64(n) * Int64(4 * self.hidden_size)
-                + Int64(k // Int32(32)) * Int64(self.hidden_size)
-                + Int64(hbase + (k % Int32(32)))
+        row64 = Int64(row)
+        p0, p1, p2, p3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        c00, c01, c02, c03 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        c10, c11, c12, c13 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        c20, c21, c22, c23 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        c30, c31, c32, c33 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        if const_expr(not self.pre_only):
+            p_lane = (
+                Float32(prev_post[row64, qcol]) if in_bounds else Float32(0.0)
             )
-            dst = bbase + stage_off + Uint32((n * Int32(132) + k) * Int32(4))
-            address = fn_base + src * Int64(4)
-            if fn_aligned:
-                cp_async4_shared_global(dst, address)
+            p0 = Float32(cute.arch.shuffle_sync(p_lane, gbase))
+            p1 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(1)))
+            p2 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(2)))
+            p3 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(3)))
+
+            c0_lane = (
+                Float32(prev_comb[row64, Int32(0), qcol]) if in_bounds else Float32(0.0)
+            )
+            c00 = Float32(cute.arch.shuffle_sync(c0_lane, gbase))
+            c01 = Float32(cute.arch.shuffle_sync(c0_lane, gbase + Int32(1)))
+            c02 = Float32(cute.arch.shuffle_sync(c0_lane, gbase + Int32(2)))
+            c03 = Float32(cute.arch.shuffle_sync(c0_lane, gbase + Int32(3)))
+
+            c1_lane = (
+                Float32(prev_comb[row64, Int32(1), qcol]) if in_bounds else Float32(0.0)
+            )
+            c10 = Float32(cute.arch.shuffle_sync(c1_lane, gbase))
+            c11 = Float32(cute.arch.shuffle_sync(c1_lane, gbase + Int32(1)))
+            c12 = Float32(cute.arch.shuffle_sync(c1_lane, gbase + Int32(2)))
+            c13 = Float32(cute.arch.shuffle_sync(c1_lane, gbase + Int32(3)))
+
+            c2_lane = (
+                Float32(prev_comb[row64, Int32(2), qcol]) if in_bounds else Float32(0.0)
+            )
+            c20 = Float32(cute.arch.shuffle_sync(c2_lane, gbase))
+            c21 = Float32(cute.arch.shuffle_sync(c2_lane, gbase + Int32(1)))
+            c22 = Float32(cute.arch.shuffle_sync(c2_lane, gbase + Int32(2)))
+            c23 = Float32(cute.arch.shuffle_sync(c2_lane, gbase + Int32(3)))
+
+            c3_lane = (
+                Float32(prev_comb[row64, Int32(3), qcol]) if in_bounds else Float32(0.0)
+            )
+            c30 = Float32(cute.arch.shuffle_sync(c3_lane, gbase))
+            c31 = Float32(cute.arch.shuffle_sync(c3_lane, gbase + Int32(1)))
+            c32 = Float32(cute.arch.shuffle_sync(c3_lane, gbase + Int32(2)))
+            c33 = Float32(cute.arch.shuffle_sync(c3_lane, gbase + Int32(3)))
+
+        in0, in1, in2, in3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        if const_expr(self.lagged_mix):
+            i_lane = Float32(pre_mix[row64, qcol]) if in_bounds else Float32(0.0)
+            in0 = Float32(cute.arch.shuffle_sync(i_lane, gbase))
+            in1 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(1)))
+            in2 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(2)))
+            in3 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(3)))
+
+        o0_0, o0_1, o0_2, o0_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+        o1_0, o1_1, o1_2, o1_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+        o2_0, o2_1, o2_2, o2_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+        o3_0, o3_1, o3_2, o3_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+        sq_r_add = Float32(0.0)
+        sq_y_add = Float32(0.0)
+
+        if in_bounds:
+            boff = Int64(step * Int32(32) + qcol * Int32(8)) * Int64(2)
+            res_row_base = res_base + row64 * Int64(4) * row_bytes
+            out_row_base = out_base + row64 * Int64(4) * row_bytes
+            rw0_0, rw0_1, rw0_2, rw0_3 = _ld_global_cs_v4_u32_safe(res_row_base + boff)
+            rw1_0, rw1_1, rw1_2, rw1_3 = _ld_global_cs_v4_u32_safe(
+                res_row_base + row_bytes + boff
+            )
+            rw2_0, rw2_1, rw2_2, rw2_3 = _ld_global_cs_v4_u32_safe(
+                res_row_base + Int64(2) * row_bytes + boff
+            )
+            rw3_0, rw3_1, rw3_2, rw3_3 = _ld_global_cs_v4_u32_safe(
+                res_row_base + Int64(3) * row_bytes + boff
+            )
+            if const_expr(self.pre_only):
+                o0_0, o0_1, o0_2, o0_3 = rw0_0, rw0_1, rw0_2, rw0_3
+                o1_0, o1_1, o1_2, o1_3 = rw1_0, rw1_1, rw1_2, rw1_3
+                o2_0, o2_1, o2_2, o2_3 = rw2_0, rw2_1, rw2_2, rw2_3
+                o3_0, o3_1, o3_2, o3_3 = rw3_0, rw3_1, rw3_2, rw3_3
             else:
-                for part in cutlass.range_constexpr(4):
-                    cp_async_u32_shared_global(
-                        dst + Uint32(part * 4), address + Int64(part * 4)
-                    )
-        cute.arch.cp_async_commit_group()
+                x_row_base = x_base + row64 * row_bytes
+                xw0, xw1, xw2, xw3 = _ld_global_cs_v4_u32_safe(x_row_base + boff)
+                o0_0, o1_0, o2_0, o3_0 = _mix_post_word(
+                    xw0,
+                    rw0_0,
+                    rw1_0,
+                    rw2_0,
+                    rw3_0,
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    c00,
+                    c01,
+                    c02,
+                    c03,
+                    c10,
+                    c11,
+                    c12,
+                    c13,
+                    c20,
+                    c21,
+                    c22,
+                    c23,
+                    c30,
+                    c31,
+                    c32,
+                    c33,
+                )
+                o0_1, o1_1, o2_1, o3_1 = _mix_post_word(
+                    xw1,
+                    rw0_1,
+                    rw1_1,
+                    rw2_1,
+                    rw3_1,
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    c00,
+                    c01,
+                    c02,
+                    c03,
+                    c10,
+                    c11,
+                    c12,
+                    c13,
+                    c20,
+                    c21,
+                    c22,
+                    c23,
+                    c30,
+                    c31,
+                    c32,
+                    c33,
+                )
+                o0_2, o1_2, o2_2, o3_2 = _mix_post_word(
+                    xw2,
+                    rw0_2,
+                    rw1_2,
+                    rw2_2,
+                    rw3_2,
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    c00,
+                    c01,
+                    c02,
+                    c03,
+                    c10,
+                    c11,
+                    c12,
+                    c13,
+                    c20,
+                    c21,
+                    c22,
+                    c23,
+                    c30,
+                    c31,
+                    c32,
+                    c33,
+                )
+                o0_3, o1_3, o2_3, o3_3 = _mix_post_word(
+                    xw3,
+                    rw0_3,
+                    rw1_3,
+                    rw2_3,
+                    rw3_3,
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    c00,
+                    c01,
+                    c02,
+                    c03,
+                    c10,
+                    c11,
+                    c12,
+                    c13,
+                    c20,
+                    c21,
+                    c22,
+                    c23,
+                    c30,
+                    c31,
+                    c32,
+                    c33,
+                )
+
+            # Streaming (.cs) store of 4-stream out avoids L2 eviction of fn and y.
+            # Skip redundant write when pre_only runs in-place (out is residual).
+            write_out = (not self.pre_only) or (res_base != out_base)
+            if write_out:
+                _st_global_cs_v4_u32_safe(out_row_base + boff, o0_0, o0_1, o0_2, o0_3)
+                _st_global_cs_v4_u32_safe(
+                    out_row_base + row_bytes + boff, o1_0, o1_1, o1_2, o1_3
+                )
+                _st_global_cs_v4_u32_safe(
+                    out_row_base + Int64(2) * row_bytes + boff, o2_0, o2_1, o2_2, o2_3
+                )
+                _st_global_cs_v4_u32_safe(
+                    out_row_base + Int64(3) * row_bytes + boff, o3_0, o3_1, o3_2, o3_3
+                )
+
+            if const_expr(self.lagged_mix):
+                yw0, sr0, sy0 = _accumulate_lagged_word(
+                    o0_0, o1_0, o2_0, o3_0, in0, in1, in2, in3, self.fuse_norm
+                )
+                yw1, sr1, sy1 = _accumulate_lagged_word(
+                    o0_1, o1_1, o2_1, o3_1, in0, in1, in2, in3, self.fuse_norm
+                )
+                yw2, sr2, sy2 = _accumulate_lagged_word(
+                    o0_2, o1_2, o2_2, o3_2, in0, in1, in2, in3, self.fuse_norm
+                )
+                yw3, sr3, sy3 = _accumulate_lagged_word(
+                    o0_3, o1_3, o2_3, o3_3, in0, in1, in2, in3, self.fuse_norm
+                )
+                sq_r_add = (sr0 + sr1) + (sr2 + sr3)
+                sq_y_add = (sy0 + sy1) + (sy2 + sy3)
+                y_row_base = y_base + row64 * row_bytes
+                if const_expr(self.fuse_norm):
+                    _st_global_wb_v4_u32_safe(y_row_base + boff, yw0, yw1, yw2, yw3)
+                else:
+                    _st_global_cs_v4_u32_safe(y_row_base + boff, yw0, yw1, yw2, yw3)
+            else:
+                _accumulate_gram_word(o0_0, o1_0, o2_0, o3_0, gvals, p_idx)
+                _accumulate_gram_word(o0_1, o1_1, o2_1, o3_1, gvals, p_idx)
+                _accumulate_gram_word(o0_2, o1_2, o2_2, o3_2, gvals, p_idx)
+                _accumulate_gram_word(o0_3, o1_3, o2_3, o3_3, gvals, p_idx)
+
+        # Bank-conflict-free 2-bit XOR chunk swizzle into per-warp sA slice.
+        phys_chunk = qcol ^ ((local_row >> Int32(1)) & Int32(3))
+        a_off = Uint32((local_row * Int32(32) + phys_chunk * Int32(8)) * Int32(2))
+        stream_bytes = self.tile_m * 64
+        st_shared_v4_u32(a_base_u32 + a_off, o0_0, o0_1, o0_2, o0_3)
+        st_shared_v4_u32(
+            a_base_u32 + Uint32(1 * stream_bytes) + a_off, o1_0, o1_1, o1_2, o1_3
+        )
+        st_shared_v4_u32(
+            a_base_u32 + Uint32(2 * stream_bytes) + a_off, o2_0, o2_1, o2_2, o2_3
+        )
+        st_shared_v4_u32(
+            a_base_u32 + Uint32(3 * stream_bytes) + a_off, o3_0, o3_1, o3_2, o3_3
+        )
+        return sq_r_add, sq_y_add
 
     @cute.jit
-    def _run_mma(
+    def _norm_y_row(
         self,
-        a: cute.Tensor,
-        b: cute.Tensor,
-        total: cute.Tensor,
-        hi: cute.Tensor,
-        lo: cute.Tensor,
-        a_stage: Int32,
-        b_stage: Int32,
-        warp: Int32,
-        sub: Int32,
-        row0: Int32,
-        row1: Int32,
-        mix: Int32,
+        y_row_base: Int64,
+        norm_weight: cute.Tensor,
+        inv_y: Float32,
+        qcol: Int32,
     ):
-        if warp < Int32(self.mma_warps):
-            for kk in cutlass.range_constexpr(16):
-                k0 = kk * 8 + sub
-                k1 = kk * 8 + sub + 4
-                a0 = f32_to_raw_bits(Float32(a[a_stage, row0, k0]))
-                a1 = f32_to_raw_bits(Float32(a[a_stage, row1, k0]))
-                a2 = f32_to_raw_bits(Float32(a[a_stage, row0, k1]))
-                a3 = f32_to_raw_bits(Float32(a[a_stage, row1, k1]))
-                b0 = Float32(b[b_stage, mix, k0])
-                b1 = Float32(b[b_stage, mix, k1])
-                h0 = f32_to_tf32_bits(b0)
-                h1 = f32_to_tf32_bits(b1)
-                d0, d1, d2, d3 = tf32_mma_m16n8k8_f32(
-                    hi[0], hi[1], hi[2], hi[3], a0, a1, a2, a3, h0, h1
+        norm_base = get_ptr_as_int64(norm_weight, Int64(0))
+        norm_aligned = (norm_base & Int64(15)) == Int64(0)
+        for step in range(0, self.num_steps, 1, unroll=1):
+            pack = step * Int32(4) + qcol
+            boff = Int64(pack) * Int64(16)
+            yw0, yw1, yw2, yw3 = _load_mhc_pack(y_row_base + boff)
+            out0, out1, out2, out3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            if norm_aligned:
+                if const_expr(norm_weight.element_type == cutlass.BFloat16):
+                    ww0, ww1, ww2, ww3 = ld_global_v4_u32(norm_base + boff)
+                    out0 = _scale_bf16x2_bf16x2(yw0, ww0, inv_y)
+                    out1 = _scale_bf16x2_bf16x2(yw1, ww1, inv_y)
+                    out2 = _scale_bf16x2_bf16x2(yw2, ww2, inv_y)
+                    out3 = _scale_bf16x2_bf16x2(yw3, ww3, inv_y)
+                else:
+                    w0, w1, w2, w3 = ld_global_v4_u32(
+                        norm_base + Int64(pack) * Int64(32)
+                    )
+                    w4, w5, w6, w7 = ld_global_v4_u32(
+                        norm_base + Int64(pack) * Int64(32) + Int64(16)
+                    )
+                    out0 = _scale_bf16x2_f32x2(
+                        yw0, u32_as_f32(w0), u32_as_f32(w1), inv_y
+                    )
+                    out1 = _scale_bf16x2_f32x2(
+                        yw1, u32_as_f32(w2), u32_as_f32(w3), inv_y
+                    )
+                    out2 = _scale_bf16x2_f32x2(
+                        yw2, u32_as_f32(w4), u32_as_f32(w5), inv_y
+                    )
+                    out3 = _scale_bf16x2_f32x2(
+                        yw3, u32_as_f32(w6), u32_as_f32(w7), inv_y
+                    )
+            else:
+                col_base = Int64(pack) * Int64(8)
+                out0 = _scale_bf16x2_f32x2(
+                    yw0,
+                    Float32(norm_weight[col_base + Int64(0)]),
+                    Float32(norm_weight[col_base + Int64(1)]),
+                    inv_y,
                 )
-                l0, l1, l2, l3 = tf32_mma_m16n8k8_f32(
-                    lo[0],
-                    lo[1],
-                    lo[2],
-                    lo[3],
-                    a0,
-                    a1,
-                    a2,
-                    a3,
-                    _tf32_residual_bits(b0, h0),
-                    _tf32_residual_bits(b1, h1),
+                out1 = _scale_bf16x2_f32x2(
+                    yw1,
+                    Float32(norm_weight[col_base + Int64(2)]),
+                    Float32(norm_weight[col_base + Int64(3)]),
+                    inv_y,
                 )
-                hi[0], hi[1], hi[2], hi[3] = d0, d1, d2, d3
-                lo[0], lo[1], lo[2], lo[3] = l0, l1, l2, l3
-                if const_expr(kk % 4 == 3):
-                    for j in cutlass.range_constexpr(4):
-                        total[j] += hi[j] + lo[j]
-                        hi[j] = Float32(0.0)
-                        lo[j] = Float32(0.0)
+                out2 = _scale_bf16x2_f32x2(
+                    yw2,
+                    Float32(norm_weight[col_base + Int64(4)]),
+                    Float32(norm_weight[col_base + Int64(5)]),
+                    inv_y,
+                )
+                out3 = _scale_bf16x2_f32x2(
+                    yw3,
+                    Float32(norm_weight[col_base + Int64(6)]),
+                    Float32(norm_weight[col_base + Int64(7)]),
+                    inv_y,
+                )
+            _st_global_cs_v4_u32_safe(y_row_base + boff, out0, out1, out2, out3)
 
     @cute.kernel
     def kernel(
@@ -2972,440 +3463,400 @@ class MHCPostPrePrefillGramProjKernel:
         pre_mix: cute.Tensor,
         y: cute.Tensor,
         norm_weight: cute.Tensor,
+        tma_atom_B: cute.CopyAtom,
+        sB_layout: cute.ComposedLayout,
+        SharedStorage: cutlass.Constexpr,
         num_tokens: Int32,
     ):
+        tidx, _, _ = cute.arch.thread_idx()
+        tile, _, _ = cute.arch.block_idx()
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+
         if const_expr(_MHC_PDL):
             cute.arch.griddepcontrol_wait()
-        tile, _, _ = cute.arch.block_idx()
-        tidx = Int32(cute.arch.thread_idx()[0])
-        lane = tidx % Int32(32)
-        warp = tidx // Int32(32)
+
+        if tidx == 0:
+            cpasync.prefetch_descriptor(tma_atom_B)
 
         smem = cutlass_utils.SmemAllocator()
-        a = smem.allocate_tensor(
-            cutlass.BFloat16,
+        storage = smem.allocate(SharedStorage)
+        sB = storage.sB.get_tensor(sB_layout.outer, swizzle=sB_layout.inner)
+        sA = storage.sA.get_tensor(
             cute.make_layout(
-                (2, self.tile_m, 128),
-                stride=(self.tile_m * 136, 136, 1),
-            ),
-            16,
-        )
-        b = smem.allocate_tensor(
-            Float32,
-            cute.make_layout(
-                (2, _MIXES, 128),
-                stride=(_MIXES * 132, 132, 1),
-            ),
-            16,
-        )
-        abase = shared_ptr_to_u32(a.iterator)
-        bbase = shared_ptr_to_u32(b.iterator)
-
-        row_bytes = Int64(self.hidden_size * 2)
-        fn_base = get_ptr_as_int64(fn, Int64(0))
-        fn_aligned = (fn_base & Int64(15)) == Int64(0)
-        x_base = get_ptr_as_int64(x, Int64(0))
-        res_base = get_ptr_as_int64(residual, Int64(0))
-        out_base = get_ptr_as_int64(out, Int64(0))
-        y_base = (
-            get_ptr_as_int64(y, Int64(0))
-            if const_expr(self.lagged_mix)
-            else Int64(0)
-        )
-
-        # 8-lane row ownership (4 rows/warp x 8 warps = 32 rows/CTA = 1 pass, 128B full cache line)
-        qrow = lane >> Int32(3)
-        qcol = lane & Int32(7)
-        gbase = qrow << Int32(3)
-        sub_s = qcol >> Int32(2)
-        sub_q = qcol & Int32(3)
-        localrow = warp * Int32(4) + qrow
-        row = Int32(tile) * Int32(self.tile_m) + localrow
-        in_bounds = row < num_tokens
-        row64 = Int64(row)
-
-        # Convergent full-warp broadcast of post / comb / pre_mix across each 8-lane row group.
-        p_lane = (
-            Float32(prev_post[row64, qcol])
-            if (in_bounds and qcol < Int32(4))
-            else Float32(0.0)
-        )
-        p0 = Float32(cute.arch.shuffle_sync(p_lane, gbase))
-        p1 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(1)))
-        p2 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(2)))
-        p3 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(3)))
-
-        c_lo = (
-            Float32(prev_comb[row64, qcol >> Int32(2), qcol & Int32(3)])
-            if in_bounds
-            else Float32(0.0)
-        )
-        c_hi = (
-            Float32(prev_comb[row64, Int32(2) + (qcol >> Int32(2)), qcol & Int32(3)])
-            if in_bounds
-            else Float32(0.0)
-        )
-        c00 = Float32(cute.arch.shuffle_sync(c_lo, gbase))
-        c01 = Float32(cute.arch.shuffle_sync(c_lo, gbase + Int32(4)))
-        c02 = Float32(cute.arch.shuffle_sync(c_hi, gbase))
-        c03 = Float32(cute.arch.shuffle_sync(c_hi, gbase + Int32(4)))
-        c10 = Float32(cute.arch.shuffle_sync(c_lo, gbase + Int32(1)))
-        c11 = Float32(cute.arch.shuffle_sync(c_lo, gbase + Int32(5)))
-        c12 = Float32(cute.arch.shuffle_sync(c_hi, gbase + Int32(1)))
-        c13 = Float32(cute.arch.shuffle_sync(c_hi, gbase + Int32(5)))
-        c20 = Float32(cute.arch.shuffle_sync(c_lo, gbase + Int32(2)))
-        c21 = Float32(cute.arch.shuffle_sync(c_lo, gbase + Int32(6)))
-        c22 = Float32(cute.arch.shuffle_sync(c_hi, gbase + Int32(2)))
-        c23 = Float32(cute.arch.shuffle_sync(c_hi, gbase + Int32(6)))
-        c30 = Float32(cute.arch.shuffle_sync(c_lo, gbase + Int32(3)))
-        c31 = Float32(cute.arch.shuffle_sync(c_lo, gbase + Int32(7)))
-        c32 = Float32(cute.arch.shuffle_sync(c_hi, gbase + Int32(3)))
-        c33 = Float32(cute.arch.shuffle_sync(c_hi, gbase + Int32(7)))
-
-        in0 = Float32(0.0)
-        in1 = Float32(0.0)
-        in2 = Float32(0.0)
-        in3 = Float32(0.0)
-        if const_expr(self.lagged_mix):
-            i_lane = (
-                Float32(pre_mix[row64, qcol])
-                if (in_bounds and qcol < Int32(4))
-                else Float32(0.0)
+                (_MHC_MULT, self.tile_m, self.tile_k_stream),
+                stride=(self.tile_m * self.tile_k_stream, self.tile_k_stream, 1),
             )
-            in0 = Float32(cute.arch.shuffle_sync(i_lane, gbase))
-            in1 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(1)))
-            in2 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(2)))
-            in3 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(3)))
-
-        x_row_base = x_base + row64 * row_bytes
-        res_row_base = res_base + row64 * Int64(4) * row_bytes
-        out_row_base = out_base + row64 * Int64(4) * row_bytes
-        y_row_base = (
-            y_base + row64 * row_bytes if const_expr(self.lagged_mix) else Int64(0)
         )
-        a_row_ptr = abase + Uint32(
-            (
-                sub_s * Int32(self.tile_m * 136)
-                + localrow * Int32(136)
-                + sub_q * Int32(8)
+
+        tma_copy_bytes = _MIXES * self.tile_k_stream * cutlass.Float32.width // 8
+        load_pipeline = pipeline.PipelineTmaAsync.create(
+            num_stages=self.num_stages,
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+            consumer_group=pipeline.CooperativeGroup(
+                pipeline.Agent.Thread,
+                self.num_compute_warps,
+            ),
+            tx_count=tma_copy_bytes,
+            barrier_storage=storage.mbar_ptr.data_ptr(),
+            cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
+        )
+        cute.arch.sync_threads()
+
+        gB = cute.local_tile(
+            fn,
+            (_MIXES, self.tile_k_stream),
+            (None, None),
+        )
+        cta_layout = cute.make_layout(1)
+        tBsB, tBgB = cpasync.tma_partition(
+            tma_atom_B,
+            0,
+            cta_layout,
+            cute.group_modes(sB, 0, 2),
+            cute.group_modes(gB, 0, 2),
+        )
+
+        if warp_idx < Int32(self.num_compute_warps):
+            lane = Int32(tidx) & Int32(31)
+            qrow = lane >> Int32(2)
+            qcol = lane & Int32(3)
+            gbase = qrow << Int32(2)
+
+            local_row_0 = warp_idx * Int32(16) + qrow
+            local_row_1 = local_row_0 + Int32(8)
+            row_0 = Int32(tile) * Int32(self.tile_m) + local_row_0
+            row_1 = row_0 + Int32(8)
+            in_bounds_0 = row_0 < num_tokens
+            in_bounds_1 = row_1 < num_tokens
+
+            row_bytes = Int64(self.hidden_size * 2)
+            x_base = (
+                get_ptr_as_int64(x, Int64(0))
+                if const_expr(not self.pre_only)
+                else Int64(0)
             )
-            * Int32(2)
-        )
+            res_base = get_ptr_as_int64(residual, Int64(0))
+            out_base = get_ptr_as_int64(out, Int64(0))
+            y_base = (
+                get_ptr_as_int64(y, Int64(0))
+                if const_expr(self.lagged_mix)
+                else Int64(0)
+            )
+            a_base_u32 = shared_ptr_to_u32(sA.iterator)
 
-        # MMA coordinates for warps 0..5 (2 M-warps x 3 N-warps covering 32 x 24).
-        group = lane >> Int32(2)
-        sub = lane & Int32(3)
-        row0 = (warp // Int32(3)) * Int32(16) + group
-        row1 = row0 + Int32(8)
-        mix = (warp % Int32(3)) * Int32(8) + group
+            gvals = cute.make_rmem_tensor(
+                cute.make_layout(
+                    (2, _GRAM_PAIRS if const_expr(not self.lagged_mix) else 1),
+                    stride=(_GRAM_PAIRS if const_expr(not self.lagged_mix) else 1, 1),
+                ),
+                Float32,
+            )
+            if const_expr(not self.lagged_mix):
+                for p in cutlass.range_constexpr(2):
+                    for gp in cutlass.range_constexpr(_GRAM_PAIRS):
+                        gvals[p, gp] = Float32(0.0)
 
-        total = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
-        hi = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
-        lo = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
-        total.fill(0.0)
-        hi.fill(0.0)
-        lo.fill(0.0)
+            sq_r_0, sq_r_1 = Float32(0.0), Float32(0.0)
+            sq_y_0, sq_y_1 = Float32(0.0), Float32(0.0)
 
-        gvals = cute.make_rmem_tensor(
-            cute.make_layout((_GRAM_PAIRS,), stride=(1,)), Float32
-        )
-        if const_expr(not self.lagged_mix):
-            for gp in cutlass.range_constexpr(_GRAM_PAIRS):
-                gvals[gp] = Float32(0.0)
+            # Pure-scalar FP32 accumulators for all 3 N-MMA tiles (24 mixes) -> 0 B stack.
+            t00, t01, t02, t03 = (
+                Float32(0.0),
+                Float32(0.0),
+                Float32(0.0),
+                Float32(0.0),
+            )
+            t10, t11, t12, t13 = (
+                Float32(0.0),
+                Float32(0.0),
+                Float32(0.0),
+                Float32(0.0),
+            )
+            t20, t21, t22, t23 = (
+                Float32(0.0),
+                Float32(0.0),
+                Float32(0.0),
+                Float32(0.0),
+            )
 
-        total_sq = Float32(0.0)
-        sq_y = Float32(0.0)
+            group = qrow
+            sub = qcol
+            row0 = local_row_0
+            row1 = local_row_1
+            row_swiz_mask = (row0 >> Int32(1)) & Int32(3)
 
-        # Prologue: issue async load for fn step 0.
-        self._load_b(fn_base, fn_aligned, bbase, Int32(0), Int32(0))
+            consumer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer,
+                self.num_stages,
+            )
 
-        for macro in cutlass.range(self.num_macro):
-            ms_hbase = macro * Int32(64)
-            boff = Int64(ms_hbase + qcol * Int32(8)) * Int64(2)
-            o0w = cute.make_rmem_tensor((4,), Uint32)
-            o1w = cute.make_rmem_tensor((4,), Uint32)
-            o2w = cute.make_rmem_tensor((4,), Uint32)
-            o3w = cute.make_rmem_tensor((4,), Uint32)
-            yw = cute.make_rmem_tensor((4,), Uint32)
-            if in_bounds:
-                xw = _ld_global_cs_v4_u32_safe(x_row_base + boff)
-                rw0 = _ld_global_cs_v4_u32_safe(res_row_base + boff)
-                rw1 = _ld_global_cs_v4_u32_safe(res_row_base + row_bytes + boff)
-                rw2 = _ld_global_cs_v4_u32_safe(
-                    res_row_base + Int64(2) * row_bytes + boff
+            for step in range(0, self.num_steps, 1, unroll=1):
+                sr0, sy0 = self._process_pass_step(
+                    0,
+                    step,
+                    row_0,
+                    local_row_0,
+                    in_bounds_0,
+                    qcol,
+                    gbase,
+                    x_base,
+                    res_base,
+                    out_base,
+                    y_base,
+                    row_bytes,
+                    a_base_u32,
+                    prev_post,
+                    prev_comb,
+                    pre_mix,
+                    gvals,
                 )
-                rw3 = _ld_global_cs_v4_u32_safe(
-                    res_row_base + Int64(3) * row_bytes + boff
-                )
-                for wd in cutlass.range_constexpr(4):
-                    x_lo = u32_as_f32(xw[wd] << Uint32(16))
-                    x_hi = u32_as_f32(xw[wd] & Uint32(0xFFFF0000))
-                    r0_lo = u32_as_f32(rw0[wd] << Uint32(16))
-                    r0_hi = u32_as_f32(rw0[wd] & Uint32(0xFFFF0000))
-                    r1_lo = u32_as_f32(rw1[wd] << Uint32(16))
-                    r1_hi = u32_as_f32(rw1[wd] & Uint32(0xFFFF0000))
-                    r2_lo = u32_as_f32(rw2[wd] << Uint32(16))
-                    r2_hi = u32_as_f32(rw2[wd] & Uint32(0xFFFF0000))
-                    r3_lo = u32_as_f32(rw3[wd] << Uint32(16))
-                    r3_hi = u32_as_f32(rw3[wd] & Uint32(0xFFFF0000))
-
-                    o0_pair = pack_f32x2_to_bfloat2(
-                        p0 * x_lo
-                        + c00 * r0_lo
-                        + c01 * r1_lo
-                        + c02 * r2_lo
-                        + c03 * r3_lo,
-                        p0 * x_hi
-                        + c00 * r0_hi
-                        + c01 * r1_hi
-                        + c02 * r2_hi
-                        + c03 * r3_hi,
-                    )
-                    o1_pair = pack_f32x2_to_bfloat2(
-                        p1 * x_lo
-                        + c10 * r0_lo
-                        + c11 * r1_lo
-                        + c12 * r2_lo
-                        + c13 * r3_lo,
-                        p1 * x_hi
-                        + c10 * r0_hi
-                        + c11 * r1_hi
-                        + c12 * r2_hi
-                        + c13 * r3_hi,
-                    )
-                    o2_pair = pack_f32x2_to_bfloat2(
-                        p2 * x_lo
-                        + c20 * r0_lo
-                        + c21 * r1_lo
-                        + c22 * r2_lo
-                        + c23 * r3_lo,
-                        p2 * x_hi
-                        + c20 * r0_hi
-                        + c21 * r1_hi
-                        + c22 * r2_hi
-                        + c23 * r3_hi,
-                    )
-                    o3_pair = pack_f32x2_to_bfloat2(
-                        p3 * x_lo
-                        + c30 * r0_lo
-                        + c31 * r1_lo
-                        + c32 * r2_lo
-                        + c33 * r3_lo,
-                        p3 * x_hi
-                        + c30 * r0_hi
-                        + c31 * r1_hi
-                        + c32 * r2_hi
-                        + c33 * r3_hi,
-                    )
-                    o0w[wd] = o0_pair
-                    o1w[wd] = o1_pair
-                    o2w[wd] = o2_pair
-                    o3w[wd] = o3_pair
-
-                    ro00 = u32_as_f32(o0_pair << Uint32(16))
-                    ro01 = u32_as_f32(o0_pair & Uint32(0xFFFF0000))
-                    ro10 = u32_as_f32(o1_pair << Uint32(16))
-                    ro11 = u32_as_f32(o1_pair & Uint32(0xFFFF0000))
-                    ro20 = u32_as_f32(o2_pair << Uint32(16))
-                    ro21 = u32_as_f32(o2_pair & Uint32(0xFFFF0000))
-                    ro30 = u32_as_f32(o3_pair << Uint32(16))
-                    ro31 = u32_as_f32(o3_pair & Uint32(0xFFFF0000))
-
-                    if const_expr(self.lagged_mix):
-                        total_sq += (
-                            ro00 * ro00
-                            + ro10 * ro10
-                            + ro20 * ro20
-                            + ro30 * ro30
-                            + ro01 * ro01
-                            + ro11 * ro11
-                            + ro21 * ro21
-                            + ro31 * ro31
-                        )
-                        yw_wd = pack_f32x2_to_bfloat2(
-                            _contract_four(in0, in1, in2, in3, ro00, ro10, ro20, ro30),
-                            _contract_four(in0, in1, in2, in3, ro01, ro11, ro21, ro31),
-                        )
-                        yw[wd] = yw_wd
-                        if const_expr(self.fuse_norm):
-                            yl = u32_as_f32(yw_wd << Uint32(16))
-                            yh = u32_as_f32(yw_wd & Uint32(0xFFFF0000))
-                            sq_y += yl * yl + yh * yh
-                    else:
-                        gvals[0] += ro00 * ro00 + ro01 * ro01
-                        gvals[1] += ro10 * ro10 + ro11 * ro11
-                        gvals[2] += ro20 * ro20 + ro21 * ro21
-                        gvals[3] += ro30 * ro30 + ro31 * ro31
-                        gvals[4] += ro00 * ro10 + ro01 * ro11
-                        gvals[5] += ro00 * ro20 + ro01 * ro21
-                        gvals[6] += ro00 * ro30 + ro01 * ro31
-                        gvals[7] += ro10 * ro20 + ro11 * ro21
-                        gvals[8] += ro10 * ro30 + ro11 * ro31
-                        gvals[9] += ro20 * ro30 + ro21 * ro31
-
-                # Streaming (.cs) store of 4-stream out avoids L2 eviction of fn and y.
-                _st_global_cs_v4_u32_safe(
-                    out_row_base + boff, o0w[0], o0w[1], o0w[2], o0w[3]
-                )
-                _st_global_cs_v4_u32_safe(
-                    out_row_base + row_bytes + boff, o1w[0], o1w[1], o1w[2], o1w[3]
-                )
-                _st_global_cs_v4_u32_safe(
-                    out_row_base + Int64(2) * row_bytes + boff,
-                    o2w[0],
-                    o2w[1],
-                    o2w[2],
-                    o2w[3],
-                )
-                _st_global_cs_v4_u32_safe(
-                    out_row_base + Int64(3) * row_bytes + boff,
-                    o3w[0],
-                    o3w[1],
-                    o3w[2],
-                    o3w[3],
+                sr1, sy1 = self._process_pass_step(
+                    1,
+                    step,
+                    row_1,
+                    local_row_1,
+                    in_bounds_1,
+                    qcol,
+                    gbase,
+                    x_base,
+                    res_base,
+                    out_base,
+                    y_base,
+                    row_bytes,
+                    a_base_u32,
+                    prev_post,
+                    prev_comb,
+                    pre_mix,
+                    gvals,
                 )
                 if const_expr(self.lagged_mix):
+                    sq_r_0 += sr0
+                    sq_r_1 += sr1
                     if const_expr(self.fuse_norm):
-                        # Write-back (.wb) keeps y hot in L2 for immediate same-CTA RMSNorm.
-                        _st_global_wb_v4_u32_safe(
-                            y_row_base + boff, yw[0], yw[1], yw[2], yw[3]
+                        sq_y_0 += sy0
+                        sq_y_1 += sy1
+
+                # Intra-warp sync only: each warp is sole writer & reader of its 16-row sA slice.
+                cute.arch.sync_warp()
+
+                for s in cutlass.range_constexpr(_MHC_MULT):
+                    load_pipeline.consumer_wait(consumer_state)
+                    b_stage = consumer_state.index
+
+                    h00, h01, h02, h03 = (
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                    )
+                    l00, l01, l02, l03 = (
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                    )
+                    h10, h11, h12, h13 = (
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                    )
+                    l10, l11, l12, l13 = (
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                    )
+                    h20, h21, h22, h23 = (
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                    )
+                    l20, l21, l22, l23 = (
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                        Float32(0.0),
+                    )
+
+                    for kk in cutlass.range_constexpr(4):
+                        phys_chunk = Int32(kk) ^ row_swiz_mask
+                        phys_k0 = (phys_chunk << Int32(3)) + sub
+                        phys_k1 = phys_k0 + Int32(4)
+                        a0 = f32_to_raw_bits(Float32(sA[Int32(s), row0, phys_k0]))
+                        a1 = f32_to_raw_bits(Float32(sA[Int32(s), row1, phys_k0]))
+                        a2 = f32_to_raw_bits(Float32(sA[Int32(s), row0, phys_k1]))
+                        a3 = f32_to_raw_bits(Float32(sA[Int32(s), row1, phys_k1]))
+
+                        bk0 = Int32(kk * 8) + sub
+                        bk1 = bk0 + Int32(4)
+
+                        # N-tile 0 (mixes 0..7)
+                        b0_0 = Float32(sB[group, bk0, b_stage])
+                        b1_0 = Float32(sB[group, bk1, b_stage])
+                        hb0_0, hb1_0 = f32_to_tf32_bits(b0_0), f32_to_tf32_bits(b1_0)
+                        h00, h01, h02, h03 = tf32_mma_m16n8k8_f32(
+                            h00, h01, h02, h03, a0, a1, a2, a3, hb0_0, hb1_0
                         )
-                    else:
-                        _st_global_cs_v4_u32_safe(
-                            y_row_base + boff, yw[0], yw[1], yw[2], yw[3]
+                        l00, l01, l02, l03 = tf32_mma_m16n8k8_f32(
+                            l00,
+                            l01,
+                            l02,
+                            l03,
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            _tf32_residual_bits(b0_0, hb0_0),
+                            _tf32_residual_bits(b1_0, hb1_0),
+                        )
+
+                        # N-tile 1 (mixes 8..15)
+                        b0_1 = Float32(sB[Int32(8) + group, bk0, b_stage])
+                        b1_1 = Float32(sB[Int32(8) + group, bk1, b_stage])
+                        hb0_1, hb1_1 = f32_to_tf32_bits(b0_1), f32_to_tf32_bits(b1_1)
+                        h10, h11, h12, h13 = tf32_mma_m16n8k8_f32(
+                            h10, h11, h12, h13, a0, a1, a2, a3, hb0_1, hb1_1
+                        )
+                        l10, l11, l12, l13 = tf32_mma_m16n8k8_f32(
+                            l10,
+                            l11,
+                            l12,
+                            l13,
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            _tf32_residual_bits(b0_1, hb0_1),
+                            _tf32_residual_bits(b1_1, hb1_1),
+                        )
+
+                        # N-tile 2 (mixes 16..23)
+                        b0_2 = Float32(sB[Int32(16) + group, bk0, b_stage])
+                        b1_2 = Float32(sB[Int32(16) + group, bk1, b_stage])
+                        hb0_2, hb1_2 = f32_to_tf32_bits(b0_2), f32_to_tf32_bits(b1_2)
+                        h20, h21, h22, h23 = tf32_mma_m16n8k8_f32(
+                            h20, h21, h22, h23, a0, a1, a2, a3, hb0_2, hb1_2
+                        )
+                        l20, l21, l22, l23 = tf32_mma_m16n8k8_f32(
+                            l20,
+                            l21,
+                            l22,
+                            l23,
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            _tf32_residual_bits(b0_2, hb0_2),
+                            _tf32_residual_bits(b1_2, hb1_2),
+                        )
+
+                    # Flush 32-K compensated hi+lo into FP32 ALU accumulators.
+                    t00 += h00 + l00
+                    t01 += h01 + l01
+                    t02 += h02 + l02
+                    t03 += h03 + l03
+                    t10 += h10 + l10
+                    t11 += h11 + l11
+                    t12 += h12 + l12
+                    t13 += h13 + l13
+                    t20 += h20 + l20
+                    t21 += h21 + l21
+                    t22 += h22 + l22
+                    t23 += h23 + l23
+
+                    load_pipeline.consumer_release(consumer_state)
+                    consumer_state.advance()
+
+                cute.arch.sync_warp()
+
+            # Epilogue: write full 24-col projection directly to partials[row, 0, 1:25].
+            col0 = sub * Int32(2)
+            col1 = col0 + Int32(1)
+            if in_bounds_0:
+                r0_64 = Int64(row_0)
+                partials[r0_64, Int32(0), col0 + Int32(1)] = t00
+                partials[r0_64, Int32(0), col1 + Int32(1)] = t01
+                partials[r0_64, Int32(0), Int32(8) + col0 + Int32(1)] = t10
+                partials[r0_64, Int32(0), Int32(8) + col1 + Int32(1)] = t11
+                partials[r0_64, Int32(0), Int32(16) + col0 + Int32(1)] = t20
+                partials[r0_64, Int32(0), Int32(16) + col1 + Int32(1)] = t21
+            if in_bounds_1:
+                r1_64 = Int64(row_1)
+                partials[r1_64, Int32(0), col0 + Int32(1)] = t02
+                partials[r1_64, Int32(0), col1 + Int32(1)] = t03
+                partials[r1_64, Int32(0), Int32(8) + col0 + Int32(1)] = t12
+                partials[r1_64, Int32(0), Int32(8) + col1 + Int32(1)] = t13
+                partials[r1_64, Int32(0), Int32(16) + col0 + Int32(1)] = t22
+                partials[r1_64, Int32(0), Int32(16) + col1 + Int32(1)] = t23
+
+            # Reduce per-row sq_r / sq_y (or 10-entry Gram) across each 4-lane row group.
+            if const_expr(self.lagged_mix):
+                sq_r_0 = _warp_quad_allreduce_sum(sq_r_0)
+                sq_r_1 = _warp_quad_allreduce_sum(sq_r_1)
+                if qcol == Int32(0):
+                    if in_bounds_0:
+                        partials[Int64(row_0), Int32(0), Int32(0)] = sq_r_0
+                    if in_bounds_1:
+                        partials[Int64(row_1), Int32(0), Int32(0)] = sq_r_1
+                if const_expr(self.fuse_norm):
+                    sq_y_0 = _warp_quad_allreduce_sum(sq_y_0)
+                    sq_y_1 = _warp_quad_allreduce_sum(sq_y_1)
+                    inv_y_0 = cute.math.rsqrt(
+                        sq_y_0 / Float32(self.hidden_size) + Float32(self.norm_eps),
+                        fastmath=True,
+                    )
+                    inv_y_1 = cute.math.rsqrt(
+                        sq_y_1 / Float32(self.hidden_size) + Float32(self.norm_eps),
+                        fastmath=True,
+                    )
+                    if in_bounds_0:
+                        self._norm_y_row(
+                            y_base + Int64(row_0) * row_bytes, norm_weight, inv_y_0, qcol
+                        )
+                    if in_bounds_1:
+                        self._norm_y_row(
+                            y_base + Int64(row_1) * row_bytes, norm_weight, inv_y_1, qcol
                         )
             else:
-                for wd in cutlass.range_constexpr(4):
-                    o0w[wd] = Uint32(0)
-                    o1w[wd] = Uint32(0)
-                    o2w[wd] = Uint32(0)
-                    o3w[wd] = Uint32(0)
-
-            st_shared_v4_u32(a_row_ptr, o0w[0], o0w[1], o0w[2], o0w[3])
-            st_shared_v4_u32(
-                a_row_ptr + Uint32(64), o1w[0], o1w[1], o1w[2], o1w[3]
-            )
-            st_shared_v4_u32(
-                a_row_ptr + Uint32(128), o2w[0], o2w[1], o2w[2], o2w[3]
-            )
-            st_shared_v4_u32(
-                a_row_ptr + Uint32(192), o3w[0], o3w[1], o3w[2], o3w[3]
-            )
-
-            cute.arch.cp_async_wait_group(0)
-            cute.arch.sync_threads()
-
-            # Substep 0: prefetch b[1] while running MMA on (a[0], b[0]).
-            self._load_b(fn_base, fn_aligned, bbase, ms_hbase + Int32(32), Int32(1))
-            self._run_mma(
-                a, b, total, hi, lo, Int32(0), Int32(0), warp, sub, row0, row1, mix
-            )
-            cute.arch.cp_async_wait_group(0)
-            cute.arch.sync_threads()
-
-            # Substep 1: prefetch next macro b[0] while running MMA on (a[1], b[1]).
-            has_next_macro = macro + Int32(1) < Int32(self.num_macro)
-            if has_next_macro:
-                self._load_b(
-                    fn_base, fn_aligned, bbase, ms_hbase + Int32(64), Int32(0)
-                )
-            self._run_mma(
-                a, b, total, hi, lo, Int32(1), Int32(1), warp, sub, row0, row1, mix
-            )
-            if has_next_macro:
-                cute.arch.sync_threads()
-
-        # Epilogue: write full 24-col projection directly to partials[row, 0, 1:25].
-        if warp < Int32(self.mma_warps):
-            n0 = (warp % Int32(3)) * Int32(8) + sub * Int32(2)
-            r0 = Int32(tile) * Int32(self.tile_m) + row0
-            r1 = Int32(tile) * Int32(self.tile_m) + row1
-            if r0 < num_tokens:
-                partials[Int64(r0), Int32(0), n0 + Int32(1)] = total[0]
-                partials[Int64(r0), Int32(0), n0 + Int32(2)] = total[1]
-            if r1 < num_tokens:
-                partials[Int64(r1), Int32(0), n0 + Int32(1)] = total[2]
-                partials[Int64(r1), Int32(0), n0 + Int32(2)] = total[3]
-
-        # Reduce per-row sq_r / sq_y (or 10-entry Gram) across each 8-lane row group.
-        if const_expr(self.lagged_mix):
-            total_sq = _warp_oct_allreduce_sum(total_sq)
-            if qcol == Int32(0) and in_bounds:
-                partials[row64, Int32(0), Int32(0)] = total_sq
-            if const_expr(self.fuse_norm):
-                sq_y = _warp_oct_allreduce_sum(sq_y)
-                inv_y = cute.math.rsqrt(
-                    sq_y / Float32(self.hidden_size) + Float32(self.norm_eps),
-                    fastmath=True,
-                )
-                if in_bounds:
-                    norm_base = get_ptr_as_int64(norm_weight, Int64(0))
-                    norm_aligned = (norm_base & Int64(15)) == Int64(0)
-                    for macro in cutlass.range(self.num_macro):
-                        pack = macro * Int32(8) + qcol
-                        boff = Int64(pack) * Int64(16)
-                        yw_in = _load_mhc_pack(y_row_base + boff)
-                        outw = cute.make_rmem_tensor((4,), Uint32)
-                        if norm_aligned:
-                            if const_expr(norm_weight.element_type == cutlass.BFloat16):
-                                ww = ld_global_v4_u32(norm_base + boff)
-                                for wd in cutlass.range_constexpr(4):
-                                    v0 = u32_as_f32(yw_in[wd] << Uint32(16))
-                                    v1 = u32_as_f32(yw_in[wd] & Uint32(0xFFFF0000))
-                                    w0 = u32_as_f32(ww[wd] << Uint32(16))
-                                    w1 = u32_as_f32(ww[wd] & Uint32(0xFFFF0000))
-                                    outw[wd] = pack_f32x2_to_bfloat2(
-                                        v0 * inv_y * w0,
-                                        v1 * inv_y * w1,
-                                    )
-                            else:
-                                wlo = ld_global_v4_u32(
-                                    norm_base + Int64(pack) * Int64(32)
-                                )
-                                whi = ld_global_v4_u32(
-                                    norm_base + Int64(pack) * Int64(32) + Int64(16)
-                                )
-                                ws = (
-                                    u32_as_f32(wlo[0]),
-                                    u32_as_f32(wlo[1]),
-                                    u32_as_f32(wlo[2]),
-                                    u32_as_f32(wlo[3]),
-                                    u32_as_f32(whi[0]),
-                                    u32_as_f32(whi[1]),
-                                    u32_as_f32(whi[2]),
-                                    u32_as_f32(whi[3]),
-                                )
-                                for wd in cutlass.range_constexpr(4):
-                                    v0 = u32_as_f32(yw_in[wd] << Uint32(16))
-                                    v1 = u32_as_f32(yw_in[wd] & Uint32(0xFFFF0000))
-                                    outw[wd] = pack_f32x2_to_bfloat2(
-                                        v0 * inv_y * ws[wd * 2],
-                                        v1 * inv_y * ws[wd * 2 + 1],
-                                    )
-                        else:
-                            col_base = Int64(pack) * Int64(8)
-                            for wd in cutlass.range_constexpr(4):
-                                v0 = u32_as_f32(yw_in[wd] << Uint32(16))
-                                v1 = u32_as_f32(yw_in[wd] & Uint32(0xFFFF0000))
-                                w0 = Float32(norm_weight[col_base + Int64(wd * 2)])
-                                w1 = Float32(norm_weight[col_base + Int64(wd * 2 + 1)])
-                                outw[wd] = pack_f32x2_to_bfloat2(
-                                    v0 * inv_y * w0,
-                                    v1 * inv_y * w1,
-                                )
-                        _st_global_cs_v4_u32_safe(
-                            y_row_base + boff, outw[0], outw[1], outw[2], outw[3]
-                        )
-        else:
-            for gp in cutlass.range_constexpr(_GRAM_PAIRS):
-                gvals[gp] = _warp_oct_allreduce_sum(gvals[gp])
-            if qcol == Int32(0) and in_bounds:
-                total_sq_out = Float32(0.0)
                 for gp in cutlass.range_constexpr(_GRAM_PAIRS):
-                    partials[row64, Int32(1), gp] = gvals[gp]
-                    if gp < 4:
-                        total_sq_out += gvals[gp]
-                partials[row64, Int32(0), Int32(0)] = total_sq_out
+                    gvals[0, gp] = _warp_quad_allreduce_sum(gvals[0, gp])
+                    gvals[1, gp] = _warp_quad_allreduce_sum(gvals[1, gp])
+                if qcol == Int32(0):
+                    if in_bounds_0:
+                        tot0 = Float32(0.0)
+                        for gp in cutlass.range_constexpr(_GRAM_PAIRS):
+                            partials[Int64(row_0), Int32(1), gp] = gvals[0, gp]
+                            if gp < 4:
+                                tot0 += gvals[0, gp]
+                        partials[Int64(row_0), Int32(0), Int32(0)] = tot0
+                    if in_bounds_1:
+                        tot1 = Float32(0.0)
+                        for gp in cutlass.range_constexpr(_GRAM_PAIRS):
+                            partials[Int64(row_1), Int32(1), gp] = gvals[1, gp]
+                            if gp < 4:
+                                tot1 += gvals[1, gp]
+                        partials[Int64(row_1), Int32(0), Int32(0)] = tot1
+
+        elif warp_idx == Int32(self.producer_warp):
+            producer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer,
+                self.num_stages,
+            )
+            for step in range(0, self.num_steps, 1, unroll=1):
+                for s in cutlass.range_constexpr(_MHC_MULT):
+                    k_tile = Int32(s * self.num_steps) + step
+                    load_pipeline.producer_acquire(producer_state)
+                    cute.copy(
+                        tma_atom_B,
+                        tBgB[(None, Int32(0), k_tile)],
+                        tBsB[(None, producer_state.index)],
+                        tma_bar_ptr=load_pipeline.producer_get_barrier(producer_state),
+                    )
+                    load_pipeline.producer_commit(producer_state)
+                    producer_state.advance()
+            load_pipeline.producer_tail(producer_state)
 
         if const_expr(_MHC_PDL):
             cute.arch.sync_threads()
@@ -5826,20 +6277,24 @@ def _post_pre_prefill_gram_kernel(
     )
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def _post_pre_prefill_gram_proj_kernel(
     hidden_size: int,
     split_k: int,
+    tile_m: int = 128,
     lagged_mix: bool = False,
     fuse_norm: bool = False,
     norm_eps: float = 0.0,
+    pre_only: bool = False,
 ) -> MHCPostPrePrefillGramProjKernel:
     return MHCPostPrePrefillGramProjKernel(
         hidden_size=hidden_size,
         split_k=split_k,
+        tile_m=tile_m,
         lagged_mix=lagged_mix,
         fuse_norm=fuse_norm,
         norm_eps=norm_eps,
+        pre_only=pre_only,
     )
 
 
@@ -6430,6 +6885,7 @@ def _run_mhc_post_pre_prefill_gram_launch(
     out: torch.Tensor,
     fn: torch.Tensor | None = None,
     fuse_proj: bool = False,
+    tile_m: int = 128,
     pre_mix: torch.Tensor | None = None,
     y: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
@@ -6516,6 +6972,7 @@ def _run_mhc_post_pre_prefill_gram_launch(
     )
     if fuse_proj:
         assert fn is not None
+        _require_tma_aligned(fn, name="fn")
         args = (
             _to_kernel_tensor(x, cutlass.BFloat16, assumed_align=2, dynamic_layout=True),
             _to_kernel_tensor(
@@ -6533,7 +6990,7 @@ def _run_mhc_post_pre_prefill_gram_launch(
                 assumed_align=4,
                 dynamic_layout=True,
             ),
-            _to_kernel_tensor(fn, cutlass.Float32, assumed_align=4),
+            _to_kernel_tensor(fn, cutlass.Float32),
             _to_kernel_tensor(
                 partials,
                 cutlass.Float32,
@@ -6670,17 +7127,28 @@ def _run_mhc_post_pre_prefill_gram_launch(
         )
     hidden_specialization = _hidden_specialization_name(hidden_size)
     if fuse_proj:
+        resolved_tile_m = int(tile_m)
+        kernel = _post_pre_prefill_gram_proj_kernel(
+            hidden_size,
+            split_k,
+            tile_m=resolved_tile_m,
+            lagged_mix=lagged_mix,
+            fuse_norm=fuse_norm,
+            norm_eps=norm_eps,
+            pre_only=False,
+        )
         compile_name = (
             "integration.residual.mhc_post_pre_prefill_gram_proj_"
-            f"{hidden_specialization}_tm32_threads256"
+            f"{hidden_specialization}_tm{resolved_tile_m}_threads{kernel.num_threads}"
         )
         compile_key = (
-            ("impl", "v5_gram_fused_proj_tm32_g2_tf32comp"),
+            ("impl", "v6_tma_gram_fused_proj_tf32comp"),
             ("hidden_size", hidden_size),
             ("split_k", split_k),
-            ("tile_m", 32),
-            ("threads", 256),
+            ("tile_m", resolved_tile_m),
+            ("threads", kernel.num_threads),
             ("fuse_proj", True),
+            ("pre_only", False),
             ("lagged_mix", lagged_mix),
             ("fuse_norm", fuse_norm),
             ("norm_eps", norm_eps),
@@ -6688,14 +7156,8 @@ def _run_mhc_post_pre_prefill_gram_launch(
             cache_key,
         )
         return _compile_mhc_entry(
-            _post_pre_prefill_gram_proj_kernel(
-                hidden_size,
-                split_k,
-                lagged_mix=lagged_mix,
-                fuse_norm=fuse_norm,
-                norm_eps=norm_eps,
-            ),
-            compile_spec=KernelCompileSpec.from_key(compile_name, 7, compile_key),
+            kernel,
+            compile_spec=KernelCompileSpec.from_key(compile_name, 8, compile_key),
             compile_args=args,
             runtime_args=args,
         )
@@ -6725,6 +7187,185 @@ def _run_mhc_post_pre_prefill_gram_launch(
             norm_eps=norm_eps,
         ),
         compile_spec=KernelCompileSpec.from_key(compile_name, 7, compile_key),
+        compile_args=args,
+        runtime_args=args,
+    )
+
+
+def _run_mhc_pre_prefill_gram_proj_launch(
+    *,
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    partials: torch.Tensor,
+    out: torch.Tensor,
+    pre_mix: torch.Tensor,
+    y: torch.Tensor,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 0.0,
+    fuse_norm: bool = False,
+    tile_m: int = 128,
+    _prepared=None,
+) -> None:
+    fuse_norm = bool(fuse_norm)
+    norm_eps = float(norm_eps) if fuse_norm else 0.0
+    tokens = int(residual.shape[0])
+    hidden_size = int(residual.shape[2])
+    split_k = int(partials.shape[1])
+    _validate_split_k(hidden_size, split_k)
+    _validate_tensor_shape("residual", residual, (tokens, _MHC_MULT, hidden_size))
+    _validate_tensor_shape("fn", fn, (_MIXES, _MHC_MULT * hidden_size))
+    _validate_tensor_shape("partials", partials, (tokens, split_k, _PARTIALS))
+    _validate_tensor_shape("out", out, (tokens, _MHC_MULT, hidden_size))
+    _validate_tensor_shape("pre_mix", pre_mix, (tokens, _MHC_MULT))
+    _validate_tensor_shape("y", y, (tokens, hidden_size))
+    if (
+        not residual.is_contiguous()
+        or not out.is_contiguous()
+        or not fn.is_contiguous()
+        or not pre_mix.is_contiguous()
+        or not y.is_contiguous()
+    ):
+        raise ValueError("residual, fn, out, pre_mix, and y must be contiguous")
+    if fn.dtype != torch.float32:
+        raise ValueError(f"fn must be torch.float32, got {fn.dtype}")
+    if fn.device != out.device or not fn.is_cuda:
+        raise ValueError("fn must be a CUDA tensor on out's device")
+    if overlaps(fn, out) or overlaps(fn, partials):
+        raise ValueError("mHC fn must not alias out or partials")
+    if fuse_norm:
+        if norm_weight is None:
+            raise ValueError("norm_weight must be supplied when fuse_norm=True")
+        _validate_tensor_shape("norm_weight", norm_weight, (hidden_size,))
+        if not norm_weight.is_contiguous():
+            raise ValueError("norm_weight must be contiguous")
+        if overlaps(norm_weight, out) or overlaps(norm_weight, partials):
+            raise ValueError(
+                "lagged mHC norm_weight must not alias out or partials"
+            )
+    if any(
+        tensor is not None and overlaps(y, tensor)
+        for tensor in (
+            residual,
+            fn,
+            partials,
+            out,
+            pre_mix,
+            norm_weight if fuse_norm else None,
+        )
+    ):
+        raise ValueError(
+            "lagged mHC y output must not alias inputs, outputs, or scratch"
+        )
+    if overlaps(pre_mix, out) or overlaps(pre_mix, partials):
+        raise ValueError("lagged mHC pre_mix must not alias out or partials")
+    if tokens == 0 and not compile_only_launches_enabled():
+        return
+    _require_tma_aligned(fn, name="fn")
+    norm_weight_tensor = _norm_weight_kernel_tensor(
+        norm_weight if fuse_norm else None,
+        y,
+    )
+    args = (
+        _to_kernel_tensor(y, cutlass.BFloat16, assumed_align=2, dynamic_layout=True),
+        _to_kernel_tensor(
+            residual, cutlass.BFloat16, assumed_align=2, dynamic_layout=True
+        ),
+        _to_kernel_tensor(
+            pre_mix, cutlass.Float32, assumed_align=4, dynamic_layout=True
+        ),
+        _to_kernel_tensor(
+            partials, cutlass.Float32, assumed_align=4, dynamic_layout=True
+        ),
+        _to_kernel_tensor(fn, cutlass.Float32),
+        _to_kernel_tensor(
+            partials, cutlass.Float32, assumed_align=4, dynamic_layout=True
+        ),
+        _to_kernel_tensor(out, cutlass.BFloat16, assumed_align=2, dynamic_layout=True),
+        _to_kernel_tensor(
+            pre_mix, cutlass.Float32, assumed_align=4, dynamic_layout=True
+        ),
+        _to_kernel_tensor(y, cutlass.BFloat16, assumed_align=2, dynamic_layout=True),
+        norm_weight_tensor,
+        Int32(tokens),
+        current_cuda_stream(),
+    )
+    if _prepared is not None:
+        return run_compiled(_prepared, args)
+    resolved_tile_m = int(tile_m)
+    kernel = _post_pre_prefill_gram_proj_kernel(
+        hidden_size,
+        split_k,
+        tile_m=resolved_tile_m,
+        lagged_mix=True,
+        fuse_norm=fuse_norm,
+        norm_eps=norm_eps,
+        pre_only=True,
+    )
+    cache_key = (
+        tensor_key(
+            "residual",
+            residual,
+            dims=(
+                DimKey.dynamic(),
+                DimKey.exact(_MHC_MULT),
+                DimKey.exact(hidden_size),
+            ),
+        ),
+        tensor_key(
+            "fn",
+            fn,
+            dims=(DimKey.exact(_MIXES), DimKey.exact(_MHC_MULT * hidden_size)),
+        ),
+        tensor_key(
+            "partials",
+            partials,
+            dims=(
+                DimKey.dynamic(),
+                DimKey.exact(split_k),
+                DimKey.exact(_PARTIALS),
+            ),
+        ),
+        tensor_key(
+            "out",
+            out,
+            dims=(
+                DimKey.dynamic(),
+                DimKey.exact(_MHC_MULT),
+                DimKey.exact(hidden_size),
+            ),
+        ),
+        tensor_key(
+            "pre_mix",
+            pre_mix,
+            dims=(DimKey.dynamic(), DimKey.exact(_MHC_MULT)),
+        ),
+        tensor_key("y", y, dims=(DimKey.dynamic(), DimKey.exact(hidden_size))),
+        tensor_key("norm_weight", norm_weight, dims=(DimKey.exact(hidden_size),))
+        if fuse_norm
+        else ("norm_weight", None),
+    )
+    hidden_specialization = _hidden_specialization_name(hidden_size)
+    compile_name = (
+        "integration.residual.mhc_pre_prefill_gram_proj_"
+        f"{hidden_specialization}_tm{resolved_tile_m}_threads{kernel.num_threads}"
+    )
+    compile_key = (
+        ("impl", "v6_tma_gram_fused_proj_pre_tf32comp"),
+        ("hidden_size", hidden_size),
+        ("split_k", split_k),
+        ("tile_m", resolved_tile_m),
+        ("threads", kernel.num_threads),
+        ("fuse_proj", True),
+        ("pre_only", True),
+        ("lagged_mix", True),
+        ("fuse_norm", fuse_norm),
+        ("norm_eps", norm_eps),
+        ("pdl", _MHC_PDL),
+        cache_key,
+    )
+    return _compile_mhc_entry(
+        kernel,
+        compile_spec=KernelCompileSpec.from_key(compile_name, 8, compile_key),
         compile_args=args,
         runtime_args=args,
     )
