@@ -130,13 +130,6 @@ def _make_contiguous_k_tma_smem_stage_layout(block_k: int) -> cute.Layout:
     )
 
 
-@lru_cache(maxsize=16)
-def _dummy_contiguous_k_tma_desc_ptrs(device_index: int) -> torch.Tensor:
-    return torch.zeros(
-        (1,), dtype=torch.int64, device=torch.device("cuda", device_index)
-    )
-
-
 def _raise_binding_extras(api_name: str, extras: list[str]) -> None:
     raise ValueError(
         f"{api_name} binding owns runtime tensors and kernel options; "
@@ -3027,7 +3020,6 @@ def run_contiguous_logits_kernel(
     if valid_q_rows == 0 or k_rows == 0:
         return out_view
 
-    device_index = q_fp8.device.index or 0
     k_tma_desc_ptrs = (
         staged_binding.k_tma_prefill_desc_ptrs
         if _use_prefill
@@ -3039,7 +3031,7 @@ def run_contiguous_logits_kernel(
             else (
                 torch.empty((1,), dtype=torch.int64, device=q_fp8.device)
                 if compile_only_launches_enabled()
-                else _dummy_contiguous_k_tma_desc_ptrs(device_index)
+                else torch.zeros((1,), dtype=torch.int64, device=q_fp8.device)
             )
         )
     )
@@ -3322,8 +3314,11 @@ def run_contiguous_block_scores_kernel(
             (1, 1), dtype=torch.float32, device=q_fp8.device
         )
     if k_tma_prefill_desc_ptrs is None:
-        device_index = q_fp8.device.index or 0
-        k_tma_prefill_desc_ptrs = _dummy_contiguous_k_tma_desc_ptrs(device_index)
+        k_tma_prefill_desc_ptrs = (
+            torch.empty((1,), dtype=torch.int64, device=q_fp8.device)
+            if compile_only_launches_enabled()
+            else torch.zeros((1,), dtype=torch.int64, device=q_fp8.device)
+        )
 
     output_num_k_tiles = max(1, (k_rows + _PREFILL_BLOCK_K - 1) // _PREFILL_BLOCK_K)
     kernel = _build_dsa_contiguous_prefill_kernel(

@@ -371,6 +371,7 @@ class _FusedVerify:
                     if (
                         slot >= 0
                         and fresh_value == 0
+                        and source_position >= 0
                         and source_position < self.capacity_positions
                     ):
                         history[position] = Float32(

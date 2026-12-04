@@ -171,13 +171,20 @@ def lut_e4m3_value_table_resident(device: torch.device | str) -> torch.Tensor | 
     return _LUT_E4M3_VALUE_TABLE_DEVICE.get((resolved.type, index))
 
 
-@functools.cache
+_LUT_E4M3_DIRECT_TABLE_DEVICE: dict[tuple[str, int | None], torch.Tensor] = {}
+
+
 def _lut_e4m3_direct_table_device(
     device_type: str,
     device_index: int | None,
 ) -> torch.Tensor:
-    device = torch.device(device_type, device_index)
-    return lut_e4m3_direct_table_cpu().to(device=device).contiguous()
+    key = (device_type, device_index)
+    cached = _LUT_E4M3_DIRECT_TABLE_DEVICE.get(key)
+    if cached is None:
+        device = torch.device(device_type, device_index)
+        cached = lut_e4m3_direct_table_cpu().to(device=device).contiguous()
+        _LUT_E4M3_DIRECT_TABLE_DEVICE[key] = cached
+    return cached
 
 
 def lut_e4m3_direct_table(device: torch.device | str) -> torch.Tensor:

@@ -447,20 +447,6 @@ def _needs_paged_index_k_scalar_load(
     return not _is_dense_non_overlapping(k_quant_bytes)
 
 
-@lru_cache(maxsize=16)
-def _dummy_paged_index_k_tma_desc_ptrs(device_index: int) -> torch.Tensor:
-    return torch.zeros(
-        (1,), dtype=torch.int64, device=torch.device("cuda", device_index)
-    )
-
-
-@lru_cache(maxsize=32)
-def _cached_int32_scalar(value: int, device_index: int) -> torch.Tensor:
-    return torch.tensor(
-        [value], dtype=torch.int32, device=torch.device("cuda", device_index)
-    )
-
-
 @cute.jit
 def _permuted_offset_128b(row_idx, vec_idx, row_stride_128b):
     return row_idx * row_stride_128b + (vec_idx ^ (row_idx % 8))
@@ -2298,10 +2284,12 @@ def run_paged_logits_kernel(
         k_quant_bytes,
     )
     device_index = q_fp8.device.index or 0
-    k_tma_desc_ptrs = _dummy_paged_index_k_tma_desc_ptrs(device_index)
-    use_scalar_k_load_tensor = _cached_int32_scalar(
+    k_tma_desc_ptrs = torch.zeros((1,), dtype=torch.int64, device=q_fp8.device)
+    use_scalar_k_load_tensor = torch.full(
+        (1,),
         int(use_scalar_k_load),
-        device_index,
+        dtype=torch.int32,
+        device=q_fp8.device,
     )
     q_bytes = q_fp8.contiguous().view(torch.uint8)
     weights_kernel = weights.contiguous()
@@ -2860,10 +2848,12 @@ def _run_paged_tiled_logits_kernel_common(
             (1,), dtype=torch.int32, device=q_fp8.device
         )
     else:
-        k_tma_desc_ptrs = _dummy_paged_index_k_tma_desc_ptrs(device_index)
-        use_scalar_k_load_tensor = _cached_int32_scalar(
+        k_tma_desc_ptrs = torch.zeros((1,), dtype=torch.int64, device=q_fp8.device)
+        use_scalar_k_load_tensor = torch.full(
+            (1,),
             int(use_scalar_k_load),
-            device_index,
+            dtype=torch.int32,
+            device=q_fp8.device,
         )
     if not q_fp8.is_contiguous():
         raise ValueError("paged tiled logits requires contiguous q_fp8")

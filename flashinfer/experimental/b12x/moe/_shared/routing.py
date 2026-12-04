@@ -82,14 +82,13 @@ def _route_topk_values(
         tl.full((BLOCK_E,), 0, dtype=tl.uint64),
     )
 
-    topk_ids = tl.zeros((TOPK_BLOCK,), dtype=tl.int32)
+    topk_ids = tl.full((TOPK_BLOCK,), -1, dtype=tl.int32)
     for slot in range(TOP_K):
         best_packed = tl.max(packed, axis=0)
-        best_ids = tl.where(
-            best_packed != 0, (best_packed & 0xFFFF).to(tl.int32), -1
-        )
+        has_best = best_packed != 0
+        best_ids = tl.where(has_best, (best_packed & 0xFFFF).to(tl.int32), -1)
         topk_ids = tl.where(topk_offsets == slot, best_ids, topk_ids)
-        packed = tl.where(expert_offsets_i32 == best_ids, 0, packed)
+        packed = tl.where(has_best & (expert_offsets_i32 == best_ids), 0, packed)
 
     # A slot is unfilled (ID -1) when every remaining selection score is NaN.
     # Gather at a clamped index so the lookup stays in bounds; the slot then
