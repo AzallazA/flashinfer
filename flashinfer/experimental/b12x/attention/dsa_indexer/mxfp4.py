@@ -2787,82 +2787,71 @@ def _assign_weighted_req_partition(
             max_ext = cutlass.max(max_ext, ext)
             r += Int32(1)
         tiles512 = (max_ext + Int32(511)) // Int32(512)
-        qmul = (
-            cutlass.min(aq * Int32(5) + Int32(1), Int32(63))
-            if (aq > Int32(0)) & (tiles512 > Int32(0))
+        w = (
+            (aq * Int32(5) + Int32(1)) * tiles512
+            if (aq > Int32(0)) & (max_ext > Int32(0))
             else Int32(0)
         )
-        # Pack (tiles512 << 6) | qmul in req_weight with zero extra SMEM bytes.
-        packed_meta = (tiles512 << Int32(6)) | qmul
         cap = Int32(0)
         alloc0 = Int32(0)
         if aq > Int32(0):
             c_ext = (max_ext + Int32(min_keys_per_cta - 1)) // Int32(min_keys_per_cta)
-            c_tiles = cutlass.max(Int32(1), tiles512)
-            cap = cutlass.max(
-                Int32(1),
-                cutlass.min(Int32(max_req_ctas), cutlass.min(c_ext, c_tiles)),
-            )
+            cap = cutlass.max(Int32(1), cutlass.min(Int32(max_req_ctas), c_ext))
             alloc0 = Int32(1)
-        req_weight[tx] = packed_meta
+        req_weight[tx] = w
         req_cap[tx] = cap
         req_alloc[tx] = alloc0
     cute.arch.sync_threads()
 
     if tx == Int32(0):
-        # Exact discrete-tile minimax water-filling: only grant extra CTAs in
-        # minimal jumps next_a = ceil(tiles512 / (cur_t - 1)) where
-        # ceil(tiles512 / a_g) strictly decreases (zero wasted plateau splits).
+        # Wave 27 v2: Keep O(N) proportional pass + division-free remainder pass.
+        # Iterative discrete water-filling executed ~9,000 serial integer divisions
+        # in the CTA prologue at C=16 (+290..310 us/layer in MultiQuery & Hier local).
         active_reqs = Int32(0)
+        total_w = Int64(0)
         g = Int32(0)
         while g < num_requests:
             active_reqs += Int32(req_alloc[g])
+            total_w += Int64(req_weight[g])
             g += Int32(1)
         rem = total_ctas - active_reqs
-        while rem > Int32(0):
-            best_g = Int32(-1)
-            best_cost = Int64(-1)
-            best_gain = Int64(-1)
-            best_need = Int64(1)
-            best_next_a = Int32(0)
+        if (rem > Int32(0)) & (total_w > Int64(0)):
             g = Int32(0)
             while g < num_requests:
                 a_g = Int32(req_alloc[g])
                 c_g = Int32(req_cap[g])
-                meta_g = Int32(req_weight[g])
-                q_g = meta_g & Int32(63)
-                t_g = meta_g >> Int32(6)
-                if (a_g > Int32(0)) & (a_g < c_g) & (q_g > Int32(0)) & (t_g > Int32(1)):
-                    cur_t = (t_g + a_g - Int32(1)) // a_g
-                    if cur_t > Int32(1):
-                        target_t = cur_t - Int32(1)
-                        next_a = (t_g + target_t - Int32(1)) // target_t
-                        need = next_a - a_g
-                        if (next_a <= c_g) & (need <= rem):
-                            cur_cost = Int64(q_g) * Int64(cur_t)
-                            new_t = (t_g + next_a - Int32(1)) // next_a
-                            gain = Int64(q_g) * Int64(cur_t - new_t)
-                            need64 = Int64(need)
-                            better = (
-                                (best_g < Int32(0))
-                                | (cur_cost > best_cost)
-                                | (
-                                    (cur_cost == best_cost)
-                                    & (gain * best_need > best_gain * need64)
-                                )
-                            )
-                            if better:
-                                best_g = g
-                                best_cost = cur_cost
-                                best_gain = gain
-                                best_need = need64
-                                best_next_a = next_a
+                w_g = Int64(req_weight[g])
+                if (a_g > Int32(0)) & (a_g < c_g) & (w_g > Int64(0)):
+                    share = Int32((Int64(rem) * w_g) // total_w)
+                    add = cutlass.min(c_g - a_g, share)
+                    req_alloc[g] = a_g + add
                 g += Int32(1)
-            if best_g < Int32(0):
-                rem = Int32(0)
-            else:
-                req_alloc[best_g] = best_next_a
-                rem -= Int32(best_need)
+            used = Int32(0)
+            g = Int32(0)
+            while g < num_requests:
+                used += Int32(req_alloc[g])
+                g += Int32(1)
+            rem = total_ctas - used
+            while rem > Int32(0):
+                best_g = Int32(-1)
+                best_w = Int64(0)
+                best_a = Int64(1)
+                g = Int32(0)
+                while g < num_requests:
+                    a_g = Int32(req_alloc[g])
+                    c_g = Int32(req_cap[g])
+                    if (a_g > Int32(0)) & (a_g < c_g):
+                        w_g = Int64(req_weight[g])
+                        if (best_g < Int32(0)) | (w_g * best_a > best_w * Int64(a_g)):
+                            best_g = g
+                            best_w = w_g
+                            best_a = Int64(a_g)
+                    g += Int32(1)
+                if best_g < Int32(0):
+                    rem = Int32(0)
+                else:
+                    req_alloc[best_g] = Int32(req_alloc[best_g]) + Int32(1)
+                    rem -= Int32(1)
         acc = Int32(0)
         g = Int32(0)
         while g < num_requests:
