@@ -15,6 +15,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint16, Uint32
 
+from b12x._lib.intrinsics.atomics import atomic_add_global_i32
 from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
@@ -27,9 +28,13 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
+from b12x._lib.intrinsics.sync import threadfence
 from .fused_indexer import _mxfp4_order_small_output, _mxfp4_radix_select
 from .mxfp4 import (
     _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP,
+    _MAX_WEIGHTED_REQS,
+    _WEIGHTED_REQ_SMEM_BYTES,
+    _assign_weighted_req_partition,
     _bf16_bits_to_ordered,
     _bitonic_sort_512_u16_to_out,
     _flat,
@@ -791,15 +796,18 @@ class HierarchicalFusedMXFP4:
 
 
 def multiquery_hierarchical_scratch_shapes(
-    rows: int, ctas: int, max_blocks: int
+    rows: int, ctas: int, max_blocks: int, *, p1_splits: int = 1
 ) -> dict:
     """Return dtype/shape pairs for bounded multi-query hierarchical scratch."""
     if rows < 1 or ctas < 1 or max_blocks < 1:
         raise ValueError(
             "multiquery hierarchical rows, CTAs, and blocks must be positive"
         )
-    partial_shape = (rows, ctas, 512) if ctas > 1 else (1,)
-    count_shape = (rows, ctas) if ctas > 1 else (1,)
+    extra_p1 = int(p1_splits) if (int(p1_splits) > 1 and int(ctas) >= 16) else 0
+    partial_stride = int(ctas) + extra_p1
+    count_stride = int(ctas) + (extra_p1 + 1 if extra_p1 > 0 else 0)
+    partial_shape = (rows, partial_stride, 512) if ctas > 1 else (1,)
+    count_shape = (rows, count_stride) if ctas > 1 else (1,)
     aligned_blocks = ((max_blocks + 7) // 8) * 8
     return {
         "selected_values": (torch.float32, (rows, 512)),
@@ -1191,6 +1199,23 @@ def dsa_hier_merge_ballot_emit_enabled() -> bool:
     ).strip().lower() not in ("0", "false", "off", "no")
 
 
+def dsa_hier_merge_p1_splits() -> int:
+    """Return parallel Phase-1 sub-merger CTA count per row for C=1 hierarchical merge_expand.
+
+    Guarded by ``B12X_DSA_HIER_MERGE_P1_SPLITS`` (default ``"4"``; valid values
+    ``1, 2, 4, 8``; ``1`` disables multi-CTA Phase-1 sub-merging).
+    """
+    raw = os.environ.get("B12X_DSA_HIER_MERGE_P1_SPLITS", "4").strip()
+    if not raw:
+        return 4
+    val = int(raw)
+    if val not in (1, 2, 4, 8):
+        raise ValueError(
+            f"B12X_DSA_HIER_MERGE_P1_SPLITS must be in (1, 2, 4, 8), got {val}"
+        )
+    return val
+
+
 _MULTIQUERY_MAX_SMEM_BYTES = 101_376
 _MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 
@@ -1226,7 +1251,11 @@ def _multiquery_hierarchical_carry_cap(
 
 
 def _multiquery_hierarchical_smem_bytes(
-    heads: int, q_tile: int, threads: int | None = None
+    heads: int,
+    q_tile: int,
+    threads: int | None = None,
+    *,
+    weighted_split: bool = False,
 ) -> int:
     def _align16(nbytes: int) -> int:
         return ((int(nbytes) + 15) // 16) * 16
@@ -1249,6 +1278,7 @@ def _multiquery_hierarchical_smem_bytes(
         + _align16(int(q_tile) * 4)
         + _align16(int(q_tile) * 4)
         + _align16(int(q_tile) * 4)
+        + (_WEIGHTED_REQ_SMEM_BYTES if weighted_split else 0)
     )
 
 
@@ -1272,6 +1302,9 @@ class MultiQueryHierarchicalMXFP4:
         split2: bool | None = None,
         ballot_emit: bool | None = None,
         prefilter: bool | None = None,
+        weighted_split: bool = False,
+        launch_ctas: int = 0,
+        p1_splits: int = 1,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -1283,6 +1316,10 @@ class MultiQueryHierarchicalMXFP4:
             raise ValueError(
                 f"multiquery q_tile must be in {_MULTIQUERY_VALID_Q_TILES}"
             )
+        if int(p1_splits) not in (1, 2, 4, 8):
+            raise ValueError(
+                f"multiquery hierarchical p1_splits must be in (1, 2, 4, 8), got {p1_splits}"
+            )
         eff_min_keys = (
             dsa_indexer_min_keys_per_cta()
             if min_keys_per_cta is None
@@ -1290,8 +1327,16 @@ class MultiQueryHierarchicalMXFP4:
         )
         if eff_min_keys < 1:
             raise ValueError("min_keys_per_cta must be positive")
+        use_weighted = bool(weighted_split and q_tile <= 6 and ctas > 1)
+        eff_launch_ctas = (
+            int(launch_ctas)
+            if (use_weighted and int(launch_ctas) >= 2)
+            else (int(ctas) if use_weighted else 0)
+        )
         eff_threads = _multiquery_hierarchical_threads(q_tile, threads)
-        smem_bytes = _multiquery_hierarchical_smem_bytes(heads, q_tile, eff_threads)
+        smem_bytes = _multiquery_hierarchical_smem_bytes(
+            heads, q_tile, eff_threads, weighted_split=use_weighted
+        )
         if smem_bytes > _MULTIQUERY_MAX_SMEM_BYTES:
             raise ValueError(
                 f"MultiQueryHierarchicalMXFP4 SMEM ({smem_bytes} B) exceeds "
@@ -1319,6 +1364,19 @@ class MultiQueryHierarchicalMXFP4:
             dsa_hier_prefilter_enabled() if prefilter is None else bool(prefilter)
         )
         self.split2_active = bool(self.split2 and self.ctas > 1)
+        self.weighted_split = use_weighted
+        self.launch_ctas = eff_launch_ctas
+        self.p1_splits_active = (
+            int(p1_splits)
+            if (self.split2_active and int(p1_splits) > 1 and self.ctas >= 16)
+            else 1
+        )
+        self.partial_stride = self.ctas + (
+            self.p1_splits_active if self.p1_splits_active > 1 else 0
+        )
+        self.count_stride = self.ctas + (
+            self.p1_splits_active + 1 if self.p1_splits_active > 1 else 0
+        )
 
     @cute.jit
     def local(
@@ -1349,6 +1407,9 @@ class MultiQueryHierarchicalMXFP4:
         num_requests: Int32,
         stream: cuda.CUstream,
     ):
+        grid_x = (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile) * Int64(
+            self.ctas
+        )
         if cutlass.const_expr(self.q_tile <= 6):
             use_req_aligned = (
                 (request_mode == Int32(2))
@@ -1360,8 +1421,16 @@ class MultiQueryHierarchicalMXFP4:
                 if use_req_aligned
                 else (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile)
             )
-        else:
-            num_groups = (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile)
+            grid_x = num_groups * Int64(self.ctas)
+            if cutlass.const_expr(self.weighted_split):
+                use_weighted = (
+                    use_req_aligned
+                    & (num_requests >= Int32(2))
+                    & (num_requests <= Int32(_MAX_WEIGHTED_REQS))
+                    & (Int32(self.launch_ctas) >= num_requests)
+                )
+                if use_weighted:
+                    grid_x = Int64(self.launch_ctas)
         self.local_kernel(
             _flat(q),
             _flat(qs),
@@ -1388,7 +1457,7 @@ class MultiQueryHierarchicalMXFP4:
             request_mode,
             num_requests,
         ).launch(
-            grid=(num_groups * Int64(self.ctas), 1, 1),
+            grid=(grid_x, 1, 1),
             block=(self.threads, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
@@ -1427,7 +1496,11 @@ class MultiQueryHierarchicalMXFP4:
             width,
             block_row_stride,
         ).launch(
-            grid=(Int64(rows), 2 if self.split2_active else 1, 1),
+            grid=(
+                Int64(rows),
+                (self.p1_splits_active + 1) if self.split2_active else 1,
+                1,
+            ),
             block=(1024, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
@@ -1478,6 +1551,15 @@ class MultiQueryHierarchicalMXFP4:
 
         if (block == Int32(0)) & (tx < Int32(2)):
             state[tx] = Int32(0)
+        if cutlass.const_expr(self.p1_splits_active > 1):
+            if block == Int32(0):
+                z = tx
+                while z < rows:
+                    partial_counts[
+                        Int64(z) * Int64(self.count_stride)
+                        + Int64(self.ctas + self.p1_splits_active)
+                    ] = Int32(0)
+                    z += Int32(self.threads)
 
         smem = cutlass.utils.SmemAllocator()
         num_ht = (self.heads + 7) // 8
@@ -1529,6 +1611,19 @@ class MultiQueryHierarchicalMXFP4:
         q_page_rows = smem.allocate_tensor(
             Int32, cute.make_layout((self.q_tile,)), byte_alignment=16
         )
+        if cutlass.const_expr(self.weighted_split):
+            req_weight = smem.allocate_tensor(
+                Int32, cute.make_layout((_MAX_WEIGHTED_REQS,)), byte_alignment=16
+            )
+            req_cap = smem.allocate_tensor(
+                Int32, cute.make_layout((_MAX_WEIGHTED_REQS,)), byte_alignment=16
+            )
+            req_alloc = smem.allocate_tensor(
+                Int32, cute.make_layout((_MAX_WEIGHTED_REQS,)), byte_alignment=16
+            )
+            req_prefix = smem.allocate_tensor(
+                Int32, cute.make_layout((_MAX_WEIGHTED_REQS + 4,)), byte_alignment=16
+            )
         scalars_addr = shared_ptr_to_u32(scalars.iterator)
         q_smem_addr = shared_ptr_to_u32(q_smem.iterator)
         blk_smem_addr = shared_ptr_to_u32(blk_smem.iterator)
@@ -1547,22 +1642,58 @@ class MultiQueryHierarchicalMXFP4:
             (block_row_stride & Int64(7)) == Int64(0)
         )
 
+        use_weighted = cutlass.Boolean(False)
+        assigned_ctas = Int32(0)
         if cutlass.const_expr(self.q_tile <= 6):
             use_req_aligned = (
                 (request_mode == Int32(2))
                 & (num_requests > Int32(0))
                 & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
             )
-            group_start = (
-                Int32(request_meta[group])
-                if use_req_aligned
-                else group * Int32(self.q_tile)
-            )
-            group_end = (
-                cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
-                if use_req_aligned
-                else cutlass.min(group_start + Int32(self.q_tile), rows)
-            )
+            if cutlass.const_expr(self.weighted_split):
+                use_weighted = (
+                    use_req_aligned
+                    & (num_requests >= Int32(2))
+                    & (num_requests <= Int32(_MAX_WEIGHTED_REQS))
+                    & (Int32(self.launch_ctas) >= num_requests)
+                )
+                if use_weighted:
+                    num_groups = num_requests
+                    group, partition, assigned_ctas = _assign_weighted_req_partition(
+                        block,
+                        Int32(gx_u),
+                        tx,
+                        request_meta,
+                        lengths,
+                        rows,
+                        active_val,
+                        width,
+                        num_requests,
+                        req_weight,
+                        req_cap,
+                        req_alloc,
+                        req_prefix,
+                        max_req_ctas=self.ctas,
+                        min_keys_per_cta=self.min_keys_per_cta,
+                    )
+            if use_weighted:
+                if group >= Int32(0):
+                    group_start = Int32(request_meta[group])
+                    group_end = cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
+                else:
+                    group_start = Int32(0)
+                    group_end = Int32(0)
+            else:
+                group_start = (
+                    Int32(request_meta[group])
+                    if use_req_aligned
+                    else group * Int32(self.q_tile)
+                )
+                group_end = (
+                    cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
+                    if use_req_aligned
+                    else cutlass.min(group_start + Int32(self.q_tile), rows)
+                )
         else:
             use_req_aligned = False
             group_start = group * Int32(self.q_tile)
@@ -1618,20 +1749,23 @@ class MultiQueryHierarchicalMXFP4:
             for ql in cutlass.range(actual_q, unroll=1):
                 max_extent = cutlass.max(max_extent, Int32(q_extents[ql]))
             if cutlass.const_expr(self.ctas > 1):
-                eff_cap = Int32(self.ctas)
-                if cutlass.const_expr(self.min_keys_per_cta < 2048):
-                    if num_groups <= Int32(2):
-                        eff_cap = cutlass.min(
-                            eff_cap, Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
-                        )
-                eff_ctas = cutlass.max(
-                    Int32(1),
-                    cutlass.min(
-                        eff_cap,
-                        (max_extent + Int32(self.min_keys_per_cta - 1))
-                        // Int32(self.min_keys_per_cta),
-                    ),
-                )
+                if use_weighted:
+                    eff_ctas = assigned_ctas
+                else:
+                    eff_cap = Int32(self.ctas)
+                    if cutlass.const_expr(self.min_keys_per_cta < 2048):
+                        if num_groups <= Int32(2):
+                            eff_cap = cutlass.min(
+                                eff_cap, Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+                            )
+                    eff_ctas = cutlass.max(
+                        Int32(1),
+                        cutlass.min(
+                            eff_cap,
+                            (max_extent + Int32(self.min_keys_per_cta - 1))
+                            // Int32(self.min_keys_per_cta),
+                        ),
+                    )
             else:
                 eff_ctas = Int32(1)
 
@@ -1639,7 +1773,8 @@ class MultiQueryHierarchicalMXFP4:
                 if cutlass.const_expr(self.ctas > 1):
                     if tx < actual_q:
                         partial_counts[
-                            Int64(row_base + tx) * Int64(self.ctas) + Int64(partition)
+                            Int64(row_base + tx) * Int64(self.count_stride)
+                            + Int64(partition)
                         ] = Int32(0)
             else:
                 total_q_words = actual_q * Int32(num_ht * 128)
@@ -1718,22 +1853,43 @@ class MultiQueryHierarchicalMXFP4:
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode != Int32(1)
                 )
-                total_tiles16 = (max_extent + Int32(15)) // Int32(16)
-                begin = Int32(
-                    (Int64(total_tiles16) * Int64(partition) // Int64(eff_ctas))
-                    * Int64(16)
-                )
-                end = Int32(
-                    cutlass.min(
-                        Int64(max_extent),
-                        (
-                            Int64(total_tiles16)
-                            * Int64(partition + Int32(1))
-                            // Int64(eff_ctas)
-                        )
-                        * Int64(16),
+                # Align K-split boundaries to 64 keys (8 blocks = 128-bit store)
+                # whenever each partition covers >= 64 keys so all dynamic splits
+                # stay on the vectorized st_global_v4_u32 block-max store path.
+                if max_extent >= eff_ctas * Int32(64):
+                    total_tiles64 = (max_extent + Int32(63)) // Int32(64)
+                    begin = Int32(
+                        (Int64(total_tiles64) * Int64(partition) // Int64(eff_ctas))
+                        * Int64(64)
                     )
-                )
+                    end = Int32(
+                        cutlass.min(
+                            Int64(max_extent),
+                            (
+                                Int64(total_tiles64)
+                                * Int64(partition + Int32(1))
+                                // Int64(eff_ctas)
+                            )
+                            * Int64(64),
+                        )
+                    )
+                else:
+                    total_tiles16 = (max_extent + Int32(15)) // Int32(16)
+                    begin = Int32(
+                        (Int64(total_tiles16) * Int64(partition) // Int64(eff_ctas))
+                        * Int64(16)
+                    )
+                    end = Int32(
+                        cutlass.min(
+                            Int64(max_extent),
+                            (
+                                Int64(total_tiles16)
+                                * Int64(partition + Int32(1))
+                                // Int64(eff_ctas)
+                            )
+                            * Int64(16),
+                        )
+                    )
 
                 trim_slot = Int32(0)
                 blk_buf = Int32(0)
@@ -2394,7 +2550,7 @@ class MultiQueryHierarchicalMXFP4:
                         )
                     if cutlass.const_expr(self.ctas > 1):
                         pbase = (
-                            Int64(r) * Int64(self.ctas) + Int64(partition)
+                            Int64(r) * Int64(self.partial_stride) + Int64(partition)
                         ) * Int64(512)
                         if tx < cnt:
                             partial_values[pbase + Int64(tx)] = Uint16(
@@ -2410,7 +2566,7 @@ class MultiQueryHierarchicalMXFP4:
                                 else cnt
                             )
                             partial_counts[
-                                Int64(r) * Int64(self.ctas) + Int64(partition)
+                                Int64(r) * Int64(self.count_stride) + Int64(partition)
                             ] = packed_cnt
                     else:
                         _bitonic_sort_512_u16_to_out(
@@ -2435,10 +2591,8 @@ class MultiQueryHierarchicalMXFP4:
             cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
-    def _merge_expand_phase1(
+    def _merge_partition_range(
         self,
-        out_indices,
-        out_values,
         partial_indices,
         partial_values,
         partial_counts,
@@ -2449,11 +2603,14 @@ class MultiQueryHierarchicalMXFP4:
         scalars,
         scalars_addr: Int32,
         row: Int32,
-        extent: Int32,
+        p_start: Int32,
+        p_end: Int32,
         tx: Int32,
         lane: Int32,
         lt_mask: Uint32,
-    ):
+        *,
+        mask_part0: cutlass.Constexpr[bool],
+    ) -> Int32:
         if tx == Int32(0):
             _smem_st_i32(scalars_addr, Int32(4), Int32(0))
             if cutlass.const_expr(self.prefilter):
@@ -2466,34 +2623,26 @@ class MultiQueryHierarchicalMXFP4:
         t512 = tx & Int32(511)
         on = Int32(0)
         acc_slot = Int32(5)
-        if extent > Int32(0):
-            raw0 = Int32(partial_counts[Int64(row) * Int64(self.ctas)])
-            cnt_part0 = raw0 & Int32(0xFFFF)
-            eff_raw = Int32(Uint32(raw0) >> Uint32(16))
-            eff_ctas = (
-                eff_raw
-                if (eff_raw > Int32(0)) & (eff_raw <= Int32(self.ctas))
-                else Int32(self.ctas)
-            )
-            num_pairs = (eff_ctas + Int32(1)) // Int32(2)
+        num_parts = p_end - p_start
+        if num_parts > Int32(0):
+            num_pairs = (num_parts + Int32(1)) // Int32(2)
             pair = Int32(0)
             while pair < num_pairs:
-                part0 = pair * Int32(2)
+                part0 = p_start + pair * Int32(2)
                 part1 = part0 + Int32(1)
-                cnt0 = (
-                    cnt_part0
-                    if pair == Int32(0)
-                    else Int32(
-                        partial_counts[
-                            Int64(row) * Int64(self.ctas) + Int64(part0)
-                        ]
-                    )
+                cnt0 = Int32(
+                    partial_counts[
+                        Int64(row) * Int64(self.count_stride) + Int64(part0)
+                    ]
                 )
+                if cutlass.const_expr(mask_part0):
+                    if part0 == Int32(0):
+                        cnt0 = cnt0 & Int32(0xFFFF)
                 cnt1 = Int32(0)
-                if part1 < eff_ctas:
+                if part1 < p_end:
                     cnt1 = Int32(
                         partial_counts[
-                            Int64(row) * Int64(self.ctas) + Int64(part1)
+                            Int64(row) * Int64(self.count_stride) + Int64(part1)
                         ]
                     )
                 if cnt0 + cnt1 > Int32(0):
@@ -2508,7 +2657,7 @@ class MultiQueryHierarchicalMXFP4:
                         acc = cutlass.Boolean(False)
                         if t512 < my_cnt:
                             pbase = (
-                                Int64(row) * Int64(self.ctas) + Int64(my_part)
+                                Int64(row) * Int64(self.partial_stride) + Int64(my_part)
                             ) * Int64(512)
                             u = Uint32(partial_values[pbase + Int64(t512)])
                             idx_v = Int32(partial_indices[pbase + Int64(t512)])
@@ -2592,7 +2741,7 @@ class MultiQueryHierarchicalMXFP4:
                         acc = False
                         if t512 < my_cnt:
                             pbase = (
-                                Int64(row) * Int64(self.ctas) + Int64(my_part)
+                                Int64(row) * Int64(self.partial_stride) + Int64(my_part)
                             ) * Int64(512)
                             u = Uint32(partial_values[pbase + Int64(t512)])
                             idx_v = Int32(partial_indices[pbase + Int64(t512)])
@@ -2627,9 +2776,161 @@ class MultiQueryHierarchicalMXFP4:
                 scalars,
                 threads=1024,
             )
+        return on
+
+    @cute.jit
+    def _merge_expand_phase1(
+        self,
+        out_indices,
+        out_values,
+        partial_indices,
+        partial_values,
+        partial_counts,
+        carry_val,
+        carry_idx,
+        hist,
+        out_slots,
+        scalars,
+        scalars_addr: Int32,
+        row: Int32,
+        extent: Int32,
+        tx: Int32,
+        lane: Int32,
+        lt_mask: Uint32,
+    ):
+        p_end = Int32(0)
+        if extent > Int32(0):
+            raw0 = Int32(partial_counts[Int64(row) * Int64(self.count_stride)])
+            eff_raw = Int32(Uint32(raw0) >> Uint32(16))
+            p_end = (
+                eff_raw
+                if (eff_raw > Int32(0)) & (eff_raw <= Int32(self.ctas))
+                else Int32(self.ctas)
+            )
+        on = self._merge_partition_range(
+            partial_indices,
+            partial_values,
+            partial_counts,
+            carry_val,
+            carry_idx,
+            hist,
+            out_slots,
+            scalars,
+            scalars_addr,
+            row,
+            Int32(0),
+            p_end,
+            tx,
+            lane,
+            lt_mask,
+            mask_part0=True,
+        )
         _bitonic_sort_512_u16_to_out(
             out_indices, out_values, row, carry_idx, carry_val, Int32(0), on, tx
         )
+
+    @cute.jit
+    def _merge_expand_phase1_parallel(
+        self,
+        out_indices,
+        out_values,
+        partial_indices,
+        partial_values,
+        partial_counts,
+        carry_val,
+        carry_idx,
+        hist,
+        out_slots,
+        scalars,
+        scalars_addr: Int32,
+        row: Int32,
+        extent: Int32,
+        by: Int32,
+        tx: Int32,
+        lane: Int32,
+        lt_mask: Uint32,
+    ):
+        p_start = Int32(0)
+        p_end = Int32(0)
+        if extent > Int32(0):
+            raw0 = Int32(partial_counts[Int64(row) * Int64(self.count_stride)])
+            eff_raw = Int32(Uint32(raw0) >> Uint32(16))
+            eff_ctas = (
+                eff_raw
+                if (eff_raw > Int32(0)) & (eff_raw <= Int32(self.ctas))
+                else Int32(self.ctas)
+            )
+            p_start = (eff_ctas * by) // Int32(self.p1_splits_active)
+            p_end = (eff_ctas * (by + Int32(1))) // Int32(self.p1_splits_active)
+        sub_n = self._merge_partition_range(
+            partial_indices,
+            partial_values,
+            partial_counts,
+            carry_val,
+            carry_idx,
+            hist,
+            out_slots,
+            scalars,
+            scalars_addr,
+            row,
+            p_start,
+            p_end,
+            tx,
+            lane,
+            lt_mask,
+            mask_part0=True,
+        )
+        dst_slot = Int32(self.ctas) + by
+        pbase = (Int64(row) * Int64(self.partial_stride) + Int64(dst_slot)) * Int64(512)
+        if tx < sub_n:
+            partial_values[pbase + Int64(tx)] = Uint16(carry_val[tx])
+            partial_indices[pbase + Int64(tx)] = Int32(carry_idx[tx])
+        if tx == Int32(0):
+            partial_counts[
+                Int64(row) * Int64(self.count_stride) + Int64(dst_slot)
+            ] = sub_n
+        threadfence()
+        cute.arch.sync_threads()
+        counter_idx = Int64(row) * Int64(self.count_stride) + Int64(
+            self.ctas + self.p1_splits_active
+        )
+        if tx == Int32(0):
+            counter_addr = get_ptr_as_int64(partial_counts, counter_idx)
+            arrived = atomic_add_global_i32(counter_addr, Int32(1)) + Int32(1)
+            _smem_st_i32(scalars_addr, Int32(0), arrived)
+        cute.arch.sync_threads()
+        if _smem_ld_i32(scalars_addr, Int32(0)) == Int32(self.p1_splits_active):
+            threadfence()
+            if tx == Int32(0):
+                partial_counts[counter_idx] = Int32(0)
+            final_n = self._merge_partition_range(
+                partial_indices,
+                partial_values,
+                partial_counts,
+                carry_val,
+                carry_idx,
+                hist,
+                out_slots,
+                scalars,
+                scalars_addr,
+                row,
+                Int32(self.ctas),
+                Int32(self.ctas + self.p1_splits_active),
+                tx,
+                lane,
+                lt_mask,
+                mask_part0=False,
+            )
+            _bitonic_sort_512_u16_to_out(
+                out_indices,
+                out_values,
+                row,
+                carry_idx,
+                carry_val,
+                Int32(0),
+                final_n,
+                tx,
+            )
 
     @cute.jit
     def _merge_expand_phase2(
@@ -2900,7 +3201,45 @@ class MultiQueryHierarchicalMXFP4:
         extent = cutlass.min(visible, width)
 
         if cutlass.const_expr(self.split2_active):
-            if by == Int32(0):
+            if cutlass.const_expr(self.p1_splits_active > 1):
+                if by < Int32(self.p1_splits_active):
+                    self._merge_expand_phase1_parallel(
+                        out_indices,
+                        out_values,
+                        partial_indices,
+                        partial_values,
+                        partial_counts,
+                        carry_val,
+                        carry_idx,
+                        hist,
+                        out_slots,
+                        scalars,
+                        scalars_addr,
+                        row,
+                        extent,
+                        by,
+                        tx,
+                        lane,
+                        lt_mask,
+                    )
+                else:
+                    self._merge_expand_phase2(
+                        block_values_u16,
+                        candidate_output,
+                        candidate_output_lengths,
+                        bvals_smem,
+                        hist,
+                        out_slots,
+                        scalars,
+                        row,
+                        visible,
+                        extent,
+                        block_row_stride,
+                        tx,
+                        lane,
+                        lt_mask,
+                    )
+            elif by == Int32(0):
                 self._merge_expand_phase1(
                     out_indices,
                     out_values,

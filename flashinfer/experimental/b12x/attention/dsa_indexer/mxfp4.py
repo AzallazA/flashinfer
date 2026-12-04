@@ -2562,6 +2562,181 @@ _MULTIQUERY_MAX_SMEM_BYTES = 101_376
 _MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 _DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA = 512
 _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP = 64
+_MAX_WEIGHTED_REQS = 64
+_WEIGHTED_REQ_SMEM_BYTES = 1040  # 3*64*4 + 68*4
+
+
+def dsa_straggler_balance_enabled() -> bool:
+    """Return True when MultiQuery decode enables actual_q/KV-weighted K-split balancing.
+
+    Guarded by ``B12X_DSA_STRAGGLER_BALANCE`` (default ``"1"``). Replaces static
+    per-request CTA partitioning with exact minimax water-filling over
+    ``(actual_q * 5 + 1) * ceil(max_extent / 512)`` so straggler requests with
+    ``actual_q=5`` receive ~2x-4x more SMs instead of stalling 80% of the GPU.
+    """
+    return os.environ.get("B12X_DSA_STRAGGLER_BALANCE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def weighted_multiquery_grid(
+    rows: int,
+    width: int,
+    sms: int,
+    q_tile: int,
+    num_requests: int,
+    base_ctas: int,
+) -> tuple[bool, int, int]:
+    """Return ``(weighted_split, max_req_ctas, launch_ctas)`` for request-aligned decode."""
+    if (
+        not dsa_straggler_balance_enabled()
+        or int(q_tile) > 6
+        or int(base_ctas) <= 1
+        or int(num_requests) < 2
+        or int(num_requests) > _MAX_WEIGHTED_REQS
+        or int(sms) < int(num_requests) * 2
+        or int(rows) > int(num_requests) * int(q_tile)
+    ):
+        return False, int(base_ctas), 0
+    tiles512 = max(1, (int(width) + 511) // 512)
+    launch_ctas = min(int(sms), int(num_requests) * tiles512)
+    if launch_ctas < int(num_requests):
+        return False, int(base_ctas), 0
+    cap_ceiling = 48 if int(rows) <= 64 else 32
+    max_req_ctas = min(
+        tiles512,
+        max(int(base_ctas), min(cap_ceiling, launch_ctas - int(num_requests) + 1)),
+    )
+    if max_req_ctas <= int(base_ctas):
+        # Still allow weighted split if launch_ctas > num_requests * base_ctas
+        # or if requests have heterogeneous actual_q / KV lengths.
+        max_req_ctas = max(int(base_ctas), max_req_ctas)
+    return True, int(max_req_ctas), int(launch_ctas)
+
+
+@cute.jit
+def _assign_weighted_req_partition(
+    block: Int32,
+    total_ctas: Int32,
+    tx: Int32,
+    request_meta,
+    lengths,
+    rows: Int32,
+    active_val: Int32,
+    width: Int32,
+    num_requests: Int32,
+    req_weight,
+    req_cap,
+    req_alloc,
+    req_prefix,
+    *,
+    max_req_ctas: cutlass.Constexpr[int],
+    min_keys_per_cta: cutlass.Constexpr[int],
+) -> tuple[Int32, Int32, Int32]:
+    """Deterministic minimax-optimal CTA assignment weighted by (actual_q, extent)."""
+    if tx < num_requests:
+        gs = Int32(request_meta[tx])
+        ge = cutlass.min(Int32(request_meta[tx + Int32(1)]), rows)
+        aq = cutlass.max(Int32(0), ge - gs)
+        max_ext = Int32(0)
+        r = gs
+        while r < ge:
+            vis = cutlass.min(cutlass.max(Int32(lengths[r]), Int32(0)), active_val)
+            ext = cutlass.min(vis, width)
+            max_ext = cutlass.max(max_ext, ext)
+            r += Int32(1)
+        tiles512 = (max_ext + Int32(511)) // Int32(512)
+        w = (
+            (aq * Int32(5) + Int32(1)) * tiles512
+            if (aq > Int32(0)) & (max_ext > Int32(0))
+            else Int32(0)
+        )
+        cap = Int32(0)
+        alloc0 = Int32(0)
+        if aq > Int32(0):
+            c_ext = (max_ext + Int32(min_keys_per_cta - 1)) // Int32(min_keys_per_cta)
+            cap = cutlass.max(Int32(1), cutlass.min(Int32(max_req_ctas), c_ext))
+            alloc0 = Int32(1)
+        req_weight[tx] = w
+        req_cap[tx] = cap
+        req_alloc[tx] = alloc0
+    cute.arch.sync_threads()
+
+    if tx == Int32(0):
+        active_reqs = Int32(0)
+        total_w = Int64(0)
+        g = Int32(0)
+        while g < num_requests:
+            active_reqs += Int32(req_alloc[g])
+            total_w += Int64(req_weight[g])
+            g += Int32(1)
+        rem = total_ctas - active_reqs
+        if (rem > Int32(0)) & (total_w > Int64(0)):
+            g = Int32(0)
+            while g < num_requests:
+                a_g = Int32(req_alloc[g])
+                c_g = Int32(req_cap[g])
+                w_g = Int64(req_weight[g])
+                if (a_g > Int32(0)) & (a_g < c_g) & (w_g > Int64(0)):
+                    share = Int32((Int64(rem) * w_g) // total_w)
+                    add = cutlass.min(c_g - a_g, share)
+                    req_alloc[g] = a_g + add
+                g += Int32(1)
+            used = Int32(0)
+            g = Int32(0)
+            while g < num_requests:
+                used += Int32(req_alloc[g])
+                g += Int32(1)
+            rem = total_ctas - used
+            while rem > Int32(0):
+                best_g = Int32(-1)
+                best_w = Int64(0)
+                best_a = Int64(1)
+                g = Int32(0)
+                while g < num_requests:
+                    a_g = Int32(req_alloc[g])
+                    c_g = Int32(req_cap[g])
+                    if (a_g > Int32(0)) & (a_g < c_g):
+                        w_g = Int64(req_weight[g])
+                        if (best_g < Int32(0)) | (w_g * best_a > best_w * Int64(a_g)):
+                            best_g = g
+                            best_w = w_g
+                            best_a = Int64(a_g)
+                    g += Int32(1)
+                if best_g < Int32(0):
+                    rem = Int32(0)
+                else:
+                    req_alloc[best_g] = Int32(req_alloc[best_g]) + Int32(1)
+                    rem -= Int32(1)
+        acc = Int32(0)
+        g = Int32(0)
+        while g < num_requests:
+            req_prefix[g] = acc
+            acc += Int32(req_alloc[g])
+            g += Int32(1)
+        req_prefix[num_requests] = acc
+    cute.arch.sync_threads()
+
+    total_used = Int32(req_prefix[num_requests])
+    group = Int32(-1)
+    partition = Int32(0)
+    assigned_ctas = Int32(0)
+    if block < total_used:
+        lo = Int32(0)
+        hi = num_requests
+        while lo + Int32(1) < hi:
+            mid = (lo + hi) >> Int32(1)
+            if Int32(req_prefix[mid]) <= block:
+                lo = mid
+            else:
+                hi = mid
+        group = lo
+        partition = block - Int32(req_prefix[lo])
+        assigned_ctas = Int32(req_alloc[lo])
+    return group, partition, assigned_ctas
 
 
 def dsa_indexer_min_keys_per_cta() -> int:
@@ -2650,7 +2825,11 @@ def _multiquery_dense_carry_cap(
 
 
 def _multiquery_dense_smem_bytes(
-    heads: int, q_tile: int, threads: int | None = None
+    heads: int,
+    q_tile: int,
+    threads: int | None = None,
+    *,
+    weighted_split: bool = False,
 ) -> int:
     def _align16(nbytes: int) -> int:
         return ((int(nbytes) + 15) // 16) * 16
@@ -2669,6 +2848,7 @@ def _multiquery_dense_smem_bytes(
         + _align16((7 + 2 * int(q_tile)) * 4)
         + _align16(int(q_tile) * 4)
         + _align16(int(q_tile) * 4)
+        + (_WEIGHTED_REQ_SMEM_BYTES if weighted_split else 0)
     )
 
 
@@ -2691,6 +2871,8 @@ class MultiQueryFusedMXFP4:
         threads: int | None = None,
         min_keys_per_cta: int | None = None,
         prefilter: bool | None = None,
+        weighted_split: bool = False,
+        launch_ctas: int = 0,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -2709,8 +2891,16 @@ class MultiQueryFusedMXFP4:
         )
         if eff_min_keys < 1:
             raise ValueError("min_keys_per_cta must be positive")
+        use_weighted = bool(weighted_split and q_tile <= 6 and ctas > 1)
+        eff_launch_ctas = (
+            int(launch_ctas)
+            if (use_weighted and int(launch_ctas) >= 2)
+            else (int(ctas) if use_weighted else 0)
+        )
         eff_threads = _multiquery_dense_threads(q_tile, threads)
-        smem_bytes = _multiquery_dense_smem_bytes(heads, q_tile, eff_threads)
+        smem_bytes = _multiquery_dense_smem_bytes(
+            heads, q_tile, eff_threads, weighted_split=use_weighted
+        )
         if smem_bytes > _MULTIQUERY_MAX_SMEM_BYTES:
             raise ValueError(
                 f"MultiQueryFusedMXFP4 SMEM ({smem_bytes} B) exceeds "
@@ -2728,6 +2918,8 @@ class MultiQueryFusedMXFP4:
         self.prefilter = (
             dsa_hier_prefilter_enabled() if prefilter is None else bool(prefilter)
         )
+        self.weighted_split = use_weighted
+        self.launch_ctas = eff_launch_ctas
 
     @cute.jit
     def local(
@@ -2756,6 +2948,9 @@ class MultiQueryFusedMXFP4:
         num_requests: Int32,
         stream: cuda.CUstream,
     ):
+        grid_x = (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile) * Int64(
+            self.ctas
+        )
         if cutlass.const_expr(self.q_tile <= 6):
             use_req_aligned = (
                 (request_mode == Int32(2))
@@ -2767,8 +2962,16 @@ class MultiQueryFusedMXFP4:
                 if use_req_aligned
                 else (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile)
             )
-        else:
-            num_groups = (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile)
+            grid_x = num_groups * Int64(self.ctas)
+            if cutlass.const_expr(self.weighted_split):
+                use_weighted = (
+                    use_req_aligned
+                    & (num_requests >= Int32(2))
+                    & (num_requests <= Int32(_MAX_WEIGHTED_REQS))
+                    & (Int32(self.launch_ctas) >= num_requests)
+                )
+                if use_weighted:
+                    grid_x = Int64(self.launch_ctas)
         self.local_kernel(
             _flat(q),
             _flat(qs),
@@ -2793,7 +2996,7 @@ class MultiQueryFusedMXFP4:
             request_mode,
             num_requests,
         ).launch(
-            grid=(num_groups * Int64(self.ctas), 1, 1),
+            grid=(grid_x, 1, 1),
             block=(self.threads, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
@@ -2906,6 +3109,19 @@ class MultiQueryFusedMXFP4:
         q_page_rows = smem.allocate_tensor(
             Int32, cute.make_layout((self.q_tile,)), byte_alignment=16
         )
+        if cutlass.const_expr(self.weighted_split):
+            req_weight = smem.allocate_tensor(
+                Int32, cute.make_layout((_MAX_WEIGHTED_REQS,)), byte_alignment=16
+            )
+            req_cap = smem.allocate_tensor(
+                Int32, cute.make_layout((_MAX_WEIGHTED_REQS,)), byte_alignment=16
+            )
+            req_alloc = smem.allocate_tensor(
+                Int32, cute.make_layout((_MAX_WEIGHTED_REQS,)), byte_alignment=16
+            )
+            req_prefix = smem.allocate_tensor(
+                Int32, cute.make_layout((_MAX_WEIGHTED_REQS + 4,)), byte_alignment=16
+            )
         scalars_addr = shared_ptr_to_u32(scalars.iterator)
         q_smem_addr = shared_ptr_to_u32(q_smem.iterator)
 
@@ -2919,22 +3135,58 @@ class MultiQueryFusedMXFP4:
             (pool_stride & Int64(15)) == Int64(0)
         )
 
+        use_weighted = cutlass.Boolean(False)
+        assigned_ctas = Int32(0)
         if cutlass.const_expr(self.q_tile <= 6):
             use_req_aligned = (
                 (request_mode == Int32(2))
                 & (num_requests > Int32(0))
                 & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
             )
-            group_start = (
-                Int32(request_meta[group])
-                if use_req_aligned
-                else group * Int32(self.q_tile)
-            )
-            group_end = (
-                cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
-                if use_req_aligned
-                else cutlass.min(group_start + Int32(self.q_tile), rows)
-            )
+            if cutlass.const_expr(self.weighted_split):
+                use_weighted = (
+                    use_req_aligned
+                    & (num_requests >= Int32(2))
+                    & (num_requests <= Int32(_MAX_WEIGHTED_REQS))
+                    & (Int32(self.launch_ctas) >= num_requests)
+                )
+                if use_weighted:
+                    num_groups = num_requests
+                    group, partition, assigned_ctas = _assign_weighted_req_partition(
+                        block,
+                        Int32(gx_u),
+                        tx,
+                        request_meta,
+                        lengths,
+                        rows,
+                        active_val,
+                        width,
+                        num_requests,
+                        req_weight,
+                        req_cap,
+                        req_alloc,
+                        req_prefix,
+                        max_req_ctas=self.ctas,
+                        min_keys_per_cta=self.min_keys_per_cta,
+                    )
+            if use_weighted:
+                if group >= Int32(0):
+                    group_start = Int32(request_meta[group])
+                    group_end = cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
+                else:
+                    group_start = Int32(0)
+                    group_end = Int32(0)
+            else:
+                group_start = (
+                    Int32(request_meta[group])
+                    if use_req_aligned
+                    else group * Int32(self.q_tile)
+                )
+                group_end = (
+                    cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
+                    if use_req_aligned
+                    else cutlass.min(group_start + Int32(self.q_tile), rows)
+                )
         else:
             use_req_aligned = False
             group_start = group * Int32(self.q_tile)
@@ -2981,20 +3233,23 @@ class MultiQueryFusedMXFP4:
             for ql in cutlass.range(actual_q, unroll=1):
                 max_extent = cutlass.max(max_extent, Int32(q_extents[ql]))
             if cutlass.const_expr(self.ctas > 1):
-                eff_cap = Int32(self.ctas)
-                if cutlass.const_expr(self.min_keys_per_cta < 2048):
-                    if num_groups <= Int32(2):
-                        eff_cap = cutlass.min(
-                            eff_cap, Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
-                        )
-                eff_ctas = cutlass.max(
-                    Int32(1),
-                    cutlass.min(
-                        eff_cap,
-                        (max_extent + Int32(self.min_keys_per_cta - 1))
-                        // Int32(self.min_keys_per_cta),
-                    ),
-                )
+                if use_weighted:
+                    eff_ctas = assigned_ctas
+                else:
+                    eff_cap = Int32(self.ctas)
+                    if cutlass.const_expr(self.min_keys_per_cta < 2048):
+                        if num_groups <= Int32(2):
+                            eff_cap = cutlass.min(
+                                eff_cap, Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+                            )
+                    eff_ctas = cutlass.max(
+                        Int32(1),
+                        cutlass.min(
+                            eff_cap,
+                            (max_extent + Int32(self.min_keys_per_cta - 1))
+                            // Int32(self.min_keys_per_cta),
+                        ),
+                    )
             else:
                 eff_ctas = Int32(1)
 

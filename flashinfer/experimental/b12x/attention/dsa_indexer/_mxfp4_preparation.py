@@ -359,6 +359,61 @@ def _multiquery_hierarchical_spec(query, config, device):
     return (q_tile, ctas, max_blocks)
 
 
+def _multiquery_dispatch_plan(
+    query,
+    device,
+    q_tile: int,
+    base_ctas: int,
+    *,
+    hierarchical: bool,
+) -> tuple[int, bool, int, int]:
+    """Return ``(eff_ctas_alloc, weighted_split, launch_ctas, p1_splits)`` for Wave 26 DSA."""
+    from .hierarchical_fused import (
+        dsa_hier_merge_p1_splits,
+        dsa_hier_merge_split2_enabled,
+    )
+    from .mxfp4 import (
+        _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP,
+        dsa_indexer_min_keys_per_cta,
+        weighted_multiquery_grid,
+    )
+
+    width = query.max_page_table_width * query.page_size
+    num_requests = _query_num_requests(query)
+    req_aligned = _query_request_aligned(query)
+    weighted_split = False
+    eff_ctas = int(base_ctas)
+    launch_ctas = 0
+    if req_aligned and q_tile <= 6 and num_requests >= 2:
+        weighted_split, eff_ctas, launch_ctas = weighted_multiquery_grid(
+            query.max_q_rows,
+            width,
+            device.identity.sm_count,
+            q_tile,
+            num_requests,
+            base_ctas,
+        )
+    p1_splits = 1
+    if hierarchical and not weighted_split:
+        num_groups = (
+            num_requests
+            if (req_aligned and q_tile <= 6 and num_requests > 0)
+            else (query.max_q_rows + q_tile - 1) // q_tile
+        )
+        req_p1 = dsa_hier_merge_p1_splits()
+        if (
+            num_groups <= 2
+            and query.max_q_rows <= 8
+            and dsa_hier_merge_split2_enabled()
+            and req_p1 > 1
+        ):
+            if dsa_indexer_min_keys_per_cta() < 2048:
+                eff_ctas = min(eff_ctas, _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+            if eff_ctas >= 16:
+                p1_splits = req_p1
+    return eff_ctas, weighted_split, launch_ctas, p1_splits
+
+
 def workspace_layout(caps, query, config, device):
     """Lay out bounded carries and output temporaries in one aligned byte view."""
     rows = caps.max_q_rows
@@ -367,11 +422,14 @@ def workspace_layout(caps, query, config, device):
         if mq_hier is not None:
             from .hierarchical_fused import multiquery_hierarchical_scratch_shapes
 
-            _, ctas, max_blocks = mq_hier
+            q_tile, ctas, max_blocks = mq_hier
+            eff_ctas, _, _, p1_splits = _multiquery_dispatch_plan(
+                query, device, q_tile, ctas, hierarchical=True
+            )
             shapes = {
                 name: (shape, dtype)
                 for name, (dtype, shape) in multiquery_hierarchical_scratch_shapes(
-                    rows, ctas, max_blocks
+                    rows, eff_ctas, max_blocks, p1_splits=p1_splits
                 ).items()
             }
         else:
@@ -388,11 +446,14 @@ def workspace_layout(caps, query, config, device):
         if mq_dense is not None:
             from .mxfp4 import multiquery_scratch_shapes
 
-            _, ctas = mq_dense
+            q_tile, ctas = mq_dense
+            eff_ctas, _, _, _ = _multiquery_dispatch_plan(
+                query, device, q_tile, ctas, hierarchical=False
+            )
             shapes = {
                 name: (shape, dtype)
                 for name, (dtype, shape) in multiquery_scratch_shapes(
-                    rows, ctas
+                    rows, eff_ctas
                 ).items()
             }
         else:
@@ -707,7 +768,16 @@ def _multiquery_hierarchical_arguments(values, views, width, ctas):
     return local, merge_expand
 
 
-def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = False):
+def _compile_multiquery_dense(
+    query,
+    q_tile,
+    ctas,
+    facts,
+    *,
+    use_pdl: bool = False,
+    weighted_split: bool = False,
+    launch_ctas: int = 0,
+):
     from .mxfp4 import (
         MultiQueryFusedMXFP4,
         dsa_hier_prefilter_enabled,
@@ -724,6 +794,8 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
         use_pdl=use_pdl,
         min_keys_per_cta=min_keys_per_cta,
         prefilter=prefilter,
+        weighted_split=weighted_split,
+        launch_ctas=launch_ctas,
     )
     dtypes = (
         Uint8,
@@ -745,7 +817,12 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
     base_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
-    local_spec_key = (*base_key, int(min_keys_per_cta))
+    local_spec_key = (
+        *base_key,
+        int(min_keys_per_cta),
+        bool(obj.weighted_split),
+        int(obj.launch_ctas),
+    )
     merge_spec_key = (*base_key, bool(prefilter))
     local = b12x_compile(
         obj.local,
@@ -760,7 +837,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 14, local_spec_key
+            "attention.indexer.mxfp4_multiquery_local", 15, local_spec_key
         ),
     )
     merge = None
@@ -778,7 +855,15 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, use_pdl: bool = Fal
 
 
 def _compile_multiquery_hierarchical(
-    query, q_tile, ctas, facts, *, use_pdl: bool = False
+    query,
+    q_tile,
+    ctas,
+    facts,
+    *,
+    use_pdl: bool = False,
+    weighted_split: bool = False,
+    launch_ctas: int = 0,
+    p1_splits: int = 1,
 ):
     from .hierarchical_fused import (
         MultiQueryHierarchicalMXFP4,
@@ -802,6 +887,9 @@ def _compile_multiquery_hierarchical(
         split2=split2,
         ballot_emit=ballot_emit,
         prefilter=prefilter,
+        weighted_split=weighted_split,
+        launch_ctas=launch_ctas,
+        p1_splits=p1_splits,
     )
     dtypes = (
         Uint8,
@@ -824,8 +912,20 @@ def _compile_multiquery_hierarchical(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
     base_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
-    local_spec_key = (*base_key, int(min_keys_per_cta))
-    merge_spec_key = (*base_key, bool(split2), bool(ballot_emit), bool(prefilter))
+    local_spec_key = (
+        *base_key,
+        int(min_keys_per_cta),
+        bool(obj.weighted_split),
+        int(obj.launch_ctas),
+        int(obj.p1_splits_active),
+    )
+    merge_spec_key = (
+        *base_key,
+        bool(split2),
+        bool(ballot_emit),
+        bool(prefilter),
+        ("w26_p1", int(obj.p1_splits_active)),
+    )
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -840,7 +940,7 @@ def _compile_multiquery_hierarchical(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 15, local_spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 16, local_spec_key
         ),
     )
     merge_expand = b12x_compile(
@@ -921,9 +1021,14 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
     from .fused_indexer import dsa_fused_self_reset_enabled
     from .hierarchical_fused import (
         dsa_hier_merge_ballot_emit_enabled,
+        dsa_hier_merge_p1_splits,
         dsa_hier_merge_split2_enabled,
     )
-    from .mxfp4 import dsa_hier_prefilter_enabled, dsa_indexer_min_keys_per_cta
+    from .mxfp4 import (
+        dsa_hier_prefilter_enabled,
+        dsa_indexer_min_keys_per_cta,
+        dsa_straggler_balance_enabled,
+    )
 
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
@@ -932,6 +1037,8 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_hier_merge_ballot_emit_enabled(),
         dsa_hier_prefilter_enabled(),
         dsa_fused_self_reset_enabled(),
+        dsa_straggler_balance_enabled(),
+        dsa_hier_merge_p1_splits(),
     )
 
 
@@ -958,6 +1065,15 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     kwargs = resolve_fused_mxfp4_kwargs(query, config, detected)
     mq_dense = _multiquery_dense_spec(query, config, detected)
     mq_hier = _multiquery_hierarchical_spec(query, config, detected)
+    mq_dispatch = None
+    if query.candidate_topk_blocks and mq_hier is not None:
+        mq_dispatch = _multiquery_dispatch_plan(
+            query, detected, mq_hier[0], mq_hier[1], hierarchical=True
+        )
+    elif (not query.candidate_topk_blocks) and mq_dense is not None:
+        mq_dispatch = _multiquery_dispatch_plan(
+            query, detected, mq_dense[0], mq_dense[1], hierarchical=False
+        )
     use_pdl = sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL")
     facts = FrozenMapping(
         {
@@ -966,6 +1082,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             "hierarchical": bool(query.candidate_topk_blocks),
             "multiquery_dense": mq_dense,
             "multiquery_hierarchical": mq_hier,
+            "multiquery_dispatch": mq_dispatch,
             "use_pdl": use_pdl,
         }
     )
@@ -973,17 +1090,32 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     with torch.cuda.device(ordinal), FakeTensorMode(), compile_only_launches():
         if query.candidate_topk_blocks:
             if mq_hier is not None:
-                q_tile, ctas, _ = mq_hier
+                q_tile, _, _ = mq_hier
+                eff_ctas, weighted_split, launch_ctas, p1_splits = mq_dispatch
                 local, merge = _compile_multiquery_hierarchical(
-                    query, q_tile, ctas, facts, use_pdl=use_pdl
+                    query,
+                    q_tile,
+                    eff_ctas,
+                    facts,
+                    use_pdl=use_pdl,
+                    weighted_split=weighted_split,
+                    launch_ctas=launch_ctas,
+                    p1_splits=p1_splits,
                 )
             else:
                 local, merge = _compile_hierarchical(query, config, facts)
                 sort = _compile("sort", (2048, True), ordinal)
         elif mq_dense is not None:
-            q_tile, ctas = mq_dense
+            q_tile, _ = mq_dense
+            eff_ctas, weighted_split, launch_ctas, _ = mq_dispatch
             local, merge = _compile_multiquery_dense(
-                query, q_tile, ctas, facts, use_pdl=use_pdl
+                query,
+                q_tile,
+                eff_ctas,
+                facts,
+                use_pdl=use_pdl,
+                weighted_split=weighted_split,
+                launch_ctas=launch_ctas,
             )
         else:
             from .kernel import _to_kernel_tensor
@@ -1093,6 +1225,23 @@ class MXFP4PreparedState:
         self.multiquery_hierarchical = _multiquery_hierarchical_spec(
             query, config, device
         )
+        self.multiquery_dispatch = None
+        if caps.candidate_topk_blocks and self.multiquery_hierarchical is not None:
+            self.multiquery_dispatch = _multiquery_dispatch_plan(
+                query,
+                device,
+                self.multiquery_hierarchical[0],
+                self.multiquery_hierarchical[1],
+                hierarchical=True,
+            )
+        elif (not caps.candidate_topk_blocks) and self.multiquery_dense is not None:
+            self.multiquery_dispatch = _multiquery_dispatch_plan(
+                query,
+                device,
+                self.multiquery_dense[0],
+                self.multiquery_dense[1],
+                hierarchical=False,
+            )
         with torch.cuda.device(caps.device):
             load_programs(programs)
             if not caps.candidate_topk_blocks and self.multiquery_dense is None:
@@ -1206,9 +1355,13 @@ class MXFP4PreparedState:
         merge_args = sort_tensors = None
         if self.caps.candidate_topk_blocks:
             if self.multiquery_hierarchical is not None:
-                _, ctas, _ = self.multiquery_hierarchical
+                eff_ctas = (
+                    self.multiquery_dispatch[0]
+                    if self.multiquery_dispatch is not None
+                    else self.multiquery_hierarchical[1]
+                )
                 args, merge_args = _multiquery_hierarchical_arguments(
-                    values, runtime.scratch, runtime.score_width, ctas
+                    values, runtime.scratch, runtime.score_width, eff_ctas
                 )
             else:
                 if request_ids is not None or query_start_loc is not None:
@@ -1228,9 +1381,13 @@ class MXFP4PreparedState:
                     candidate_output_lengths,
                 )
         elif self.multiquery_dense is not None:
-            _, ctas = self.multiquery_dense
+            eff_ctas = (
+                self.multiquery_dispatch[0]
+                if self.multiquery_dispatch is not None
+                else self.multiquery_dense[1]
+            )
             args, merge_args = _multiquery_dense_arguments(
-                values, runtime.scratch, runtime.score_width, ctas
+                values, runtime.scratch, runtime.score_width, eff_ctas
             )
         else:
             if request_ids is not None or query_start_loc is not None:
