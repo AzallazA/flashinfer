@@ -1027,7 +1027,10 @@ def _compile_hierarchical(query, config, facts):
 
 def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
-    from .fused_indexer import dsa_fused_self_reset_enabled
+    from .fused_indexer import (
+        dsa_fused_indexer_compact_smem_enabled,
+        dsa_fused_self_reset_enabled,
+    )
     from .hierarchical_fused import (
         dsa_hier_merge_ballot_emit_enabled,
         dsa_hier_merge_p1_splits,
@@ -1050,6 +1053,7 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_straggler_balance_enabled(),
         dsa_hier_merge_p1_splits(),
         dsa_mq_merge_split_enabled(),
+        dsa_fused_indexer_compact_smem_enabled(),
     )
 
 
@@ -1060,7 +1064,12 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     from b12x.preparation.device import detect_device
     from ._tuning import DsaIndexerConfig, DsaIndexerQuery
     from .mxfp4 import _compile, _FusedStateReset
-    from .fused_indexer import _COOP_STATE_WORDS, _FUSED_COARSE1, _FUSED_STATE_ARRIVAL
+    from .fused_indexer import (
+        _COOP_STATE_WORDS,
+        _FUSED_COARSE1,
+        _FUSED_STATE_ARRIVAL,
+        dsa_fused_indexer_compact_smem_enabled,
+    )
 
     query = DsaIndexerQuery(**dict(query_payload))
     config = DsaIndexerConfig.from_config(FrozenMapping(config_payload))
@@ -1095,6 +1104,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             "multiquery_hierarchical": mq_hier,
             "multiquery_dispatch": mq_dispatch,
             "use_pdl": use_pdl,
+            "compact_smem_v2": dsa_fused_indexer_compact_smem_enabled(),
         }
     )
     fused = reset = local = merge = sort = None
@@ -1173,7 +1183,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     values, runtime.scratch, width, config.mxfp4.ordered_output
                 ),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.indexer.fused_indexer", 13, (facts.to_dict(),)
+                    "attention.indexer.fused_indexer", 14, (facts.to_dict(),)
                 ),
             )
             if kernel.merge_in_kernel and not kernel.self_reset:
