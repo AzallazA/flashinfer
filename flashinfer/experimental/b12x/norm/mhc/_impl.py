@@ -996,7 +996,6 @@ def _b12x_mhc_pre_impl(
         if _state.config.lagged_prepare or _state.config.backend in (
             "tf32_fused",
             "tf32_tma",
-            "tf32_gram_proj",
         ):
             _validate_lagged_y_output(
                 y_out,
@@ -1025,7 +1024,7 @@ def _b12x_mhc_pre_impl(
                     pre_mix=pre_mix[st:en],
                     y=y_out[st:en],
                 )
-                if _state.config.backend in ("tf32_tma", "tf32_gram_proj"):
+                if _state.config.backend == "tf32_tma":
                     partial_kwargs["norm_weight"] = norm_weight
                 _state.launchers["partial"](**partial_kwargs)
                 _state.launchers["finalize"](
@@ -1049,7 +1048,7 @@ def _b12x_mhc_pre_impl(
                 pre_mix=pre_mix,
                 y=y_out,
             )
-            if _state.config.backend in ("tf32_tma", "tf32_gram_proj"):
+            if _state.config.backend == "tf32_tma":
                 partial_kwargs["norm_weight"] = norm_weight
             _state.launchers["partial"](**partial_kwargs)
             _state.launchers["finalize"](
@@ -1396,7 +1395,6 @@ def _b12x_mhc_post_pre_impl(
         if _state.config.lagged_prepare or _state.config.backend in (
             "tf32_fused",
             "tf32_tma",
-            "tf32_gram_proj",
         ):
             _validate_lagged_y_output(
                 y_out,
