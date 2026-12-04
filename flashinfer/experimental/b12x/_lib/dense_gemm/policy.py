@@ -239,14 +239,14 @@ def _select_default_mma_tiler_mn(
 
     # DN27-2: Wide-N NVFP4/FP4 decode/verify (e.g. Draft LM head N=43136,
     # M_dft=60..80) suffers a M=64->80 cliff when jumping from (64, 128) to
-    # (128, 128). Use (128, 64) across 48 <= M <= 128 so one M-tile covers the
-    # entire band with 2x N-CTAs and 2-CTA/SM occupancy.
+    # (128, 128) (176 us). Gate 2 SM120 proved (64, 128) sustains 63.3 us at
+    # M=60 and 71.9 us at M=80 (beating both (128, 128) and (128, 64)).
     if (
         not _use_low_sm_dense_tactics(sm_count)
         and 48 <= plan_m <= 128
         and n >= 32768
     ):
-        return (128, 64)
+        return (64, 128)
 
     coarse_tiles = ((m + coarse_tile[0] - 1) // coarse_tile[0]) * (
         (n + coarse_tile[1] - 1) // coarse_tile[1]
@@ -468,18 +468,6 @@ def _select_default_dense_gemm_plan(
         work_tiles = ((plan_m + 63) // 64) * ((n + 127) // 128)
         if (sm_count + 1) // 2 <= work_tiles <= sm_count:
             tile = (64, 128)
-    elif (
-        is_mxfp8
-        and not block_fp8
-        and plan_m <= 8
-        and k <= 1536
-        and n >= 4096
-        and not _use_low_sm_dense_tactics(sm_count)
-        and (n + 63) // 64 > sm_count
-    ):
-        # DN27-5: High-SM short-K decode (e.g. q_b K=1536, N=12288 -> 192 CTAs)
-        # pairs (16, 64) with target_occupancy=2 (48,128 B SMEM -> 1 wave).
-        tile = (16, 64)
     elif (
         is_mxfp8
         and not block_fp8

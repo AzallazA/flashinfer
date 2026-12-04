@@ -181,11 +181,12 @@ def _weight_bytes(query) -> int:
 
 
 def _small_n_excludes_torch(query, weight_bytes: int) -> bool:
-    """Block cuBLASLt 2-kernel split-K on small-N BF16 decode/verify shapes (DN27-7)."""
+    """Block cuBLASLt 2-kernel split-K on small-N BF16 shapes where single-launch tc is eligible (M<=32, DN27-7)."""
     return (
-        query.source_dtype == query.weight_dtype == "bfloat16"
+        _tc_eligible(query)
+        and query.source_dtype == query.weight_dtype == "bfloat16"
         and query.out_features <= 512
-        and query.max_rows <= 64
+        and query.max_rows <= 32
         and weight_bytes <= (16 << 20)
     )
 

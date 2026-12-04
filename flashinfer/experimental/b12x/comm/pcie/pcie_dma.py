@@ -308,8 +308,8 @@ def _env_ag_phase_lock() -> bool:
 
 
 def _env_rs_phase_lock() -> bool:
-    """Return True when TP3 1-hop reduce_scatter phase-locks sub-rounds to prevent 2-to-1 RX incast."""
-    raw = os.getenv("B12X_PCIE_DMA_RS_PHASE_LOCK", "1").strip().lower()
+    """Return True when TP3 1-hop reduce_scatter phase-locks sub-rounds (opt-in; Gate 2 showed +32 us)."""
+    raw = os.getenv("B12X_PCIE_DMA_RS_PHASE_LOCK", "0").strip().lower()
     if raw in ("1", "true", "on", "yes"):
         return True
     if raw in ("0", "false", "off", "no"):
