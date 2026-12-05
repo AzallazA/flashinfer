@@ -1167,9 +1167,10 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
         )
     use_pdl = sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL")
     mq_spec_enabled = dsa_mq_specialize_enabled()
-    mq_spec_shared_pt = bool(
-        mq_spec_enabled and _query_shared_page_table_compile_eligible(query)
-    )
+    # Do not compile-time specialize shared_page_table: a plan prepared without request_ids
+    # can be bound with multi-request request_ids (e.g. prefill18432 ragged chunks). Keep
+    # pool_vec_aligned and hoist_qs_scales specialization which hold unconditionally.
+    mq_spec_shared_pt = False
     mq_spec_pool_aligned = bool(mq_spec_enabled and _query_pool_vec_aligned(query))
     mq_hoist_qs = bool(dsa_mq_hoist_qs_enabled())
     facts = FrozenMapping(
