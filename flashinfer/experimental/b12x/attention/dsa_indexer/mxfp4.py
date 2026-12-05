@@ -3013,12 +3013,12 @@ def dsa_small_group_long_ctx_uncap_enabled() -> bool:
 def dsa_indexer_page_prefetch_enabled() -> bool:
     """Return True when MultiQuery/HierPrefilter enable 1-tile page_id lookahead prefetch.
 
-    Guarded by ``B12X_DSA_INDEXER_PAGE_PREFETCH`` (default ``"1"``). Pipelines
-    the next 512-key tile's ``page_table`` lookup behind the current tile's MMA
-    loop to hide pointer-chase latency at 128K context (DN29-4).
+    Guarded by ``B12X_DSA_INDEXER_PAGE_PREFETCH`` (default ``"0"`` — Gate 2 SM120
+    128K C=16 A/B showed +6.6/+7.0 us regression from extra live register pressure
+    relative to L1-cached page_table reads; kept opt-in via =1).
     """
     return os.environ.get(
-        "B12X_DSA_INDEXER_PAGE_PREFETCH", "1"
+        "B12X_DSA_INDEXER_PAGE_PREFETCH", "0"
     ).strip().lower() not in ("0", "false", "off", "no")
 
 
