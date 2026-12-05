@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from types import MappingProxyType, SimpleNamespace
 
@@ -258,6 +258,28 @@ def _query_request_aligned(query) -> bool:
     return num_requests > 0 and query.max_q_rows <= num_requests * 6
 
 
+def _query_shared_page_table_compile_eligible(query) -> bool:
+    """Return True when page_table is guaranteed single-row (stride=0) and request_mode != 1."""
+    operands = getattr(query, "operands", None) or {}
+    return _single_row_page_table(query) and operands.get("request_ids") is None
+
+
+def _query_pool_vec_aligned(query) -> bool:
+    """Return True when index_k_cache base pointer and page stride are 16-byte aligned."""
+    if (query.page_size * 68) % 16 != 0:
+        return False
+    operands = getattr(query, "operands", None) or {}
+    k_op = operands.get("index_k_cache")
+    if k_op is None:
+        return False
+    if int(k_op.get("alignment", 0)) < 16:
+        return False
+    strides = k_op.get("strides")
+    if strides is not None and len(strides) > 0 and int(strides[0]) % 16 != 0:
+        return False
+    return True
+
+
 def _multiquery_dense_spec(query, config, device):
     """Return ``(q_tile, ctas)`` when request-grouped dense multi-query applies."""
     if query.candidate_topk_blocks or query.max_candidates:
@@ -283,17 +305,21 @@ def _multiquery_dense_spec(query, config, device):
     default_cfg = default_fused_config(
         query, device.identity, ctas_per_row=fused.ctas_per_row
     )
-    if fused != default_cfg:
+    if replace(fused, mxfp4_mq_q_tile=0) != default_cfg:
         return None
     num_requests = _query_num_requests(query)
     req_aligned = _query_request_aligned(query)
-    q_tile = multiquery_q_tile(
-        query.max_q_rows,
-        query.num_q_heads,
-        width=width,
-        sms=device.identity.sm_count,
-        num_requests=num_requests,
-        request_aligned=req_aligned,
+    q_tile = (
+        int(fused.mxfp4_mq_q_tile)
+        if fused.mxfp4_mq_q_tile != 0
+        else multiquery_q_tile(
+            query.max_q_rows,
+            query.num_q_heads,
+            width=width,
+            sms=device.identity.sm_count,
+            num_requests=num_requests,
+            request_aligned=req_aligned,
+        )
     )
     if fused.ctas_per_row == default_ctas(
         query.max_q_rows, width, device.identity.sm_count
@@ -333,16 +359,20 @@ def _multiquery_hierarchical_spec(query, config, device):
 
     num_requests = _query_num_requests(query)
     req_aligned = _query_request_aligned(query)
-    q_tile = multiquery_q_tile(
-        query.max_q_rows,
-        query.num_q_heads,
-        width=width,
-        hierarchical=True,
-        sms=device.identity.sm_count,
-        num_requests=num_requests,
-        request_aligned=req_aligned,
-    )
     fused = config.mxfp4
+    q_tile = (
+        int(fused.mxfp4_mq_q_tile)
+        if fused.mxfp4_mq_q_tile != 0
+        else multiquery_q_tile(
+            query.max_q_rows,
+            query.num_q_heads,
+            width=width,
+            hierarchical=True,
+            sms=device.identity.sm_count,
+            num_requests=num_requests,
+            request_aligned=req_aligned,
+        )
+    )
     if fused.ctas_per_row == default_ctas(
         query.max_q_rows, width, device.identity.sm_count
     ):
@@ -784,6 +814,9 @@ def _compile_multiquery_dense(
     weighted_split: bool = False,
     launch_ctas: int = 0,
     merge_splits: int = 1,
+    specialize_shared_page_table: bool = False,
+    specialize_pool_vec_aligned: bool = False,
+    hoist_qs_scales: bool = True,
 ):
     from .mxfp4 import (
         MultiQueryFusedMXFP4,
@@ -804,6 +837,9 @@ def _compile_multiquery_dense(
         weighted_split=weighted_split,
         launch_ctas=launch_ctas,
         merge_splits=merge_splits,
+        specialize_shared_page_table=specialize_shared_page_table,
+        specialize_pool_vec_aligned=specialize_pool_vec_aligned,
+        hoist_qs_scales=hoist_qs_scales,
     )
     dtypes = (
         Uint8,
@@ -831,6 +867,9 @@ def _compile_multiquery_dense(
         bool(obj.weighted_split),
         int(obj.launch_ctas),
         int(obj.merge_splits_active),
+        bool(obj.specialize_shared_page_table),
+        bool(obj.specialize_pool_vec_aligned),
+        bool(obj.hoist_qs_scales),
     )
     merge_spec_key = (*base_key, bool(prefilter), int(obj.merge_splits_active))
     local = b12x_compile(
@@ -846,7 +885,7 @@ def _compile_multiquery_dense(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 17, local_spec_key
+            "attention.indexer.mxfp4_multiquery_local", 18, local_spec_key
         ),
     )
     merge = None
@@ -1036,7 +1075,9 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
     from .mxfp4 import (
         dsa_hier_prefilter_enabled,
         dsa_indexer_min_keys_per_cta,
+        dsa_mq_hoist_qs_enabled,
         dsa_mq_merge_split_enabled,
+        dsa_mq_specialize_enabled,
         dsa_straggler_balance_enabled,
     )
 
@@ -1050,6 +1091,8 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_straggler_balance_enabled(),
         dsa_hier_merge_p1_splits(),
         dsa_mq_merge_split_enabled(),
+        dsa_mq_specialize_enabled(),
+        dsa_mq_hoist_qs_enabled(),
     )
 
 
@@ -1059,7 +1102,12 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     from torch._subclasses.fake_tensor import FakeTensorMode
     from b12x.preparation.device import detect_device
     from ._tuning import DsaIndexerConfig, DsaIndexerQuery
-    from .mxfp4 import _compile, _FusedStateReset
+    from .mxfp4 import (
+        _compile,
+        _FusedStateReset,
+        dsa_mq_hoist_qs_enabled,
+        dsa_mq_specialize_enabled,
+    )
     from .fused_indexer import _COOP_STATE_WORDS, _FUSED_COARSE1, _FUSED_STATE_ARRIVAL
 
     query = DsaIndexerQuery(**dict(query_payload))
@@ -1086,6 +1134,12 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             query, detected, mq_dense[0], mq_dense[1], hierarchical=False
         )
     use_pdl = sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL")
+    mq_spec_enabled = dsa_mq_specialize_enabled()
+    mq_spec_shared_pt = bool(
+        mq_spec_enabled and _query_shared_page_table_compile_eligible(query)
+    )
+    mq_spec_pool_aligned = bool(mq_spec_enabled and _query_pool_vec_aligned(query))
+    mq_hoist_qs = bool(dsa_mq_hoist_qs_enabled())
     facts = FrozenMapping(
         {
             "constructor": FrozenMapping(kwargs),
@@ -1094,6 +1148,11 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             "multiquery_dense": mq_dense,
             "multiquery_hierarchical": mq_hier,
             "multiquery_dispatch": mq_dispatch,
+            "multiquery_specialize": (
+                mq_spec_shared_pt,
+                mq_spec_pool_aligned,
+                mq_hoist_qs,
+            ),
             "use_pdl": use_pdl,
         }
     )
@@ -1128,6 +1187,9 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 weighted_split=weighted_split,
                 launch_ctas=launch_ctas,
                 merge_splits=merge_splits,
+                specialize_shared_page_table=mq_spec_shared_pt,
+                specialize_pool_vec_aligned=mq_spec_pool_aligned,
+                hoist_qs_scales=mq_hoist_qs,
             )
         else:
             from .kernel import _to_kernel_tensor
@@ -1393,6 +1455,26 @@ class MXFP4PreparedState:
                     candidate_output_lengths,
                 )
         elif self.multiquery_dense is not None:
+            mq_spec = self.programs.facts.get("multiquery_specialize")
+            if mq_spec is not None:
+                spec_shared_pt, spec_pool_aligned, _ = mq_spec
+                if spec_shared_pt and (
+                    request_ids is not None
+                    or (page_table.shape[0] != 1 and page_table.stride(0) != 0)
+                ):
+                    raise ValueError(
+                        "shared_page_table-specialized MultiQuery MXFP4 plan requires "
+                        "a single-row/broadcast page_table without request_ids"
+                    )
+                if spec_pool_aligned and not hasattr(index_k_cache, "fake_mode"):
+                    if (
+                        index_k_cache.data_ptr() % 16 != 0
+                        or index_k_cache.stride(0) % 16 != 0
+                    ):
+                        raise ValueError(
+                            "pool_vec_aligned-specialized MultiQuery MXFP4 plan requires "
+                            "16-byte aligned index_k_cache base pointer and page stride"
+                        )
             eff_ctas = (
                 self.multiquery_dispatch[0]
                 if self.multiquery_dispatch is not None

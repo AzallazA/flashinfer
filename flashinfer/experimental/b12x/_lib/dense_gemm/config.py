@@ -74,6 +74,19 @@ _B12X_TIMING_THRESHOLD_MS = float(
 
 _B12X_DENSE_SPLITK_TURBO = os.getenv("B12X_DENSE_SPLITK_TURBO", "1") == "1"
 
+
+def _dense_gemm_bk64_min_k() -> int:
+    """Minimum K for high-SM BK64 large_m_unroll (env B12X_DENSE_GEMM_BK64_MIN_K, default 768)."""
+    raw = os.getenv("B12X_DENSE_GEMM_BK64_MIN_K", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return 768
+        if val > 0:
+            return val
+    return 768
+
 # MX-FP6 decode uses at most three mainloop stages when two CTAs share an SM.
 _FP6_DECODE_TILE = (16, 64)
 
@@ -416,7 +429,7 @@ def _dense_gemm_policy_for(
         and tile_k == 64
         and expected_m is not None
         and expected_m >= 1024
-        and k >= 1280
+        and k >= _dense_gemm_bk64_min_k()
     )
     if high_sm_bk64_unroll:
         use_large_m_unroll = True

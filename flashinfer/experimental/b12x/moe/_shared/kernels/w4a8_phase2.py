@@ -10,6 +10,8 @@ graph capture and replay without host reads or allocations.
 
 from __future__ import annotations
 
+import os
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -56,6 +58,26 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
 )
 
 
+_W4A8_P2_VALID_GROUP_N = (4, 8, 10, 20, 40)
+
+
+def w4a8_p2_group_n() -> int:
+    """Return the N128 output-tile strip width for M128 W4A8 Phase 2.
+
+    Guarded by ``B12X_W4A8_P2_GROUP_N`` (valid values ``4, 8, 10, 20, 40``;
+    default ``8``, exact divisors of N=5120 -> 40 N128 tiles).
+    """
+    raw = os.getenv("B12X_W4A8_P2_GROUP_N", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return 8
+        if val in _W4A8_P2_VALID_GROUP_N:
+            return val
+    return 8
+
+
 class W4A8MaterializedPhase2Kernel:
     """Consume materialized source tiles through compact FC2 CTAs."""
 
@@ -93,6 +115,7 @@ class W4A8MaterializedPhase2Kernel:
         n64_tail: bool = False,
         n256_tma_b: bool | None = None,
         l2_multitile: bool | None = None,
+        p2_group_n: int | None = None,
         direct_routes: bool = False,
         fused_topk: int = 0,
         use_pdl: bool = False,
@@ -166,6 +189,13 @@ class W4A8MaterializedPhase2Kernel:
             if l2_multitile is None
             else bool(l2_multitile)
         )
+        eff_p2_group_n = w4a8_p2_group_n() if p2_group_n is None else int(p2_group_n)
+        if eff_p2_group_n not in _W4A8_P2_VALID_GROUP_N:
+            raise ValueError(
+                f"W4A8 Phase 2 p2_group_n must be in {_W4A8_P2_VALID_GROUP_N}, "
+                f"got {eff_p2_group_n}"
+            )
+        self.p2_group_n = eff_p2_group_n
         self.sfb_storage_offset = self.b_storage_offset + self.b_storage_bytes
         self.sfb_stage_bytes = (self.tile_n // 8) * 8 * 4
         self.shared_bytes = self.sfb_storage_offset + self.stages * self.sfb_stage_bytes
@@ -2062,10 +2092,11 @@ class W4A8MaterializedPhase2Kernel:
             output_tile = Int32(0)
             source_half = Int32(0)
             if cutlass.const_expr(self.tile_m == 128):
-                # Strip output_tiles in groups of 8 (1024 BF16 cols) so the
-                # active scatter_output slice stays L2-resident across all
-                # expert scatter-adds while w2 weights remain 1x streamed.
-                group_n = Int32(8)
+                # Strip output_tiles in even groups (default 8 -> 1024 BF16 cols;
+                # env B12X_W4A8_P2_GROUP_N in {4, 8, 10, 20, 40}) so the active
+                # scatter_output slice stays L2-resident across all expert
+                # scatter-adds while w2 weights remain 1x streamed.
+                group_n = Int32(self.p2_group_n)
                 full_strips = output_tiles // group_n
                 strip_tasks = total_source_halves * group_n
                 full_strip_tasks = full_strips * strip_tasks

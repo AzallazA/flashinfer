@@ -34,6 +34,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_cs_v4_u32,
     ld_global_nc_u32,
     ld_global_nc_v4_u32,
+    ld_shared_v2_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
@@ -2617,6 +2618,31 @@ def dsa_mq_merge_split_enabled() -> bool:
     )
 
 
+def dsa_mq_specialize_enabled() -> bool:
+    """Return True when MultiQueryFusedMXFP4 compile-time specializes shared_page_table & pool_vec_aligned.
+
+    Guarded by ``B12X_DSA_INDEXER_MQ_SPECIALIZE`` (default ``"1"``). Eliminates
+    the ~210-line per-row page_table fallback and unaligned byte-load paths at
+    compile time when prepared query metadata proves them invariant.
+    """
+    return os.environ.get(
+        "B12X_DSA_INDEXER_MQ_SPECIALIZE", "1"
+    ).strip().lower() not in ("0", "false", "off", "no")
+
+
+def dsa_mq_hoist_qs_enabled() -> bool:
+    """Return True when MultiQueryFusedMXFP4 hoists vectorized qs_smem scale loads per ql.
+
+    Guarded by ``B12X_DSA_INDEXER_MQ_HOIST_QS`` (default ``"1"``). Transposes
+    ``qs_smem`` into ``[q_tile, 8_lane_rows, num_ht]`` (0 extra SMEM) so each
+    query row loads all ``num_ht`` head-tile scales via one bank-conflict-free
+    vectorized ``LDS`` outside the inner ``head_tile`` loop at 0 B stack.
+    """
+    return os.environ.get(
+        "B12X_DSA_INDEXER_MQ_HOIST_QS", "1"
+    ).strip().lower() not in ("0", "false", "off", "no")
+
+
 def multiquery_merge_splits(rows: int, ctas: int, sms: int = 188) -> int:
     """Return parallel split-merge CTA count per row in ``{1, 2, 4}`` for dense MultiQuery."""
     rows = int(rows)
@@ -3015,6 +3041,9 @@ class MultiQueryFusedMXFP4:
         weighted_split: bool = False,
         launch_ctas: int = 0,
         merge_splits: int = 1,
+        specialize_shared_page_table: bool = False,
+        specialize_pool_vec_aligned: bool = False,
+        hoist_qs_scales: bool | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -3074,6 +3103,185 @@ class MultiQueryFusedMXFP4:
         )
         self.count_stride = self.ctas + (
             self.merge_splits_active + 1 if self.merge_splits_active > 1 else 0
+        )
+        self.specialize_shared_page_table = bool(specialize_shared_page_table)
+        self.specialize_pool_vec_aligned = bool(specialize_pool_vec_aligned)
+        self.hoist_qs_scales = (
+            dsa_mq_hoist_qs_enabled()
+            if hoist_qs_scales is None
+            else bool(hoist_qs_scales)
+        )
+
+    @cute.jit
+    def _load_k_token_words(
+        self,
+        pool,
+        pool_base_ptr: Int64,
+        p_base: Int64,
+        tok: Int32,
+        byte_off: Int64,
+        lane: Int32,
+        evict_k,
+        pool_vec_aligned,
+    ):
+        if cutlass.const_expr(self.specialize_pool_vec_aligned):
+            return _load_k_token_v4(
+                pool_base_ptr + p_base + Int64(tok) * Int64(64), lane, evict_k
+            )
+        else:
+            a0 = Uint32(0)
+            a2 = Uint32(0)
+            a1 = Uint32(0)
+            a3 = Uint32(0)
+            if pool_vec_aligned:
+                a0, a2, a1, a3 = _load_k_token_v4(
+                    pool_base_ptr + p_base + Int64(tok) * Int64(64), lane, evict_k
+                )
+            else:
+                kb = p_base + Int64(tok) * Int64(64) + byte_off
+                a0 = _packed_word(pool, kb)
+                a2 = _packed_word(pool, kb + Int64(16))
+                a1 = _packed_word(pool, kb + Int64(32))
+                a3 = _packed_word(pool, kb + Int64(48))
+            return a0, a2, a1, a3
+
+    @cute.jit
+    def _load_shared_k_tile(
+        self,
+        pages,
+        pool,
+        pool_base_ptr: Int64,
+        pool_stride: Int64,
+        pool_pages: Int64,
+        page_width: Int32,
+        base_col: Int32,
+        end: Int32,
+        pcol0: Int32,
+        pcol1: Int32,
+        tok0: Int32,
+        tok1: Int32,
+        byte_off: Int64,
+        lane: Int32,
+        lane_is_even,
+        evict_k,
+        pool_vec_aligned,
+    ):
+        p0 = Int32(-1)
+        p1 = Int32(-1)
+        p0_valid = cutlass.Boolean(False)
+        p1_valid = cutlass.Boolean(False)
+        a0_0 = Uint32(0)
+        a2_0 = Uint32(0)
+        a0_1 = Uint32(0)
+        a2_1 = Uint32(0)
+        a1_0 = Uint32(0)
+        a3_0 = Uint32(0)
+        a1_1 = Uint32(0)
+        a3_1 = Uint32(0)
+        sfa = Uint32(0x7F7F7F7F)
+        if base_col < end:
+            if pcol0 < page_width:
+                raw_p0 = Int32(pages[Int64(pcol0)])
+                if (raw_p0 >= Int32(0)) & (Int64(raw_p0) < pool_pages):
+                    p0 = raw_p0
+            if cutlass.const_expr(self.page_size % 16 == 0):
+                p0_valid = p0 >= Int32(0)
+                p1_valid = p0_valid
+                if p0_valid:
+                    p0_base = Int64(p0) * pool_stride
+                    a0_0, a2_0, a0_1, a2_1 = self._load_k_token_words(
+                        pool,
+                        pool_base_ptr,
+                        p0_base,
+                        tok0,
+                        byte_off,
+                        lane,
+                        evict_k,
+                        pool_vec_aligned,
+                    )
+                    a1_0, a3_0, a1_1, a3_1 = self._load_k_token_words(
+                        pool,
+                        pool_base_ptr,
+                        p0_base,
+                        tok0 + Int32(8),
+                        byte_off,
+                        lane,
+                        evict_k,
+                        pool_vec_aligned,
+                    )
+                    s_tok = tok0 + ((lane & Int32(1)) << Int32(3))
+                    sfa = _packed_word(
+                        pool,
+                        p0_base
+                        + Int64(self.page_size * 64)
+                        + Int64(s_tok) * Int64(4),
+                    )
+            else:
+                p1 = p0
+                if cutlass.const_expr(self.page_size == 8):
+                    p1 = Int32(-1)
+                    if pcol1 < page_width:
+                        raw_p1 = Int32(pages[Int64(pcol1)])
+                        if (raw_p1 >= Int32(0)) & (Int64(raw_p1) < pool_pages):
+                            p1 = raw_p1
+                elif pcol1 != pcol0:
+                    p1 = Int32(-1)
+                    if pcol1 < page_width:
+                        raw_p1 = Int32(pages[Int64(pcol1)])
+                        if (raw_p1 >= Int32(0)) & (Int64(raw_p1) < pool_pages):
+                            p1 = raw_p1
+                p0_valid = p0 >= Int32(0)
+                p1_valid = p1 >= Int32(0)
+                if p0_valid:
+                    p0_base = Int64(p0) * pool_stride
+                    a0_0, a2_0, a0_1, a2_1 = self._load_k_token_words(
+                        pool,
+                        pool_base_ptr,
+                        p0_base,
+                        tok0,
+                        byte_off,
+                        lane,
+                        evict_k,
+                        pool_vec_aligned,
+                    )
+                    if lane_is_even:
+                        sfa = _packed_word(
+                            pool,
+                            p0_base
+                            + Int64(self.page_size * 64)
+                            + Int64(tok0) * Int64(4),
+                        )
+                if p1_valid:
+                    p1_base = Int64(p1) * pool_stride
+                    a1_0, a3_0, a1_1, a3_1 = self._load_k_token_words(
+                        pool,
+                        pool_base_ptr,
+                        p1_base,
+                        tok1,
+                        byte_off,
+                        lane,
+                        evict_k,
+                        pool_vec_aligned,
+                    )
+                    if not lane_is_even:
+                        sfa = _packed_word(
+                            pool,
+                            p1_base
+                            + Int64(self.page_size * 64)
+                            + Int64(tok1) * Int64(4),
+                        )
+        return (
+            p0_valid,
+            p1_valid,
+            a0_0,
+            a2_0,
+            a0_1,
+            a2_1,
+            a1_0,
+            a3_0,
+            a1_1,
+            a3_1,
+            sfa,
         )
 
     @cute.jit
@@ -3288,6 +3496,7 @@ class MultiQueryFusedMXFP4:
             )
         scalars_addr = shared_ptr_to_u32(scalars.iterator)
         q_smem_addr = shared_ptr_to_u32(q_smem.iterator)
+        qs_smem_addr = shared_ptr_to_u32(qs_smem.iterator)
 
         active_val = cutlass.max(Int32(active[0]), Int32(0))
         q_base_ptr = get_ptr_as_int64(q, Int64(0))
@@ -3376,6 +3585,10 @@ class MultiQueryFusedMXFP4:
         lane_is_even = (lane & Int32(1)) == Int32(0)
         lane_row = lane >> Int32(2)
         lane_w_off = lane & Int32(3)
+        q_smem_lane_addr = q_smem_addr + Uint32(lane << Int32(4))
+        qs_smem_lane_addr = qs_smem_addr + Uint32(
+            (lane_row * Int32(num_ht)) << Int32(2)
+        )
 
         row_base = group_start
         while row_base < group_end:
@@ -3501,7 +3714,14 @@ class MultiQueryFusedMXFP4:
                                 | (Uint32(qs[sbase + Int64(2)]) << Uint32(16))
                                 | (Uint32(qs[sbase + Int64(3)]) << Uint32(24))
                             )
-                    qs_smem[idx] = word
+                    if cutlass.const_expr(self.hoist_qs_scales):
+                        ht_s = h >> Int32(3)
+                        lr_s = h & Int32(7)
+                        qs_smem[
+                            ql * Int32(num_ht * 8) + lr_s * Int32(num_ht) + ht_s
+                        ] = word
+                    else:
+                        qs_smem[idx] = word
                     idx += Int32(self.threads)
 
                 total_w_words = actual_q * Int32(weight_pairs_per_row)
@@ -3585,352 +3805,286 @@ class MultiQueryFusedMXFP4:
                     a3_1 = Uint32(0)
                     sfa = Uint32(0x7F7F7F7F)
 
-                    # P2c: When all queries share row 0 of page_table (100% of
-                    # prefill and single-request decode), hoist page lookup and
-                    # K-data/scale load completely outside the per-ql loop.
-                    if shared_page_table:
-                        if base_col < end:
-                            if pcol0 < page_width:
-                                raw_p0 = Int32(pages[Int64(pcol0)])
-                                if (raw_p0 >= Int32(0)) & (
-                                    Int64(raw_p0) < pool_pages
-                                ):
-                                    p0 = raw_p0
-                            if cutlass.const_expr(self.page_size % 16 == 0):
-                                p0_valid = p0 >= Int32(0)
-                                p1_valid = p0_valid
-                                if p0_valid:
-                                    p0_base = Int64(p0) * pool_stride
-                                    if pool_vec_aligned:
-                                        tok0_ptr = (
-                                            pool_base_ptr
-                                            + p0_base
-                                            + Int64(tok0) * Int64(64)
-                                        )
-                                        a0_0, a2_0, a0_1, a2_1 = _load_k_token_v4(
-                                            tok0_ptr, lane, evict_k
-                                        )
-                                        a1_0, a3_0, a1_1, a3_1 = _load_k_token_v4(
-                                            tok0_ptr + Int64(512), lane, evict_k
-                                        )
-                                    else:
-                                        kb0 = (
-                                            p0_base
-                                            + Int64(tok0) * Int64(64)
-                                            + byte_off
-                                        )
-                                        a0_0 = _packed_word(pool, kb0)
-                                        a2_0 = _packed_word(pool, kb0 + Int64(16))
-                                        a0_1 = _packed_word(pool, kb0 + Int64(32))
-                                        a2_1 = _packed_word(pool, kb0 + Int64(48))
-                                        a1_0 = _packed_word(pool, kb0 + Int64(512))
-                                        a3_0 = _packed_word(pool, kb0 + Int64(528))
-                                        a1_1 = _packed_word(pool, kb0 + Int64(544))
-                                        a3_1 = _packed_word(pool, kb0 + Int64(560))
-                                    s_tok = tok0 + ((lane & Int32(1)) << Int32(3))
-                                    sfa = _packed_word(
-                                        pool,
-                                        p0_base
-                                        + Int64(self.page_size * 64)
-                                        + Int64(s_tok) * Int64(4),
-                                    )
-                            else:
-                                p1 = p0
-                                if cutlass.const_expr(self.page_size == 8):
-                                    p1 = Int32(-1)
-                                    if pcol1 < page_width:
-                                        raw_p1 = Int32(pages[Int64(pcol1)])
-                                        if (raw_p1 >= Int32(0)) & (
-                                            Int64(raw_p1) < pool_pages
-                                        ):
-                                            p1 = raw_p1
-                                elif pcol1 != pcol0:
-                                    p1 = Int32(-1)
-                                    if pcol1 < page_width:
-                                        raw_p1 = Int32(pages[Int64(pcol1)])
-                                        if (raw_p1 >= Int32(0)) & (
-                                            Int64(raw_p1) < pool_pages
-                                        ):
-                                            p1 = raw_p1
-                                p0_valid = p0 >= Int32(0)
-                                p1_valid = p1 >= Int32(0)
-                                if p0_valid:
-                                    p0_base = Int64(p0) * pool_stride
-                                    if pool_vec_aligned:
-                                        a0_0, a2_0, a0_1, a2_1 = _load_k_token_v4(
-                                            pool_base_ptr
-                                            + p0_base
-                                            + Int64(tok0) * Int64(64),
-                                            lane,
-                                            evict_k,
-                                        )
-                                    else:
-                                        kb0 = (
-                                            p0_base
-                                            + Int64(tok0) * Int64(64)
-                                            + byte_off
-                                        )
-                                        a0_0 = _packed_word(pool, kb0)
-                                        a2_0 = _packed_word(pool, kb0 + Int64(16))
-                                        a0_1 = _packed_word(pool, kb0 + Int64(32))
-                                        a2_1 = _packed_word(pool, kb0 + Int64(48))
-                                    if lane_is_even:
-                                        sfa = _packed_word(
-                                            pool,
-                                            p0_base
-                                            + Int64(self.page_size * 64)
-                                            + Int64(tok0) * Int64(4),
-                                        )
-                                if p1_valid:
-                                    p1_base = Int64(p1) * pool_stride
-                                    if pool_vec_aligned:
-                                        a1_0, a3_0, a1_1, a3_1 = _load_k_token_v4(
-                                            pool_base_ptr
-                                            + p1_base
-                                            + Int64(tok1) * Int64(64),
-                                            lane,
-                                            evict_k,
-                                        )
-                                    else:
-                                        kb1 = (
-                                            p1_base
-                                            + Int64(tok1) * Int64(64)
-                                            + byte_off
-                                        )
-                                        a1_0 = _packed_word(pool, kb1)
-                                        a3_0 = _packed_word(pool, kb1 + Int64(16))
-                                        a1_1 = _packed_word(pool, kb1 + Int64(32))
-                                        a3_1 = _packed_word(pool, kb1 + Int64(48))
-                                    if not lane_is_even:
-                                        sfa = _packed_word(
-                                            pool,
-                                            p1_base
-                                            + Int64(self.page_size * 64)
-                                            + Int64(tok1) * Int64(4),
-                                        )
+                    # P2c / PF28-8: When all queries share row 0 of page_table
+                    # (100% of prefill and single-request decode), hoist page
+                    # lookup and K-data/scale load completely outside the per-ql
+                    # loop. Compile-time specialize shared_page_table &
+                    # pool_vec_aligned when prepared query metadata proves them.
+                    if cutlass.const_expr(self.specialize_shared_page_table):
+                        (
+                            p0_valid,
+                            p1_valid,
+                            a0_0,
+                            a2_0,
+                            a0_1,
+                            a2_1,
+                            a1_0,
+                            a3_0,
+                            a1_1,
+                            a3_1,
+                            sfa,
+                        ) = self._load_shared_k_tile(
+                            pages,
+                            pool,
+                            pool_base_ptr,
+                            pool_stride,
+                            pool_pages,
+                            page_width,
+                            base_col,
+                            end,
+                            pcol0,
+                            pcol1,
+                            tok0,
+                            tok1,
+                            byte_off,
+                            lane,
+                            lane_is_even,
+                            evict_k,
+                            pool_vec_aligned,
+                        )
+                    elif shared_page_table:
+                        (
+                            p0_valid,
+                            p1_valid,
+                            a0_0,
+                            a2_0,
+                            a0_1,
+                            a2_1,
+                            a1_0,
+                            a3_0,
+                            a1_1,
+                            a3_1,
+                            sfa,
+                        ) = self._load_shared_k_tile(
+                            pages,
+                            pool,
+                            pool_base_ptr,
+                            pool_stride,
+                            pool_pages,
+                            page_width,
+                            base_col,
+                            end,
+                            pcol0,
+                            pcol1,
+                            tok0,
+                            tok1,
+                            byte_off,
+                            lane,
+                            lane_is_even,
+                            evict_k,
+                            pool_vec_aligned,
+                        )
 
                     for ql in cutlass.range(actual_q, unroll=1):
                         ext_q = Int32(q_extents[ql])
                         if (base_col < ext_q) & (base_col < end):
-                            if not shared_page_table:
-                                prow_idx = Int32(q_page_rows[ql])
-                                if (last_prow < Int32(0)) | (
-                                    (prow_idx != last_prow)
-                                    & (
-                                        (page_row_stride != Int64(0))
-                                        | (request_mode == Int32(1))
-                                    )
-                                ):
-                                    prow_valid = (request_mode != Int32(1)) | (
-                                        (prow_idx >= Int32(0))
-                                        & (prow_idx < num_requests)
-                                    )
-                                    prow = Int64(prow_idx) * page_row_stride
-                                    p0 = Int32(-1)
-                                    if prow_valid & (pcol0 < page_width):
-                                        raw_p0 = Int32(pages[prow + Int64(pcol0)])
-                                        if (raw_p0 >= Int32(0)) & (
-                                            Int64(raw_p0) < pool_pages
-                                        ):
-                                            p0 = raw_p0
-                                    if cutlass.const_expr(self.page_size % 16 != 0):
-                                        p1 = p0
-                                        if cutlass.const_expr(self.page_size == 8):
-                                            p1 = Int32(-1)
-                                            if prow_valid & (pcol1 < page_width):
-                                                raw_p1 = Int32(
-                                                    pages[prow + Int64(pcol1)]
-                                                )
-                                                if (raw_p1 >= Int32(0)) & (
-                                                    Int64(raw_p1) < pool_pages
-                                                ):
-                                                    p1 = raw_p1
-                                        elif pcol1 != pcol0:
-                                            p1 = Int32(-1)
-                                            if prow_valid & (pcol1 < page_width):
-                                                raw_p1 = Int32(
-                                                    pages[prow + Int64(pcol1)]
-                                                )
-                                                if (raw_p1 >= Int32(0)) & (
-                                                    Int64(raw_p1) < pool_pages
-                                                ):
-                                                    p1 = raw_p1
-                                    last_prow = prow_idx
+                            if cutlass.const_expr(
+                                not self.specialize_shared_page_table
+                            ):
+                                if not shared_page_table:
+                                    prow_idx = Int32(q_page_rows[ql])
+                                    if (last_prow < Int32(0)) | (
+                                        (prow_idx != last_prow)
+                                        & (
+                                            (page_row_stride != Int64(0))
+                                            | (request_mode == Int32(1))
+                                        )
+                                    ):
+                                        prow_valid = (request_mode != Int32(1)) | (
+                                            (prow_idx >= Int32(0))
+                                            & (prow_idx < num_requests)
+                                        )
+                                        prow = Int64(prow_idx) * page_row_stride
+                                        p0 = Int32(-1)
+                                        if prow_valid & (pcol0 < page_width):
+                                            raw_p0 = Int32(pages[prow + Int64(pcol0)])
+                                            if (raw_p0 >= Int32(0)) & (
+                                                Int64(raw_p0) < pool_pages
+                                            ):
+                                                p0 = raw_p0
+                                        if cutlass.const_expr(self.page_size % 16 != 0):
+                                            p1 = p0
+                                            if cutlass.const_expr(self.page_size == 8):
+                                                p1 = Int32(-1)
+                                                if prow_valid & (pcol1 < page_width):
+                                                    raw_p1 = Int32(
+                                                        pages[prow + Int64(pcol1)]
+                                                    )
+                                                    if (raw_p1 >= Int32(0)) & (
+                                                        Int64(raw_p1) < pool_pages
+                                                    ):
+                                                        p1 = raw_p1
+                                            elif pcol1 != pcol0:
+                                                p1 = Int32(-1)
+                                                if prow_valid & (pcol1 < page_width):
+                                                    raw_p1 = Int32(
+                                                        pages[prow + Int64(pcol1)]
+                                                    )
+                                                    if (raw_p1 >= Int32(0)) & (
+                                                        Int64(raw_p1) < pool_pages
+                                                    ):
+                                                        p1 = raw_p1
+                                        last_prow = prow_idx
 
-                                if cutlass.const_expr(self.page_size % 16 == 0):
-                                    p0_valid = p0 >= Int32(0)
-                                    p1_valid = p0_valid
-                                    if p0 != loaded_p0:
-                                        if p0_valid:
-                                            p0_base = Int64(p0) * pool_stride
-                                            if pool_vec_aligned:
-                                                tok0_ptr = (
-                                                    pool_base_ptr
-                                                    + p0_base
-                                                    + Int64(tok0) * Int64(64)
-                                                )
+                                    if cutlass.const_expr(self.page_size % 16 == 0):
+                                        p0_valid = p0 >= Int32(0)
+                                        p1_valid = p0_valid
+                                        if p0 != loaded_p0:
+                                            if p0_valid:
+                                                p0_base = Int64(p0) * pool_stride
                                                 a0_0, a2_0, a0_1, a2_1 = (
-                                                    _load_k_token_v4(
-                                                        tok0_ptr, lane, evict_k
+                                                    self._load_k_token_words(
+                                                        pool,
+                                                        pool_base_ptr,
+                                                        p0_base,
+                                                        tok0,
+                                                        byte_off,
+                                                        lane,
+                                                        evict_k,
+                                                        pool_vec_aligned,
                                                     )
                                                 )
                                                 a1_0, a3_0, a1_1, a3_1 = (
-                                                    _load_k_token_v4(
-                                                        tok0_ptr + Int64(512),
+                                                    self._load_k_token_words(
+                                                        pool,
+                                                        pool_base_ptr,
+                                                        p0_base,
+                                                        tok0 + Int32(8),
+                                                        byte_off,
                                                         lane,
                                                         evict_k,
+                                                        pool_vec_aligned,
                                                     )
                                                 )
-                                            else:
-                                                kb0 = (
-                                                    p0_base
-                                                    + Int64(tok0) * Int64(64)
-                                                    + byte_off
+                                                s_tok = tok0 + (
+                                                    (lane & Int32(1)) << Int32(3)
                                                 )
-                                                a0_0 = _packed_word(pool, kb0)
-                                                a2_0 = _packed_word(
-                                                    pool, kb0 + Int64(16)
-                                                )
-                                                a0_1 = _packed_word(
-                                                    pool, kb0 + Int64(32)
-                                                )
-                                                a2_1 = _packed_word(
-                                                    pool, kb0 + Int64(48)
-                                                )
-                                                a1_0 = _packed_word(
-                                                    pool, kb0 + Int64(512)
-                                                )
-                                                a3_0 = _packed_word(
-                                                    pool, kb0 + Int64(528)
-                                                )
-                                                a1_1 = _packed_word(
-                                                    pool, kb0 + Int64(544)
-                                                )
-                                                a3_1 = _packed_word(
-                                                    pool, kb0 + Int64(560)
-                                                )
-                                            s_tok = tok0 + (
-                                                (lane & Int32(1)) << Int32(3)
-                                            )
-                                            sfa = _packed_word(
-                                                pool,
-                                                p0_base
-                                                + Int64(self.page_size * 64)
-                                                + Int64(s_tok) * Int64(4),
-                                            )
-                                        else:
-                                            a0_0 = Uint32(0)
-                                            a2_0 = Uint32(0)
-                                            a0_1 = Uint32(0)
-                                            a2_1 = Uint32(0)
-                                            a1_0 = Uint32(0)
-                                            a3_0 = Uint32(0)
-                                            a1_1 = Uint32(0)
-                                            a3_1 = Uint32(0)
-                                            sfa = Uint32(0x7F7F7F7F)
-                                        loaded_p0 = p0
-                                else:
-                                    p0_valid = p0 >= Int32(0)
-                                    p1_valid = p1 >= Int32(0)
-                                    if p0 != loaded_p0:
-                                        if p0_valid:
-                                            p0_base = Int64(p0) * pool_stride
-                                            if pool_vec_aligned:
-                                                a0_0, a2_0, a0_1, a2_1 = (
-                                                    _load_k_token_v4(
-                                                        pool_base_ptr
-                                                        + p0_base
-                                                        + Int64(tok0) * Int64(64),
-                                                        lane,
-                                                        evict_k,
-                                                    )
-                                                )
-                                            else:
-                                                kb0 = (
-                                                    p0_base
-                                                    + Int64(tok0) * Int64(64)
-                                                    + byte_off
-                                                )
-                                                a0_0 = _packed_word(pool, kb0)
-                                                a2_0 = _packed_word(
-                                                    pool, kb0 + Int64(16)
-                                                )
-                                                a0_1 = _packed_word(
-                                                    pool, kb0 + Int64(32)
-                                                )
-                                                a2_1 = _packed_word(
-                                                    pool, kb0 + Int64(48)
-                                                )
-                                            if lane_is_even:
                                                 sfa = _packed_word(
                                                     pool,
                                                     p0_base
                                                     + Int64(self.page_size * 64)
-                                                    + Int64(tok0) * Int64(4),
-                                                )
-                                        else:
-                                            a0_0 = Uint32(0)
-                                            a2_0 = Uint32(0)
-                                            a0_1 = Uint32(0)
-                                            a2_1 = Uint32(0)
-                                            if lane_is_even:
-                                                sfa = Uint32(0x7F7F7F7F)
-                                        loaded_p0 = p0
-                                    if p1 != loaded_p1:
-                                        if p1_valid:
-                                            p1_base = Int64(p1) * pool_stride
-                                            if pool_vec_aligned:
-                                                a1_0, a3_0, a1_1, a3_1 = (
-                                                    _load_k_token_v4(
-                                                        pool_base_ptr
-                                                        + p1_base
-                                                        + Int64(tok1) * Int64(64),
-                                                        lane,
-                                                        evict_k,
-                                                    )
+                                                    + Int64(s_tok) * Int64(4),
                                                 )
                                             else:
-                                                kb1 = (
-                                                    p1_base
-                                                    + Int64(tok1) * Int64(64)
-                                                    + byte_off
-                                                )
-                                                a1_0 = _packed_word(pool, kb1)
-                                                a3_0 = _packed_word(
-                                                    pool, kb1 + Int64(16)
-                                                )
-                                                a1_1 = _packed_word(
-                                                    pool, kb1 + Int64(32)
-                                                )
-                                                a3_1 = _packed_word(
-                                                    pool, kb1 + Int64(48)
-                                                )
-                                            if not lane_is_even:
-                                                sfa = _packed_word(
-                                                    pool,
-                                                    p1_base
-                                                    + Int64(self.page_size * 64)
-                                                    + Int64(tok1) * Int64(4),
-                                                )
-                                        else:
-                                            a1_0 = Uint32(0)
-                                            a3_0 = Uint32(0)
-                                            a1_1 = Uint32(0)
-                                            a3_1 = Uint32(0)
-                                            if not lane_is_even:
+                                                a0_0 = Uint32(0)
+                                                a2_0 = Uint32(0)
+                                                a0_1 = Uint32(0)
+                                                a2_1 = Uint32(0)
+                                                a1_0 = Uint32(0)
+                                                a3_0 = Uint32(0)
+                                                a1_1 = Uint32(0)
+                                                a3_1 = Uint32(0)
                                                 sfa = Uint32(0x7F7F7F7F)
-                                        loaded_p1 = p1
+                                            loaded_p0 = p0
+                                    else:
+                                        p0_valid = p0 >= Int32(0)
+                                        p1_valid = p1 >= Int32(0)
+                                        if p0 != loaded_p0:
+                                            if p0_valid:
+                                                p0_base = Int64(p0) * pool_stride
+                                                a0_0, a2_0, a0_1, a2_1 = (
+                                                    self._load_k_token_words(
+                                                        pool,
+                                                        pool_base_ptr,
+                                                        p0_base,
+                                                        tok0,
+                                                        byte_off,
+                                                        lane,
+                                                        evict_k,
+                                                        pool_vec_aligned,
+                                                    )
+                                                )
+                                                if lane_is_even:
+                                                    sfa = _packed_word(
+                                                        pool,
+                                                        p0_base
+                                                        + Int64(self.page_size * 64)
+                                                        + Int64(tok0) * Int64(4),
+                                                    )
+                                            else:
+                                                a0_0 = Uint32(0)
+                                                a2_0 = Uint32(0)
+                                                a0_1 = Uint32(0)
+                                                a2_1 = Uint32(0)
+                                                if lane_is_even:
+                                                    sfa = Uint32(0x7F7F7F7F)
+                                            loaded_p0 = p0
+                                        if p1 != loaded_p1:
+                                            if p1_valid:
+                                                p1_base = Int64(p1) * pool_stride
+                                                a1_0, a3_0, a1_1, a3_1 = (
+                                                    self._load_k_token_words(
+                                                        pool,
+                                                        pool_base_ptr,
+                                                        p1_base,
+                                                        tok1,
+                                                        byte_off,
+                                                        lane,
+                                                        evict_k,
+                                                        pool_vec_aligned,
+                                                    )
+                                                )
+                                                if not lane_is_even:
+                                                    sfa = _packed_word(
+                                                        pool,
+                                                        p1_base
+                                                        + Int64(self.page_size * 64)
+                                                        + Int64(tok1) * Int64(4),
+                                                    )
+                                            else:
+                                                a1_0 = Uint32(0)
+                                                a3_0 = Uint32(0)
+                                                a1_1 = Uint32(0)
+                                                a3_1 = Uint32(0)
+                                                if not lane_is_even:
+                                                    sfa = Uint32(0x7F7F7F7F)
+                                            loaded_p1 = p1
 
                             tot0 = Float32(0.0)
                             tot1 = Float32(0.0)
                             q_row_ht = ql * Int32(num_ht)
+                            sfb_vals = None
+                            if cutlass.const_expr(self.hoist_qs_scales):
+                                qs_row_addr = qs_smem_lane_addr + Uint32(
+                                    ql * Int32(num_ht * 32)
+                                )
+                                if cutlass.const_expr(num_ht == 1):
+                                    sfb_vals = (ld_shared_u32(qs_row_addr),)
+                                elif cutlass.const_expr(num_ht == 2):
+                                    sfb0, sfb1 = ld_shared_v2_u32(qs_row_addr)
+                                    sfb_vals = (sfb0, sfb1)
+                                elif cutlass.const_expr(num_ht == 4):
+                                    sfb0, sfb1, sfb2, sfb3 = ld_shared_v4_u32(
+                                        qs_row_addr
+                                    )
+                                    sfb_vals = (sfb0, sfb1, sfb2, sfb3)
+                                else:
+                                    sfb0, sfb1, sfb2, sfb3 = ld_shared_v4_u32(
+                                        qs_row_addr
+                                    )
+                                    sfb4, sfb5, sfb6, sfb7 = ld_shared_v4_u32(
+                                        qs_row_addr + Uint32(16)
+                                    )
+                                    sfb_vals = (
+                                        sfb0,
+                                        sfb1,
+                                        sfb2,
+                                        sfb3,
+                                        sfb4,
+                                        sfb5,
+                                        sfb6,
+                                        sfb7,
+                                    )
                             for head_tile in cutlass.range_constexpr(num_ht):
                                 ht_idx = q_row_ht + Int32(head_tile)
-                                q_addr = q_smem_addr + Uint32(
-                                    ((ht_idx << Int32(5)) + lane) << Int32(4)
-                                )
+                                q_addr = q_smem_lane_addr + Uint32(ht_idx << Int32(9))
                                 b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
-                                sfb = Uint32(qs_smem[(ht_idx << Int32(3)) + lane_row])
+                                if cutlass.const_expr(self.hoist_qs_scales):
+                                    sfb = sfb_vals[head_tile]
+                                else:
+                                    sfb = Uint32(
+                                        qs_smem[(ht_idx << Int32(3)) + lane_row]
+                                    )
                                 d0, d1, d2, d3 = _mxfp4_mma(
                                     Float32(0.0),
                                     Float32(0.0),

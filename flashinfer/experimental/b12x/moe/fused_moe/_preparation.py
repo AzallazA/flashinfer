@@ -1393,6 +1393,7 @@ def _fused_moe_pdl_key(
         w4a8_p1_n128_enabled,
         w4a8_pdl_enabled,
     )
+    from b12x.moe._shared.kernels.w4a8_phase2 import w4a8_p2_group_n
 
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
@@ -1402,6 +1403,7 @@ def _fused_moe_pdl_key(
         w4a8_l2_multitile_enabled(),
         w4a8_hoist_shifts_enabled(),
         w4a8_p1_group_n(),
+        w4a8_p2_group_n(),
         _impl.moe_asym_csf_phase2_enabled(),
     )
 
@@ -1419,6 +1421,7 @@ def _fused_moe_split_phase_key(
         w4a8_p1_n128_enabled,
         w4a8_pdl_enabled,
     )
+    from b12x.moe._shared.kernels.w4a8_phase2 import w4a8_p2_group_n
 
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
@@ -1428,6 +1431,7 @@ def _fused_moe_split_phase_key(
         w4a8_l2_multitile_enabled(),
         w4a8_hoist_shifts_enabled(),
         w4a8_p1_group_n(),
+        w4a8_p2_group_n(),
         _impl.moe_asym_csf_phase2_enabled(),
     )
 

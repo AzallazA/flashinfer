@@ -30,6 +30,7 @@ class FusedMXFP4Config:
     mxfp4_score_passes: int = 1
     mxfp4_coop_residency: int = 1
     mxfp4_compact_shared: bool = False
+    mxfp4_mq_q_tile: int = 0
 
     def __post_init__(self):
         if type(self.ctas_per_row) is not int or self.ctas_per_row <= 0:
@@ -60,6 +61,7 @@ class FusedMXFP4Config:
             ("mxfp4_merge_bits", (8, 16)),
             ("mxfp4_histogram_count_bits", (16, 32)),
             ("mxfp4_serial_state_words", (2, 8968)),
+            ("mxfp4_mq_q_tile", (0, 12, 13, 14)),
         ):
             if (
                 type(getattr(self, name)) is not int
@@ -218,6 +220,16 @@ def _env_q14_enabled() -> bool:
         "on",
         "yes",
     )
+
+
+def _race_wide_qtile_enabled() -> bool:
+    """Return True when wide prefill (rows >= 3072) autotuning races q_tile=12..14 (512t).
+
+    Guarded by ``B12X_DSA_INDEXER_RACE_WIDE_QTILE`` (default ``"1"``).
+    """
+    return os.environ.get(
+        "B12X_DSA_INDEXER_RACE_WIDE_QTILE", "1"
+    ).strip().lower() not in ("0", "false", "off", "no")
 
 
 def _env_prefill_q_tile() -> int | None:

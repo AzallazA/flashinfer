@@ -18,6 +18,7 @@ from b12x.preparation.tuning import (
 
 from ._mxfp4_tuning import (
     FusedMXFP4Config,
+    _race_wide_qtile_enabled,
     configuration_values,
     default_fused_config,
     small_output_config,
@@ -185,18 +186,36 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
         fused = config.mxfp4
         if query.candidate_topk_blocks and (
             config.fused_merge != FUSED_MERGE_AUTO
-            or fused != FusedMXFP4Config(ctas_per_row=fused.ctas_per_row)
+            or fused
+            != FusedMXFP4Config(
+                ctas_per_row=fused.ctas_per_row,
+                mxfp4_mq_q_tile=fused.mxfp4_mq_q_tile,
+            )
         ):
             raise ValueError("hierarchical MXFP4 supports only CTA configuration")
         if _requires_multiquery_dense(query) and (
             config.fused_merge != FUSED_MERGE_AUTO
-            or fused
+            or replace(fused, mxfp4_mq_q_tile=0)
             != default_fused_config(query, _device, ctas_per_row=fused.ctas_per_row)
         ):
             raise ValueError(
                 "explicit request-mapped dense MXFP4 supports only canonical multi-query CTA configurations"
             )
         width = query.max_candidates or query.max_page_table_width * query.page_size
+        if fused.mxfp4_mq_q_tile != 0:
+            if (
+                config.fused_merge != FUSED_MERGE_AUTO
+                or query.max_q_rows < 3072
+                or query.num_q_heads > 32
+                or query.max_candidates
+                or width <= 512
+                or replace(fused, mxfp4_mq_q_tile=0)
+                != default_fused_config(query, _device, ctas_per_row=fused.ctas_per_row)
+            ):
+                raise ValueError(
+                    "mxfp4_mq_q_tile override (12..14) requires wide prefill "
+                    "(max_q_rows >= 3072, num_q_heads <= 32, canonical multiquery config)"
+                )
         if fused.mxfp4_small_output and (
             config.fused_merge != FUSED_MERGE_AUTO
             or fused
@@ -326,7 +345,10 @@ def _equivalence(query, device, config):
             > device.sm_count * config.mxfp4.mxfp4_coop_residency
         )
         if query.candidate_topk_blocks:
-            return {"hierarchical_ctas": config.mxfp4.ctas_per_row}
+            return {
+                "hierarchical_ctas": config.mxfp4.ctas_per_row,
+                "mxfp4_mq_q_tile": config.mxfp4.mxfp4_mq_q_tile,
+            }
         return FrozenMapping(
             {
                 "merge": "serial" if serial else "cooperative",
@@ -421,6 +443,20 @@ def _parameters(query, device):
             base = default_fused_config(query, device, ctas_per_row=ctas)
             if query.candidate_topk_blocks or requires_mq_dense:
                 configs.append(FrozenMapping(base.to_dict()))
+                if (
+                    query.max_q_rows >= 3072
+                    and query.num_q_heads <= 32
+                    and not query.max_candidates
+                    and width > 512
+                    and _race_wide_qtile_enabled()
+                ):
+                    for qt in (12, 13, 14):
+                        if device.sm_count <= 0 or query.max_q_rows >= qt * device.sm_count:
+                            configs.append(
+                                FrozenMapping(
+                                    replace(base, mxfp4_mq_q_tile=qt).to_dict()
+                                )
+                            )
                 continue
             for schedule in ("contiguous", "cyclic") if ctas > 1 else ("contiguous",):
                 grids = (
@@ -438,6 +474,18 @@ def _parameters(query, device):
                             ).to_dict()
                         )
                     )
+            if (
+                query.max_q_rows >= 3072
+                and query.num_q_heads <= 32
+                and not query.max_candidates
+                and width > 512
+                and _race_wide_qtile_enabled()
+            ):
+                for qt in (12, 13, 14):
+                    if device.sm_count <= 0 or query.max_q_rows >= qt * device.sm_count:
+                        configs.append(
+                            FrozenMapping(replace(base, mxfp4_mq_q_tile=qt).to_dict())
+                        )
         if not query.candidate_topk_blocks and not requires_mq_dense:
             base = default_fused_config(query, device)
             variants = [
@@ -560,7 +608,7 @@ def _parameters(query, device):
 TUNING = TuningContract(
     component_id="attention.dsa_indexer",
     query_schema_version=24,
-    config_schema_version=24,
+    config_schema_version=25,
     query_fields=frozenset(DsaIndexerQuery.__dataclass_fields__),
     config_fields=frozenset(DsaIndexerConfig.__dataclass_fields__),
     encode_query=_encode_query,
@@ -574,7 +622,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=14,
+    candidate_contract_version=15,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

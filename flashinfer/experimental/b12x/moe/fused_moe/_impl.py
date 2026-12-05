@@ -12462,6 +12462,7 @@ def _get_dynamic_kernel(
         w4a8_p1_n128_enabled,
         w4a8_pdl_enabled,
     )
+    from b12x.moe._shared.kernels.w4a8_phase2 import w4a8_p2_group_n
 
     w4a8_n64_tail = bool(w4a8_n64_repacked and int(n) % 128)
     w4a8_n256_tma = bool(
@@ -12503,6 +12504,18 @@ def _get_dynamic_kernel(
             and activation_spec.activation in ("silu", SITU)
         )
         else 4
+    )
+    w4a8_p2_group_n_val = (
+        w4a8_p2_group_n()
+        if (
+            is_w4a8
+            and w4a8_repacked
+            and int(trellis_bits) == 0
+            and materialize_intermediate
+            and int(mma_tiler_mn[0]) == 128
+            and activation_spec.activation in ("silu", SITU)
+        )
+        else 8
     )
     w4a8_p1_n128 = bool(
         is_w4a8
@@ -12574,6 +12587,11 @@ def _get_dynamic_kernel(
         *(
             (("w4a8_p1_group_n", int(w4a8_p1_group_n_val)),)
             if w4a8_p1_group_n_val != 4
+            else ()
+        ),
+        *(
+            (("w4a8_p2_group_n", int(w4a8_p2_group_n_val)),)
+            if w4a8_p2_group_n_val != 8
             else ()
         ),
         *(("w4a8_p1_n128",) if w4a8_p1_n128 else ()),
@@ -12654,6 +12672,7 @@ def _get_dynamic_kernel(
             kernel_kwargs["w4a8_l2_multitile"] = w4a8_l2_multitile
             kernel_kwargs["w4a8_hoist_shifts"] = w4a8_hoist_shifts
             kernel_kwargs["w4a8_p1_group_n"] = w4a8_p1_group_n_val
+            kernel_kwargs["w4a8_p2_group_n"] = w4a8_p2_group_n_val
             kernel_kwargs["w4a8_p1_n128"] = w4a8_p1_n128
             kernel_kwargs["w4a8_pdl"] = w4a8_pdl
     elif is_w6a8 or is_w8a8:

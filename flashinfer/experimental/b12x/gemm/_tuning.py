@@ -89,6 +89,7 @@ def _codegen_snapshot():
         {
             "split_k_atomic": _module__lib_dense_gemm_config._B12X_DENSE_SPLITK_TURBO,
             "fused_fp6_quant": _module__lib_dense_gemm_config._DENSE_FUSED_QUANT,
+            "bk64_min_k": _module__lib_dense_gemm_config._dense_gemm_bk64_min_k(),
         }
     )
 
@@ -855,9 +856,10 @@ def _parameters(query, device):
         )
 
     def bk64_force_unroll(p):
-        # Wave 26 PF26-5: On SM120 high-SM wide-M MXFP8 prefill (M >= 3072,
-        # K >= 1280, N >= 4096, tile=(128,128,64)), large_m_unroll=True yields
-        # reg=130 vs reg=157 for False (-23.3 us/call on DG_o1280 q_b_proj).
+        # Wave 26 PF26-5 / Wave 28 PF28-7: On SM120 high-SM wide-M MXFP8 prefill
+        # (M >= 3072, K >= B12X_DENSE_GEMM_BK64_MIN_K [default 768], N >= 4096,
+        # tile=(128,128,64)), large_m_unroll=True yields reg=130 vs reg=157 for
+        # False (-23.3 us/call on DG_o1280 q_b_proj and shared_w2 K=768).
         if os.environ.get("B12X_DENSE_GEMM_BK64_FORCE_UNROLL", "1").strip().lower() in (
             "0",
             "false",
@@ -869,7 +871,8 @@ def _parameters(query, device):
             query.recipe != "mxfp8"
             or query.batch != 1
             or query.max_rows < 3072
-            or query.in_features < 1280
+            or query.in_features
+            < _module__lib_dense_gemm_config._dense_gemm_bk64_min_k()
             or query.out_features < 4096
             or (
                 device is not None
@@ -932,7 +935,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=47,
+    candidate_contract_version=48,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),
