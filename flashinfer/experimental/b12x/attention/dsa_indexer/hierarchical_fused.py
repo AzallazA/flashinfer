@@ -32,6 +32,8 @@ from b12x._lib.intrinsics.sync import threadfence
 from .fused_indexer import _mxfp4_order_small_output, _mxfp4_radix_select
 from .mxfp4 import (
     _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP,
+    _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP,
+    _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT,
     _MAX_WEIGHTED_REQS,
     _WEIGHTED_REQ_SMEM_BYTES,
     _assign_weighted_req_partition,
@@ -1305,6 +1307,7 @@ class MultiQueryHierarchicalMXFP4:
         weighted_split: bool = False,
         launch_ctas: int = 0,
         p1_splits: int = 1,
+        long_ctx_uncap: bool | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -1362,6 +1365,13 @@ class MultiQueryHierarchicalMXFP4:
         )
         self.prefilter = (
             dsa_hier_prefilter_enabled() if prefilter is None else bool(prefilter)
+        )
+        from .mxfp4 import dsa_small_group_long_ctx_uncap_enabled
+
+        self.long_ctx_uncap = (
+            dsa_small_group_long_ctx_uncap_enabled()
+            if long_ctx_uncap is None
+            else bool(long_ctx_uncap)
         )
         self.split2_active = bool(self.split2 and self.ctas > 1)
         self.weighted_split = use_weighted
@@ -1771,9 +1781,15 @@ class MultiQueryHierarchicalMXFP4:
                         eff_cap = Int32(self.ctas)
                         if cutlass.const_expr(self.min_keys_per_cta < 2048):
                             if num_groups <= Int32(2):
-                                eff_cap = cutlass.min(
-                                    eff_cap, Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
-                                )
+                                small_cap = Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+                                if cutlass.const_expr(self.long_ctx_uncap):
+                                    if max_extent >= Int32(
+                                        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT
+                                    ):
+                                        small_cap = Int32(
+                                            _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
+                                        )
+                                eff_cap = cutlass.min(eff_cap, small_cap)
                         eff_ctas = cutlass.max(
                             Int32(1),
                             cutlass.min(
@@ -1786,9 +1802,15 @@ class MultiQueryHierarchicalMXFP4:
                     eff_cap = Int32(self.ctas)
                     if cutlass.const_expr(self.min_keys_per_cta < 2048):
                         if num_groups <= Int32(2):
-                            eff_cap = cutlass.min(
-                                eff_cap, Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
-                            )
+                            small_cap = Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+                            if cutlass.const_expr(self.long_ctx_uncap):
+                                if max_extent >= Int32(
+                                    _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT
+                                ):
+                                    small_cap = Int32(
+                                        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
+                                    )
+                            eff_cap = cutlass.min(eff_cap, small_cap)
                     eff_ctas = cutlass.max(
                         Int32(1),
                         cutlass.min(

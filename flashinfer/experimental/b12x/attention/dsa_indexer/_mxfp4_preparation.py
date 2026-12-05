@@ -404,7 +404,10 @@ def _multiquery_dispatch_plan(
     )
     from .mxfp4 import (
         _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP,
+        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP,
+        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT,
         dsa_indexer_min_keys_per_cta,
+        dsa_small_group_long_ctx_uncap_enabled,
         multiquery_merge_splits,
         weighted_multiquery_grid,
     )
@@ -444,7 +447,15 @@ def _multiquery_dispatch_plan(
             and req_p1 > 1
         ):
             if dsa_indexer_min_keys_per_cta() < 2048:
-                eff_ctas = min(eff_ctas, _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+                small_cap = (
+                    _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
+                    if (
+                        dsa_small_group_long_ctx_uncap_enabled()
+                        and width >= _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT
+                    )
+                    else _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP
+                )
+                eff_ctas = min(eff_ctas, small_cap)
             if eff_ctas >= 16:
                 p1_splits = req_p1
     return eff_ctas, weighted_split, launch_ctas, p1_splits
@@ -822,10 +833,12 @@ def _compile_multiquery_dense(
         MultiQueryFusedMXFP4,
         dsa_hier_prefilter_enabled,
         dsa_indexer_min_keys_per_cta,
+        dsa_small_group_long_ctx_uncap_enabled,
     )
 
     min_keys_per_cta = dsa_indexer_min_keys_per_cta()
     prefilter = dsa_hier_prefilter_enabled()
+    long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
     obj = MultiQueryFusedMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -840,6 +853,7 @@ def _compile_multiquery_dense(
         specialize_shared_page_table=specialize_shared_page_table,
         specialize_pool_vec_aligned=specialize_pool_vec_aligned,
         hoist_qs_scales=hoist_qs_scales,
+        long_ctx_uncap=long_ctx_uncap,
     )
     dtypes = (
         Uint8,
@@ -870,6 +884,7 @@ def _compile_multiquery_dense(
         bool(obj.specialize_shared_page_table),
         bool(obj.specialize_pool_vec_aligned),
         bool(obj.hoist_qs_scales),
+        bool(obj.long_ctx_uncap),
     )
     merge_spec_key = (*base_key, bool(prefilter), int(obj.merge_splits_active))
     local = b12x_compile(
@@ -919,12 +934,16 @@ def _compile_multiquery_hierarchical(
         dsa_hier_merge_split2_enabled,
         dsa_hier_prefilter_enabled,
     )
-    from .mxfp4 import dsa_indexer_min_keys_per_cta
+    from .mxfp4 import (
+        dsa_indexer_min_keys_per_cta,
+        dsa_small_group_long_ctx_uncap_enabled,
+    )
 
     min_keys_per_cta = dsa_indexer_min_keys_per_cta()
     split2 = dsa_hier_merge_split2_enabled()
     ballot_emit = dsa_hier_merge_ballot_emit_enabled()
     prefilter = dsa_hier_prefilter_enabled()
+    long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
     obj = MultiQueryHierarchicalMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -938,6 +957,7 @@ def _compile_multiquery_hierarchical(
         weighted_split=weighted_split,
         launch_ctas=launch_ctas,
         p1_splits=p1_splits,
+        long_ctx_uncap=long_ctx_uncap,
     )
     dtypes = (
         Uint8,
@@ -966,6 +986,7 @@ def _compile_multiquery_hierarchical(
         bool(obj.weighted_split),
         int(obj.launch_ctas),
         int(obj.p1_splits_active),
+        bool(obj.long_ctx_uncap),
     )
     merge_spec_key = (
         *base_key,
@@ -988,7 +1009,7 @@ def _compile_multiquery_hierarchical(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 18, local_spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 19, local_spec_key
         ),
     )
     merge_expand = b12x_compile(
@@ -1066,7 +1087,10 @@ def _compile_hierarchical(query, config, facts):
 
 def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
-    from .fused_indexer import dsa_fused_self_reset_enabled
+    from .fused_indexer import (
+        dsa_fused_indexer_compact_smem_enabled,
+        dsa_fused_self_reset_enabled,
+    )
     from .hierarchical_fused import (
         dsa_hier_merge_ballot_emit_enabled,
         dsa_hier_merge_p1_splits,
@@ -1078,6 +1102,7 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_mq_hoist_qs_enabled,
         dsa_mq_merge_split_enabled,
         dsa_mq_specialize_enabled,
+        dsa_small_group_long_ctx_uncap_enabled,
         dsa_straggler_balance_enabled,
     )
 
@@ -1093,6 +1118,8 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_mq_merge_split_enabled(),
         dsa_mq_specialize_enabled(),
         dsa_mq_hoist_qs_enabled(),
+        dsa_fused_indexer_compact_smem_enabled(),
+        dsa_small_group_long_ctx_uncap_enabled(),
     )
 
 
@@ -1108,7 +1135,12 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
         dsa_mq_hoist_qs_enabled,
         dsa_mq_specialize_enabled,
     )
-    from .fused_indexer import _COOP_STATE_WORDS, _FUSED_COARSE1, _FUSED_STATE_ARRIVAL
+    from .fused_indexer import (
+        _COOP_STATE_WORDS,
+        _FUSED_COARSE1,
+        _FUSED_STATE_ARRIVAL,
+        dsa_fused_indexer_compact_smem_enabled,
+    )
 
     query = DsaIndexerQuery(**dict(query_payload))
     config = DsaIndexerConfig.from_config(FrozenMapping(config_payload))
@@ -1153,6 +1185,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 mq_spec_pool_aligned,
                 mq_hoist_qs,
             ),
+            "compact_smem_v2": dsa_fused_indexer_compact_smem_enabled(),
             "use_pdl": use_pdl,
         }
     )
@@ -1235,7 +1268,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     values, runtime.scratch, width, config.mxfp4.ordered_output
                 ),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.indexer.fused_indexer", 13, (facts.to_dict(),)
+                    "attention.indexer.fused_indexer", 14, (facts.to_dict(),)
                 ),
             )
             if kernel.merge_in_kernel and not kernel.self_reset:

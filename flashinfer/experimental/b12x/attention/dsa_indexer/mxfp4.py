@@ -2726,6 +2726,8 @@ _MULTIQUERY_MAX_SMEM_BYTES = 101_376
 _MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 _DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA = 512
 _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP = 64
+_DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT = 65536
+_DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP = 188
 _MAX_WEIGHTED_REQS = 64
 _WEIGHTED_REQ_SMEM_BYTES = 1040  # 3*64*4 + 68*4
 
@@ -2934,18 +2936,45 @@ def dsa_hier_prefilter_enabled() -> bool:
     )
 
 
+def dsa_small_group_long_ctx_uncap_enabled() -> bool:
+    """Return True when C=1/2 long-context (>= 65536 keys) relaxes the 64-CTA cap to 188.
+
+    Guarded by ``B12X_DSA_SMALL_GROUP_LONG_CTX_UNCAP`` (default ``"1"``). Keeps
+    the 64-CTA cap at ``<= 32K`` so 32K C=1 never regresses, while unlocking
+    full 188-SM occupancy at 128K C=1 (``DN28-6``).
+    """
+    return os.environ.get(
+        "B12X_DSA_SMALL_GROUP_LONG_CTX_UNCAP", "1"
+    ).strip().lower() not in ("0", "false", "off", "no")
+
+
 def compute_multiquery_eff_ctas(
     ctas: int,
     max_extent: int,
     num_groups: int,
     min_keys_per_cta: int = _DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA,
+    *,
+    long_ctx_uncap: bool | None = None,
 ) -> int:
     """Compute active K-split CTAs matching MultiQuery local_kernel's eff_ctas formula."""
     if int(ctas) <= 1:
         return 1
     eff_cap = int(ctas)
     if int(min_keys_per_cta) < 2048 and int(num_groups) <= 2:
-        eff_cap = min(eff_cap, _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+        use_uncap = (
+            dsa_small_group_long_ctx_uncap_enabled()
+            if long_ctx_uncap is None
+            else bool(long_ctx_uncap)
+        )
+        small_cap = (
+            _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
+            if (
+                use_uncap
+                and int(max_extent) >= _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT
+            )
+            else _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP
+        )
+        eff_cap = min(eff_cap, small_cap)
     return max(
         1,
         min(
@@ -3044,6 +3073,7 @@ class MultiQueryFusedMXFP4:
         specialize_shared_page_table: bool = False,
         specialize_pool_vec_aligned: bool = False,
         hoist_qs_scales: bool | None = None,
+        long_ctx_uncap: bool | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -3110,6 +3140,11 @@ class MultiQueryFusedMXFP4:
             dsa_mq_hoist_qs_enabled()
             if hoist_qs_scales is None
             else bool(hoist_qs_scales)
+        )
+        self.long_ctx_uncap = (
+            dsa_small_group_long_ctx_uncap_enabled()
+            if long_ctx_uncap is None
+            else bool(long_ctx_uncap)
         )
 
     @cute.jit
@@ -3632,9 +3667,15 @@ class MultiQueryFusedMXFP4:
                         eff_cap = Int32(self.ctas)
                         if cutlass.const_expr(self.min_keys_per_cta < 2048):
                             if num_groups <= Int32(2):
-                                eff_cap = cutlass.min(
-                                    eff_cap, Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
-                                )
+                                small_cap = Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+                                if cutlass.const_expr(self.long_ctx_uncap):
+                                    if max_extent >= Int32(
+                                        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT
+                                    ):
+                                        small_cap = Int32(
+                                            _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
+                                        )
+                                eff_cap = cutlass.min(eff_cap, small_cap)
                         eff_ctas = cutlass.max(
                             Int32(1),
                             cutlass.min(
@@ -3647,9 +3688,15 @@ class MultiQueryFusedMXFP4:
                     eff_cap = Int32(self.ctas)
                     if cutlass.const_expr(self.min_keys_per_cta < 2048):
                         if num_groups <= Int32(2):
-                            eff_cap = cutlass.min(
-                                eff_cap, Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
-                            )
+                            small_cap = Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
+                            if cutlass.const_expr(self.long_ctx_uncap):
+                                if max_extent >= Int32(
+                                    _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT
+                                ):
+                                    small_cap = Int32(
+                                        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
+                                    )
+                            eff_cap = cutlass.min(eff_cap, small_cap)
                     eff_ctas = cutlass.max(
                         Int32(1),
                         cutlass.min(
