@@ -95,15 +95,25 @@ class W4A16TopKSumKernel:
             and self.topk <= 32
         )
         packs = self.hidden_size // 8
-        self.vec8_tiles_h = 14 if packs >= 256 else 4 if packs >= 128 else 1
-        self.vec8_packs_per_tile = (packs + self.vec8_tiles_h - 1) // self.vec8_tiles_h
-        self.vec8_threads = (
-            64
-            if self.vec8_packs_per_tile <= 64
-            else 128
-            if self.vec8_packs_per_tile <= 128
-            else 256
-        )
+        if packs >= 256 and packs % 32 == 0 and packs <= 512:
+            # One CTA per token with warp-aligned thread count (e.g. 320 threads
+            # for H=2560) avoids unaligned partial tiles, idle warps, and 14x
+            # redundant route/weight loads during prefill while staying flat at small M.
+            self.vec8_tiles_h = 1
+            self.vec8_packs_per_tile = packs
+            self.vec8_threads = packs
+        else:
+            self.vec8_tiles_h = 14 if packs >= 256 else 4 if packs >= 128 else 1
+            self.vec8_packs_per_tile = (
+                packs + self.vec8_tiles_h - 1
+            ) // self.vec8_tiles_h
+            self.vec8_threads = (
+                64
+                if self.vec8_packs_per_tile <= 64
+                else 128
+                if self.vec8_packs_per_tile <= 128
+                else 256
+            )
 
     @cute.jit
     def _unpack_pair(self, value: cutlass.Uint32):
