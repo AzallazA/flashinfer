@@ -230,7 +230,7 @@ def _gram_proj_config(tile_m: int = 16, k_splits: int = 1) -> MhcConfig:
 def _gram_proj_mode(query: MhcQuery) -> str:
     raw = query.controls.get("B12X_MHC_PREFILL_FUSE_PROJ")
     if raw is None:
-        return "off"
+        return "race"
     norm = str(raw).strip().lower()
     if norm in ("", "auto", "race"):
         return "race"
@@ -756,7 +756,7 @@ TUNING = TuningContract(
     default_config=_default_config,
     validate_query=_validate_query,
     validate_config=_validate,
-    candidate_contract_version=42,
+    candidate_contract_version=43,
     knobs=(
         Knob(
             name="backend",

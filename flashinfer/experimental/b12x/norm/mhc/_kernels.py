@@ -2958,6 +2958,7 @@ class MHCPostPrePrefillGramProjKernel:
     tile_n = _MIXES
     tile_k_stream = 32
     num_stages = 4
+    sa_stages = 2
     num_n_warps = 3
     buffer_align_bytes = 1024
 
@@ -3018,7 +3019,8 @@ class MHCPostPrePrefillGramProjKernel:
             (_MIXES * cls.tile_k_stream * cls.num_stages * 4 + align - 1) // align
         ) * align
         sa_bytes = (
-            (_MHC_MULT * int(tile_m) * cls.tile_k_stream * 2 + align - 1) // align
+            (cls.sa_stages * _MHC_MULT * int(tile_m) * cls.tile_k_stream * 2 + align - 1)
+            // align
         ) * align
         return mbar_bytes + sb_bytes + sa_bytes
 
@@ -3052,7 +3054,8 @@ class MHCPostPrePrefillGramProjKernel:
             ],
             "sA": cute.struct.Align[
                 cute.struct.MemRange[
-                    cutlass.BFloat16, _MHC_MULT * self.tile_m * self.tile_k_stream
+                    cutlass.BFloat16,
+                    self.sa_stages * _MHC_MULT * self.tile_m * self.tile_k_stream,
                 ],
                 self.buffer_align_bytes,
             ],
@@ -3145,16 +3148,36 @@ class MHCPostPrePrefillGramProjKernel:
         local_row: Int32,
         in_bounds: cutlass.Boolean,
         qcol: Int32,
-        gbase: Int32,
         x_base: Int64,
         res_base: Int64,
         out_base: Int64,
         y_base: Int64,
         row_bytes: Int64,
         a_base_u32: Uint32,
-        prev_post: cute.Tensor,
-        prev_comb: cute.Tensor,
-        pre_mix: cute.Tensor,
+        p0: Float32,
+        p1: Float32,
+        p2: Float32,
+        p3: Float32,
+        c00: Float32,
+        c01: Float32,
+        c02: Float32,
+        c03: Float32,
+        c10: Float32,
+        c11: Float32,
+        c12: Float32,
+        c13: Float32,
+        c20: Float32,
+        c21: Float32,
+        c22: Float32,
+        c23: Float32,
+        c30: Float32,
+        c31: Float32,
+        c32: Float32,
+        c33: Float32,
+        in0: Float32,
+        in1: Float32,
+        in2: Float32,
+        in3: Float32,
         g0: Float32,
         g1: Float32,
         g2: Float32,
@@ -3167,59 +3190,6 @@ class MHCPostPrePrefillGramProjKernel:
         g9: Float32,
     ):
         row64 = Int64(row)
-        p0, p1, p2, p3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-        c00, c01, c02, c03 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-        c10, c11, c12, c13 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-        c20, c21, c22, c23 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-        c30, c31, c32, c33 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-        if const_expr(not self.pre_only):
-            p_lane = Float32(prev_post[row64, qcol]) if in_bounds else Float32(0.0)
-            p0 = Float32(cute.arch.shuffle_sync(p_lane, gbase))
-            p1 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(1)))
-            p2 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(2)))
-            p3 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(3)))
-
-            # PF29-2: prev_comb is indexed [token, src_stream, dst_stream],
-            # matching MHCPostPrePrefillGramKernel (c{dst}{src} = prev_comb[row, src, dst]).
-            c0_lane = (
-                Float32(prev_comb[row64, qcol, Int32(0)]) if in_bounds else Float32(0.0)
-            )
-            c00 = Float32(cute.arch.shuffle_sync(c0_lane, gbase))
-            c01 = Float32(cute.arch.shuffle_sync(c0_lane, gbase + Int32(1)))
-            c02 = Float32(cute.arch.shuffle_sync(c0_lane, gbase + Int32(2)))
-            c03 = Float32(cute.arch.shuffle_sync(c0_lane, gbase + Int32(3)))
-
-            c1_lane = (
-                Float32(prev_comb[row64, qcol, Int32(1)]) if in_bounds else Float32(0.0)
-            )
-            c10 = Float32(cute.arch.shuffle_sync(c1_lane, gbase))
-            c11 = Float32(cute.arch.shuffle_sync(c1_lane, gbase + Int32(1)))
-            c12 = Float32(cute.arch.shuffle_sync(c1_lane, gbase + Int32(2)))
-            c13 = Float32(cute.arch.shuffle_sync(c1_lane, gbase + Int32(3)))
-
-            c2_lane = (
-                Float32(prev_comb[row64, qcol, Int32(2)]) if in_bounds else Float32(0.0)
-            )
-            c20 = Float32(cute.arch.shuffle_sync(c2_lane, gbase))
-            c21 = Float32(cute.arch.shuffle_sync(c2_lane, gbase + Int32(1)))
-            c22 = Float32(cute.arch.shuffle_sync(c2_lane, gbase + Int32(2)))
-            c23 = Float32(cute.arch.shuffle_sync(c2_lane, gbase + Int32(3)))
-
-            c3_lane = (
-                Float32(prev_comb[row64, qcol, Int32(3)]) if in_bounds else Float32(0.0)
-            )
-            c30 = Float32(cute.arch.shuffle_sync(c3_lane, gbase))
-            c31 = Float32(cute.arch.shuffle_sync(c3_lane, gbase + Int32(1)))
-            c32 = Float32(cute.arch.shuffle_sync(c3_lane, gbase + Int32(2)))
-            c33 = Float32(cute.arch.shuffle_sync(c3_lane, gbase + Int32(3)))
-
-        in0, in1, in2, in3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-        if const_expr(self.lagged_mix):
-            i_lane = Float32(pre_mix[row64, qcol]) if in_bounds else Float32(0.0)
-            in0 = Float32(cute.arch.shuffle_sync(i_lane, gbase))
-            in1 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(1)))
-            in2 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(2)))
-            in3 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(3)))
 
         o0_0, o0_1, o0_2, o0_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
         o1_0, o1_1, o1_2, o1_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
@@ -3528,8 +3498,13 @@ class MHCPostPrePrefillGramProjKernel:
         sB = storage.sB.get_tensor(sB_layout.outer, swizzle=sB_layout.inner)
         sA = storage.sA.get_tensor(
             cute.make_layout(
-                (_MHC_MULT, self.tile_m, self.tile_k_stream),
-                stride=(self.tile_m * self.tile_k_stream, self.tile_k_stream, 1),
+                (self.sa_stages, _MHC_MULT, self.tile_m, self.tile_k_stream),
+                stride=(
+                    _MHC_MULT * self.tile_m * self.tile_k_stream,
+                    self.tile_m * self.tile_k_stream,
+                    self.tile_k_stream,
+                    1,
+                ),
             )
         )
 
@@ -3588,6 +3563,83 @@ class MHCPostPrePrefillGramProjKernel:
                 else Int64(0)
             )
             a_base_u32 = shared_ptr_to_u32(sA.iterator)
+            sa_stage_bytes = Uint32(
+                _MHC_MULT * self.tile_m * self.tile_k_stream * 2
+            )
+
+            # PF30-4: Hoist the 24 loop-invariant prev_post/prev_comb/pre_mix GMEM
+            # loads and warp shuffles out of the 160-step K-loop (0 B stack).
+            p0, p1, p2, p3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+            c00, c01, c02, c03 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+            c10, c11, c12, c13 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+            c20, c21, c22, c23 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+            c30, c31, c32, c33 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+            in0, in1, in2, in3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+            if warp_n < Int32(2):
+                row64_init = Int64(row)
+                if const_expr(not self.pre_only):
+                    p_lane = (
+                        Float32(prev_post[row64_init, qcol])
+                        if in_bounds
+                        else Float32(0.0)
+                    )
+                    p0 = Float32(cute.arch.shuffle_sync(p_lane, gbase))
+                    p1 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(1)))
+                    p2 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(2)))
+                    p3 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(3)))
+
+                    # PF29-2: prev_comb is indexed [token, src_stream, dst_stream],
+                    # matching MHCPostPrePrefillGramKernel (c{dst}{src} = prev_comb[row, src, dst]).
+                    c0_lane = (
+                        Float32(prev_comb[row64_init, qcol, Int32(0)])
+                        if in_bounds
+                        else Float32(0.0)
+                    )
+                    c00 = Float32(cute.arch.shuffle_sync(c0_lane, gbase))
+                    c01 = Float32(cute.arch.shuffle_sync(c0_lane, gbase + Int32(1)))
+                    c02 = Float32(cute.arch.shuffle_sync(c0_lane, gbase + Int32(2)))
+                    c03 = Float32(cute.arch.shuffle_sync(c0_lane, gbase + Int32(3)))
+
+                    c1_lane = (
+                        Float32(prev_comb[row64_init, qcol, Int32(1)])
+                        if in_bounds
+                        else Float32(0.0)
+                    )
+                    c10 = Float32(cute.arch.shuffle_sync(c1_lane, gbase))
+                    c11 = Float32(cute.arch.shuffle_sync(c1_lane, gbase + Int32(1)))
+                    c12 = Float32(cute.arch.shuffle_sync(c1_lane, gbase + Int32(2)))
+                    c13 = Float32(cute.arch.shuffle_sync(c1_lane, gbase + Int32(3)))
+
+                    c2_lane = (
+                        Float32(prev_comb[row64_init, qcol, Int32(2)])
+                        if in_bounds
+                        else Float32(0.0)
+                    )
+                    c20 = Float32(cute.arch.shuffle_sync(c2_lane, gbase))
+                    c21 = Float32(cute.arch.shuffle_sync(c2_lane, gbase + Int32(1)))
+                    c22 = Float32(cute.arch.shuffle_sync(c2_lane, gbase + Int32(2)))
+                    c23 = Float32(cute.arch.shuffle_sync(c2_lane, gbase + Int32(3)))
+
+                    c3_lane = (
+                        Float32(prev_comb[row64_init, qcol, Int32(3)])
+                        if in_bounds
+                        else Float32(0.0)
+                    )
+                    c30 = Float32(cute.arch.shuffle_sync(c3_lane, gbase))
+                    c31 = Float32(cute.arch.shuffle_sync(c3_lane, gbase + Int32(1)))
+                    c32 = Float32(cute.arch.shuffle_sync(c3_lane, gbase + Int32(2)))
+                    c33 = Float32(cute.arch.shuffle_sync(c3_lane, gbase + Int32(3)))
+
+                if const_expr(self.lagged_mix):
+                    i_lane = (
+                        Float32(pre_mix[row64_init, qcol])
+                        if in_bounds
+                        else Float32(0.0)
+                    )
+                    in0 = Float32(cute.arch.shuffle_sync(i_lane, gbase))
+                    in1 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(1)))
+                    in2 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(2)))
+                    in3 = Float32(cute.arch.shuffle_sync(i_lane, gbase + Int32(3)))
 
             sq_r = Float32(0.0)
             sq_y = Float32(0.0)
@@ -3617,6 +3669,8 @@ class MHCPostPrePrefillGramProjKernel:
             )
 
             for step in range(step_start, step_end, 1, unroll=1):
+                a_stage = (step - step_start) & Int32(1)
+                a_stage_base_u32 = a_base_u32 + Uint32(a_stage) * sa_stage_bytes
                 sr_add, sy_add = Float32(0.0), Float32(0.0)
                 if warp_n < Int32(2):
                     (
@@ -3638,16 +3692,36 @@ class MHCPostPrePrefillGramProjKernel:
                         local_row,
                         in_bounds,
                         qcol,
-                        gbase,
                         x_base,
                         res_base,
                         out_base,
                         y_base,
                         row_bytes,
-                        a_base_u32,
-                        prev_post,
-                        prev_comb,
-                        pre_mix,
+                        a_stage_base_u32,
+                        p0,
+                        p1,
+                        p2,
+                        p3,
+                        c00,
+                        c01,
+                        c02,
+                        c03,
+                        c10,
+                        c11,
+                        c12,
+                        c13,
+                        c20,
+                        c21,
+                        c22,
+                        c23,
+                        c30,
+                        c31,
+                        c32,
+                        c33,
+                        in0,
+                        in1,
+                        in2,
+                        in3,
                         g0,
                         g1,
                         g2,
@@ -3664,7 +3738,9 @@ class MHCPostPrePrefillGramProjKernel:
                     if const_expr(self.fuse_norm):
                         sq_y += sy_add
 
-                # Compute-only named barrier: producer warp stays decoupled filling sB.
+                # PF30-4: Single compute-only named barrier per 32-col step with
+                # double-buffered sA[a_stage]: guarantees step's sA[a_stage] writes
+                # are visible AND all warps finished step-1's reads of sA[1-a_stage].
                 cute.arch.barrier(barrier_id=1, number_of_threads=compute_threads)
 
                 for s in cutlass.range_constexpr(_MHC_MULT):
@@ -3688,10 +3764,18 @@ class MHCPostPrePrefillGramProjKernel:
                         phys_chunk = Int32(kk) ^ row_swiz_mask
                         phys_k0 = (phys_chunk << Int32(3)) + qcol
                         phys_k1 = phys_k0 + Int32(4)
-                        a0 = f32_to_raw_bits(Float32(sA[Int32(s), row0, phys_k0]))
-                        a1 = f32_to_raw_bits(Float32(sA[Int32(s), row1, phys_k0]))
-                        a2 = f32_to_raw_bits(Float32(sA[Int32(s), row0, phys_k1]))
-                        a3 = f32_to_raw_bits(Float32(sA[Int32(s), row1, phys_k1]))
+                        a0 = f32_to_raw_bits(
+                            Float32(sA[a_stage, Int32(s), row0, phys_k0])
+                        )
+                        a1 = f32_to_raw_bits(
+                            Float32(sA[a_stage, Int32(s), row1, phys_k0])
+                        )
+                        a2 = f32_to_raw_bits(
+                            Float32(sA[a_stage, Int32(s), row0, phys_k1])
+                        )
+                        a3 = f32_to_raw_bits(
+                            Float32(sA[a_stage, Int32(s), row1, phys_k1])
+                        )
 
                         bk0 = Int32(kk * 8) + qcol
                         bk1 = bk0 + Int32(4)
@@ -3722,8 +3806,6 @@ class MHCPostPrePrefillGramProjKernel:
 
                     load_pipeline.consumer_release(consumer_state)
                     consumer_state.advance()
-
-                cute.arch.barrier(barrier_id=1, number_of_threads=compute_threads)
 
             # Epilogue: each compute warp writes its (16, 8) slice to
             # partials[row, proj_row, 1:25] (proj_row=0 for split 0, split+1 for split>0).
@@ -7242,7 +7324,7 @@ def _run_mhc_post_pre_prefill_gram_launch(
             f"{hidden_specialization}_tm{resolved_tile_m}_ks{resolved_k_splits}_threads{kernel.num_threads}"
         )
         compile_key = (
-            ("impl", "v8_tma_3nw_gram_fused_proj_tf32comp_comb_fix"),
+            ("impl", "v9_tma_3nw_gram_fused_proj_tf32comp_hoist_dbuf"),
             ("hidden_size", hidden_size),
             ("split_k", split_k),
             ("tile_m", resolved_tile_m),
@@ -7454,7 +7536,7 @@ def _run_mhc_pre_prefill_gram_proj_launch(
         f"{hidden_specialization}_tm{resolved_tile_m}_ks{resolved_k_splits}_threads{kernel.num_threads}"
     )
     compile_key = (
-        ("impl", "v8_tma_3nw_gram_fused_proj_pre_tf32comp"),
+        ("impl", "v9_tma_3nw_gram_fused_proj_pre_tf32comp_hoist_dbuf"),
         ("hidden_size", hidden_size),
         ("split_k", split_k),
         ("tile_m", resolved_tile_m),
