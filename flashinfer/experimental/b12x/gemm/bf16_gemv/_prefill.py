@@ -608,10 +608,10 @@ def _kernel(n, k, has_alpha=False, tile_m=64, num_stages=3, prefill_tile=None):
         tile_m=t_m,
         tile_n=t_n,
         tile_k=t_k,
-        num_stages=2,
+        num_stages=3 if int(t_k) == 64 else 2,
         m_warps=m_w,
         n_warps=n_w,
-        evict_b=True,
+        evict_b=(int(n) * int(k) * 2 >= (4 << 20)),
         k_chunk_flush=16,
     )
 
@@ -749,7 +749,7 @@ def compile_prefill(
             entry,
             *args,
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_prefill", 7, spec_key
+                "gemm.bf16_prefill", 8, spec_key
             ),
         )
 

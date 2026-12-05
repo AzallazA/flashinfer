@@ -153,6 +153,7 @@ class _GemvExecutionState:
     launcher: object
     tc_split_k: int = 1
     required_workspace: int = 0
+    persistent_flags: torch.Tensor | None = None
 
     def run(self, x, weight, *, out=None, bias=None, alpha=None, workspace=None):
         from ._kernel import _validate
@@ -226,13 +227,23 @@ class _GemvExecutionState:
                         device=self.device,
                     )
                 )
+                from ._tensor_core import bf16_tc_gemv_persistent_flags_enabled
+
+                flags = (
+                    self.persistent_flags
+                    if (
+                        self.persistent_flags is not None
+                        and bf16_tc_gemv_persistent_flags_enabled()
+                    )
+                    else None
+                )
                 self.launcher(
                     x,
                     weight,
                     out,
                     bias,
                     scratch=scratch,
-                    flags=None,
+                    flags=flags,
                     alpha=query.alpha,
                 )
             else:
@@ -302,17 +313,34 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         resolved = torch.device("cuda", device.ordinal)
         tc_split_k = 1
         required_workspace = 0
+        persistent_flags = None
         if (
             selection.config.backend == "tc"
             and selection.config.split_k > 1
             and not getattr(programs["gemv"], "use_dsmem", False)
         ):
-            from ._tensor_core import tc_splitk_workspace_bytes
+            from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+            from ._tensor_core import (
+                bf16_tc_gemv_persistent_flags_enabled,
+                tc_splitk_flags_bytes,
+                tc_splitk_workspace_bytes,
+            )
 
             tc_split_k = int(selection.config.split_k)
             required_workspace = tc_splitk_workspace_bytes(
                 query.max_rows, query.out_features, tc_split_k
             )
+            if bf16_tc_gemv_persistent_flags_enabled():
+                flags_nbytes = max(
+                    128,
+                    align_up(
+                        tc_splitk_flags_bytes(query.out_features, tc_split_k),
+                        SCRATCH_ALIGN_BYTES,
+                    ),
+                )
+                persistent_flags = torch.zeros(
+                    flags_nbytes // 4, dtype=torch.uint32, device=resolved
+                )
         return attach_programs(
             _GemvExecutionState(
                 query,
@@ -320,6 +348,7 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
                 programs["gemv"],
                 tc_split_k=tc_split_k,
                 required_workspace=required_workspace,
+                persistent_flags=persistent_flags,
             ),
             programs,
         )

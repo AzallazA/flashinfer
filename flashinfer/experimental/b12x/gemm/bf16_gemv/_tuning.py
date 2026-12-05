@@ -50,6 +50,16 @@ _PREFILL_TK128_TILES = (
     (128, 64, 128, 4, 2),
 )
 
+_PREFILL_ROUTER_TILES = (
+    (48, 64, 64, 3, 2),
+    (64, 64, 64, 4, 2),
+    (48, 64, 128, 3, 2),
+    (64, 64, 128, 4, 2),
+    (128, 64, 128, 4, 2),
+)
+
+_PREFILL_VALID_TILES = tuple(dict.fromkeys((*_PREFILL_TK128_TILES, *_PREFILL_ROUTER_TILES)))
+
 
 @dataclass(frozen=True, kw_only=True)
 class GemvConfig:
@@ -165,11 +175,22 @@ def _device_sm_count(device) -> int | None:
 
 
 _BF16_GEMV_LARGE_M_OPT_ENV = "B12X_BF16_GEMV_LARGE_M_OPT"
+_BF16_PREFILL_ROUTER_RACE_ENV = "B12X_BF16_PREFILL_ROUTER_RACE"
 
 
 def bf16_gemv_large_m_opt_enabled() -> bool:
     """Opt-in SM120 Bf16PrefillKernel default for non-16-aligned large-N M>=24."""
     return os.environ.get(_BF16_GEMV_LARGE_M_OPT_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+
+def bf16_prefill_router_race_enabled() -> bool:
+    """Opt-in SM120 Bf16PrefillKernel race for prefill router shapes (M>=256, N=128..8191, PF29-9)."""
+    return os.environ.get(_BF16_PREFILL_ROUTER_RACE_ENV, "0").strip().lower() in (
         "1",
         "true",
         "on",
@@ -399,7 +420,7 @@ def validate_config(query, config, device):
         return
     if config.backend == "prefill" and _prefill_eligible(query):
         if config.prefill_tile is not None and (
-            config.prefill_tile not in _PREFILL_TK128_TILES
+            config.prefill_tile not in _PREFILL_VALID_TILES
             or query.in_features % config.prefill_tile[2] != 0
         ):
             raise ValueError("invalid prefill_tile for BF16 prefill projection")
@@ -482,9 +503,18 @@ def _parameters(query, device):
         and query.out_features >= 8192
         and query.in_features >= 1024
     )
+    prefill_router = (
+        bf16_prefill_router_race_enabled()
+        and query.max_rows >= 256
+        and 128 <= query.out_features < 8192
+        and query.in_features >= 1024
+        and query.in_features % 128 == 0
+    )
     prefill_tiles = (
         (None, *_PREFILL_TK128_TILES)
         if (prefill_large and query.in_features % 128 == 0)
+        else (None, *_PREFILL_ROUTER_TILES)
+        if prefill_router
         else (None,)
     )
 
@@ -524,6 +554,7 @@ def _parameters(query, device):
                             else choice["prefill_tile"] is None
                         )
                     )
+                    or (prefill_router and choice["prefill_tile"] is not None)
                     or (small_n_mid_m_tc_fallback and choice["prefill_tile"] is None)
                 )
                 and not (
@@ -592,7 +623,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=29,
+    candidate_contract_version=30,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

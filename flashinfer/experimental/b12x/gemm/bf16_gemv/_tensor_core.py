@@ -51,10 +51,27 @@ TC_DEFAULT_MAX_ROWS = 64
 TC_MAX_ROWS = TC_DEFAULT_MAX_ROWS
 _TC_HARD_MAX_ROWS = 64
 _TC_MAX_ROWS_ENV = "B12X_BF16_TC_GEMV_MAX_ROWS"
+_TC_PERSISTENT_FLAGS_ENV = "B12X_BF16_TC_GEMV_PERSISTENT_FLAGS"
 TC_MAX_WARPS = 8
 TC_K_MULTIPLE = 32
 TC_SPLIT_K_VALUES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 28, 40, 56, 80)
 _LANES = 32
+
+
+def bf16_tc_gemv_persistent_flags_enabled() -> bool:
+    """Return True when BF16 TC split-K uses a plan-owned self-resetting zero flags buffer.
+
+    Guarded by ``B12X_BF16_TC_GEMV_PERSISTENT_FLAGS`` (default ``"1"``).
+    The kernel self-resets ``flags[n_tile] = 0`` via ``st.global.release.gpu.u32``
+    before exit, so reusing a pre-zeroed 128 B buffer eliminates per-launch
+    ``zero_u32_async`` (``cudaMemsetAsync``) graph nodes and dead-air bubbles.
+    """
+    return os.environ.get(_TC_PERSISTENT_FLAGS_ENV, "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
 
 
 def bf16_tc_gemv_max_rows() -> int:
@@ -680,6 +697,21 @@ def _compile_tc_projection_cached(
                         partials_bytes : partials_bytes + flags_bytes
                     ].view(torch.uint32)
                     zero_u32_async(flags, cu_stream)
+                else:
+                    if scratch.numel() * scratch.element_size() < partials_bytes:
+                        raise ValueError(
+                            f"split_k > 1 without DSMEM requires at least {partials_bytes} scratch bytes, "
+                            f"got {scratch.numel() * scratch.element_size()}"
+                        )
+                    if flags.dtype != torch.uint32 or not flags.is_contiguous():
+                        raise ValueError(
+                            "split_k > 1 flags must be a contiguous uint32 tensor"
+                        )
+                    if flags.numel() * flags.element_size() < flags_bytes:
+                        raise ValueError(
+                            f"split_k > 1 requires at least {flags_bytes} flag bytes, "
+                            f"got {flags.numel() * flags.element_size()}"
+                        )
             sc_ptr = (
                 make_ptr(
                     Float32,

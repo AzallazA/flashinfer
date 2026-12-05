@@ -408,12 +408,12 @@ def _a16_default_config(query, device):
     if query.recipe == "nvfp4" and m > 16 and (n + 127) // 128 >= sms / 2:
         if m <= 32:
             tile_m = 32
-        elif m <= 64 or (n >= 32768 and m <= 80):
-            # DN28-1: Wide-N NVFP4 A16 (Draft LM head M_dft=48..80, N>=32768)
-            # keeps tile_m=64 fallback alongside NVFP4MultiRowTCGemvKernel
-            # instead of jumping to 1-CTA/SM tile_m=128 at M=65..80.
+        elif m <= 64:
             tile_m = 64
         else:
+            # DN29-6: Restore single-pass tile_m=128, tile_n=128 for wide-N
+            # NVFP4 A16 at M=65..80 (Draft LM head M_dft=80) so the 124.2 MB
+            # weight is read ONCE instead of twice.
             tile_m = 128
     rows = (m + tile_m - 1) // tile_m
     wide = rows * ((n + 127) // 128) >= sms / 2
@@ -1177,7 +1177,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=72,
+    candidate_contract_version=73,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
