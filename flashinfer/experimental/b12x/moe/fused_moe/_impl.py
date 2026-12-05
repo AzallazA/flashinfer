@@ -14974,23 +14974,16 @@ def b12x_moe_fp4(
             or _binding_supports_split_csf_sfb(binding, ignore_scales_expanded=True)
         )
     )
-    if (
-        binding.skip_w1_csf_decode
-        and split_dynamic_csf
-        and experts.nvfp4_csf is not None
+    need_csf_phase2_decode = bool(
+        experts.nvfp4_csf is not None
         and inline_scales is None
         and not binding.scales_expanded
-    ):
-        raise ValueError(
-            "skip_w1_csf_decode=True cannot be used with sequential CSF SFB "
-            "sharing because Phase 2 overwrites w1_blockscale; enable asymmetric "
-            "Phase-2 CSF (csf_inline_phase2 / B12X_MOE_ASYM_CSF_PHASE2=1)"
-        )
+    )
     need_csf_decode = bool(
         experts.nvfp4_csf is not None
         and inline_scales is None
         and not (binding.scales_expanded and not csf_reset_barriers)
-        and not (asym_csf_phase2 and binding.skip_w1_csf_decode)
+        and not ((asym_csf_phase2 or split_dynamic_csf) and binding.skip_w1_csf_decode)
     )
     if need_csf_decode:
         barriers = (
@@ -15711,14 +15704,14 @@ def b12x_moe_fp4(
         )
         if split_dynamic_csf or split_for_pre_phase2:
             _launch_dynamic(**dynamic_launch_kwargs, split_phase_launch=1)
-            if split_dynamic_csf and need_csf_decode:
+            if split_dynamic_csf and need_csf_phase2_decode:
                 experts.nvfp4_csf.decode(
                     topk_ids,
                     w1_blockscale,
                     w2_blockscale,
                     expert_map=binding.route_expert_map,
                     plane_select=2,
-                    reuse_active=True,
+                    reuse_active=not binding.skip_w1_csf_decode,
                 )
             if resolved_pre_phase2_event is not None:
                 torch.cuda.current_stream(a.device).wait_event(

@@ -69,6 +69,7 @@ from .weights import (
 )
 
 MOE_SUPPORTS_ASYM_CSF_PHASE2 = True
+MOE_SUPPORTS_SPLIT_SKIP_W1_CSF = True
 
 
 def plan_weights(**kwargs):
@@ -590,6 +591,7 @@ __all__ = [
     "bind_route",
     "bind_sparse",
     "MOE_SUPPORTS_ASYM_CSF_PHASE2",
+    "MOE_SUPPORTS_SPLIT_SKIP_W1_CSF",
     "expand_scales",
     "expand_w1_scales",
     "uses_asym_csf_phase2",
