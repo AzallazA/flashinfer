@@ -1204,7 +1204,7 @@ class Nvfp4CsfDecoder:
             ),
         )
 
-    def decode_all(self, out13, out2, *, plane_select: int = 0):
+    def decode_all(self, out13, out2, *, plane_select: int = 0, active=None):
         """Expand every expert on the current stream, as long prefills do."""
         if plane_select not in (0, 1, 2):
             raise ValueError("NVFP4-CSF plane_select must be 0, 1, or 2")
@@ -1215,10 +1215,11 @@ class Nvfp4CsfDecoder:
             if plane_select == 2
             else self.programs
         )
+        ids = self.active if active is None else active
         decode_nvfp4_csf_pair(
             self.first,
             self.second,
-            self.active,
+            ids,
             out13,
             out2,
             mode=3,
