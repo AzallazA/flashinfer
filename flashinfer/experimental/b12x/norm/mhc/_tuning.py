@@ -204,11 +204,16 @@ def _gram_proj_eligible(query: MhcQuery) -> bool:
     return _tf32_eligible(query) and query.hidden_size % 64 == 0
 
 
-def _gram_proj_config(tile_m: int = 64) -> MhcConfig:
+def _gram_proj_config(tile_m: int = 16, k_splits: int = 1) -> MhcConfig:
     tile_m = int(tile_m)
-    if tile_m not in (32, 64):
+    k_splits = int(k_splits)
+    if tile_m not in (16, 32, 64):
         raise ValueError(
-            f"tf32_gram_proj requires tile_m in (32, 64), got {tile_m}"
+            f"tf32_gram_proj requires tile_m in (16, 32, 64), got {tile_m}"
+        )
+    if k_splits not in (1, 2):
+        raise ValueError(
+            f"tf32_gram_proj requires k_splits in (1, 2), got {k_splits}"
         )
     return MhcConfig(
         backend="tf32_gram_proj",
@@ -218,7 +223,7 @@ def _gram_proj_config(tile_m: int = 64) -> MhcConfig:
         projection_num_stages=4,
         projection_num_m_warps=tile_m // 16,
         projection_num_n_warps=3,
-        projection_k_splits=1,
+        projection_k_splits=k_splits,
     )
 
 
@@ -322,12 +327,15 @@ def _validate(
                 "tf32_gram_proj requires post_pre or expanded lagged pre mHC "
                 "with norm and hidden_size % 64 == 0"
             )
-        if config.projection_tile_m not in (32, 64) or config != _gram_proj_config(
-            config.projection_tile_m
+        if (
+            config.projection_tile_m not in (16, 32, 64)
+            or config.projection_k_splits not in (1, 2)
+            or config
+            != _gram_proj_config(config.projection_tile_m, config.projection_k_splits)
         ):
             raise ValueError(
                 "tf32_gram_proj requires its canonical register-lean TMA-pipelined "
-                "fused Gram+Proj geometry"
+                "fused Gram+Proj geometry (tile_m in {16, 32, 64}, k_splits in {1, 2})"
             )
         return
     if config.backend == "tf32_fused":
@@ -720,11 +728,14 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
 
 def _materialize_tuning(query, device, choice):
     if choice["backend"] == "tf32_gram_proj":
-        return _gram_proj_config(choice["gram_proj_tile_m"])
+        return _gram_proj_config(
+            choice["gram_proj_tile_m"], choice["gram_proj_k_splits"]
+        )
     if choice["backend"] == "tf32_fused":
         return _fused_config(query, choice["fused_tile_m"], choice["fused_k_splits"])
     values = dict(choice)
     values.pop("gram_proj_tile_m", None)
+    values.pop("gram_proj_k_splits", None)
     values.pop("fused_tile_m", None)
     values.pop("fused_k_splits", None)
     # The production M tile is fixed by its MMA warp layout.
@@ -745,7 +756,7 @@ TUNING = TuningContract(
     default_config=_default_config,
     validate_query=_validate_query,
     validate_config=_validate,
-    candidate_contract_version=41,
+    candidate_contract_version=42,
     knobs=(
         Knob(
             name="backend",
@@ -754,10 +765,17 @@ TUNING = TuningContract(
         ),
         Knob(
             name="gram_proj_tile_m",
-            values=(32, 64),
+            values=(16, 32, 64),
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "tf32_gram_proj"}),
-            otherwise=64,
+            otherwise=16,
+        ),
+        Knob(
+            name="gram_proj_k_splits",
+            values=(1, 2),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "tf32_gram_proj"}),
+            otherwise=1,
         ),
         Knob(
             name="fused_tile_m",

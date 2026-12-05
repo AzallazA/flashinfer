@@ -2947,8 +2947,12 @@ class MHCPostPrePrefillGramProjKernel:
     on ``out`` eliminate the redundant 125.8 MB HBM re-read.
 
     Geometries:
+    - ``tile_m=16``: ``1x3 + 1 = 4`` warps (128 threads), 17,408 B SMEM (5 CTAs/SM, 192 CTAs at M=3072)
     - ``tile_m=32``: ``2x3 + 1 = 7`` warps (224 threads), 21,504 B SMEM (4 CTAs/SM)
     - ``tile_m=64``: ``4x3 + 1 = 13`` warps (416 threads), 29,696 B SMEM (3 CTAs/SM)
+    Optional ``k_splits=2`` doubles grid occupancy (384 CTAs at M=3072, tile_m=16)
+    by splitting the K-stream across 2 CTAs and deferring partial sums + L2-hit
+    ``y`` RMSNorm to ``MHCFinalizeGramKernel`` (0 B extra scratch).
     """
 
     tile_n = _MIXES
@@ -2962,7 +2966,8 @@ class MHCPostPrePrefillGramProjKernel:
         *,
         hidden_size: int = _HIDDEN,
         split_k: int | None = None,
-        tile_m: int = 64,
+        tile_m: int = 16,
+        k_splits: int = 1,
         lagged_mix: bool = False,
         fuse_norm: bool = False,
         norm_eps: float = 0.0,
@@ -2978,9 +2983,14 @@ class MHCPostPrePrefillGramProjKernel:
                 f"hidden_size={self.hidden_size} must be divisible by 64 for fused projection"
             )
         self.tile_m = int(tile_m)
-        if self.tile_m not in (32, 64):
+        if self.tile_m not in (16, 32, 64):
             raise ValueError(
-                f"tile_m={self.tile_m} must be 32 or 64 for register-lean TMA fused projection"
+                f"tile_m={self.tile_m} must be 16, 32, or 64 for register-lean TMA fused projection"
+            )
+        self.k_splits = int(k_splits)
+        if self.k_splits not in (1, 2):
+            raise ValueError(
+                f"k_splits={self.k_splits} must be 1 or 2 for register-lean TMA fused projection"
             )
         self.pre_only = bool(pre_only)
         self.lagged_mix = bool(lagged_mix)
@@ -2989,6 +2999,11 @@ class MHCPostPrePrefillGramProjKernel:
         self.fuse_norm = bool(fuse_norm) and self.lagged_mix
         self.norm_eps = float(norm_eps)
         self.num_steps = self.hidden_size // self.tile_k_stream
+        if self.num_steps % self.k_splits != 0:
+            raise ValueError(
+                f"num_steps={self.num_steps} must be divisible by k_splits={self.k_splits}"
+            )
+        self.steps_per_split = self.num_steps // self.k_splits
         self.num_m_warps = self.tile_m // 16
         self.num_compute_warps = self.num_m_warps * self.num_n_warps
         self.producer_warp = self.num_compute_warps
@@ -3115,7 +3130,7 @@ class MHCPostPrePrefillGramProjKernel:
             SharedStorage,
             num_tokens,
         ).launch(
-            grid=(grid_m, 1, 1),
+            grid=(grid_m, self.k_splits, 1),
             block=[self.num_threads, 1, 1],
             stream=stream,
             min_blocks_per_mp=1,
@@ -3164,8 +3179,10 @@ class MHCPostPrePrefillGramProjKernel:
             p2 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(2)))
             p3 = Float32(cute.arch.shuffle_sync(p_lane, gbase + Int32(3)))
 
+            # PF29-2: prev_comb is indexed [token, src_stream, dst_stream],
+            # matching MHCPostPrePrefillGramKernel (c{dst}{src} = prev_comb[row, src, dst]).
             c0_lane = (
-                Float32(prev_comb[row64, Int32(0), qcol]) if in_bounds else Float32(0.0)
+                Float32(prev_comb[row64, qcol, Int32(0)]) if in_bounds else Float32(0.0)
             )
             c00 = Float32(cute.arch.shuffle_sync(c0_lane, gbase))
             c01 = Float32(cute.arch.shuffle_sync(c0_lane, gbase + Int32(1)))
@@ -3173,7 +3190,7 @@ class MHCPostPrePrefillGramProjKernel:
             c03 = Float32(cute.arch.shuffle_sync(c0_lane, gbase + Int32(3)))
 
             c1_lane = (
-                Float32(prev_comb[row64, Int32(1), qcol]) if in_bounds else Float32(0.0)
+                Float32(prev_comb[row64, qcol, Int32(1)]) if in_bounds else Float32(0.0)
             )
             c10 = Float32(cute.arch.shuffle_sync(c1_lane, gbase))
             c11 = Float32(cute.arch.shuffle_sync(c1_lane, gbase + Int32(1)))
@@ -3181,7 +3198,7 @@ class MHCPostPrePrefillGramProjKernel:
             c13 = Float32(cute.arch.shuffle_sync(c1_lane, gbase + Int32(3)))
 
             c2_lane = (
-                Float32(prev_comb[row64, Int32(2), qcol]) if in_bounds else Float32(0.0)
+                Float32(prev_comb[row64, qcol, Int32(2)]) if in_bounds else Float32(0.0)
             )
             c20 = Float32(cute.arch.shuffle_sync(c2_lane, gbase))
             c21 = Float32(cute.arch.shuffle_sync(c2_lane, gbase + Int32(1)))
@@ -3189,7 +3206,7 @@ class MHCPostPrePrefillGramProjKernel:
             c23 = Float32(cute.arch.shuffle_sync(c2_lane, gbase + Int32(3)))
 
             c3_lane = (
-                Float32(prev_comb[row64, Int32(3), qcol]) if in_bounds else Float32(0.0)
+                Float32(prev_comb[row64, qcol, Int32(3)]) if in_bounds else Float32(0.0)
             )
             c30 = Float32(cute.arch.shuffle_sync(c3_lane, gbase))
             c31 = Float32(cute.arch.shuffle_sync(c3_lane, gbase + Int32(1)))
@@ -3495,8 +3512,10 @@ class MHCPostPrePrefillGramProjKernel:
         num_tokens: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        tile, _, _ = cute.arch.block_idx()
+        tile, k_split_idx, _ = cute.arch.block_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        step_start = Int32(k_split_idx) * Int32(self.steps_per_split)
+        step_end = step_start + Int32(self.steps_per_split)
 
         if const_expr(_MHC_PDL):
             cute.arch.griddepcontrol_wait()
@@ -3597,7 +3616,7 @@ class MHCPostPrePrefillGramProjKernel:
                 self.num_stages,
             )
 
-            for step in range(0, self.num_steps, 1, unroll=1):
+            for step in range(step_start, step_end, 1, unroll=1):
                 sr_add, sy_add = Float32(0.0), Float32(0.0)
                 if warp_n < Int32(2):
                     (
@@ -3706,19 +3725,29 @@ class MHCPostPrePrefillGramProjKernel:
 
                 cute.arch.barrier(barrier_id=1, number_of_threads=compute_threads)
 
-            # Epilogue: each compute warp writes its (16, 8) slice to partials[row, 0, 1:25].
+            # Epilogue: each compute warp writes its (16, 8) slice to
+            # partials[row, proj_row, 1:25] (proj_row=0 for split 0, split+1 for split>0).
+            proj_row = (
+                Int32(0)
+                if const_expr(self.k_splits == 1)
+                else (
+                    Int32(0)
+                    if Int32(k_split_idx) == Int32(0)
+                    else Int32(k_split_idx) + Int32(1)
+                )
+            )
             col0 = warp_n * Int32(8) + qcol * Int32(2)
             col1 = col0 + Int32(1)
             r0 = Int32(tile) * Int32(self.tile_m) + row0
             r1 = Int32(tile) * Int32(self.tile_m) + row1
             if r0 < num_tokens:
                 r0_64 = Int64(r0)
-                partials[r0_64, Int32(0), col0 + Int32(1)] = t0
-                partials[r0_64, Int32(0), col1 + Int32(1)] = t1
+                partials[r0_64, proj_row, col0 + Int32(1)] = t0
+                partials[r0_64, proj_row, col1 + Int32(1)] = t1
             if r1 < num_tokens:
                 r1_64 = Int64(r1)
-                partials[r1_64, Int32(0), col0 + Int32(1)] = t2
-                partials[r1_64, Int32(0), col1 + Int32(1)] = t3
+                partials[r1_64, proj_row, col0 + Int32(1)] = t2
+                partials[r1_64, proj_row, col1 + Int32(1)] = t3
 
             # Reduce per-row sq_r / sq_y (or 10-entry Gram) across each 4-lane row group.
             if warp_n < Int32(2):
@@ -3726,17 +3755,25 @@ class MHCPostPrePrefillGramProjKernel:
                 if const_expr(self.lagged_mix):
                     sq_r = _warp_quad_allreduce_sum(sq_r)
                     if qcol == Int32(0) and in_bounds:
-                        partials[row64, Int32(0), Int32(0)] = sq_r
+                        partials[row64, proj_row, Int32(0)] = sq_r
                     if const_expr(self.fuse_norm):
                         sq_y = _warp_quad_allreduce_sum(sq_y)
-                        inv_y = cute.math.rsqrt(
-                            sq_y / Float32(self.hidden_size) + Float32(self.norm_eps),
-                            fastmath=True,
-                        )
-                        if in_bounds:
-                            self._norm_y_row(
-                                y_base + row64 * row_bytes, norm_weight, inv_y, qcol
+                        if const_expr(self.k_splits == 1):
+                            inv_y = cute.math.rsqrt(
+                                sq_y / Float32(self.hidden_size)
+                                + Float32(self.norm_eps),
+                                fastmath=True,
                             )
+                            if in_bounds:
+                                self._norm_y_row(
+                                    y_base + row64 * row_bytes,
+                                    norm_weight,
+                                    inv_y,
+                                    qcol,
+                                )
+                        else:
+                            if qcol == Int32(0) and in_bounds:
+                                partials[row64, Int32(1), Int32(k_split_idx)] = sq_y
                 else:
                     g0 = _warp_quad_allreduce_sum(g0)
                     g1 = _warp_quad_allreduce_sum(g1)
@@ -3748,25 +3785,34 @@ class MHCPostPrePrefillGramProjKernel:
                     g7 = _warp_quad_allreduce_sum(g7)
                     g8 = _warp_quad_allreduce_sum(g8)
                     g9 = _warp_quad_allreduce_sum(g9)
+                    gram_row = (
+                        Int32(1)
+                        if const_expr(self.k_splits == 1)
+                        else (
+                            Int32(1)
+                            if Int32(k_split_idx) == Int32(0)
+                            else Int32(self.k_splits) + Int32(k_split_idx)
+                        )
+                    )
                     if qcol == Int32(0) and in_bounds:
-                        partials[row64, Int32(1), Int32(0)] = g0
-                        partials[row64, Int32(1), Int32(1)] = g1
-                        partials[row64, Int32(1), Int32(2)] = g2
-                        partials[row64, Int32(1), Int32(3)] = g3
-                        partials[row64, Int32(1), Int32(4)] = g4
-                        partials[row64, Int32(1), Int32(5)] = g5
-                        partials[row64, Int32(1), Int32(6)] = g6
-                        partials[row64, Int32(1), Int32(7)] = g7
-                        partials[row64, Int32(1), Int32(8)] = g8
-                        partials[row64, Int32(1), Int32(9)] = g9
-                        partials[row64, Int32(0), Int32(0)] = (g0 + g1) + (g2 + g3)
+                        partials[row64, gram_row, Int32(0)] = g0
+                        partials[row64, gram_row, Int32(1)] = g1
+                        partials[row64, gram_row, Int32(2)] = g2
+                        partials[row64, gram_row, Int32(3)] = g3
+                        partials[row64, gram_row, Int32(4)] = g4
+                        partials[row64, gram_row, Int32(5)] = g5
+                        partials[row64, gram_row, Int32(6)] = g6
+                        partials[row64, gram_row, Int32(7)] = g7
+                        partials[row64, gram_row, Int32(8)] = g8
+                        partials[row64, gram_row, Int32(9)] = g9
+                        partials[row64, proj_row, Int32(0)] = (g0 + g1) + (g2 + g3)
 
         elif warp_idx == Int32(self.producer_warp):
             producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer,
                 self.num_stages,
             )
-            for step in range(0, self.num_steps, 1, unroll=1):
+            for step in range(step_start, step_end, 1, unroll=1):
                 for s in cutlass.range_constexpr(_MHC_MULT):
                     k_tile = Int32(s * self.num_steps) + step
                     load_pipeline.producer_acquire(producer_state)
@@ -4790,6 +4836,7 @@ class MHCFinalizeGramKernel:
         fuse_norm: bool = True,
         compact_partials: bool = False,
         compact_projection_splits: int = 1,
+        compact_gram_splits: int = 1,
         single_cta: bool = False,
         single_cta_threads: int = _PREFILL_FINALIZE_THREADS,
         single_cta_groups: int = 1,
@@ -4886,10 +4933,25 @@ class MHCFinalizeGramKernel:
         self.fuse_norm = bool(fuse_norm) and not self.lagged_mix
         self.compact_partials = bool(compact_partials)
         self.compact_projection_splits = int(compact_projection_splits)
+        self.compact_gram_splits = int(compact_gram_splits)
         if self.compact_projection_splits <= 0:
             raise ValueError("compact_projection_splits must be positive")
-        if not self.compact_partials and self.compact_projection_splits != 1:
+        if self.compact_gram_splits <= 0:
+            raise ValueError("compact_gram_splits must be positive")
+        if not self.compact_partials and (
+            self.compact_projection_splits != 1 or self.compact_gram_splits != 1
+        ):
             raise ValueError("compact_projection_splits requires compact_partials=True")
+        if self.compact_gram_splits > 1 and (
+            self.compact_gram_splits != self.compact_projection_splits
+        ):
+            raise ValueError(
+                "compact_gram_splits must match compact_projection_splits"
+            )
+        if self.compact_gram_splits > 1 and self.lagged_norm and self.total_packs % 32:
+            raise ValueError(
+                f"hidden_size={self.hidden_size} must be divisible by 256 for split-K lagged y norm"
+            )
         if self.compact_partials and self.active_source_splits != self.source_tiles:
             raise ValueError(
                 "active_source_splits is only valid for standard partial layouts"
@@ -4945,14 +5007,14 @@ class MHCFinalizeGramKernel:
             raise TypeError("y must be BFloat16")
         if const_expr(
             (self.fuse_norm or self.lagged_norm)
-            and not self.lagged_y_ready
+            and (not self.lagged_y_ready or self.compact_gram_splits > 1)
             and norm_weight.element_type != cutlass.BFloat16
             and norm_weight.element_type != cutlass.Float32
         ):
             raise TypeError("norm_weight must be BFloat16 or Float32")
         if const_expr(self.lagged_y_ready):
             self.lagged_ready_kernel(
-                partials, scale, bias, post, comb, pre_out, num_tokens
+                partials, scale, bias, y, post, comb, norm_weight, pre_out, num_tokens
             ).launch(
                 grid=((num_tokens + Int32(7)) // Int32(8), 1, 1),
                 block=[self.num_threads, 1, 1],
@@ -5044,7 +5106,18 @@ class MHCFinalizeGramKernel:
                 value = Float32(0.0)
                 if lane < Int32(_PARTIALS):
                     value = Float32(partials[token, Int32(0), lane])
-                    if lane > Int32(0):
+                    if const_expr(self.compact_gram_splits > 1):
+                        for projection_split in cutlass.range_constexpr(
+                            1, self.compact_projection_splits
+                        ):
+                            value += Float32(
+                                partials[
+                                    token,
+                                    Int32(projection_split + 1),
+                                    lane,
+                                ]
+                            )
+                    elif lane > Int32(0):
                         for projection_split in cutlass.range_constexpr(
                             1, self.compact_projection_splits
                         ):
@@ -5109,6 +5182,19 @@ class MHCFinalizeGramKernel:
                     term = Float32(0.0)
                     if lane < Int32(_GRAM_PAIRS):
                         gval = Float32(partials[token, Int32(1), lane])
+                        if const_expr(self.compact_gram_splits > 1):
+                            for gram_split in cutlass.range_constexpr(
+                                1, self.compact_gram_splits
+                            ):
+                                gval += Float32(
+                                    partials[
+                                        token,
+                                        Int32(
+                                            self.compact_projection_splits + gram_split
+                                        ),
+                                        lane,
+                                    ]
+                                )
                         if lane == Int32(0):
                             term = p0_w * p0_w * gval
                         elif lane == Int32(1):
@@ -6044,8 +6130,10 @@ class MHCFinalizeGramKernel:
         partials: cute.Tensor,
         scale: cute.Tensor,
         bias: cute.Tensor,
+        y: cute.Tensor,
         post: cute.Tensor,
         comb: cute.Tensor,
+        norm_weight: cute.Tensor,
         pre_out: cute.Tensor,
         num_tokens: Int32,
     ):
@@ -6060,7 +6148,14 @@ class MHCFinalizeGramKernel:
             value = Float32(0.0)
             if lane < Int32(_PARTIALS):
                 value = Float32(partials[tok, Int32(0), lane])
-                if lane > Int32(0):
+                if const_expr(self.compact_gram_splits > 1):
+                    for projection_split in cutlass.range_constexpr(
+                        1, self.compact_projection_splits
+                    ):
+                        value += Float32(
+                            partials[tok, Int32(projection_split + 1), lane]
+                        )
+                elif lane > Int32(0):
                     for projection_split in cutlass.range_constexpr(
                         1, self.compact_projection_splits
                     ):
@@ -6110,6 +6205,82 @@ class MHCFinalizeGramKernel:
                 cvalue = cvalue * cute.arch.rcp_approx(colsum)
             if lane < Int32(16):
                 comb[tok, lane // Int32(4), lane % Int32(4)] = cvalue
+            if const_expr(self.compact_gram_splits > 1 and self.lagged_norm):
+                # PF29-2: Normalize L2-resident y in-place with 32 coalesced lanes/token
+                # after summing per-split sq_y from partials[tok, 1, 0:k_splits].
+                sq_y = Float32(0.0)
+                for gs in cutlass.range_constexpr(self.compact_gram_splits):
+                    sq_y += Float32(partials[tok, Int32(1), Int32(gs)])
+                inv_y = cute.math.rsqrt(
+                    sq_y / Float32(self.hidden_size) + Float32(self.norm_eps),
+                    fastmath=True,
+                )
+                y_row_base = get_ptr_as_int64(y, Int64(0)) + tok * Int64(
+                    self.hidden_size * 2
+                )
+                norm_base = get_ptr_as_int64(norm_weight, Int64(0))
+                norm_aligned = (norm_base & Int64(15)) == Int64(0)
+                packs_per_lane = self.total_packs // 32
+                for it in range(0, packs_per_lane, 1, unroll=1):
+                    pack = Int32(it * 32) + lane
+                    boff = Int64(pack) * Int64(16)
+                    yw0, yw1, yw2, yw3 = _load_mhc_pack(y_row_base + boff)
+                    out0, out1, out2, out3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    if norm_aligned:
+                        if const_expr(norm_weight.element_type == cutlass.BFloat16):
+                            ww0, ww1, ww2, ww3 = ld_global_v4_u32(norm_base + boff)
+                            out0 = _scale_bf16x2_bf16x2(yw0, ww0, inv_y)
+                            out1 = _scale_bf16x2_bf16x2(yw1, ww1, inv_y)
+                            out2 = _scale_bf16x2_bf16x2(yw2, ww2, inv_y)
+                            out3 = _scale_bf16x2_bf16x2(yw3, ww3, inv_y)
+                        else:
+                            w0, w1, w2, w3 = ld_global_v4_u32(
+                                norm_base + Int64(pack) * Int64(32)
+                            )
+                            w4, w5, w6, w7 = ld_global_v4_u32(
+                                norm_base + Int64(pack) * Int64(32) + Int64(16)
+                            )
+                            out0 = _scale_bf16x2_f32x2(
+                                yw0, u32_as_f32(w0), u32_as_f32(w1), inv_y
+                            )
+                            out1 = _scale_bf16x2_f32x2(
+                                yw1, u32_as_f32(w2), u32_as_f32(w3), inv_y
+                            )
+                            out2 = _scale_bf16x2_f32x2(
+                                yw2, u32_as_f32(w4), u32_as_f32(w5), inv_y
+                            )
+                            out3 = _scale_bf16x2_f32x2(
+                                yw3, u32_as_f32(w6), u32_as_f32(w7), inv_y
+                            )
+                    else:
+                        col_base = Int64(pack) * Int64(8)
+                        out0 = _scale_bf16x2_f32x2(
+                            yw0,
+                            Float32(norm_weight[col_base + Int64(0)]),
+                            Float32(norm_weight[col_base + Int64(1)]),
+                            inv_y,
+                        )
+                        out1 = _scale_bf16x2_f32x2(
+                            yw1,
+                            Float32(norm_weight[col_base + Int64(2)]),
+                            Float32(norm_weight[col_base + Int64(3)]),
+                            inv_y,
+                        )
+                        out2 = _scale_bf16x2_f32x2(
+                            yw2,
+                            Float32(norm_weight[col_base + Int64(4)]),
+                            Float32(norm_weight[col_base + Int64(5)]),
+                            inv_y,
+                        )
+                        out3 = _scale_bf16x2_f32x2(
+                            yw3,
+                            Float32(norm_weight[col_base + Int64(6)]),
+                            Float32(norm_weight[col_base + Int64(7)]),
+                            inv_y,
+                        )
+                    _st_global_cs_v4_u32_safe(
+                        y_row_base + boff, out0, out1, out2, out3
+                    )
 
 
 @lru_cache(maxsize=64)
@@ -6203,7 +6374,8 @@ def _post_pre_prefill_gram_kernel(
 def _post_pre_prefill_gram_proj_kernel(
     hidden_size: int,
     split_k: int,
-    tile_m: int = 64,
+    tile_m: int = 16,
+    k_splits: int = 1,
     lagged_mix: bool = False,
     fuse_norm: bool = False,
     norm_eps: float = 0.0,
@@ -6213,6 +6385,7 @@ def _post_pre_prefill_gram_proj_kernel(
         hidden_size=hidden_size,
         split_k=split_k,
         tile_m=tile_m,
+        k_splits=k_splits,
         lagged_mix=lagged_mix,
         fuse_norm=fuse_norm,
         norm_eps=norm_eps,
@@ -6280,6 +6453,7 @@ def _finalize_gram_kernel(
     fuse_norm: bool,
     compact_partials: bool = False,
     compact_projection_splits: int = 1,
+    compact_gram_splits: int = 1,
     single_cta: bool = False,
     single_cta_threads: int = _PREFILL_FINALIZE_THREADS,
     single_cta_groups: int = 1,
@@ -6298,6 +6472,7 @@ def _finalize_gram_kernel(
         fuse_norm=fuse_norm,
         compact_partials=compact_partials,
         compact_projection_splits=compact_projection_splits,
+        compact_gram_splits=compact_gram_splits,
         single_cta=single_cta,
         single_cta_threads=single_cta_threads,
         single_cta_groups=single_cta_groups,
@@ -6807,7 +6982,8 @@ def _run_mhc_post_pre_prefill_gram_launch(
     out: torch.Tensor,
     fn: torch.Tensor | None = None,
     fuse_proj: bool = False,
-    tile_m: int = 64,
+    tile_m: int = 16,
+    k_splits: int = 1,
     pre_mix: torch.Tensor | None = None,
     y: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
@@ -7050,10 +7226,12 @@ def _run_mhc_post_pre_prefill_gram_launch(
     hidden_specialization = _hidden_specialization_name(hidden_size)
     if fuse_proj:
         resolved_tile_m = int(tile_m)
+        resolved_k_splits = int(k_splits)
         kernel = _post_pre_prefill_gram_proj_kernel(
             hidden_size,
             split_k,
             tile_m=resolved_tile_m,
+            k_splits=resolved_k_splits,
             lagged_mix=lagged_mix,
             fuse_norm=fuse_norm,
             norm_eps=norm_eps,
@@ -7061,13 +7239,14 @@ def _run_mhc_post_pre_prefill_gram_launch(
         )
         compile_name = (
             "integration.residual.mhc_post_pre_prefill_gram_proj_"
-            f"{hidden_specialization}_tm{resolved_tile_m}_threads{kernel.num_threads}"
+            f"{hidden_specialization}_tm{resolved_tile_m}_ks{resolved_k_splits}_threads{kernel.num_threads}"
         )
         compile_key = (
-            ("impl", "v7_tma_3nw_gram_fused_proj_tf32comp"),
+            ("impl", "v8_tma_3nw_gram_fused_proj_tf32comp_comb_fix"),
             ("hidden_size", hidden_size),
             ("split_k", split_k),
             ("tile_m", resolved_tile_m),
+            ("k_splits", resolved_k_splits),
             ("threads", kernel.num_threads),
             ("fuse_proj", True),
             ("pre_only", False),
@@ -7079,7 +7258,7 @@ def _run_mhc_post_pre_prefill_gram_launch(
         )
         return _compile_mhc_entry(
             kernel,
-            compile_spec=KernelCompileSpec.from_key(compile_name, 9, compile_key),
+            compile_spec=KernelCompileSpec.from_key(compile_name, 10, compile_key),
             compile_args=args,
             runtime_args=args,
         )
@@ -7125,7 +7304,8 @@ def _run_mhc_pre_prefill_gram_proj_launch(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 0.0,
     fuse_norm: bool = False,
-    tile_m: int = 64,
+    tile_m: int = 16,
+    k_splits: int = 1,
     _prepared=None,
 ) -> None:
     fuse_norm = bool(fuse_norm)
@@ -7214,10 +7394,12 @@ def _run_mhc_pre_prefill_gram_proj_launch(
     if _prepared is not None:
         return run_compiled(_prepared, args)
     resolved_tile_m = int(tile_m)
+    resolved_k_splits = int(k_splits)
     kernel = _post_pre_prefill_gram_proj_kernel(
         hidden_size,
         split_k,
         tile_m=resolved_tile_m,
+        k_splits=resolved_k_splits,
         lagged_mix=True,
         fuse_norm=fuse_norm,
         norm_eps=norm_eps,
@@ -7269,13 +7451,14 @@ def _run_mhc_pre_prefill_gram_proj_launch(
     hidden_specialization = _hidden_specialization_name(hidden_size)
     compile_name = (
         "integration.residual.mhc_pre_prefill_gram_proj_"
-        f"{hidden_specialization}_tm{resolved_tile_m}_threads{kernel.num_threads}"
+        f"{hidden_specialization}_tm{resolved_tile_m}_ks{resolved_k_splits}_threads{kernel.num_threads}"
     )
     compile_key = (
-        ("impl", "v7_tma_3nw_gram_fused_proj_pre_tf32comp"),
+        ("impl", "v8_tma_3nw_gram_fused_proj_pre_tf32comp"),
         ("hidden_size", hidden_size),
         ("split_k", split_k),
         ("tile_m", resolved_tile_m),
+        ("k_splits", resolved_k_splits),
         ("threads", kernel.num_threads),
         ("fuse_proj", True),
         ("pre_only", True),
@@ -7287,7 +7470,7 @@ def _run_mhc_pre_prefill_gram_proj_launch(
     )
     return _compile_mhc_entry(
         kernel,
-        compile_spec=KernelCompileSpec.from_key(compile_name, 9, compile_key),
+        compile_spec=KernelCompileSpec.from_key(compile_name, 10, compile_key),
         compile_args=args,
         runtime_args=args,
     )
@@ -7858,6 +8041,7 @@ def _run_mhc_finalize_gram_launch(
     fuse_norm: bool,
     compact_partials: bool = False,
     compact_projection_splits: int = 1,
+    compact_gram_splits: int = 1,
     active_source_splits: int = 0,
     pre_mix: torch.Tensor | None = None,
     pre_out: torch.Tensor | None = None,
@@ -7874,6 +8058,7 @@ def _run_mhc_finalize_gram_launch(
     fuse_norm = bool(fuse_norm)
     compact_partials = bool(compact_partials)
     compact_projection_splits = int(compact_projection_splits)
+    compact_gram_splits = int(compact_gram_splits)
     active_source_splits = int(active_source_splits)
     lagged_y_ready = bool(lagged_y_ready)
     norm_weight_tensor = _norm_weight_kernel_tensor(
@@ -7965,6 +8150,7 @@ def _run_mhc_finalize_gram_launch(
         fuse_norm,
         compact_partials,
         compact_projection_splits,
+        compact_gram_splits,
         single_cta,
         single_cta_threads if single_cta else _PREFILL_FINALIZE_THREADS,
         single_cta_groups,
@@ -7976,10 +8162,10 @@ def _run_mhc_finalize_gram_launch(
     common_key_tail = (
         (
             "impl",
-            "prefill_finalize_lagged_y_ready_warp_v4"
+            "prefill_finalize_lagged_y_ready_warp_v5"
             if lagged_y_ready
             else (
-                "prefill_finalize_gram_v4_u32_warp_v4"
+                "prefill_finalize_gram_v4_u32_warp_v5"
                 if compact_partials
                 else (
                     "finalize_gram_single_cta_bf16x2_io_v3"
@@ -7995,6 +8181,7 @@ def _run_mhc_finalize_gram_launch(
         ("lagged_y_ready", lagged_y_ready),
         ("compact_partials", compact_partials),
         ("compact_projection_splits", compact_projection_splits),
+        ("compact_gram_splits", compact_gram_splits),
         ("single_cta", single_cta),
         ("single_cta_threads", single_cta_threads),
         ("single_cta_groups", single_cta_groups),

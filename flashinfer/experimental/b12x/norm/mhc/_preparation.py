@@ -411,9 +411,19 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                     gram_tile_m = (
                         config.projection_tile_m
                         if native.route == "tf32_gram_proj"
-                        else 64
+                        else 16
                     )
-                    gram_args.update(fn=fn, fuse_proj=True, tile_m=gram_tile_m)
+                    gram_k_splits = (
+                        config.projection_k_splits
+                        if native.route == "tf32_gram_proj"
+                        else 1
+                    )
+                    gram_args.update(
+                        fn=fn,
+                        fuse_proj=True,
+                        tile_m=gram_tile_m,
+                        k_splits=gram_k_splits,
+                    )
                     programs["gram"] = kernels._run_mhc_post_pre_prefill_gram_launch(
                         **gram_args
                     )
@@ -508,6 +518,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                     norm_eps=query.norm_eps,
                     fuse_norm=query.has_norm_weight,
                     tile_m=config.projection_tile_m,
+                    k_splits=config.projection_k_splits,
                 )
             elif query.operation == "pre":
                 programs["partial"] = kernels._run_mhc_pre_partial_launch(
@@ -597,6 +608,9 @@ def _finalize_options(query, config, native):
         "compact",
     )
     fuse_proj = _prefill_fuse_proj_enabled(query, native)
+    gram_splits = (
+        config.projection_k_splits if native.route == "tf32_gram_proj" else 1
+    )
     return dict(
         rms_eps=query.rms_eps,
         hc_eps=query.hc_eps,
@@ -604,9 +618,10 @@ def _finalize_options(query, config, native):
         norm_eps=query.norm_eps,
         fuse_norm=query.has_norm_weight,
         compact_partials=compact,
-        compact_projection_splits=1
+        compact_projection_splits=gram_splits
         if fuse_proj
         else (config.projection_k_splits if native.route == "tf32" else 1),
+        compact_gram_splits=gram_splits if fuse_proj else 1,
         active_source_splits=native.source_splits if native.route == "decode" else 0,
         single_cta_threads=native.finalize_threads,
         single_cta_groups=native.finalize_groups,
@@ -615,6 +630,9 @@ def _finalize_options(query, config, native):
 
 def _lagged_finalize_options(query, config, native):
     fuse_proj = _prefill_fuse_proj_enabled(query, native)
+    gram_splits = (
+        config.projection_k_splits if native.route == "tf32_gram_proj" else 1
+    )
     return dict(
         rms_eps=query.rms_eps,
         hc_eps=query.hc_eps,
@@ -631,13 +649,14 @@ def _lagged_finalize_options(query, config, native):
             "block_m",
             "compact",
         ),
-        compact_projection_splits=1
+        compact_projection_splits=gram_splits
         if fuse_proj
         else (
             config.projection_k_splits
             if native.route in ("lagged_tf32", "tf32")
             else 1
         ),
+        compact_gram_splits=gram_splits if fuse_proj else 1,
         active_source_splits=native.source_splits if native.route == "decode" else 0,
         lagged_prepared=config.lagged_prepare,
         lagged_y_ready=_lagged_prefill_y_fused(query, native),
@@ -651,7 +670,10 @@ def _post_pre_primary(query, config, native, programs):
         gram_fused = _lagged_prefill_y_fused(query, native)
         if _prefill_fuse_proj_enabled(query, native):
             gram_tile_m = (
-                config.projection_tile_m if native.route == "tf32_gram_proj" else 64
+                config.projection_tile_m if native.route == "tf32_gram_proj" else 16
+            )
+            gram_k_splits = (
+                config.projection_k_splits if native.route == "tf32_gram_proj" else 1
             )
             gram = partial(
                 kernels._run_mhc_post_pre_prefill_gram_launch,
@@ -659,6 +681,7 @@ def _post_pre_primary(query, config, native, programs):
                 fuse_norm=query.has_norm_weight if gram_fused else False,
                 fuse_proj=True,
                 tile_m=gram_tile_m,
+                k_splits=gram_k_splits,
                 _prepared=programs["gram"],
             )
 
@@ -801,6 +824,7 @@ def _launchers(query, config, native, programs):
                 norm_eps=query.norm_eps,
                 fuse_norm=query.has_norm_weight,
                 tile_m=config.projection_tile_m,
+                k_splits=config.projection_k_splits,
                 _prepared=programs["gram"],
             )
 
