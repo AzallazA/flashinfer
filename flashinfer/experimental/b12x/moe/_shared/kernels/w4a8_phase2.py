@@ -66,17 +66,17 @@ def w4a8_p2_group_n() -> int:
     """Return the N128 output-tile strip width for M128 W4A8 Phase 2.
 
     Guarded by ``B12X_W4A8_P2_GROUP_N`` (valid values ``4, 8, 10, 16, 20, 40``;
-    default ``8``, exact divisors/strips of N=5120 -> 40 N128 tiles).
+    default ``10`` locked after Wave 30 Gate 2a SM120 A/B for N=5120 -> 40 N128 tiles).
     """
     raw = os.getenv("B12X_W4A8_P2_GROUP_N", "").strip()
     if raw:
         try:
             val = int(raw)
         except ValueError:
-            return 8
+            return 10
         if val in _W4A8_P2_VALID_GROUP_N:
             return val
-    return 8
+    return 10
 
 
 class W4A8MaterializedPhase2Kernel:

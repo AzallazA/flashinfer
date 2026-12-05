@@ -2673,10 +2673,10 @@ def multiquery_scratch_shapes(
 def dsa_decode_512t_2cta_enabled() -> bool:
     """Return True when MultiQuery decode uses 512-thread 2-CTA/SM occupancy (DN30-3).
 
-    Guarded by ``B12X_DSA_DECODE_512T_2CTA`` (default ``"1"``). Keeps SMEM
-    ``<= 49,152 B`` so SM120 fits 2 CTAs/SM (360..376 concurrent CTAs vs 188).
+    Guarded by ``B12X_DSA_DECODE_512T_2CTA`` (default ``"0"`` after Wave 30 Gate 2a:
+    1024t beat 512t by -39.1 us on MultiQuery and -141.4 us on HierPrefilter at C=16 128K).
     """
-    return os.environ.get("B12X_DSA_DECODE_512T_2CTA", "1").strip().lower() not in (
+    return os.environ.get("B12X_DSA_DECODE_512T_2CTA", "0").strip().lower() not in (
         "0",
         "false",
         "off",

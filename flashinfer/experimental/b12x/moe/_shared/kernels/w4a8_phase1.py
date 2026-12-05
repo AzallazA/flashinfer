@@ -84,12 +84,13 @@ def w4a8_n256_tma_enabled() -> bool:
 
 
 def w4a8_l2_multitile_enabled() -> bool:
-    """Use L2::evict_normal (instead of evict_first) on multi-tile experts (opt-in; default OFF).
+    """Use L2::evict_normal (instead of evict_first) on multi-tile experts.
 
-    SM120 DS41 E=384 K=5120 N=768 prefill A/B measured +0.33..+0.96 ms/40L slower with
-    evict_normal (weight retention displaces shared activation L2); keep opt-in via env=1.
+    Wave 30 Gate 2a SM120 A/B on DS41 E=384, M=9216, K=5120, N=768, top_k=6
+    measured -39.7 us/layer (2897.5 -> 2857.8 us, num_regs=234, 0B stack)
+    when combined with P1_GROUP_N=12, P2_GROUP_N=10, PRELOAD_FULL=0.
     """
-    return os.getenv("B12X_W4A8_L2_MULTITILE", "0").strip().lower() not in (
+    return os.getenv("B12X_W4A8_L2_MULTITILE", "1").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -100,9 +101,10 @@ def w4a8_l2_multitile_enabled() -> bool:
 def w4a8_hoist_shifts_enabled() -> bool:
     """Hoist k_half=1 ``>> 16`` scale shifts out of the W4A8 Phase 1 MMA loop.
 
-    Guarded by ``B12X_W4A8_HOIST_SHIFTS`` (default ``"1"`` in Wave 30 PF30-2).
+    Guarded by ``B12X_W4A8_HOIST_SHIFTS`` (default ``"0"`` after Wave 30 Gate 2a:
+    2863.7 us vs 2862.7 us).
     """
-    return os.getenv("B12X_W4A8_HOIST_SHIFTS", "1").strip().lower() not in (
+    return os.getenv("B12X_W4A8_HOIST_SHIFTS", "0").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -113,9 +115,10 @@ def w4a8_hoist_shifts_enabled() -> bool:
 def w4a8_preload_full_enabled() -> bool:
     """Use full ``preload_slices = stages - 1`` pipeline depth in W4A8 P1/P2 (PF30-2a).
 
-    Guarded by ``B12X_W4A8_PRELOAD_FULL`` (default ``"1"``).
+    Guarded by ``B12X_W4A8_PRELOAD_FULL`` (default ``"0"`` after Wave 30 Gate 2a:
+    raised num_regs 234 -> 252 and regressed +60.0 us/layer on SM120).
     """
-    return os.getenv("B12X_W4A8_PRELOAD_FULL", "1").strip().lower() not in (
+    return os.getenv("B12X_W4A8_PRELOAD_FULL", "0").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -126,10 +129,10 @@ def w4a8_preload_full_enabled() -> bool:
 def w4a8_a_evict_last_enabled() -> bool:
     """Issue ``.L2::evict_last`` prefetch + ``.L2::256B`` cp.async on ``packed_a`` (PF30-2c).
 
-    Guarded by ``B12X_W4A8_A_EVICT_LAST`` (default ``"1"``). Pins the shared
-    MXFP8 activation matrix in SM120 L2 across N-tiles while weights stream.
+    Guarded by ``B12X_W4A8_A_EVICT_LAST`` (default ``"0"`` after Wave 30 Gate 2a:
+    regressed +48..+63 us/layer on SM120 DS41 M=9216).
     """
-    return os.getenv("B12X_W4A8_A_EVICT_LAST", "1").strip().lower() not in (
+    return os.getenv("B12X_W4A8_A_EVICT_LAST", "0").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -171,18 +174,18 @@ _W4A8_P1_VALID_GROUP_N = (4, 6, 12)
 def w4a8_p1_group_n() -> int:
     """Return the N64 output-tile strip width for fast_m128_src W4A8 Phase 1.
 
-    Guarded by ``B12X_W4A8_P1_GROUP_N`` (valid values ``4, 6, 12``; default ``4``,
-    allowing SM120 A/B of ``6`` and ``12`` for N=768 -> 12 N64 tiles).
+    Guarded by ``B12X_W4A8_P1_GROUP_N`` (valid values ``4, 6, 12``; default ``12``
+    locked after Wave 30 Gate 2a SM120 A/B for N=768 -> 12 N64 tiles).
     """
     raw = os.getenv("B12X_W4A8_P1_GROUP_N", "").strip()
     if raw:
         try:
             val = int(raw)
         except ValueError:
-            return 4
+            return 12
         if val in _W4A8_P1_VALID_GROUP_N:
             return val
-    return 4
+    return 12
 
 
 def w4a8_pdl_enabled(device=None) -> bool:
