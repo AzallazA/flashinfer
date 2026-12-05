@@ -681,7 +681,11 @@ def plan(
 
             for launcher in launchers.values():
                 validate_cluster_residency(
-                    launcher, PAIRWISE_BLOCKS, PAIRWISE_THREADS, PAIRWISE_BLOCKS
+                    launcher,
+                    PAIRWISE_BLOCKS,
+                    PAIRWISE_THREADS,
+                    PAIRWISE_BLOCKS,
+                    device=runtime.device,
                 )
         state = _TwoShotExecutionState(query, runtime, MappingProxyType(launchers))
         retained_states = getattr(runtime, "_retained_states", None)

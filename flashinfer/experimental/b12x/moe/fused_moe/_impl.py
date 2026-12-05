@@ -34,6 +34,8 @@ from b12x._lib.intrinsics.math import align_up
 from b12x._lib.intrinsics.reference import as_grouped_scale_view, swizzle_block_scale
 from b12x._lib.utils.device import (
     current_cuda_stream,
+    effective_cooperative_sms,
+    get_active_sm_count,
     get_max_active_clusters,
     get_num_sm,
 )
@@ -8938,7 +8940,7 @@ def _w4a16_preplanned_launches(
             m=token_count,
             topk=workspace.num_topk,
             num_experts=workspace.weight_E,
-            sms=get_num_sm(workspace.device),
+            sms=get_active_sm_count(workspace.device),
         )
     )
     if (
@@ -9463,7 +9465,11 @@ def _plan_full_rotation_w4a16_launches(
 
     with torch.cuda.device(core_plan.device):
         props = torch.cuda.get_device_properties(core_plan.device)
-        sms = int(props.multi_processor_count)
+        sms = get_active_sm_count(core_plan.device)
+        w4a16_reserve_sms = int(caps.reserve_sms or 0)
+        effective_cooperative_sms(
+            core_plan.device, w4a16_reserve_sms, available_sms=sms
+        )
         max_shared_mem = int(
             getattr(
                 props,
@@ -9517,6 +9523,7 @@ def _plan_full_rotation_w4a16_launches(
                 intermediate_hadamard=core_plan.intermediate_hadamard,
                 rotation_input_dtype=rotation_input_dtype,
                 broadcast_suh=broadcast_suh,
+                reserve_sms=w4a16_reserve_sms,
             )
 
         fused_launches = tuple(
@@ -9591,7 +9598,11 @@ def _plan_projection_mixed_trellis_launches(
 
     with torch.cuda.device(core_plan.device):
         props = torch.cuda.get_device_properties(core_plan.device)
-        sms = int(props.multi_processor_count)
+        sms = get_active_sm_count(core_plan.device)
+        w4a16_reserve_sms = int(caps.reserve_sms or 0)
+        effective_cooperative_sms(
+            core_plan.device, w4a16_reserve_sms, available_sms=sms
+        )
         max_shared_mem = int(
             getattr(
                 props,
@@ -9624,6 +9635,7 @@ def _plan_projection_mixed_trellis_launches(
                     route_ids_dtype=ids_dtype,
                     broadcast_suh=broadcast_suh,
                     broadcast_svh=broadcast_svh,
+                    reserve_sms=w4a16_reserve_sms,
                 ),
             )
             for ids_dtype in (torch.int32, torch.int64)
@@ -10162,6 +10174,7 @@ def _prewarm_w4a16_planned_launches(
     w13_layout: str = "w13",
     collect_activation_amax: bool = False,
     prefill_fused_sum: bool = False,
+    reserve_sms: int = 0,
 ) -> None:
     """Resolve every W4A16 kernel shape owned by a frozen arena.
 
@@ -10212,7 +10225,8 @@ def _prewarm_w4a16_planned_launches(
         is_capturing = torch.cuda.is_current_stream_capturing()
         _rot_scales_dummy(workspace.device)
         props = torch.cuda.get_device_properties(workspace.device)
-        sms = int(props.multi_processor_count)
+        sms = get_active_sm_count(workspace.device)
+        effective_cooperative_sms(workspace.device, reserve_sms, available_sms=sms)
         max_shared_mem = int(
             getattr(props, "shared_memory_per_block_optin", _DEFAULT_MAX_SHARED_MEM)
         )
@@ -10299,6 +10313,7 @@ def _prewarm_w4a16_planned_launches(
                     intermediate_hadamard=workspace.intermediate_hadamard,
                     rotation_input_dtype=input_element_dtype,
                     broadcast_suh=broadcast_suh,
+                    reserve_sms=reserve_sms,
                 )
                 if not broadcast_suh:
                     fused_launches[fused_key] = resolved_fused
@@ -10478,6 +10493,7 @@ def _prewarm_w4a16_planned_launches(
                         intermediate_hadamard=workspace.intermediate_hadamard,
                         rotation_input_dtype=input_element_dtype,
                         broadcast_suh=broadcast_suh,
+                        reserve_sms=reserve_sms,
                     )
                     if not broadcast_suh:
                         mapped_direct_launches[direct_m] = resolved_mapped_direct
@@ -10535,6 +10551,7 @@ def _prewarm_w4a16_planned_launches(
                     w13_layout=w13_layout,
                     direct_topk_routes=True,
                     tc_decode_fused_sum=True,
+                    reserve_sms=reserve_sms,
                 )
 
         build_direct_topk = bool(
@@ -10571,6 +10588,7 @@ def _prewarm_w4a16_planned_launches(
                     scale_format=scale_format,
                     w13_layout=w13_layout,
                     direct_topk_routes=True,
+                    reserve_sms=reserve_sms,
                 )
                 for ids_dtype in (torch.int32, torch.int64):
                     for mapped in (False, True):
@@ -10843,6 +10861,7 @@ def materialize_tp_moe_arena_workspaces(
                 w13_layout=w13_layout,
                 collect_activation_amax=collect_activation_amax,
                 prefill_fused_sum=core_plan.prefill_fused_sum_fp32,
+                reserve_sms=int(caps.reserve_sms or 0),
             )
             if _B12X_TIMING:
                 prewarm_ms += (time.perf_counter() - t_prewarm0) * 1000.0
@@ -11418,22 +11437,30 @@ def _apply_dynamic_reserve_sms(
     ``effective_mac`` is measured in resident CTAs (``num_sm * blocks_per_sm``
     at full occupancy), whereas ``reserve_sms`` is measured in SMs.
     """
-    reserve_sms = int(reserve_sms)
-    num_sm = int(num_sm)
     blocks_per_sm = max(1, int(blocks_per_sm))
+    eff_sms = effective_cooperative_sms(None, reserve_sms, available_sms=int(num_sm))
     if reserve_sms == 0:
         return int(effective_mac)
-    if reserve_sms < 0 or reserve_sms >= num_sm:
-        raise ValueError(f"reserve_sms must be in [0, {num_sm}), got {reserve_sms}")
-    available_ctas = (num_sm - reserve_sms) * blocks_per_sm
+    available_ctas = eff_sms * blocks_per_sm
     return max(1, min(int(effective_mac), available_ctas))
 
 
-def _get_impl_mac(impl: str, *, routed_rows: int | None = None) -> int:
-    dev_idx = torch.cuda.current_device()
-    key = (dev_idx, impl)
+def _get_impl_mac(
+    impl: str,
+    *,
+    routed_rows: int | None = None,
+    device: torch.device | None = None,
+    stream: object | None = None,
+) -> int:
+    target_device = device if device is not None else torch.device("cuda")
+    dev_idx = (
+        target_device.index
+        if target_device.type == "cuda" and target_device.index is not None
+        else torch.cuda.current_device()
+    )
+    sm_count = get_active_sm_count(target_device, stream=stream)
+    key = (dev_idx, impl, sm_count)
     mac = _MAC_CACHE.get(key)
-    sm_count = get_num_sm(torch.device("cuda"))
     mac_limit = min(get_max_active_clusters(1), sm_count)
     override_name = f"B12X_{impl.upper()}_MAX_ACTIVE_CLUSTERS"
     if impl.startswith("dynamic"):
@@ -11463,7 +11490,7 @@ def _select_micro_mma_tiler_mn(
 ) -> tuple[int, int]:
     if os.environ.get("B12X_MOE_TILE_MN"):
         return tuple(int(x) for x in os.environ["B12X_MOE_TILE_MN"].split("x"))
-    sm_count = get_num_sm(torch.device("cuda"))
+    sm_count = get_active_sm_count(torch.device("cuda"))
     coarse_tile = (128, 128)
     if max_rows <= 32 and n <= 256:
         return (64, 128)
@@ -11503,10 +11530,18 @@ def _get_micro_kernel(
     weight_layout: str | None = None,
     trellis_bits: int = 0,
     trellis_intermediate_hadamard: bool = False,
+    reserve_sms: int = 0,
 ):
     quant_mode = _normalize_quant_mode(quant_mode)
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
-    mac = mac_override if mac_override is not None else _get_impl_mac("micro")
+    target_device = device if device is not None else torch.device("cuda")
+    eff_sms = effective_cooperative_sms(target_device, reserve_sms)
+    base_mac = (
+        mac_override
+        if mac_override is not None
+        else _get_impl_mac("micro", device=target_device)
+    )
+    mac = min(int(base_mac), int(eff_sms))
     is_w4a8 = _is_w4a8_quant_mode(quant_mode)
     scale_format = _micro_scale_format_for_quant_mode(quant_mode)
     e8m0_scale_layout = _micro_e8m0_scale_layout_for_quant_mode(quant_mode)
@@ -13135,7 +13170,7 @@ def _launch_dynamic_flat(
                 f"{physical_tiles_capacity}, selected_tile_m={selected_tile_m}, "
                 f"n={n}, routed_rows={routed_rows}, m={m}, num_topk={num_topk}"
             )
-    num_sm = get_num_sm(a.device)
+    num_sm = get_active_sm_count(a.device)
     blocks_per_sm = 1
     if not multicta_enabled:
         effective_mac = 1
@@ -14200,6 +14235,7 @@ def _launch_compact_micro_flat(
     swiglu_alpha: float,
     swiglu_beta: float,
     volatile_launch_state: bool,
+    reserve_sms: int = 0,
 ) -> None:
     quant_mode = _normalize_quant_mode(quant_mode)
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
@@ -14271,6 +14307,7 @@ def _launch_compact_micro_flat(
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
                 compile_time_phase=phase,
+                reserve_sms=reserve_sms,
             )
             split_block_dim = (
                 _DIRECT_MICRO_BLOCK_DIM // 2
@@ -14323,6 +14360,7 @@ def _launch_compact_micro_flat(
         weight_layout="trellis_t256" if w4a8_trellis else None,
         trellis_bits=trellis_bits,
         trellis_intermediate_hadamard=trellis_intermediate_hadamard,
+        reserve_sms=reserve_sms,
     )
     if not _compiled_direct_micro_accepts_block_dim(
         compiled,
@@ -14621,6 +14659,7 @@ def _tp_moe_compact_micro_launch_op(
     swiglu_alpha: float,
     swiglu_beta: float,
     volatile_launch_state: bool,
+    reserve_sms: int = 0,
 ) -> None:
     _launch_compact_micro_flat(
         barrier_count=barrier_count,
@@ -14653,6 +14692,7 @@ def _tp_moe_compact_micro_launch_op(
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
         volatile_launch_state=volatile_launch_state,
+        reserve_sms=reserve_sms,
     )
 
 
@@ -14688,6 +14728,7 @@ def _tp_moe_compact_micro_launch_fake(
     swiglu_alpha: float,
     swiglu_beta: float,
     volatile_launch_state: bool,
+    reserve_sms: int = 0,
 ) -> None:
     return None
 
@@ -14721,6 +14762,7 @@ def _launch_micro(
     swiglu_beta: float = 0.0,
     unit_scale_contract: bool = False,
     w4a8_trellis: bool = False,
+    reserve_sms: int = 0,
 ) -> None:
     del stream, unit_scale_contract
     quant_mode = _normalize_quant_mode(quant_mode)
@@ -14812,6 +14854,7 @@ def _launch_micro(
         float(swiglu_alpha),
         float(swiglu_beta),
         workspace.volatile_launch_state,
+        int(reserve_sms),
     )
 
 
@@ -15728,6 +15771,7 @@ def b12x_moe_fp4(
             swiglu_beta=swiglu_beta,
             unit_scale_contract=unit_scale_contract,
             w4a8_trellis=micro_w4a8_trellis,
+            reserve_sms=int(plan.reserve_sms or 0),
         )
     return scatter_output
 

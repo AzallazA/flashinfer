@@ -159,6 +159,8 @@ def _device_sm_count(device) -> int | None:
     if sm_count is None:
         identity = getattr(device, "identity", None)
         sm_count = getattr(identity, "sm_count", None)
+    if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
+        return None
     return sm_count
 
 
@@ -211,7 +213,7 @@ def default_config(query, device):
     )
     if tc_excludes_torch:
         n_blocks = (query.out_features + 15) // 16
-        tc_splits = _tc_split_k_candidates(query)
+        tc_splits = _tc_split_k_candidates(query, device)
         if (
             sm_count is not None
             and sm_count >= 96
@@ -254,8 +256,15 @@ def default_config(query, device):
                     eligible_splits[-1],
                 )
                 return GemvConfig(backend="tc", split_k=best_sk)
-        if 1 in tc_splits and query.max_rows > 8:
-            return GemvConfig(backend="tc", split_k=1)
+        if query.max_rows > 8:
+            # efficiency_predicates prunes backend="torch" whenever
+            # tc_excludes_torch holds regardless of sm_count.
+            # _tc_split_k_candidates returns a non-empty ascending tuple with 1
+            # first whenever present (out_features >= 497 / n_blocks >= 32 or no
+            # legal split_k > 1), so tc_splits[0] yields split_k=1 when legal and
+            # otherwise the smallest legal split_k > 1 (e.g., out_features <= 496
+            # on <96-SM / device=None).
+            return GemvConfig(backend="tc", split_k=tc_splits[0])
     if wide_lm_no_torch:
         if query.in_features % 128 == 0:
             opt_tile = (
@@ -306,11 +315,17 @@ def default_config(query, device):
     return GemvConfig(backend="simt", rows_per_tile=rows_per_tile)
 
 
-def _tc_split_k_candidates(query):
+def _tc_split_k_candidates(query, device=None):
     from ._tensor_core import TC_SPLIT_K_VALUES, tc_chunk_k
 
+    sm_count = _device_sm_count(device)
     n_blocks = (query.out_features + 15) // 16
     chunks = query.in_features // tc_chunk_k(query.in_features)
+    max_ctas = (
+        max(96, 2 * int(sm_count))
+        if (sm_count is not None and sm_count <= 64)
+        else 1024
+    )
     cands = []
     if n_blocks >= 32:
         cands.append(1)
@@ -319,7 +334,7 @@ def _tc_split_k_candidates(query):
         for sk in TC_SPLIT_K_VALUES:
             if sk == 1:
                 continue
-            if chunks % sk == 0 and min_ctas <= n_blocks * sk <= 1024:
+            if chunks % sk == 0 and min_ctas <= n_blocks * sk <= max_ctas:
                 cands.append(sk)
     if not cands:
         cands.append(1)
@@ -401,7 +416,7 @@ def _parameters(query, device):
     tc_splits = (1,)
     if _tc_eligible(query):
         backends.append("tc")
-        tc_splits = _tc_split_k_candidates(query)
+        tc_splits = _tc_split_k_candidates(query, device)
     if _prefill_eligible(query):
         backends.append("prefill")
     if _torch_eligible(query):
@@ -571,7 +586,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=27,
+    candidate_contract_version=28,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

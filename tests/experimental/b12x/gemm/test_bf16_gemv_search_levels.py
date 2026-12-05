@@ -388,3 +388,49 @@ def test_dram_split_k_floor_exempts_split_k_1_and_preserves_simt():
                 # SIMT configs remain unpruned (beats TC on 384x5120 M=6,8).
                 simt_rows = {c.rows_per_tile for c in selected if c.backend == "simt"}
                 assert {1, 2, 4, 8} <= simt_rows
+
+
+def test_low_sm_and_none_default_membership_across_tc_pruned_regime():
+    from b12x.gemm.bf16_gemv._tuning import (
+        _device_sm_count,
+        _tc_eligible,
+        _tc_split_k_candidates,
+    )
+
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx5080 = DeviceIdentity("nvidia", (12, 0), 84, "RTX 5080")
+    sm95 = DeviceIdentity("nvidia", (12, 0), 95, "SM95 Test")
+    for bad in (
+        SimpleNamespace(sm_count=0),
+        SimpleNamespace(sm_count=-1),
+        SimpleNamespace(sm_count=False),
+        SimpleNamespace(sm_count=True),
+        SimpleNamespace(sm_count="110"),
+        SimpleNamespace(identity=SimpleNamespace(sm_count=0)),
+    ):
+        assert _device_sm_count(bad) is None
+
+    devices = (None, DetectedDevice(None, None), DetectedDevice(0, gb10), gb10, rtx5080, sm95)
+    shapes = ((32, 5120), (336, 10240), (384, 5120), (496, 4096), (384, 32), (512, 2560), (4096, 2560))
+    for device in devices:
+        for n, k in shapes:
+            for rows in (8, 9, 12, 16):
+                q = replace(
+                    query(),
+                    max_rows=rows,
+                    in_features=k,
+                    out_features=n,
+                    autotune_effort="default",
+                )
+                default = TUNING.default_config(q, device)
+                TUNING.validate_config(q, default, device)
+                selected = {c for _, c in TUNING.choices(q, device)}
+                off_selected = {
+                    c for _, c in TUNING.choices(replace(q, autotune_effort="off"), device)
+                }
+                assert default in selected
+                assert off_selected == {default}
+                if _tc_eligible(q) and rows > 8:
+                    assert default == GemvConfig(
+                        backend="tc", split_k=_tc_split_k_candidates(q, device)[0]
+                    )

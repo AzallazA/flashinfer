@@ -12,7 +12,10 @@ from cutlass.base_dsl.compiler import OptLevel
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import compile as b12x_compile
 import cuda.bindings.driver as cuda
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    effective_cooperative_sms,
+)
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.quant.iq2_xs import iq2_xs_execution_lut
@@ -105,7 +108,9 @@ def compile_w4a16_fused_moe(
     small_m_occupancy: int | None = None,
     csf_inline_scales: bool = False,
     split_projections: bool = False,
+    reserve_sms: int = 0,
 ) -> W4A16FusedMoeCompileResult:
+    effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     if small_m_occupancy is None:
         small_m_occupancy = _w4a16_small_m_occupancy()
     scale_format = _normalize_scale_format(scale_format)
@@ -575,6 +580,7 @@ def compile_w4a16_fused_moe(
                 swiglu_beta=swiglu_beta,
                 w13_layout=w13_layout,
                 device=torch.device("cuda", device) if device is not None else None,
+                reserve_sms=reserve_sms,
             )
             small_m_direct_launches.append(direct)
 
@@ -587,6 +593,7 @@ def compile_w4a16_fused_moe(
                 max_m_blocks=max_m_blocks,
                 blocks_per_sm=kernel.blocks_per_sm,
                 small_m_direct_launches=tuple(small_m_direct_launches),
+                reserve_sms=int(reserve_sms),
             ),
             cached.compiled,
             *(launch.compiled for launch in small_m_direct_launches),
@@ -806,6 +813,7 @@ def compile_w4a16_fused_moe(
         broadcast_suh=bool(broadcast_suh),
         small_m_direct_launches=tuple(small_m_direct_launches),
         trellis_direct_lut=kernel.trellis_direct_lut,
+        reserve_sms=int(reserve_sms),
     )
     attach_programs(
         result, compiled, *(launch.compiled for launch in small_m_direct_launches)
@@ -1159,7 +1167,9 @@ def _w4a16_fused_persistent_grid_x(
     barrier never deadlocks. Falls back to the default for the route-pack path
     where the host cannot know route_blocks ahead of the launch.
     """
-    cap = int(sms) * int(fused.blocks_per_sm)
+    reserve_sms = int(getattr(fused, "reserve_sms", 0))
+    eff_sms = effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
+    cap = eff_sms * int(fused.blocks_per_sm)
     if (
         fused.weight_layout in BLOCK_CODECS and fused.moe_block_size == 8
     ) or _w4a16_small_m_splitk_enabled():
