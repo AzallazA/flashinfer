@@ -228,7 +228,7 @@ def _race_wide_qtile_enabled() -> bool:
     Guarded by ``B12X_DSA_INDEXER_RACE_WIDE_QTILE`` (default ``"1"``).
     """
     return os.environ.get(
-        "B12X_DSA_INDEXER_RACE_WIDE_QTILE", "1"
+        "B12X_DSA_INDEXER_RACE_WIDE_QTILE", "0"
     ).strip().lower() not in ("0", "false", "off", "no")
 
 

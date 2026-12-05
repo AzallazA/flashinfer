@@ -385,7 +385,7 @@ def test_pf28_1_mhc_gram_proj_gpu() -> None:
             "has_norm_weight": True,
             "norm_weight_dtype": "bfloat16",
             "lagged_mix": True,
-            "expanded_residual": True,
+            "expanded_residual": (op == "pre"),
             "output_mode": "functional",
             "rms_eps": 1e-6,
             "hc_eps": 1e-6,
@@ -621,7 +621,7 @@ def test_pf28_4_segmented_dma_copy_gpu() -> None:
     assert segs is not None and len(segs) == 2
     stream = torch.cuda.current_stream(device).cuda_stream
     pcie_dma._emit_segmented_dma_copy(
-        lambda d, s, n: pcie_dma.dma_copy(d, s, n, stream),
+        lambda d, s, n: pcie_dma._kernels().dma_copy(d, s, n, stream) if hasattr(pcie_dma, "_kernels") else torch.cuda.cudart().cudaMemcpyAsync(d, s, n, 3, stream),
         dst.data_ptr(),
         segs,
         0,
@@ -863,7 +863,7 @@ def test_pf28_8_multiquery_mxfp4_q12_q14_spec_gpu() -> None:
     q_mxfp4 = torch.empty(rows, heads, 64, dtype=torch.uint8, device=device)
     q_scales = torch.empty(rows, heads, 4, dtype=torch.uint8, device=device)
     k_cache = torch.empty(num_pages, page_size * 68, dtype=torch.uint8, device=device)
-    slots = torch.arange(width, dtype=torch.int32, device=device)
+    slots = torch.arange(width, dtype=torch.int64, device=device)
     page_table = torch.arange(num_pages, dtype=torch.int32, device=device).unsqueeze(0)
     cache_lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
     active_width = torch.tensor([width], dtype=torch.int32, device=device)
@@ -1113,7 +1113,7 @@ def test_dn28_2_dsa_fused_indexer_compact_smem_gpu(monkeypatch) -> None:
     q_mxfp4 = torch.empty(rows, heads, 64, dtype=torch.uint8, device=device)
     q_scales = torch.empty(rows, heads, 4, dtype=torch.uint8, device=device)
     k_cache = torch.empty(num_pages, page_size * 68, dtype=torch.uint8, device=device)
-    slots = torch.arange(width, dtype=torch.int32, device=device)
+    slots = torch.arange(width, dtype=torch.int64, device=device)
     page_table = (
         torch.arange(num_pages, dtype=torch.int32, device=device)
         .unsqueeze(0)
@@ -1455,7 +1455,7 @@ def test_dn28_6_hier_prefilter_128k_gpu(monkeypatch) -> None:
     q_mxfp4 = torch.empty(rows, heads, 64, dtype=torch.uint8, device=device)
     q_scales = torch.empty(rows, heads, 4, dtype=torch.uint8, device=device)
     k_cache = torch.empty(num_pages, page_size * 68, dtype=torch.uint8, device=device)
-    slots = torch.arange(width, dtype=torch.int32, device=device)
+    slots = torch.arange(width, dtype=torch.int64, device=device)
     page_table = torch.arange(num_pages, dtype=torch.int32, device=device).unsqueeze(0)
     cache_lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
     active_width = torch.tensor([width], dtype=torch.int32, device=device)

@@ -225,7 +225,7 @@ def _gram_proj_config(tile_m: int = 64) -> MhcConfig:
 def _gram_proj_mode(query: MhcQuery) -> str:
     raw = query.controls.get("B12X_MHC_PREFILL_FUSE_PROJ")
     if raw is None:
-        return "race"
+        return "off"
     norm = str(raw).strip().lower()
     if norm in ("", "auto", "race"):
         return "race"
