@@ -23,6 +23,7 @@ from .pcie_dcp_topk import (
 )
 from .pcie_dma import (
     PCIeDmaAllReduce as DmaAllReduce,
+    supports_segmented_all_gather,
 )
 from .pcie_oneshot import (
     PCIeOneshotAllReduce as OneshotAllReduce,
@@ -69,6 +70,7 @@ __all__ = [
     "OneshotAllReduce",
     "OneshotAllReducePool",
     "DmaAllReduce",
+    "supports_segmented_all_gather",
     "PCIeTwoShotBF16",
     "TwoShotReduceScatter",
     "DcpAllToAll",

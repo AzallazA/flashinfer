@@ -166,6 +166,39 @@ def _compile_hyperconnection(query_payload, config_payload, ordinal):
                 torch.bfloat16,
             ),
         )
+    if role == "engram_mix_blocks4":
+        block_out = ((streams + 1) * hidden) // 4
+        vectorized = (
+            hidden % native._EngramMixBlocks4._PACK_ELEMENTS == 0
+            and block_out % native._EngramMixBlocks4._PACK_ELEMENTS == 0
+        )
+        return native._compile(
+            (
+                "engram_mix_blocks4",
+                streams,
+                hidden,
+                block_out,
+                query.token_mask,
+                vectorized,
+            ),
+            native._EngramMixBlocks4(
+                streams, hidden, block_out, query.token_mask, vectorized=vectorized
+            ),
+            8,
+            device,
+            has_eps=True,
+            runtime_ints=1,
+            pointer_dtypes=(
+                torch.bfloat16,
+                torch.bfloat16,
+                torch.bfloat16,
+                torch.bfloat16,
+                torch.bfloat16,
+                torch.float32,
+                torch.bool if query.token_mask else torch.bfloat16,
+                torch.bfloat16,
+            ),
+        )
     if role in ("swiglu", "relu2", "add", "sigmoid", "head_gate"):
         dtypes = tuple(
             getattr(torch, name)
@@ -246,11 +279,16 @@ def _launcher(query, config, compiled):
                 tensors[0].shape[0] * query.streams,
                 tensors[0].stride(0),
             )
-        elif role == "engram_mix":
+        elif role in ("engram_mix", "engram_mix_blocks4"):
             runtime = lambda tensors: (tensors[0].shape[0],)
         else:
             runtime = lambda tensors: (tensors[-1].numel(),)
-        has_eps = role in ("grouped_rmsnorm", "engram_mix", "combine_norm")
+        has_eps = role in (
+            "grouped_rmsnorm",
+            "engram_mix",
+            "engram_mix_blocks4",
+            "combine_norm",
+        )
 
         def invoke(*tensors, eps=None):
             args = [native._pointer(tensor) for tensor in tensors]

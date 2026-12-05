@@ -160,14 +160,42 @@ class _DmaExecutionState:
     def run(self, inp, *, out=None):
         return self.runtime._run_prepared(inp, out=out, state=self)
 
-    def run_all_gather(self, inp, *, out=None, shard_bytes_per_rank=None):
+    def run_all_gather(self, inp, *, out=None, shard_bytes_per_rank=None, segments=None):
         return self.runtime._run_prepared_all_gather(
-            inp, out=out, state=self, shard_bytes_per_rank=shard_bytes_per_rank
+            inp,
+            out=out,
+            state=self,
+            shard_bytes_per_rank=shard_bytes_per_rank,
+            segments=segments,
         )
 
-    def run_all_gather_to_scratch(self, inp, *, shard_bytes_per_rank=None):
+    def run_all_gather_to_scratch(
+        self, inp, *, shard_bytes_per_rank=None, segments=None
+    ):
         return self.runtime._run_prepared_all_gather_to_scratch(
-            inp, state=self, shard_bytes_per_rank=shard_bytes_per_rank
+            inp,
+            state=self,
+            shard_bytes_per_rank=shard_bytes_per_rank,
+            segments=segments,
+        )
+
+    def run_all_gather_segments_to_scratch(
+        self,
+        segments,
+        *,
+        shard_shape,
+        dtype,
+        shard_bytes_per_rank=None,
+        local_view=None,
+    ):
+        return self.runtime._run_prepared_all_gather_to_scratch(
+            None,
+            state=self,
+            shard_bytes_per_rank=shard_bytes_per_rank,
+            segments=segments,
+            shard_shape=shard_shape,
+            dtype=dtype,
+            local_view=local_view,
         )
 
     def release_all_gather_scratch(self):
