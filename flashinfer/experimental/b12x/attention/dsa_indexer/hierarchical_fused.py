@@ -15,12 +15,13 @@ import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint16, Uint32
 
-from b12x._lib.intrinsics.atomics import atomic_add_global_i32
+from b12x._lib.intrinsics.atomics import atomic_add_global_i32, ld_shared_u32
 from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_u32,
     ld_global_nc_v4_u32,
+    ld_shared_v2_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
     st_global_v4_u32,
@@ -57,6 +58,9 @@ from .mxfp4 import (
     _warp_suffix_pivot_256,
     dsa_hier_prefilter_enabled,
     dsa_indexer_min_keys_per_cta,
+    dsa_indexer_page_prefetch_enabled,
+    dsa_mq_hoist_qs_enabled,
+    dsa_small_group_long_ctx_uncap_enabled,
 )
 
 
@@ -1308,6 +1312,9 @@ class MultiQueryHierarchicalMXFP4:
         launch_ctas: int = 0,
         p1_splits: int = 1,
         long_ctx_uncap: bool | None = None,
+        specialize_pool_vec_aligned: bool = False,
+        hoist_qs_scales: bool | None = None,
+        page_prefetch: bool | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -1366,12 +1373,21 @@ class MultiQueryHierarchicalMXFP4:
         self.prefilter = (
             dsa_hier_prefilter_enabled() if prefilter is None else bool(prefilter)
         )
-        from .mxfp4 import dsa_small_group_long_ctx_uncap_enabled
-
         self.long_ctx_uncap = (
             dsa_small_group_long_ctx_uncap_enabled()
             if long_ctx_uncap is None
             else bool(long_ctx_uncap)
+        )
+        self.specialize_pool_vec_aligned = bool(specialize_pool_vec_aligned)
+        self.hoist_qs_scales = (
+            dsa_mq_hoist_qs_enabled()
+            if hoist_qs_scales is None
+            else bool(hoist_qs_scales)
+        )
+        self.page_prefetch = (
+            dsa_indexer_page_prefetch_enabled()
+            if page_prefetch is None
+            else bool(page_prefetch)
         )
         self.split2_active = bool(self.split2 and self.ctas > 1)
         self.weighted_split = use_weighted
@@ -1387,6 +1403,39 @@ class MultiQueryHierarchicalMXFP4:
         self.count_stride = self.ctas + (
             self.p1_splits_active + 1 if self.p1_splits_active > 1 else 0
         )
+
+    @cute.jit
+    def _load_k_token_words(
+        self,
+        pool,
+        pool_base_ptr: Int64,
+        p_base: Int64,
+        tok: Int32,
+        byte_off: Int64,
+        lane: Int32,
+        evict_k,
+        pool_vec_aligned,
+    ):
+        if cutlass.const_expr(self.specialize_pool_vec_aligned):
+            return _load_k_token_v4(
+                pool_base_ptr + p_base + Int64(tok) * Int64(64), lane, evict_k
+            )
+        else:
+            a0 = Uint32(0)
+            a2 = Uint32(0)
+            a1 = Uint32(0)
+            a3 = Uint32(0)
+            if pool_vec_aligned:
+                a0, a2, a1, a3 = _load_k_token_v4(
+                    pool_base_ptr + p_base + Int64(tok) * Int64(64), lane, evict_k
+                )
+            else:
+                kb = p_base + Int64(tok) * Int64(64) + byte_off
+                a0 = _packed_word(pool, kb)
+                a2 = _packed_word(pool, kb + Int64(16))
+                a1 = _packed_word(pool, kb + Int64(32))
+                a3 = _packed_word(pool, kb + Int64(48))
+            return a0, a2, a1, a3
 
     @cute.jit
     def local(
@@ -1636,6 +1685,7 @@ class MultiQueryHierarchicalMXFP4:
             )
         scalars_addr = shared_ptr_to_u32(scalars.iterator)
         q_smem_addr = shared_ptr_to_u32(q_smem.iterator)
+        qs_smem_addr = shared_ptr_to_u32(qs_smem.iterator)
         blk_smem_addr = shared_ptr_to_u32(blk_smem.iterator)
 
         active_val = cutlass.max(Int32(active[0]), Int32(0))
@@ -1729,6 +1779,8 @@ class MultiQueryHierarchicalMXFP4:
         lane_is_even = (lane & Int32(1)) == Int32(0)
         lane_row = lane >> Int32(2)
         lane_w_off = lane & Int32(3)
+        q_smem_lane_addr = q_smem_addr + Uint32(lane << Int32(4))
+        qs_smem_lane_addr = qs_smem_addr + Uint32(lane_row * Int32(num_ht * 4))
         tb_shift = 5 if self.tile_blocks == 32 else 6
         tb_mask = self.tile_blocks - 1
         vecs_per_row = self.tile_blocks // 8
@@ -1875,7 +1927,14 @@ class MultiQueryHierarchicalMXFP4:
                                 | (Uint32(qs[sbase + Int64(2)]) << Uint32(16))
                                 | (Uint32(qs[sbase + Int64(3)]) << Uint32(24))
                             )
-                    qs_smem[idx] = word
+                    if cutlass.const_expr(self.hoist_qs_scales):
+                        ht_s = h >> Int32(3)
+                        lr_s = h & Int32(7)
+                        qs_smem[
+                            ql * Int32(num_ht * 8) + lr_s * Int32(num_ht) + ht_s
+                        ] = word
+                    else:
+                        qs_smem[idx] = word
                     idx += Int32(self.threads)
 
                 total_w_words = actual_q * Int32(weight_pairs_per_row)
@@ -1896,13 +1955,16 @@ class MultiQueryHierarchicalMXFP4:
 
                 cute.arch.sync_threads()
 
-                # P1: Only stream-evict K (.cs) when there is no cross-group L2
-                # reuse (num_groups <= 2) or the K-pool exceeds ~96 MiB.
-                evict_k = ((num_groups <= Int32(2)) & (max_extent > Int32(16384))) | (
-                    Int64(max_extent) * Int64(68) > Int64(96 * 1024 * 1024)
-                )
+                # P1 / DN29-4: Stream-evict K (.cs) when there is no cross-group
+                # L2 reuse (num_groups <= 2) OR the aggregate distinct-request K
+                # footprint exceeds ~96 MiB (e.g. C=16 128K = 142.6 MiB > 96 MiB).
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode != Int32(1)
+                )
+                k_pool_groups = Int64(1) if shared_page_table else Int64(num_groups)
+                evict_k = ((num_groups <= Int32(2)) & (max_extent > Int32(16384))) | (
+                    k_pool_groups * Int64(max_extent) * Int64(68)
+                    > Int64(96 * 1024 * 1024)
                 )
                 # Align K-split boundaries to 64 keys (8 blocks = 128-bit store)
                 # whenever each partition covers >= 64 keys so all dynamic splits
@@ -1944,6 +2006,28 @@ class MultiQueryHierarchicalMXFP4:
                         )
                     )
 
+                prow0_idx = Int32(0)
+                prow0_valid = cutlass.Boolean(True)
+                prow0 = Int64(0)
+                pref_p0 = Int32(-1)
+                if cutlass.const_expr(self.page_prefetch and self.page_size % 16 == 0):
+                    if not shared_page_table:
+                        prow0_idx = Int32(q_page_rows[Int32(0)])
+                        prow0_valid = (request_mode != Int32(1)) | (
+                            (prow0_idx >= Int32(0)) & (prow0_idx < num_requests)
+                        )
+                        prow0 = Int64(prow0_idx) * page_row_stride
+                    first_base_col = begin + (warp << Int32(4))
+                    first_pcol0 = first_base_col // Int32(self.page_size)
+                    if (
+                        (first_base_col < end)
+                        & prow0_valid
+                        & (first_pcol0 < page_width)
+                    ):
+                        raw_pref = Int32(pages[prow0 + Int64(first_pcol0)])
+                        if (raw_pref >= Int32(0)) & (Int64(raw_pref) < pool_pages):
+                            pref_p0 = raw_pref
+
                 trim_slot = Int32(0)
                 blk_buf = Int32(0)
                 tile_blk_vec_aligned = blk_vec_aligned & (
@@ -1968,6 +2052,8 @@ class MultiQueryHierarchicalMXFP4:
                     tok0 = col0 % Int32(self.page_size)
                     pcol1 = (base_col + Int32(8)) // Int32(self.page_size)
                     tok1 = col1 % Int32(self.page_size)
+                    cur_p0 = pref_p0
+                    next_pref_p0 = Int32(-1)
 
                     loaded_p0 = Int32(-2)
                     loaded_p1 = Int32(-2)
@@ -1988,43 +2074,42 @@ class MultiQueryHierarchicalMXFP4:
 
                     if shared_page_table:
                         if base_col < end:
-                            if pcol0 < page_width:
-                                raw_p0 = Int32(pages[Int64(pcol0)])
-                                if (raw_p0 >= Int32(0)) & (
-                                    Int64(raw_p0) < pool_pages
-                                ):
-                                    p0 = raw_p0
+                            if cutlass.const_expr(
+                                self.page_prefetch and self.page_size % 16 == 0
+                            ):
+                                p0 = cur_p0
+                            else:
+                                if pcol0 < page_width:
+                                    raw_p0 = Int32(pages[Int64(pcol0)])
+                                    if (raw_p0 >= Int32(0)) & (
+                                        Int64(raw_p0) < pool_pages
+                                    ):
+                                        p0 = raw_p0
                             if cutlass.const_expr(self.page_size % 16 == 0):
                                 p0_valid = p0 >= Int32(0)
                                 p1_valid = p0_valid
                                 if p0_valid:
                                     p0_base = Int64(p0) * pool_stride
-                                    if pool_vec_aligned:
-                                        tok0_ptr = (
-                                            pool_base_ptr
-                                            + p0_base
-                                            + Int64(tok0) * Int64(64)
-                                        )
-                                        a0_0, a2_0, a0_1, a2_1 = _load_k_token_v4(
-                                            tok0_ptr, lane, evict_k
-                                        )
-                                        a1_0, a3_0, a1_1, a3_1 = _load_k_token_v4(
-                                            tok0_ptr + Int64(512), lane, evict_k
-                                        )
-                                    else:
-                                        kb0 = (
-                                            p0_base
-                                            + Int64(tok0) * Int64(64)
-                                            + byte_off
-                                        )
-                                        a0_0 = _packed_word(pool, kb0)
-                                        a2_0 = _packed_word(pool, kb0 + Int64(16))
-                                        a0_1 = _packed_word(pool, kb0 + Int64(32))
-                                        a2_1 = _packed_word(pool, kb0 + Int64(48))
-                                        a1_0 = _packed_word(pool, kb0 + Int64(512))
-                                        a3_0 = _packed_word(pool, kb0 + Int64(528))
-                                        a1_1 = _packed_word(pool, kb0 + Int64(544))
-                                        a3_1 = _packed_word(pool, kb0 + Int64(560))
+                                    a0_0, a2_0, a0_1, a2_1 = self._load_k_token_words(
+                                        pool,
+                                        pool_base_ptr,
+                                        p0_base,
+                                        tok0,
+                                        byte_off,
+                                        lane,
+                                        evict_k,
+                                        pool_vec_aligned,
+                                    )
+                                    a1_0, a3_0, a1_1, a3_1 = self._load_k_token_words(
+                                        pool,
+                                        pool_base_ptr,
+                                        p0_base,
+                                        tok0 + Int32(8),
+                                        byte_off,
+                                        lane,
+                                        evict_k,
+                                        pool_vec_aligned,
+                                    )
                                     s_tok = tok0 + ((lane & Int32(1)) << Int32(3))
                                     sfa = _packed_word(
                                         pool,
@@ -2054,24 +2139,16 @@ class MultiQueryHierarchicalMXFP4:
                                 p1_valid = p1 >= Int32(0)
                                 if p0_valid:
                                     p0_base = Int64(p0) * pool_stride
-                                    if pool_vec_aligned:
-                                        a0_0, a2_0, a0_1, a2_1 = _load_k_token_v4(
-                                            pool_base_ptr
-                                            + p0_base
-                                            + Int64(tok0) * Int64(64),
-                                            lane,
-                                            evict_k,
-                                        )
-                                    else:
-                                        kb0 = (
-                                            p0_base
-                                            + Int64(tok0) * Int64(64)
-                                            + byte_off
-                                        )
-                                        a0_0 = _packed_word(pool, kb0)
-                                        a2_0 = _packed_word(pool, kb0 + Int64(16))
-                                        a0_1 = _packed_word(pool, kb0 + Int64(32))
-                                        a2_1 = _packed_word(pool, kb0 + Int64(48))
+                                    a0_0, a2_0, a0_1, a2_1 = self._load_k_token_words(
+                                        pool,
+                                        pool_base_ptr,
+                                        p0_base,
+                                        tok0,
+                                        byte_off,
+                                        lane,
+                                        evict_k,
+                                        pool_vec_aligned,
+                                    )
                                     if lane_is_even:
                                         sfa = _packed_word(
                                             pool,
@@ -2081,24 +2158,16 @@ class MultiQueryHierarchicalMXFP4:
                                         )
                                 if p1_valid:
                                     p1_base = Int64(p1) * pool_stride
-                                    if pool_vec_aligned:
-                                        a1_0, a3_0, a1_1, a3_1 = _load_k_token_v4(
-                                            pool_base_ptr
-                                            + p1_base
-                                            + Int64(tok1) * Int64(64),
-                                            lane,
-                                            evict_k,
-                                        )
-                                    else:
-                                        kb1 = (
-                                            p1_base
-                                            + Int64(tok1) * Int64(64)
-                                            + byte_off
-                                        )
-                                        a1_0 = _packed_word(pool, kb1)
-                                        a3_0 = _packed_word(pool, kb1 + Int64(16))
-                                        a1_1 = _packed_word(pool, kb1 + Int64(32))
-                                        a3_1 = _packed_word(pool, kb1 + Int64(48))
+                                    a1_0, a3_0, a1_1, a3_1 = self._load_k_token_words(
+                                        pool,
+                                        pool_base_ptr,
+                                        p1_base,
+                                        tok1,
+                                        byte_off,
+                                        lane,
+                                        evict_k,
+                                        pool_vec_aligned,
+                                    )
                                     if not lane_is_even:
                                         sfa = _packed_word(
                                             pool,
@@ -2107,53 +2176,96 @@ class MultiQueryHierarchicalMXFP4:
                                             + Int64(tok1) * Int64(4),
                                         )
 
+                    if cutlass.const_expr(
+                        self.page_prefetch and self.page_size % 16 == 0
+                    ):
+                        next_base_col = base_col + Int32(self.tile_keys)
+                        next_pcol0 = next_base_col // Int32(self.page_size)
+                        if (
+                            (next_base_col < end)
+                            & prow0_valid
+                            & (next_pcol0 < page_width)
+                        ):
+                            raw_next = Int32(pages[prow0 + Int64(next_pcol0)])
+                            if (raw_next >= Int32(0)) & (
+                                Int64(raw_next) < pool_pages
+                            ):
+                                next_pref_p0 = raw_next
+
                     for ql in cutlass.range(actual_q, unroll=1):
                         ext_q = Int32(q_extents[ql])
                         if (base_col < ext_q) & (base_col < end):
                             if not shared_page_table:
                                 prow_idx = Int32(q_page_rows[ql])
-                                if (last_prow < Int32(0)) | (
-                                    (prow_idx != last_prow)
-                                    & (
-                                        (page_row_stride != Int64(0))
-                                        | (request_mode == Int32(1))
-                                    )
+                                if cutlass.const_expr(
+                                    self.page_prefetch and self.page_size % 16 == 0
                                 ):
-                                    prow_valid = (request_mode != Int32(1)) | (
-                                        (prow_idx >= Int32(0))
-                                        & (prow_idx < num_requests)
-                                    )
-                                    prow = Int64(prow_idx) * page_row_stride
-                                    p0 = Int32(-1)
-                                    if prow_valid & (pcol0 < page_width):
-                                        raw_p0 = Int32(pages[prow + Int64(pcol0)])
-                                        if (raw_p0 >= Int32(0)) & (
-                                            Int64(raw_p0) < pool_pages
-                                        ):
-                                            p0 = raw_p0
-                                    if cutlass.const_expr(self.page_size % 16 != 0):
-                                        p1 = p0
-                                        if cutlass.const_expr(self.page_size == 8):
-                                            p1 = Int32(-1)
-                                            if prow_valid & (pcol1 < page_width):
-                                                raw_p1 = Int32(
-                                                    pages[prow + Int64(pcol1)]
-                                                )
-                                                if (raw_p1 >= Int32(0)) & (
-                                                    Int64(raw_p1) < pool_pages
-                                                ):
-                                                    p1 = raw_p1
-                                        elif pcol1 != pcol0:
-                                            p1 = Int32(-1)
-                                            if prow_valid & (pcol1 < page_width):
-                                                raw_p1 = Int32(
-                                                    pages[prow + Int64(pcol1)]
-                                                )
-                                                if (raw_p1 >= Int32(0)) & (
-                                                    Int64(raw_p1) < pool_pages
-                                                ):
-                                                    p1 = raw_p1
-                                    last_prow = prow_idx
+                                    if (last_prow < Int32(0)) & (prow_idx == prow0_idx):
+                                        p0 = cur_p0
+                                        last_prow = prow0_idx
+                                    elif (last_prow < Int32(0)) | (
+                                        (prow_idx != last_prow)
+                                        & (
+                                            (page_row_stride != Int64(0))
+                                            | (request_mode == Int32(1))
+                                        )
+                                    ):
+                                        prow_valid = (request_mode != Int32(1)) | (
+                                            (prow_idx >= Int32(0))
+                                            & (prow_idx < num_requests)
+                                        )
+                                        prow = Int64(prow_idx) * page_row_stride
+                                        p0 = Int32(-1)
+                                        if prow_valid & (pcol0 < page_width):
+                                            raw_p0 = Int32(pages[prow + Int64(pcol0)])
+                                            if (raw_p0 >= Int32(0)) & (
+                                                Int64(raw_p0) < pool_pages
+                                            ):
+                                                p0 = raw_p0
+                                        last_prow = prow_idx
+                                else:
+                                    if (last_prow < Int32(0)) | (
+                                        (prow_idx != last_prow)
+                                        & (
+                                            (page_row_stride != Int64(0))
+                                            | (request_mode == Int32(1))
+                                        )
+                                    ):
+                                        prow_valid = (request_mode != Int32(1)) | (
+                                            (prow_idx >= Int32(0))
+                                            & (prow_idx < num_requests)
+                                        )
+                                        prow = Int64(prow_idx) * page_row_stride
+                                        p0 = Int32(-1)
+                                        if prow_valid & (pcol0 < page_width):
+                                            raw_p0 = Int32(pages[prow + Int64(pcol0)])
+                                            if (raw_p0 >= Int32(0)) & (
+                                                Int64(raw_p0) < pool_pages
+                                            ):
+                                                p0 = raw_p0
+                                        if cutlass.const_expr(self.page_size % 16 != 0):
+                                            p1 = p0
+                                            if cutlass.const_expr(self.page_size == 8):
+                                                p1 = Int32(-1)
+                                                if prow_valid & (pcol1 < page_width):
+                                                    raw_p1 = Int32(
+                                                        pages[prow + Int64(pcol1)]
+                                                    )
+                                                    if (raw_p1 >= Int32(0)) & (
+                                                        Int64(raw_p1) < pool_pages
+                                                    ):
+                                                        p1 = raw_p1
+                                            elif pcol1 != pcol0:
+                                                p1 = Int32(-1)
+                                                if prow_valid & (pcol1 < page_width):
+                                                    raw_p1 = Int32(
+                                                        pages[prow + Int64(pcol1)]
+                                                    )
+                                                    if (raw_p1 >= Int32(0)) & (
+                                                        Int64(raw_p1) < pool_pages
+                                                    ):
+                                                        p1 = raw_p1
+                                        last_prow = prow_idx
 
                                 if cutlass.const_expr(self.page_size % 16 == 0):
                                     p0_valid = p0 >= Int32(0)
@@ -2161,52 +2273,30 @@ class MultiQueryHierarchicalMXFP4:
                                     if p0 != loaded_p0:
                                         if p0_valid:
                                             p0_base = Int64(p0) * pool_stride
-                                            if pool_vec_aligned:
-                                                tok0_ptr = (
-                                                    pool_base_ptr
-                                                    + p0_base
-                                                    + Int64(tok0) * Int64(64)
+                                            a0_0, a2_0, a0_1, a2_1 = (
+                                                self._load_k_token_words(
+                                                    pool,
+                                                    pool_base_ptr,
+                                                    p0_base,
+                                                    tok0,
+                                                    byte_off,
+                                                    lane,
+                                                    evict_k,
+                                                    pool_vec_aligned,
                                                 )
-                                                a0_0, a2_0, a0_1, a2_1 = (
-                                                    _load_k_token_v4(
-                                                        tok0_ptr, lane, evict_k
-                                                    )
+                                            )
+                                            a1_0, a3_0, a1_1, a3_1 = (
+                                                self._load_k_token_words(
+                                                    pool,
+                                                    pool_base_ptr,
+                                                    p0_base,
+                                                    tok0 + Int32(8),
+                                                    byte_off,
+                                                    lane,
+                                                    evict_k,
+                                                    pool_vec_aligned,
                                                 )
-                                                a1_0, a3_0, a1_1, a3_1 = (
-                                                    _load_k_token_v4(
-                                                        tok0_ptr + Int64(512),
-                                                        lane,
-                                                        evict_k,
-                                                    )
-                                                )
-                                            else:
-                                                kb0 = (
-                                                    p0_base
-                                                    + Int64(tok0) * Int64(64)
-                                                    + byte_off
-                                                )
-                                                a0_0 = _packed_word(pool, kb0)
-                                                a2_0 = _packed_word(
-                                                    pool, kb0 + Int64(16)
-                                                )
-                                                a0_1 = _packed_word(
-                                                    pool, kb0 + Int64(32)
-                                                )
-                                                a2_1 = _packed_word(
-                                                    pool, kb0 + Int64(48)
-                                                )
-                                                a1_0 = _packed_word(
-                                                    pool, kb0 + Int64(512)
-                                                )
-                                                a3_0 = _packed_word(
-                                                    pool, kb0 + Int64(528)
-                                                )
-                                                a1_1 = _packed_word(
-                                                    pool, kb0 + Int64(544)
-                                                )
-                                                a3_1 = _packed_word(
-                                                    pool, kb0 + Int64(560)
-                                                )
+                                            )
                                             s_tok = tok0 + (
                                                 (lane & Int32(1)) << Int32(3)
                                             )
@@ -2233,32 +2323,18 @@ class MultiQueryHierarchicalMXFP4:
                                     if p0 != loaded_p0:
                                         if p0_valid:
                                             p0_base = Int64(p0) * pool_stride
-                                            if pool_vec_aligned:
-                                                a0_0, a2_0, a0_1, a2_1 = (
-                                                    _load_k_token_v4(
-                                                        pool_base_ptr
-                                                        + p0_base
-                                                        + Int64(tok0) * Int64(64),
-                                                        lane,
-                                                        evict_k,
-                                                    )
+                                            a0_0, a2_0, a0_1, a2_1 = (
+                                                self._load_k_token_words(
+                                                    pool,
+                                                    pool_base_ptr,
+                                                    p0_base,
+                                                    tok0,
+                                                    byte_off,
+                                                    lane,
+                                                    evict_k,
+                                                    pool_vec_aligned,
                                                 )
-                                            else:
-                                                kb0 = (
-                                                    p0_base
-                                                    + Int64(tok0) * Int64(64)
-                                                    + byte_off
-                                                )
-                                                a0_0 = _packed_word(pool, kb0)
-                                                a2_0 = _packed_word(
-                                                    pool, kb0 + Int64(16)
-                                                )
-                                                a0_1 = _packed_word(
-                                                    pool, kb0 + Int64(32)
-                                                )
-                                                a2_1 = _packed_word(
-                                                    pool, kb0 + Int64(48)
-                                                )
+                                            )
                                             if lane_is_even:
                                                 sfa = _packed_word(
                                                     pool,
@@ -2277,32 +2353,18 @@ class MultiQueryHierarchicalMXFP4:
                                     if p1 != loaded_p1:
                                         if p1_valid:
                                             p1_base = Int64(p1) * pool_stride
-                                            if pool_vec_aligned:
-                                                a1_0, a3_0, a1_1, a3_1 = (
-                                                    _load_k_token_v4(
-                                                        pool_base_ptr
-                                                        + p1_base
-                                                        + Int64(tok1) * Int64(64),
-                                                        lane,
-                                                        evict_k,
-                                                    )
+                                            a1_0, a3_0, a1_1, a3_1 = (
+                                                self._load_k_token_words(
+                                                    pool,
+                                                    pool_base_ptr,
+                                                    p1_base,
+                                                    tok1,
+                                                    byte_off,
+                                                    lane,
+                                                    evict_k,
+                                                    pool_vec_aligned,
                                                 )
-                                            else:
-                                                kb1 = (
-                                                    p1_base
-                                                    + Int64(tok1) * Int64(64)
-                                                    + byte_off
-                                                )
-                                                a1_0 = _packed_word(pool, kb1)
-                                                a3_0 = _packed_word(
-                                                    pool, kb1 + Int64(16)
-                                                )
-                                                a1_1 = _packed_word(
-                                                    pool, kb1 + Int64(32)
-                                                )
-                                                a3_1 = _packed_word(
-                                                    pool, kb1 + Int64(48)
-                                                )
+                                            )
                                             if not lane_is_even:
                                                 sfa = _packed_word(
                                                     pool,
@@ -2322,13 +2384,48 @@ class MultiQueryHierarchicalMXFP4:
                             tot0 = Float32(0.0)
                             tot1 = Float32(0.0)
                             q_row_ht = ql * Int32(num_ht)
+                            sfb_vals = None
+                            if cutlass.const_expr(self.hoist_qs_scales):
+                                qs_row_addr = qs_smem_lane_addr + Uint32(
+                                    ql * Int32(num_ht * 32)
+                                )
+                                if cutlass.const_expr(num_ht == 1):
+                                    sfb_vals = (ld_shared_u32(qs_row_addr),)
+                                elif cutlass.const_expr(num_ht == 2):
+                                    sfb0, sfb1 = ld_shared_v2_u32(qs_row_addr)
+                                    sfb_vals = (sfb0, sfb1)
+                                elif cutlass.const_expr(num_ht == 4):
+                                    sfb0, sfb1, sfb2, sfb3 = ld_shared_v4_u32(
+                                        qs_row_addr
+                                    )
+                                    sfb_vals = (sfb0, sfb1, sfb2, sfb3)
+                                else:
+                                    sfb0, sfb1, sfb2, sfb3 = ld_shared_v4_u32(
+                                        qs_row_addr
+                                    )
+                                    sfb4, sfb5, sfb6, sfb7 = ld_shared_v4_u32(
+                                        qs_row_addr + Uint32(16)
+                                    )
+                                    sfb_vals = (
+                                        sfb0,
+                                        sfb1,
+                                        sfb2,
+                                        sfb3,
+                                        sfb4,
+                                        sfb5,
+                                        sfb6,
+                                        sfb7,
+                                    )
                             for head_tile in cutlass.range_constexpr(num_ht):
                                 ht_idx = q_row_ht + Int32(head_tile)
-                                q_addr = q_smem_addr + Uint32(
-                                    ((ht_idx << Int32(5)) + lane) << Int32(4)
-                                )
+                                q_addr = q_smem_lane_addr + Uint32(ht_idx << Int32(9))
                                 b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
-                                sfb = Uint32(qs_smem[(ht_idx << Int32(3)) + lane_row])
+                                if cutlass.const_expr(self.hoist_qs_scales):
+                                    sfb = sfb_vals[head_tile]
+                                else:
+                                    sfb = Uint32(
+                                        qs_smem[(ht_idx << Int32(3)) + lane_row]
+                                    )
                                 d0, d1, d2, d3 = _mxfp4_mma(
                                     Float32(0.0),
                                     Float32(0.0),
@@ -2580,6 +2677,10 @@ class MultiQueryHierarchicalMXFP4:
                                     )
                                 cute.arch.sync_threads()
                         cute.arch.sync_threads()
+                    if cutlass.const_expr(
+                        self.page_prefetch and self.page_size % 16 == 0
+                    ):
+                        pref_p0 = next_pref_p0
                     trim_slot = next_trim_slot
                     blk_buf = Int32(1) - blk_buf
                     tile += Int32(self.tile_keys)

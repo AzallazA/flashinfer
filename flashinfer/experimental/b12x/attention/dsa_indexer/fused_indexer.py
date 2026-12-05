@@ -1279,6 +1279,7 @@ def _fused_indexer_shared_storage_cls(
     compact: bool = False,
     preserve_histogram: bool = False,
     tight_layout: bool = False,
+    mxfp4_q_stage_bytes: int = 0,
 ):
     class SharedStorage:
         pass
@@ -1300,6 +1301,10 @@ def _fused_indexer_shared_storage_cls(
         # Put 1024B-aligned histogram pages first (0 B leading gap when preserved),
         # and pack 1-element dummy & scalar fields at 16B alignment (reclaiming
         # > 2.3 KiB of pure padding even with preserve_histogram=True).
+        # DN29-1: Reserve mxfp4_q_stage_bytes (2,240 B for 32 heads) for IX1
+        # Q/QS/W SMEM staging inside compact_smem_v2 (31,104 -> 33,344 B << 49,152 B),
+        # eliminating per-K-tile global Q/QS/W reloads and register spills.
+        q_bytes_n = int(mxfp4_q_stage_bytes) if int(mxfp4_q_stage_bytes) > 0 else 1
         annotations = {
             "k_page": _u8_page(histogram=True),
             "k_page_perm": _u8_page(histogram=True),
@@ -1314,7 +1319,7 @@ def _fused_indexer_shared_storage_cls(
             "carry1_values": _f32(int(topk) * selection_groups),
             "carry1_gindex": _i32(int(topk) * selection_groups),
             "mbar_ptr_k": cute.struct.MemRange[cutlass.Int64, 1],
-            "q_bytes": cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, 1], 16],
+            "q_bytes": cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, q_bytes_n], 16],
             "weights": _f32(1, align=16),
             "k_page3": _u8_page(),
             "scales": _f32(1, align=16),
@@ -2894,6 +2899,7 @@ class DSAFusedIndexerKernel:
         mxfp4_coop_residency: int = 1,
         mxfp4_compact_shared: bool = False,
         mxfp4_compact_smem_v2: bool | None = None,
+        mxfp4_pool_vec_aligned: bool = False,
         self_reset: bool | None = None,
     ):
         self_reset = bool(
@@ -2946,6 +2952,7 @@ class DSAFusedIndexerKernel:
         self.coop_resident_blocks = int(mxfp4_coop_residency) if self.mxfp4 else 1
         self.mxfp4_compact_shared = self.mxfp4 and bool(mxfp4_compact_shared)
         self.mxfp4_compact_smem_v2 = bool(mxfp4_compact_smem_v2)
+        self.mxfp4_pool_vec_aligned = bool(self.mxfp4 and mxfp4_pool_vec_aligned)
         if self.mxfp4:
             if self.radix_threads not in (512, 1024):
                 raise ValueError("MXFP4 block size must be 512 or 1024 threads")
@@ -3116,13 +3123,6 @@ class DSAFusedIndexerKernel:
         elif self.selection_groups == 4:
             self.carry_cap = 4 * (896 if self.mxfp4_score_batch_tiles == 1 else 1024)
             self.cands = 1
-        if (
-            self.selection_groups != 1
-            and self._get_shared_storage_cls().size_in_bytes() > 101376
-        ):
-            raise ValueError(
-                "private MXFP4 carries exceed the SM120 shared-memory limit"
-            )
         # In-kernel cross-CTA merge (ctas_per_group > 1): each CTA atomically
         # packs its REAL local candidates into a per-group global slab of
         # capacity ctas_per_group * topk; the last-arriving CTA radix-selects the
@@ -3191,6 +3191,27 @@ class DSAFusedIndexerKernel:
             if self.mxfp4 and self.mxfp4_merge_bits == 16
             else _COOP_STATE_WORDS
         )
+        mxfp4_num_ht = (self.num_heads_static + 7) // 8
+        mxfp4_w_pairs = (self.num_heads_static + 1) // 2
+        self.mxfp4_q_stage_bytes = (
+            (mxfp4_num_ht * 544 + mxfp4_w_pairs * 4 + 15) & ~15
+        )
+        # DN29-1: Restore IX1 Q/QS/W SMEM staging inside compact_smem_v2
+        # (2,240 B for 32 heads -> 33,344 B total, well under 49,152 B for 2 CTAs/SM)
+        # while keeping 16-bit histogram merges (which preserve 16 KiB k_page/k_page_perm)
+        # under the 49,152 B ceiling.
+        self.mxfp4_compact_q_stage = bool(
+            self.mxfp4
+            and self.mxfp4_compact_smem_v2
+            and not (self.coop_merge_possible and self.mxfp4_merge_bits == 16)
+        )
+        if (
+            self.selection_groups != 1
+            and self._get_shared_storage_cls().size_in_bytes() > 101376
+        ):
+            raise ValueError(
+                "private MXFP4 carries exceed the SM120 shared-memory limit"
+            )
 
     def merge_scratch_elements(self, num_groups: int) -> tuple[int, int]:
         """Return pack-slab and int32-state element counts for caller-owned storage."""
@@ -3224,6 +3245,9 @@ class DSAFusedIndexerKernel:
             compact=self.mxfp4_compact_shared,
             preserve_histogram=preserve_hist,
             tight_layout=self.mxfp4_compact_smem_v2,
+            mxfp4_q_stage_bytes=(
+                self.mxfp4_q_stage_bytes if self.mxfp4_compact_q_stage else 0
+            ),
         )
 
     @cute.jit
@@ -3382,6 +3406,8 @@ class DSAFusedIndexerKernel:
                     output_base=tile_start,
                     output_width=self.topk,
                     aligned_q=self.mxfp4_aligned_q,
+                    specialize_pool_vec_aligned=self.mxfp4_pool_vec_aligned,
+                    aligned_tile_start=True,
                 )
             elif tx < Int32(512):
                 column = Int64(tile_start) + Int64(tx)
@@ -3739,7 +3765,10 @@ class DSAFusedIndexerKernel:
         if cutlass.const_expr(self.vectorized_q_load):
             if q_owner != Int32(0):
                 st_shared_v4_u32(q_dst_addr, q_v0, q_v1, q_v2, q_v3)
-        elif cutlass.const_expr(self.mxfp4 and not self.mxfp4_compact_shared):
+        elif cutlass.const_expr(
+            self.mxfp4
+            and (not self.mxfp4_compact_shared or self.mxfp4_compact_q_stage)
+        ):
             # IX1: Reuse unused storage.q_bytes SMEM (zero extra SMEM bytes) to
             # stage this CTA's MXFP4 query, UE8M0 scales, and packed BF16 weights
             # once before the K-tile loop (128-bit LDS.128 per head_tile).
@@ -3857,6 +3886,8 @@ class DSAFusedIndexerKernel:
         if cutlass.const_expr(not self.mxfp4_compact_shared):
             if tx < Int32(self.padded_q_heads):
                 s_w[tx] = w_val
+            cute.arch.sync_threads()
+        elif cutlass.const_expr(self.mxfp4_compact_q_stage):
             cute.arch.sync_threads()
 
         head_tile_slot = warp_idx % Int32(self.num_q_head_tiles)
@@ -4127,6 +4158,8 @@ class DSAFusedIndexerKernel:
                         q_smem_addr=mxfp4_q_smem_addr,
                         qs_smem=mxfp4_qs_smem,
                         w_smem=mxfp4_w_smem,
+                        specialize_pool_vec_aligned=self.mxfp4_pool_vec_aligned,
+                        aligned_tile_start=True,
                     )
                 filter_live = cutoff != Float32(-float("inf"))
                 if cutlass.const_expr(self.mxfp4_share_cutoff):
@@ -4438,6 +4471,8 @@ class DSAFusedIndexerKernel:
                         q_smem_addr=mxfp4_q_smem_addr,
                         qs_smem=mxfp4_qs_smem,
                         w_smem=mxfp4_w_smem,
+                        specialize_pool_vec_aligned=self.mxfp4_pool_vec_aligned,
+                        aligned_tile_start=True,
                     )
                 if cutoff != Float32(-float("inf")):
                     cute.arch.barrier(
@@ -4686,6 +4721,8 @@ class DSAFusedIndexerKernel:
                         q_smem_addr=mxfp4_q_smem_addr,
                         qs_smem=mxfp4_qs_smem,
                         w_smem=mxfp4_w_smem,
+                        specialize_pool_vec_aligned=self.mxfp4_pool_vec_aligned,
+                        aligned_tile_start=True,
                     )
                 carry_count += count
                 if cutlass.const_expr(self.tile_schedule == "cyclic"):

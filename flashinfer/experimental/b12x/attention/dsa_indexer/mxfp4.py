@@ -623,6 +623,8 @@ class _TensorCorePagedScore:
         q_smem_addr: Uint32 | None = None,
         qs_smem: cute.Tensor | None = None,
         w_smem: cute.Tensor | None = None,
+        specialize_pool_vec_aligned: cutlass.Constexpr[bool] = False,
+        aligned_tile_start: cutlass.Constexpr[bool] = False,
     ):
         tx, _, _ = cute.arch.thread_idx()
         _, row, _ = cute.arch.block_idx()
@@ -634,11 +636,13 @@ class _TensorCorePagedScore:
         col = Int64(tile_start) + Int64(tx // 32) * Int64(16) + Int64(lane // 4)
         sfa_word = Uint32(0x7F7F7F7F)
         evict_k = cutlass.Boolean(False)
+        kb0 = Int64(0)
+        kb1 = Int64(0)
+        valid0 = cutlass.Boolean(False)
+        valid1 = cutlass.Boolean(False)
+        tot0 = Float32(0.0)
+        tot1 = Float32(0.0)
         if cutlass.const_expr(self.candidates):
-            kb = cute.make_rmem_tensor((2,), Int64)
-            valid_key = cute.make_rmem_tensor((2,), cutlass.Boolean)
-            totals = cute.make_rmem_tensor((2,), Float32)
-            totals.fill(0.0)
             selected_key_base = Int64(0)
             valid = cutlass.Boolean(False)
             # Only the 16 lanes with (lane & 2) == 0 perform candidate/page/scale
@@ -705,23 +709,16 @@ class _TensorCorePagedScore:
                             Int32(candidate_pos) if valid else Int32(-1)
                         )
             # Broadcast both key bases, valid flags, and K-scale words across the 4-lane quad.
-            for part in cutlass.range_constexpr(2):
-                address_source_lane = quad_base + Int32(part)
-                kb[part] = cute.arch.shuffle_sync(
-                    selected_key_base, address_source_lane
-                )
-                valid_key[part] = cute.arch.shuffle_sync(
-                    Int32(valid), address_source_lane
-                ) != Int32(0)
+            kb0 = cute.arch.shuffle_sync(selected_key_base, quad_base)
+            kb1 = cute.arch.shuffle_sync(selected_key_base, quad_base + Int32(1))
+            valid0 = cute.arch.shuffle_sync(Int32(valid), quad_base) != Int32(0)
+            valid1 = (
+                cute.arch.shuffle_sync(Int32(valid), quad_base + Int32(1)) != Int32(0)
+            )
             sfa_word = cute.arch.shuffle_sync(
                 sfa_word, quad_base + (lane & Int32(1))
             )
         else:
-            kb = cute.make_rmem_tensor((2,), Int64)
-            sb = cute.make_rmem_tensor((2,), Int64)
-            valid_key = cute.make_rmem_tensor((2,), cutlass.Boolean)
-            totals = cute.make_rmem_tensor((2,), Float32)
-            totals.fill(0.0)
             vis = (
                 visible_limit
                 if cutlass.const_expr(visible_limit is not None)
@@ -731,9 +728,16 @@ class _TensorCorePagedScore:
             evict_k = (rows == Int32(1)) & (limit > Int64(16384))
             warp_col0 = Int64(tile_start) + Int64(tx // 32) * Int64(16)
             tok0 = warp_col0 % Int64(self.page_size)
-            if cutlass.const_expr(self.page_size >= 16) and (
-                warp_col0 >= Int64(0)
-            ) and (tok0 <= Int64(self.page_size - 16)):
+            selected_scale_base = Int64(0)
+            selected_scale_valid = cutlass.Boolean(False)
+            if cutlass.const_expr(
+                aligned_tile_start
+                and self.page_size >= 16
+                and self.page_size % 16 == 0
+            ):
+                # DN29-1: When tile_start >= 0 is 16-aligned and page_size is a
+                # multiple of 16 (e.g. 64), every warp's 16 keys lie in a single
+                # page, so the cross-page fallback is unreachable and DCE'd.
                 page0 = warp_col0 // Int64(self.page_size)
                 page_valid = (warp_col0 < limit) and (page0 < Int64(page_width))
                 page = Int64(-1)
@@ -742,70 +746,135 @@ class _TensorCorePagedScore:
                 page_ok = page_valid and page >= Int64(0) and page < pool_pages
                 page_base = page * pool_stride
                 t0 = tok0 + Int64(lane // Int32(4))
-                kb[0] = page_base + t0 * Int64(64)
-                kb[1] = kb[0] + Int64(512)
-                sb[0] = page_base + Int64(self.page_size * 64) + t0 * Int64(4)
-                sb[1] = sb[0] + Int64(32)
-                valid_key[0] = page_ok and col < limit
-                valid_key[1] = page_ok and (col + Int64(8)) < limit
+                kb0 = page_base + t0 * Int64(64)
+                kb1 = kb0 + Int64(512)
+                valid0 = page_ok and col < limit
+                valid1 = page_ok and (col + Int64(8)) < limit
+                selected_scale_base = (
+                    page_base
+                    + Int64(self.page_size * 64)
+                    + (t0 + Int64((lane & Int32(1)) << Int32(3))) * Int64(4)
+                )
+                selected_scale_valid = (
+                    valid1 if (lane & Int32(1)) != Int32(0) else valid0
+                )
                 if cutlass.const_expr(logical_indices is not None):
                     if lane % Int32(4) == Int32(0):
-                        for part in cutlass.range_constexpr(2):
-                            li_col = col + Int64(part * 8)
-                            if li_col < Int64(width):
-                                index_offset = Int64(row) * Int64(store_width) + li_col
-                                if cutlass.const_expr(local_output):
-                                    index_offset = (
-                                        Int64(output_base) + li_col - Int64(tile_start)
-                                    )
-                                logical_indices[index_offset] = (
-                                    Int32(li_col) if valid_key[part] else Int32(-1)
-                                )
-            else:
-                for part in cutlass.range_constexpr(2):
-                    fb_col = col + Int32(part * 8)
-                    pos = fb_col
-                    valid = (
-                        fb_col < width
-                        and pos >= Int32(0)
-                        and pos < vis
-                        and pos // Int32(self.page_size) < page_width
-                    )
-                    page = Int64(-1)
-                    if valid:
-                        page = Int64(
-                            pages[
-                                Int64(row) * page_row_stride
-                                + Int64(pos // Int32(self.page_size))
-                            ]
-                        )
-                    valid = valid and page >= Int64(0) and page < pool_pages
-                    token = Int64(pos % Int32(self.page_size))
-                    valid_key[part] = valid
-                    kb[part] = page * pool_stride + token * Int64(64)
-                    sb[part] = (
-                        page * pool_stride
-                        + Int64(self.page_size * 64)
-                        + token * Int64(4)
-                    )
-                    # Selection starts after a CTA barrier, so IDs can precede their scores.
-                    if cutlass.const_expr(logical_indices is not None):
-                        if lane % Int32(4) == Int32(0) and fb_col < width:
-                            index_offset = Int64(row) * Int64(store_width) + Int64(
-                                fb_col
-                            )
+                        if col < Int64(width):
+                            index_offset = Int64(row) * Int64(store_width) + col
                             if cutlass.const_expr(local_output):
-                                index_offset = Int64(output_base) + Int64(
-                                    fb_col - tile_start
+                                index_offset = (
+                                    Int64(output_base) + col - Int64(tile_start)
                                 )
                             logical_indices[index_offset] = (
-                                Int32(pos) if valid else Int32(-1)
+                                Int32(col) if valid0 else Int32(-1)
                             )
-            selected_scale_base = sb[0]
-            selected_scale_valid = valid_key[0]
-            if lane % Int32(2) != Int32(0):
-                selected_scale_base = sb[1]
-                selected_scale_valid = valid_key[1]
+                        li_col1 = col + Int64(8)
+                        if li_col1 < Int64(width):
+                            index_offset = Int64(row) * Int64(store_width) + li_col1
+                            if cutlass.const_expr(local_output):
+                                index_offset = (
+                                    Int64(output_base) + li_col1 - Int64(tile_start)
+                                )
+                            logical_indices[index_offset] = (
+                                Int32(li_col1) if valid1 else Int32(-1)
+                            )
+            else:
+                sb0 = Int64(0)
+                sb1 = Int64(0)
+                if (
+                    cutlass.const_expr(self.page_size >= 16)
+                    and (warp_col0 >= Int64(0))
+                    and (tok0 <= Int64(self.page_size - 16))
+                ):
+                    page0 = warp_col0 // Int64(self.page_size)
+                    page_valid = (warp_col0 < limit) and (page0 < Int64(page_width))
+                    page = Int64(-1)
+                    if page_valid:
+                        page = Int64(pages[Int64(row) * page_row_stride + page0])
+                    page_ok = page_valid and page >= Int64(0) and page < pool_pages
+                    page_base = page * pool_stride
+                    t0 = tok0 + Int64(lane // Int32(4))
+                    kb0 = page_base + t0 * Int64(64)
+                    kb1 = kb0 + Int64(512)
+                    sb0 = page_base + Int64(self.page_size * 64) + t0 * Int64(4)
+                    sb1 = sb0 + Int64(32)
+                    valid0 = page_ok and col < limit
+                    valid1 = page_ok and (col + Int64(8)) < limit
+                    if cutlass.const_expr(logical_indices is not None):
+                        if lane % Int32(4) == Int32(0):
+                            if col < Int64(width):
+                                index_offset = Int64(row) * Int64(store_width) + col
+                                if cutlass.const_expr(local_output):
+                                    index_offset = (
+                                        Int64(output_base) + col - Int64(tile_start)
+                                    )
+                                logical_indices[index_offset] = (
+                                    Int32(col) if valid0 else Int32(-1)
+                                )
+                            li_col1 = col + Int64(8)
+                            if li_col1 < Int64(width):
+                                index_offset = (
+                                    Int64(row) * Int64(store_width) + li_col1
+                                )
+                                if cutlass.const_expr(local_output):
+                                    index_offset = (
+                                        Int64(output_base) + li_col1 - Int64(tile_start)
+                                    )
+                                logical_indices[index_offset] = (
+                                    Int32(li_col1) if valid1 else Int32(-1)
+                                )
+                else:
+                    for part in cutlass.range_constexpr(2):
+                        fb_col = col + Int32(part * 8)
+                        pos = fb_col
+                        valid = (
+                            fb_col < width
+                            and pos >= Int32(0)
+                            and pos < vis
+                            and pos // Int32(self.page_size) < page_width
+                        )
+                        page = Int64(-1)
+                        if valid:
+                            page = Int64(
+                                pages[
+                                    Int64(row) * page_row_stride
+                                    + Int64(pos // Int32(self.page_size))
+                                ]
+                            )
+                        valid = valid and page >= Int64(0) and page < pool_pages
+                        token = Int64(pos % Int32(self.page_size))
+                        key_off = page * pool_stride + token * Int64(64)
+                        scale_off = (
+                            page * pool_stride
+                            + Int64(self.page_size * 64)
+                            + token * Int64(4)
+                        )
+                        if cutlass.const_expr(part == 0):
+                            valid0 = valid
+                            kb0 = key_off
+                            sb0 = scale_off
+                        else:
+                            valid1 = valid
+                            kb1 = key_off
+                            sb1 = scale_off
+                        # Selection starts after a CTA barrier, so IDs can precede their scores.
+                        if cutlass.const_expr(logical_indices is not None):
+                            if lane % Int32(4) == Int32(0) and fb_col < width:
+                                index_offset = Int64(row) * Int64(store_width) + Int64(
+                                    fb_col
+                                )
+                                if cutlass.const_expr(local_output):
+                                    index_offset = Int64(output_base) + Int64(
+                                        fb_col - tile_start
+                                    )
+                                logical_indices[index_offset] = (
+                                    Int32(pos) if valid else Int32(-1)
+                                )
+                selected_scale_base = sb1 if (lane & Int32(1)) != Int32(0) else sb0
+                selected_scale_valid = (
+                    valid1 if (lane & Int32(1)) != Int32(0) else valid0
+                )
             # 16-lane K-scale load + quad shuffle halves scale global transactions.
             if ((lane & Int32(2)) == Int32(0)) and selected_scale_valid:
                 sfa_word = _packed_word(pool, selected_scale_base)
@@ -817,43 +886,54 @@ class _TensorCorePagedScore:
         # the head_tile loop: 2 x LDG.128 replaces 8 x scalar LDG.32 per key pair.
         pool_base = get_ptr_as_int64(pool, Int64(0))
         lane_col_bytes = Int64(lane % Int32(4)) * Int64(4)
-        pool_vec_aligned = ((pool_base & Int64(15)) == Int64(0)) & (
-            (pool_stride & Int64(15)) == Int64(0)
-        )
         k0_a0, k0_a2, k1_a0, k1_a2 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
         k0_a1, k0_a3, k1_a1, k1_a3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-        if pool_vec_aligned:
+        if cutlass.const_expr(specialize_pool_vec_aligned):
             k0_a0, k0_a2, k1_a0, k1_a2 = _load_k_token_v4_predicated(
-                pool_base + kb[0], valid_key[0], lane, evict_k
+                pool_base + kb0, valid0, lane, evict_k
             )
             k0_a1, k0_a3, k1_a1, k1_a3 = _load_k_token_v4_predicated(
-                pool_base + kb[1], valid_key[1], lane, evict_k
+                pool_base + kb1, valid1, lane, evict_k
             )
         else:
-            kb0 = pool_base + kb[0] + lane_col_bytes
-            kb1 = pool_base + kb[1] + lane_col_bytes
-            if valid_key[0]:
-                k0_a0 = ld_global_nc_u32(kb0)
-                k0_a2 = ld_global_nc_u32(kb0 + Int64(16))
-                k1_a0 = ld_global_nc_u32(kb0 + Int64(32))
-                k1_a2 = ld_global_nc_u32(kb0 + Int64(48))
-            if valid_key[1]:
-                k0_a1 = ld_global_nc_u32(kb1)
-                k0_a3 = ld_global_nc_u32(kb1 + Int64(16))
-                k1_a1 = ld_global_nc_u32(kb1 + Int64(32))
-                k1_a3 = ld_global_nc_u32(kb1 + Int64(48))
+            pool_vec_aligned = ((pool_base & Int64(15)) == Int64(0)) & (
+                (pool_stride & Int64(15)) == Int64(0)
+            )
+            if pool_vec_aligned:
+                k0_a0, k0_a2, k1_a0, k1_a2 = _load_k_token_v4_predicated(
+                    pool_base + kb0, valid0, lane, evict_k
+                )
+                k0_a1, k0_a3, k1_a1, k1_a3 = _load_k_token_v4_predicated(
+                    pool_base + kb1, valid1, lane, evict_k
+                )
+            else:
+                kb0_ptr = pool_base + kb0 + lane_col_bytes
+                kb1_ptr = pool_base + kb1 + lane_col_bytes
+                if valid0:
+                    k0_a0 = ld_global_nc_u32(kb0_ptr)
+                    k0_a2 = ld_global_nc_u32(kb0_ptr + Int64(16))
+                    k1_a0 = ld_global_nc_u32(kb0_ptr + Int64(32))
+                    k1_a2 = ld_global_nc_u32(kb0_ptr + Int64(48))
+                if valid1:
+                    k0_a1 = ld_global_nc_u32(kb1_ptr)
+                    k0_a3 = ld_global_nc_u32(kb1_ptr + Int64(16))
+                    k1_a1 = ld_global_nc_u32(kb1_ptr + Int64(32))
+                    k1_a3 = ld_global_nc_u32(kb1_ptr + Int64(48))
 
-        query_head_index = Int64(row) * Int64(self.heads) + Int64(lane // Int32(4))
-        qb = query_head_index * Int64(64)
-        qsb = query_head_index * Int64(4)
-        qb_ptr = get_ptr_as_int64(q, qb + lane_col_bytes)
-        qsb_ptr = get_ptr_as_int64(qs, qsb)
+        if cutlass.const_expr(q_smem_addr is not None):
+            q_smem_lane_addr = q_smem_addr + Uint32(lane << Int32(4))
+        else:
+            query_head_index = Int64(row) * Int64(self.heads) + Int64(lane // Int32(4))
+            qb = query_head_index * Int64(64)
+            qsb = query_head_index * Int64(4)
+            qb_ptr = get_ptr_as_int64(q, qb + lane_col_bytes)
+            qsb_ptr = get_ptr_as_int64(qs, qsb)
         num_weight_pairs = (self.heads + 1) // 2
         for head_tile in cutlass.range_constexpr((self.heads + 7) // 8):
             head = Int32(head_tile * 8) + lane // Int32(4)
             if cutlass.const_expr(q_smem_addr is not None):
                 b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(
-                    q_smem_addr + Uint32(((Int32(head_tile) << Int32(5)) + lane) << Int32(4))
+                    q_smem_lane_addr + Uint32(head_tile * 512)
                 )
                 sfb_word = Uint32(
                     qs_smem[(Int32(head_tile) << Int32(3)) + (lane >> Int32(2))]
@@ -945,20 +1025,12 @@ class _TensorCorePagedScore:
                     sfb,
                     scale_byte_id=kstep * 2 if hardware_scale_select else 0,
                 )
-            dots = cute.make_rmem_tensor((4,), Float32)
-            dots[0], dots[1], dots[2], dots[3] = d0, d1, d2, d3
-            packed_products = cute.make_rmem_tensor((2,), Uint32)
             if cutlass.const_expr(weight_pairs is not None):
                 weight_word = cute.arch.shuffle_sync(
                     weight_pairs, Int32(head_tile * 4) + lane % Int32(4)
                 )
-                for pair in cutlass.range_constexpr(2):
-                    packed_products[pair] = _fused_bf16_products_word(
-                        dots[pair * 2],
-                        dots[pair * 2 + 1],
-                        weight_word,
-                        fused_relu=True,
-                    )
+                pp0 = _fused_bf16_products_word(d0, d1, weight_word, fused_relu=True)
+                pp1 = _fused_bf16_products_word(d2, d3, weight_word, fused_relu=True)
             elif cutlass.const_expr(w_smem is not None):
                 w_idx = Int32(head_tile * 4) + (lane & Int32(3))
                 weight_word = Uint32(0)
@@ -966,13 +1038,8 @@ class _TensorCorePagedScore:
                     weight_word = Uint32(w_smem[w_idx])
                 elif w_idx < Int32(num_weight_pairs):
                     weight_word = Uint32(w_smem[w_idx])
-                for pair in cutlass.range_constexpr(2):
-                    packed_products[pair] = _fused_bf16_products_word(
-                        dots[pair * 2],
-                        dots[pair * 2 + 1],
-                        weight_word,
-                        fused_relu=True,
-                    )
+                pp0 = _fused_bf16_products_word(d0, d1, weight_word, fused_relu=True)
+                pp1 = _fused_bf16_products_word(d2, d3, weight_word, fused_relu=True)
             else:
                 output_head = Int32(head_tile * 8) + (lane % Int32(4)) * Int32(2)
                 w0, w1 = BFloat16(0), BFloat16(0)
@@ -991,23 +1058,16 @@ class _TensorCorePagedScore:
                             Int64(row) * Int64(self.heads)
                             + Int64(output_head + Int32(1))
                         ]
-                for pair in cutlass.range_constexpr(2):
-                    packed_products[pair] = _fused_bf16_products_packed(
-                        dots[pair * 2],
-                        dots[pair * 2 + 1],
-                        w0,
-                        w1,
-                        fused_relu=True,
-                    )
+                pp0 = _fused_bf16_products_packed(d0, d1, w0, w1, fused_relu=True)
+                pp1 = _fused_bf16_products_packed(d2, d3, w0, w1, fused_relu=True)
             # Accumulate per-lane across head_tiles, then run ONE 4-lane tree
             # reduction after the loop (-83% shuffles for 32-head DS4.1).
-            for pair in cutlass.range_constexpr(2):
-                if cutlass.const_expr(self.heads == 1):
-                    totals[pair] += u32_as_f32(packed_products[pair] << Uint32(16))
-                else:
-                    totals[pair] = _fused_bf16_pair_accumulate(
-                        totals[pair], packed_products[pair]
-                    )
+            if cutlass.const_expr(self.heads == 1):
+                tot0 += u32_as_f32(pp0 << Uint32(16))
+                tot1 += u32_as_f32(pp1 << Uint32(16))
+            else:
+                tot0 = _fused_bf16_pair_accumulate(tot0, pp0)
+                tot1 = _fused_bf16_pair_accumulate(tot1, pp1)
             if cutlass.const_expr(q_smem_addr is None and carry_query_offsets):
                 if cutlass.const_expr(not logical_query_index):
                     if cutlass.const_expr(aligned_q):
@@ -1019,22 +1079,25 @@ class _TensorCorePagedScore:
                 else:
                     query_head_index += Int64(8)
         if cutlass.const_expr(min(4, num_weight_pairs) >= 2):
-            totals[0] += cute.arch.shuffle_sync_down(totals[0], offset=1)
-            totals[1] += cute.arch.shuffle_sync_down(totals[1], offset=1)
+            tot0 += cute.arch.shuffle_sync_down(tot0, offset=1)
+            tot1 += cute.arch.shuffle_sync_down(tot1, offset=1)
         if cutlass.const_expr(min(4, num_weight_pairs) >= 3):
-            totals[0] += cute.arch.shuffle_sync_down(totals[0], offset=2)
-            totals[1] += cute.arch.shuffle_sync_down(totals[1], offset=2)
+            tot0 += cute.arch.shuffle_sync_down(tot0, offset=2)
+            tot1 += cute.arch.shuffle_sync_down(tot1, offset=2)
         if lane % Int32(4) == Int32(0):
-            for part in cutlass.range_constexpr(2):
-                out_col = col + Int32(part * 8)
-                if out_col < width:
-                    value = BFloat16(-float("inf"))
-                    if valid_key[part]:
-                        value = BFloat16(totals[part])
-                    offset = Int64(row) * Int64(store_width) + Int64(out_col)
-                    if cutlass.const_expr(local_output):
-                        offset = Int64(output_base) + Int64(out_col - tile_start)
-                    scores[offset] = value
+            if col < width:
+                value0 = BFloat16(tot0) if valid0 else BFloat16(-float("inf"))
+                offset0 = Int64(row) * Int64(store_width) + Int64(col)
+                if cutlass.const_expr(local_output):
+                    offset0 = Int64(output_base) + Int64(col - tile_start)
+                scores[offset0] = value0
+            out_col1 = col + Int32(8)
+            if out_col1 < width:
+                value1 = BFloat16(tot1) if valid1 else BFloat16(-float("inf"))
+                offset1 = Int64(row) * Int64(store_width) + Int64(out_col1)
+                if cutlass.const_expr(local_output):
+                    offset1 = Int64(output_base) + Int64(out_col1 - tile_start)
+                scores[offset1] = value1
 
     @cute.jit
     def _score_tiles_direct_register(
@@ -1655,7 +1718,7 @@ def prepare_fused_mxfp4(
             kernel,
             *args,
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.fused_indexer", 16, key
+                "attention.indexer.fused_indexer", 17, key
             ),
         )
         _check_mxfp4_cooperative_residency(kernel, launcher, num_rows=rows, num_sms=sms)
@@ -2726,7 +2789,7 @@ _MULTIQUERY_MAX_SMEM_BYTES = 101_376
 _MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 _DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA = 512
 _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP = 64
-_DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT = 65536
+_DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT = 16384
 _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP = 188
 _MAX_WEIGHTED_REQS = 64
 _WEIGHTED_REQ_SMEM_BYTES = 1040  # 3*64*4 + 68*4
@@ -2937,14 +3000,25 @@ def dsa_hier_prefilter_enabled() -> bool:
 
 
 def dsa_small_group_long_ctx_uncap_enabled() -> bool:
-    """Return True when C=1/2 long-context (>= 65536 keys) relaxes the 64-CTA cap to 188.
+    """Return True when C=1/2 contexts (>= 16384 keys) relax the 64-CTA cap to 188.
 
-    Guarded by ``B12X_DSA_SMALL_GROUP_LONG_CTX_UNCAP`` (default ``"1"``). Keeps
-    the 64-CTA cap at ``<= 32K`` so 32K C=1 never regresses, while unlocking
-    full 188-SM occupancy at 128K C=1 (``DN28-6``).
+    Guarded by ``B12X_DSA_SMALL_GROUP_LONG_CTX_UNCAP`` (default ``"1"``).
+    Unlocks full 188-SM occupancy for C1/C2 contexts >= 16K (DN28-6 / DN29-4).
     """
     return os.environ.get(
         "B12X_DSA_SMALL_GROUP_LONG_CTX_UNCAP", "1"
+    ).strip().lower() not in ("0", "false", "off", "no")
+
+
+def dsa_indexer_page_prefetch_enabled() -> bool:
+    """Return True when MultiQuery/HierPrefilter enable 1-tile page_id lookahead prefetch.
+
+    Guarded by ``B12X_DSA_INDEXER_PAGE_PREFETCH`` (default ``"1"``). Pipelines
+    the next 512-key tile's ``page_table`` lookup behind the current tile's MMA
+    loop to hide pointer-chase latency at 128K context (DN29-4).
+    """
+    return os.environ.get(
+        "B12X_DSA_INDEXER_PAGE_PREFETCH", "1"
     ).strip().lower() not in ("0", "false", "off", "no")
 
 
@@ -3074,6 +3148,7 @@ class MultiQueryFusedMXFP4:
         specialize_pool_vec_aligned: bool = False,
         hoist_qs_scales: bool | None = None,
         long_ctx_uncap: bool | None = None,
+        page_prefetch: bool | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -3146,6 +3221,11 @@ class MultiQueryFusedMXFP4:
             if long_ctx_uncap is None
             else bool(long_ctx_uncap)
         )
+        self.page_prefetch = (
+            dsa_indexer_page_prefetch_enabled()
+            if page_prefetch is None
+            else bool(page_prefetch)
+        )
 
     @cute.jit
     def _load_k_token_words(
@@ -3200,6 +3280,7 @@ class MultiQueryFusedMXFP4:
         lane_is_even,
         evict_k,
         pool_vec_aligned,
+        prefetched_p0: Int32 | None = None,
     ):
         p0 = Int32(-1)
         p1 = Int32(-1)
@@ -3215,10 +3296,15 @@ class MultiQueryFusedMXFP4:
         a3_1 = Uint32(0)
         sfa = Uint32(0x7F7F7F7F)
         if base_col < end:
-            if pcol0 < page_width:
-                raw_p0 = Int32(pages[Int64(pcol0)])
-                if (raw_p0 >= Int32(0)) & (Int64(raw_p0) < pool_pages):
-                    p0 = raw_p0
+            if cutlass.const_expr(
+                prefetched_p0 is not None and self.page_size % 16 == 0
+            ):
+                p0 = prefetched_p0
+            else:
+                if pcol0 < page_width:
+                    raw_p0 = Int32(pages[Int64(pcol0)])
+                    if (raw_p0 >= Int32(0)) & (Int64(raw_p0) < pool_pages):
+                        p0 = raw_p0
             if cutlass.const_expr(self.page_size % 16 == 0):
                 p0_valid = p0 >= Int32(0)
                 p1_valid = p0_valid
@@ -3789,14 +3875,18 @@ class MultiQueryFusedMXFP4:
 
                 cute.arch.sync_threads()
 
-                # P1: Only stream-evict K (.cs) when there is no cross-group L2
-                # reuse (num_groups <= 2) or the K-pool exceeds ~96 MiB of SM120's
-                # 128 MiB L2 cache (512K = 35.6 MiB fits 3.6x in L2!).
-                evict_k = ((num_groups <= Int32(2)) & (max_extent > Int32(16384))) | (
-                    Int64(max_extent) * Int64(68) > Int64(96 * 1024 * 1024)
-                )
+                # P1 / DN29-4: Stream-evict K (.cs) when there is no cross-group
+                # L2 reuse (num_groups <= 2) OR the aggregate distinct-request K
+                # footprint exceeds ~96 MiB of SM120's 128 MiB L2 cache
+                # (e.g. C=16 128K = 16 * 8.9 MiB = 142.6 MiB > 96 MiB, while
+                # shared-page-table prefill keeps k_pool_groups=1 for L2 reuse).
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode != Int32(1)
+                )
+                k_pool_groups = Int64(1) if shared_page_table else Int64(num_groups)
+                evict_k = ((num_groups <= Int32(2)) & (max_extent > Int32(16384))) | (
+                    k_pool_groups * Int64(max_extent) * Int64(68)
+                    > Int64(96 * 1024 * 1024)
                 )
                 total_tiles16 = (max_extent + Int32(15)) // Int32(16)
                 begin = Int32(
@@ -3814,6 +3904,28 @@ class MultiQueryFusedMXFP4:
                         * Int64(16),
                     )
                 )
+
+                prow0_idx = Int32(0)
+                prow0_valid = cutlass.Boolean(True)
+                prow0 = Int64(0)
+                pref_p0 = Int32(-1)
+                if cutlass.const_expr(self.page_prefetch and self.page_size % 16 == 0):
+                    if not shared_page_table:
+                        prow0_idx = Int32(q_page_rows[Int32(0)])
+                        prow0_valid = (request_mode != Int32(1)) | (
+                            (prow0_idx >= Int32(0)) & (prow0_idx < num_requests)
+                        )
+                        prow0 = Int64(prow0_idx) * page_row_stride
+                    first_base_col = begin + (warp << Int32(4))
+                    first_pcol0 = first_base_col // Int32(self.page_size)
+                    if (
+                        (first_base_col < end)
+                        & prow0_valid
+                        & (first_pcol0 < page_width)
+                    ):
+                        raw_pref = Int32(pages[prow0 + Int64(first_pcol0)])
+                        if (raw_pref >= Int32(0)) & (Int64(raw_pref) < pool_pages):
+                            pref_p0 = raw_pref
 
                 trim_slot = Int32(0)
                 tile = begin
@@ -3834,6 +3946,8 @@ class MultiQueryFusedMXFP4:
                     tok0 = col0 % Int32(self.page_size)
                     pcol1 = (base_col + Int32(8)) // Int32(self.page_size)
                     tok1 = col1 % Int32(self.page_size)
+                    cur_p0 = pref_p0
+                    next_pref_p0 = Int32(-1)
 
                     loaded_p0 = Int32(-2)
                     loaded_p1 = Int32(-2)
@@ -3888,6 +4002,13 @@ class MultiQueryFusedMXFP4:
                             lane_is_even,
                             evict_k,
                             pool_vec_aligned,
+                            prefetched_p0=(
+                                cur_p0
+                                if cutlass.const_expr(
+                                    self.page_prefetch and self.page_size % 16 == 0
+                                )
+                                else None
+                            ),
                         )
                     elif shared_page_table:
                         (
@@ -3920,7 +4041,30 @@ class MultiQueryFusedMXFP4:
                             lane_is_even,
                             evict_k,
                             pool_vec_aligned,
+                            prefetched_p0=(
+                                cur_p0
+                                if cutlass.const_expr(
+                                    self.page_prefetch and self.page_size % 16 == 0
+                                )
+                                else None
+                            ),
                         )
+
+                    if cutlass.const_expr(
+                        self.page_prefetch and self.page_size % 16 == 0
+                    ):
+                        next_base_col = base_col + Int32(self.tile_keys)
+                        next_pcol0 = next_base_col // Int32(self.page_size)
+                        if (
+                            (next_base_col < end)
+                            & prow0_valid
+                            & (next_pcol0 < page_width)
+                        ):
+                            raw_next = Int32(pages[prow0 + Int64(next_pcol0)])
+                            if (raw_next >= Int32(0)) & (
+                                Int64(raw_next) < pool_pages
+                            ):
+                                next_pref_p0 = raw_next
 
                     for ql in cutlass.range(actual_q, unroll=1):
                         ext_q = Int32(q_extents[ql])
@@ -3930,48 +4074,89 @@ class MultiQueryFusedMXFP4:
                             ):
                                 if not shared_page_table:
                                     prow_idx = Int32(q_page_rows[ql])
-                                    if (last_prow < Int32(0)) | (
-                                        (prow_idx != last_prow)
-                                        & (
-                                            (page_row_stride != Int64(0))
-                                            | (request_mode == Int32(1))
-                                        )
+                                    if cutlass.const_expr(
+                                        self.page_prefetch and self.page_size % 16 == 0
                                     ):
-                                        prow_valid = (request_mode != Int32(1)) | (
-                                            (prow_idx >= Int32(0))
-                                            & (prow_idx < num_requests)
-                                        )
-                                        prow = Int64(prow_idx) * page_row_stride
-                                        p0 = Int32(-1)
-                                        if prow_valid & (pcol0 < page_width):
-                                            raw_p0 = Int32(pages[prow + Int64(pcol0)])
-                                            if (raw_p0 >= Int32(0)) & (
-                                                Int64(raw_p0) < pool_pages
+                                        if (last_prow < Int32(0)) & (
+                                            prow_idx == prow0_idx
+                                        ):
+                                            p0 = cur_p0
+                                            last_prow = prow0_idx
+                                        elif (last_prow < Int32(0)) | (
+                                            (prow_idx != last_prow)
+                                            & (
+                                                (page_row_stride != Int64(0))
+                                                | (request_mode == Int32(1))
+                                            )
+                                        ):
+                                            prow_valid = (request_mode != Int32(1)) | (
+                                                (prow_idx >= Int32(0))
+                                                & (prow_idx < num_requests)
+                                            )
+                                            prow = Int64(prow_idx) * page_row_stride
+                                            p0 = Int32(-1)
+                                            if prow_valid & (pcol0 < page_width):
+                                                raw_p0 = Int32(
+                                                    pages[prow + Int64(pcol0)]
+                                                )
+                                                if (raw_p0 >= Int32(0)) & (
+                                                    Int64(raw_p0) < pool_pages
+                                                ):
+                                                    p0 = raw_p0
+                                            last_prow = prow_idx
+                                    else:
+                                        if (last_prow < Int32(0)) | (
+                                            (prow_idx != last_prow)
+                                            & (
+                                                (page_row_stride != Int64(0))
+                                                | (request_mode == Int32(1))
+                                            )
+                                        ):
+                                            prow_valid = (request_mode != Int32(1)) | (
+                                                (prow_idx >= Int32(0))
+                                                & (prow_idx < num_requests)
+                                            )
+                                            prow = Int64(prow_idx) * page_row_stride
+                                            p0 = Int32(-1)
+                                            if prow_valid & (pcol0 < page_width):
+                                                raw_p0 = Int32(
+                                                    pages[prow + Int64(pcol0)]
+                                                )
+                                                if (raw_p0 >= Int32(0)) & (
+                                                    Int64(raw_p0) < pool_pages
+                                                ):
+                                                    p0 = raw_p0
+                                            if cutlass.const_expr(
+                                                self.page_size % 16 != 0
                                             ):
-                                                p0 = raw_p0
-                                        if cutlass.const_expr(self.page_size % 16 != 0):
-                                            p1 = p0
-                                            if cutlass.const_expr(self.page_size == 8):
-                                                p1 = Int32(-1)
-                                                if prow_valid & (pcol1 < page_width):
-                                                    raw_p1 = Int32(
-                                                        pages[prow + Int64(pcol1)]
-                                                    )
-                                                    if (raw_p1 >= Int32(0)) & (
-                                                        Int64(raw_p1) < pool_pages
+                                                p1 = p0
+                                                if cutlass.const_expr(
+                                                    self.page_size == 8
+                                                ):
+                                                    p1 = Int32(-1)
+                                                    if prow_valid & (
+                                                        pcol1 < page_width
                                                     ):
-                                                        p1 = raw_p1
-                                            elif pcol1 != pcol0:
-                                                p1 = Int32(-1)
-                                                if prow_valid & (pcol1 < page_width):
-                                                    raw_p1 = Int32(
-                                                        pages[prow + Int64(pcol1)]
-                                                    )
-                                                    if (raw_p1 >= Int32(0)) & (
-                                                        Int64(raw_p1) < pool_pages
+                                                        raw_p1 = Int32(
+                                                            pages[prow + Int64(pcol1)]
+                                                        )
+                                                        if (raw_p1 >= Int32(0)) & (
+                                                            Int64(raw_p1) < pool_pages
+                                                        ):
+                                                            p1 = raw_p1
+                                                elif pcol1 != pcol0:
+                                                    p1 = Int32(-1)
+                                                    if prow_valid & (
+                                                        pcol1 < page_width
                                                     ):
-                                                        p1 = raw_p1
-                                        last_prow = prow_idx
+                                                        raw_p1 = Int32(
+                                                            pages[prow + Int64(pcol1)]
+                                                        )
+                                                        if (raw_p1 >= Int32(0)) & (
+                                                            Int64(raw_p1) < pool_pages
+                                                        ):
+                                                            p1 = raw_p1
+                                            last_prow = prow_idx
 
                                     if cutlass.const_expr(self.page_size % 16 == 0):
                                         p0_valid = p0 >= Int32(0)
@@ -4281,6 +4466,10 @@ class MultiQueryFusedMXFP4:
                                     )
                                 cute.arch.sync_threads()
                         cute.arch.sync_threads()
+                    if cutlass.const_expr(
+                        self.page_prefetch and self.page_size % 16 == 0
+                    ):
+                        pref_p0 = next_pref_p0
                     trim_slot = next_trim_slot
                     tile += Int32(self.tile_keys)
 

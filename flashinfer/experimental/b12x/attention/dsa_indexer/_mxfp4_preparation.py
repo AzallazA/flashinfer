@@ -196,6 +196,7 @@ def resolve_fused_mxfp4_kwargs(query, config, device):
         mxfp4_score_passes=fused.mxfp4_score_passes,
         mxfp4_coop_residency=fused.mxfp4_coop_residency,
         mxfp4_compact_shared=fused.mxfp4_compact_shared,
+        mxfp4_pool_vec_aligned=_query_pool_vec_aligned(query),
     )
 
 
@@ -828,17 +829,24 @@ def _compile_multiquery_dense(
     specialize_shared_page_table: bool = False,
     specialize_pool_vec_aligned: bool = False,
     hoist_qs_scales: bool = True,
+    page_prefetch: bool | None = None,
 ):
     from .mxfp4 import (
         MultiQueryFusedMXFP4,
         dsa_hier_prefilter_enabled,
         dsa_indexer_min_keys_per_cta,
+        dsa_indexer_page_prefetch_enabled,
         dsa_small_group_long_ctx_uncap_enabled,
     )
 
     min_keys_per_cta = dsa_indexer_min_keys_per_cta()
     prefilter = dsa_hier_prefilter_enabled()
     long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
+    eff_page_prefetch = (
+        dsa_indexer_page_prefetch_enabled()
+        if page_prefetch is None
+        else bool(page_prefetch)
+    )
     obj = MultiQueryFusedMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -854,6 +862,7 @@ def _compile_multiquery_dense(
         specialize_pool_vec_aligned=specialize_pool_vec_aligned,
         hoist_qs_scales=hoist_qs_scales,
         long_ctx_uncap=long_ctx_uncap,
+        page_prefetch=eff_page_prefetch,
     )
     dtypes = (
         Uint8,
@@ -885,6 +894,7 @@ def _compile_multiquery_dense(
         bool(obj.specialize_pool_vec_aligned),
         bool(obj.hoist_qs_scales),
         bool(obj.long_ctx_uncap),
+        bool(obj.page_prefetch),
     )
     merge_spec_key = (*base_key, bool(prefilter), int(obj.merge_splits_active))
     local = b12x_compile(
@@ -900,7 +910,7 @@ def _compile_multiquery_dense(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 18, local_spec_key
+            "attention.indexer.mxfp4_multiquery_local", 19, local_spec_key
         ),
     )
     merge = None
@@ -927,6 +937,9 @@ def _compile_multiquery_hierarchical(
     weighted_split: bool = False,
     launch_ctas: int = 0,
     p1_splits: int = 1,
+    specialize_pool_vec_aligned: bool = False,
+    hoist_qs_scales: bool = True,
+    page_prefetch: bool | None = None,
 ):
     from .hierarchical_fused import (
         MultiQueryHierarchicalMXFP4,
@@ -936,6 +949,7 @@ def _compile_multiquery_hierarchical(
     )
     from .mxfp4 import (
         dsa_indexer_min_keys_per_cta,
+        dsa_indexer_page_prefetch_enabled,
         dsa_small_group_long_ctx_uncap_enabled,
     )
 
@@ -944,6 +958,11 @@ def _compile_multiquery_hierarchical(
     ballot_emit = dsa_hier_merge_ballot_emit_enabled()
     prefilter = dsa_hier_prefilter_enabled()
     long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
+    eff_page_prefetch = (
+        dsa_indexer_page_prefetch_enabled()
+        if page_prefetch is None
+        else bool(page_prefetch)
+    )
     obj = MultiQueryHierarchicalMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -958,6 +977,9 @@ def _compile_multiquery_hierarchical(
         launch_ctas=launch_ctas,
         p1_splits=p1_splits,
         long_ctx_uncap=long_ctx_uncap,
+        specialize_pool_vec_aligned=specialize_pool_vec_aligned,
+        hoist_qs_scales=hoist_qs_scales,
+        page_prefetch=eff_page_prefetch,
     )
     dtypes = (
         Uint8,
@@ -987,6 +1009,9 @@ def _compile_multiquery_hierarchical(
         int(obj.launch_ctas),
         int(obj.p1_splits_active),
         bool(obj.long_ctx_uncap),
+        bool(obj.specialize_pool_vec_aligned),
+        bool(obj.hoist_qs_scales),
+        bool(obj.page_prefetch),
     )
     merge_spec_key = (
         *base_key,
@@ -1009,7 +1034,7 @@ def _compile_multiquery_hierarchical(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 19, local_spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 20, local_spec_key
         ),
     )
     merge_expand = b12x_compile(
@@ -1099,6 +1124,7 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
     from .mxfp4 import (
         dsa_hier_prefilter_enabled,
         dsa_indexer_min_keys_per_cta,
+        dsa_indexer_page_prefetch_enabled,
         dsa_mq_hoist_qs_enabled,
         dsa_mq_merge_split_enabled,
         dsa_mq_specialize_enabled,
@@ -1120,6 +1146,7 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_mq_hoist_qs_enabled(),
         dsa_fused_indexer_compact_smem_enabled(),
         dsa_small_group_long_ctx_uncap_enabled(),
+        dsa_indexer_page_prefetch_enabled(),
     )
 
 
@@ -1132,6 +1159,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     from .mxfp4 import (
         _compile,
         _FusedStateReset,
+        dsa_indexer_page_prefetch_enabled,
         dsa_mq_hoist_qs_enabled,
         dsa_mq_specialize_enabled,
     )
@@ -1173,6 +1201,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     mq_spec_shared_pt = False
     mq_spec_pool_aligned = bool(mq_spec_enabled and _query_pool_vec_aligned(query))
     mq_hoist_qs = bool(dsa_mq_hoist_qs_enabled())
+    mq_page_prefetch = bool(dsa_indexer_page_prefetch_enabled())
     facts = FrozenMapping(
         {
             "constructor": FrozenMapping(kwargs),
@@ -1186,6 +1215,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 mq_spec_pool_aligned,
                 mq_hoist_qs,
             ),
+            "page_prefetch": mq_page_prefetch,
             "compact_smem_v2": dsa_fused_indexer_compact_smem_enabled(),
             "use_pdl": use_pdl,
         }
@@ -1205,6 +1235,9 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     weighted_split=weighted_split,
                     launch_ctas=launch_ctas,
                     p1_splits=p1_splits,
+                    specialize_pool_vec_aligned=mq_spec_pool_aligned,
+                    hoist_qs_scales=mq_hoist_qs,
+                    page_prefetch=mq_page_prefetch,
                 )
             else:
                 local, merge = _compile_hierarchical(query, config, facts)
@@ -1224,6 +1257,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 specialize_shared_page_table=mq_spec_shared_pt,
                 specialize_pool_vec_aligned=mq_spec_pool_aligned,
                 hoist_qs_scales=mq_hoist_qs,
+                page_prefetch=mq_page_prefetch,
             )
         else:
             from .kernel import _to_kernel_tensor
@@ -1269,7 +1303,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     values, runtime.scratch, width, config.mxfp4.ordered_output
                 ),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.indexer.fused_indexer", 14, (facts.to_dict(),)
+                    "attention.indexer.fused_indexer", 15, (facts.to_dict(),)
                 ),
             )
             if kernel.merge_in_kernel and not kernel.self_reset:
@@ -1463,6 +1497,18 @@ class MXFP4PreparedState:
         merge_args = sort_tensors = None
         if self.caps.candidate_topk_blocks:
             if self.multiquery_hierarchical is not None:
+                mq_spec = self.programs.facts.get("multiquery_specialize")
+                if mq_spec is not None:
+                    _, spec_pool_aligned, _ = mq_spec
+                    if spec_pool_aligned and not hasattr(index_k_cache, "fake_mode"):
+                        if (
+                            index_k_cache.data_ptr() % 16 != 0
+                            or index_k_cache.stride(0) % 16 != 0
+                        ):
+                            raise ValueError(
+                                "pool_vec_aligned-specialized MultiQuery Hierarchical MXFP4 "
+                                "plan requires 16-byte aligned index_k_cache base pointer and page stride"
+                            )
                 eff_ctas = (
                     self.multiquery_dispatch[0]
                     if self.multiquery_dispatch is not None
@@ -1522,6 +1568,20 @@ class MXFP4PreparedState:
                 raise ValueError(
                     "explicit request mapping requires the multi-query MXFP4 path"
                 )
+            ctor_facts = self.programs.facts.get("constructor")
+            if (
+                ctor_facts is not None
+                and ctor_facts.get("mxfp4_pool_vec_aligned")
+                and not hasattr(index_k_cache, "fake_mode")
+            ):
+                if (
+                    index_k_cache.data_ptr() % 16 != 0
+                    or index_k_cache.stride(0) % 16 != 0
+                ):
+                    raise ValueError(
+                        "pool_vec_aligned-specialized DSAFusedIndexer plan requires "
+                        "16-byte aligned index_k_cache base pointer and page stride"
+                    )
             args = _ordinary_arguments(
                 values, runtime.scratch, runtime.score_width, fused.ordered_output
             )
