@@ -34,6 +34,7 @@ from .fused_indexer import _mxfp4_order_small_output, _mxfp4_radix_select
 from .mxfp4 import (
     _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP,
     _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP,
+    _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP_2CTA,
     _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT,
     _MAX_WEIGHTED_REQS,
     _WEIGHTED_REQ_SMEM_BYTES,
@@ -1240,11 +1241,18 @@ def _multiquery_hierarchical_carry_cap(
     eff_threads = _multiquery_hierarchical_threads(q_tile, threads)
     if eff_threads == 512:
         if int(heads) <= 32:
+            # DN30-3: 512t decode 2-CTA/SM keeps SMEM <= 49,152 B:
+            #   q_tile<=5: carry_cap=928 (q4=36,016 B, q5=43,984 B <= 49,152 B)
+            #   q_tile==6: carry_cap=832 (48,496 B <= 49,152 B)
+            if int(q_tile) <= 5:
+                return 928
+            if int(q_tile) == 6:
+                return 832
             if int(q_tile) == 12:
                 return 928
             if int(q_tile) == 13:
                 return 832
-        return 768 if int(q_tile) >= 12 else 1024
+        return 768 if int(q_tile) >= 12 else (832 if int(q_tile) == 6 else 928)
     if int(q_tile) >= 11:
         # With double-buffered blk_smem (2,816 B), carry_cap=1064 fits in 101,040 B
         # <= 101,376 B and provides 40 headroom slots (vs 0 at 1024).
@@ -1839,7 +1847,9 @@ class MultiQueryHierarchicalMXFP4:
                                         _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT
                                     ):
                                         small_cap = Int32(
-                                            _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
+                                            _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP_2CTA
+                                            if cutlass.const_expr(self.threads == 512)
+                                            else _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
                                         )
                                 eff_cap = cutlass.min(eff_cap, small_cap)
                         eff_ctas = cutlass.max(
@@ -1860,7 +1870,9 @@ class MultiQueryHierarchicalMXFP4:
                                     _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT
                                 ):
                                     small_cap = Int32(
-                                        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
+                                        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP_2CTA
+                                        if cutlass.const_expr(self.threads == 512)
+                                        else _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
                                     )
                             eff_cap = cutlass.min(eff_cap, small_cap)
                     eff_ctas = cutlass.max(

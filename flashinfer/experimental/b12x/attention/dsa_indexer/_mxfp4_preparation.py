@@ -300,6 +300,7 @@ def _multiquery_dense_spec(query, config, device):
         default_ctas,
         default_fused_config,
         multiquery_ctas,
+        multiquery_decode_512t_2cta,
         multiquery_q_tile,
     )
 
@@ -322,15 +323,25 @@ def _multiquery_dense_spec(query, config, device):
             request_aligned=req_aligned,
         )
     )
-    if fused.ctas_per_row == default_ctas(
+    if q_tile >= 16:
+        ctas = 1
+    elif fused.ctas_per_row == default_ctas(
         query.max_q_rows, width, device.identity.sm_count
     ):
+        two_cta = multiquery_decode_512t_2cta(
+            query.max_q_rows,
+            width,
+            q_tile,
+            query.num_q_heads,
+            device.identity.sm_count,
+        )
         ctas = multiquery_ctas(
             query.max_q_rows,
             width,
             device.identity.sm_count,
             q_tile,
             num_groups=num_requests if req_aligned and q_tile <= 6 else None,
+            two_cta_per_sm=two_cta,
         )
     else:
         ctas = max(1, min((width + 255) // 256, fused.ctas_per_row))
@@ -356,7 +367,12 @@ def _multiquery_hierarchical_spec(query, config, device):
         query.max_q_rows * max_blocks > _MAX_MQ_HIER_BLOCK_ELEMENTS
     ):
         return None
-    from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
+    from ._mxfp4_tuning import (
+        default_ctas,
+        multiquery_ctas,
+        multiquery_decode_512t_2cta,
+        multiquery_q_tile,
+    )
 
     num_requests = _query_num_requests(query)
     req_aligned = _query_request_aligned(query)
@@ -377,6 +393,13 @@ def _multiquery_hierarchical_spec(query, config, device):
     if fused.ctas_per_row == default_ctas(
         query.max_q_rows, width, device.identity.sm_count
     ):
+        two_cta = multiquery_decode_512t_2cta(
+            query.max_q_rows,
+            width,
+            q_tile,
+            query.num_q_heads,
+            device.identity.sm_count,
+        )
         ctas = multiquery_ctas(
             query.max_q_rows,
             width,
@@ -384,6 +407,7 @@ def _multiquery_hierarchical_spec(query, config, device):
             q_tile,
             hierarchical=True,
             num_groups=num_requests if req_aligned and q_tile <= 6 else None,
+            two_cta_per_sm=two_cta,
         )
     else:
         ctas = max(1, min((width + 255) // 256, fused.ctas_per_row))
@@ -413,9 +437,18 @@ def _multiquery_dispatch_plan(
         weighted_multiquery_grid,
     )
 
+    from ._mxfp4_tuning import multiquery_decode_512t_2cta
+
     width = query.max_page_table_width * query.page_size
     num_requests = _query_num_requests(query)
     req_aligned = _query_request_aligned(query)
+    two_cta = multiquery_decode_512t_2cta(
+        query.max_q_rows,
+        width,
+        q_tile,
+        query.num_q_heads,
+        device.identity.sm_count,
+    )
     weighted_split = False
     eff_ctas = int(base_ctas)
     launch_ctas = 0
@@ -427,6 +460,7 @@ def _multiquery_dispatch_plan(
             q_tile,
             num_requests,
             base_ctas,
+            two_cta_per_sm=two_cta,
         )
     if not hierarchical:
         merge_splits = multiquery_merge_splits(
@@ -501,7 +535,7 @@ def workspace_layout(caps, query, config, device):
             shapes = {
                 name: (shape, dtype)
                 for name, (dtype, shape) in multiquery_scratch_shapes(
-                    rows, eff_ctas, merge_splits=merge_splits
+                    rows, eff_ctas, merge_splits=merge_splits, q_tile=q_tile
                 ).items()
             }
         else:
@@ -823,6 +857,7 @@ def _compile_multiquery_dense(
     facts,
     *,
     use_pdl: bool = False,
+    threads: int | None = None,
     weighted_split: bool = False,
     launch_ctas: int = 0,
     merge_splits: int = 1,
@@ -853,6 +888,7 @@ def _compile_multiquery_dense(
         ctas,
         q_tile,
         use_pdl=use_pdl,
+        threads=threads,
         min_keys_per_cta=min_keys_per_cta,
         prefilter=prefilter,
         weighted_split=weighted_split,
@@ -886,6 +922,8 @@ def _compile_multiquery_dense(
     base_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
     local_spec_key = (
         *base_key,
+        int(obj.threads),
+        bool(obj.l2_carry),
         int(min_keys_per_cta),
         bool(obj.weighted_split),
         int(obj.launch_ctas),
@@ -910,7 +948,7 @@ def _compile_multiquery_dense(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 19, local_spec_key
+            "attention.indexer.mxfp4_multiquery_local", 20, local_spec_key
         ),
     )
     merge = None
@@ -934,6 +972,7 @@ def _compile_multiquery_hierarchical(
     facts,
     *,
     use_pdl: bool = False,
+    threads: int | None = None,
     weighted_split: bool = False,
     launch_ctas: int = 0,
     p1_splits: int = 1,
@@ -969,6 +1008,7 @@ def _compile_multiquery_hierarchical(
         ctas,
         q_tile,
         use_pdl=use_pdl,
+        threads=threads,
         min_keys_per_cta=min_keys_per_cta,
         split2=split2,
         ballot_emit=ballot_emit,
@@ -1004,6 +1044,7 @@ def _compile_multiquery_hierarchical(
     base_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
     local_spec_key = (
         *base_key,
+        int(obj.threads),
         int(min_keys_per_cta),
         bool(obj.weighted_split),
         int(obj.launch_ctas),
@@ -1122,6 +1163,7 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_hier_merge_split2_enabled,
     )
     from .mxfp4 import (
+        dsa_decode_512t_2cta_enabled,
         dsa_hier_prefilter_enabled,
         dsa_indexer_min_keys_per_cta,
         dsa_indexer_page_prefetch_enabled,
@@ -1147,6 +1189,7 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_fused_indexer_compact_smem_enabled(),
         dsa_small_group_long_ctx_uncap_enabled(),
         dsa_indexer_page_prefetch_enabled(),
+        dsa_decode_512t_2cta_enabled(),
     )
 
 
@@ -1155,6 +1198,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     """Compile selected programs from capacity metadata without live allocations."""
     from torch._subclasses.fake_tensor import FakeTensorMode
     from b12x.preparation.device import detect_device
+    from ._mxfp4_tuning import multiquery_decode_512t_2cta
     from ._tuning import DsaIndexerConfig, DsaIndexerQuery
     from .mxfp4 import (
         _compile,
@@ -1226,12 +1270,20 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             if mq_hier is not None:
                 q_tile, _, _ = mq_hier
                 eff_ctas, weighted_split, launch_ctas, p1_splits = mq_dispatch
+                hier_two_cta = multiquery_decode_512t_2cta(
+                    query.max_q_rows,
+                    query.max_page_table_width * query.page_size,
+                    q_tile,
+                    query.num_q_heads,
+                    detected.identity.sm_count,
+                )
                 local, merge = _compile_multiquery_hierarchical(
                     query,
                     q_tile,
                     eff_ctas,
                     facts,
                     use_pdl=use_pdl,
+                    threads=512 if hier_two_cta else None,
                     weighted_split=weighted_split,
                     launch_ctas=launch_ctas,
                     p1_splits=p1_splits,
@@ -1245,12 +1297,20 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
         elif mq_dense is not None:
             q_tile, _ = mq_dense
             eff_ctas, weighted_split, launch_ctas, merge_splits = mq_dispatch
+            dense_two_cta = multiquery_decode_512t_2cta(
+                query.max_q_rows,
+                query.max_page_table_width * query.page_size,
+                q_tile,
+                query.num_q_heads,
+                detected.identity.sm_count,
+            )
             local, merge = _compile_multiquery_dense(
                 query,
                 q_tile,
                 eff_ctas,
                 facts,
                 use_pdl=use_pdl,
+                threads=512 if dense_two_cta else None,
                 weighted_split=weighted_split,
                 launch_ctas=launch_ctas,
                 merge_splits=merge_splits,

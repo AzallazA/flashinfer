@@ -2644,7 +2644,7 @@ def _ld_global_cg_u16(addr: Int64, *, loc=None, ip=None) -> Uint16:
 
 
 def multiquery_scratch_shapes(
-    rows: int, ctas: int, *, merge_splits: int = 1
+    rows: int, ctas: int, *, merge_splits: int = 1, q_tile: int = 0
 ) -> dict:
     """Return dtype/shape pairs for bounded multi-query dense MXFP4 scratch."""
     if rows < 1 or ctas < 1:
@@ -2655,7 +2655,11 @@ def multiquery_scratch_shapes(
     eff_ms = ms if (ctas > 1 and ms > 1) else 1
     partial_stride = ctas + (eff_ms if eff_ms > 1 else 0)
     count_stride = ctas + (eff_ms + 1 if eff_ms > 1 else 0)
-    partial_shape = (rows, partial_stride, 512) if ctas > 1 else (1,)
+    if int(q_tile) >= 16 and ctas == 1:
+        # PF30-5: L2-backed per-row carry buffer (carry_cap=1024) for wide q_tile=16..24.
+        partial_shape = (rows, 1024)
+    else:
+        partial_shape = (rows, partial_stride, 512) if ctas > 1 else (1,)
     count_shape = (rows, count_stride) if ctas > 1 else (1,)
     return {
         "selected_values": (torch.float32, (rows, 512)),
@@ -2664,6 +2668,20 @@ def multiquery_scratch_shapes(
         "partial_counts": (torch.int32, count_shape),
         "merge_state": (torch.int32, (2,)),
     }
+
+
+def dsa_decode_512t_2cta_enabled() -> bool:
+    """Return True when MultiQuery decode uses 512-thread 2-CTA/SM occupancy (DN30-3).
+
+    Guarded by ``B12X_DSA_DECODE_512T_2CTA`` (default ``"1"``). Keeps SMEM
+    ``<= 49,152 B`` so SM120 fits 2 CTAs/SM (360..376 concurrent CTAs vs 188).
+    """
+    return os.environ.get("B12X_DSA_DECODE_512T_2CTA", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
 
 
 def dsa_mq_merge_split_enabled() -> bool:
@@ -2786,11 +2804,30 @@ def compute_discrete_waterfill_alloc(
 
 
 _MULTIQUERY_MAX_SMEM_BYTES = 101_376
-_MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+_MULTIQUERY_VALID_Q_TILES = (
+    2,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    16,
+    18,
+    20,
+    22,
+    24,
+)
 _DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA = 512
 _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP = 64
 _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT = 16384
 _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP = 188
+_DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP_2CTA = 376
 _MAX_WEIGHTED_REQS = 64
 _WEIGHTED_REQ_SMEM_BYTES = 1040  # 3*64*4 + 68*4
 
@@ -2818,6 +2855,8 @@ def weighted_multiquery_grid(
     q_tile: int,
     num_requests: int,
     base_ctas: int,
+    *,
+    two_cta_per_sm: bool = False,
 ) -> tuple[bool, int, int]:
     """Return ``(weighted_split, max_req_ctas, launch_ctas)`` for request-aligned decode."""
     if (
@@ -2830,13 +2869,18 @@ def weighted_multiquery_grid(
         or int(rows) > int(num_requests) * int(q_tile)
     ):
         return False, int(base_ctas), 0
-    tiles512 = max(1, (int(width) + 511) // 512)
-    launch_ctas = min(int(sms), int(num_requests) * tiles512)
+    tile_keys = 256 if two_cta_per_sm else 512
+    tiles_per_req = max(1, (int(width) + tile_keys - 1) // tile_keys)
+    max_grid = int(sms) * 2 if two_cta_per_sm else int(sms)
+    launch_ctas = min(max_grid, int(num_requests) * tiles_per_req)
     if launch_ctas < int(num_requests):
         return False, int(base_ctas), 0
-    cap_ceiling = 48 if int(rows) <= 64 else 32
+    if two_cta_per_sm:
+        cap_ceiling = 96 if int(rows) <= 64 else 64
+    else:
+        cap_ceiling = 48 if int(rows) <= 64 else 32
     max_req_ctas = min(
-        tiles512,
+        tiles_per_req,
         max(int(base_ctas), min(cap_ceiling, launch_ctas - int(num_requests) + 1)),
     )
     if max_req_ctas <= int(base_ctas):
@@ -3071,18 +3115,27 @@ def _multiquery_dense_carry_cap(
 ) -> int:
     eff_threads = _multiquery_dense_threads(q_tile, threads)
     if eff_threads == 512:
+        # PF30-5: Wide prefill q_tile=16..24 stages carry in L2-resident
+        # partial_values/partial_indices with a single 1024-slot SMEM trim buffer
+        # (q_tile=16: 45,360 B <= 49,152 B -> 2 CTAs/SM; q_tile=24: 63,376 B).
+        if int(q_tile) >= 16:
+            return 1024
         # 16 warps score 256 keys/tile:
+        #   DN30-3 decode q_tile<=5: carry_cap=1024 (<= 46,208 B <= 49,152 B -> 2 CTAs/SM)
+        #   DN30-3 decode q_tile==6: carry_cap=864  (48,848 B <= 49,152 B -> 2 CTAs/SM)
         #   q_tile=12, heads<=32: carry_cap=960 (192 headroom slots, 99,312 B <= 101,376 B)
         #   q_tile=13, heads<=32: carry_cap=864 ( 96 headroom slots, 99,840 B <= 101,376 B)
-        #   q_tile>=14, heads<=32: carry_cap=784 (16 headroom slots, 100,544 B <= 101,376 B)
+        #   q_tile==14, heads<=32: carry_cap=784 (16 headroom slots, 100,544 B <= 101,376 B)
         if int(heads) <= 32:
+            if int(q_tile) == 6:
+                return 864
             if int(q_tile) == 12:
                 return 960
             if int(q_tile) == 13:
                 return 864
-            if int(q_tile) >= 14:
+            if int(q_tile) == 14:
                 return 784
-        return 768 if int(q_tile) >= 12 else 1024
+        return 768 if int(q_tile) >= 12 else (864 if int(q_tile) == 6 else 1024)
     if int(q_tile) >= 11:
         # q_tile=11, heads<=32: carry_cap=1112 reclaims 3,680 B SMEM -> 101,344 B <= 101,376 B
         # (88 headroom slots vs 32 -> 2.75x fewer trims).
@@ -3107,12 +3160,13 @@ def _multiquery_dense_smem_bytes(
     num_ht = (int(heads) + 7) // 8
     weight_pairs_per_row = (int(heads) + 1) // 2
     carry_cap = _multiquery_dense_carry_cap(heads, q_tile, threads)
+    carry_rows = 1 if int(q_tile) >= 16 else int(q_tile)
     return (
         _align16(int(q_tile) * num_ht * 128 * 4)
         + _align16(int(q_tile) * num_ht * 8 * 4)
         + _align16(int(q_tile) * weight_pairs_per_row * 4)
-        + _align16(int(q_tile) * carry_cap * 2)
-        + _align16(int(q_tile) * carry_cap * 4)
+        + _align16(carry_rows * carry_cap * 2)
+        + _align16(carry_rows * carry_cap * 4)
         + _align16(1025 * 2)
         + _align16(512 * 2)
         + _align16((7 + 2 * int(q_tile)) * 4)
@@ -3178,6 +3232,11 @@ class MultiQueryFusedMXFP4:
             else (int(ctas) if use_weighted else 0)
         )
         eff_threads = _multiquery_dense_threads(q_tile, threads)
+        l2_carry = bool(int(q_tile) >= 16)
+        if l2_carry and int(ctas) != 1:
+            raise ValueError(
+                f"MultiQueryFusedMXFP4 q_tile={q_tile} (>= 16) requires ctas=1, got {ctas}"
+            )
         smem_bytes = _multiquery_dense_smem_bytes(
             heads, q_tile, eff_threads, weighted_split=use_weighted
         )
@@ -3191,6 +3250,7 @@ class MultiQueryFusedMXFP4:
         self.page_size = int(page_size)
         self.ctas = int(ctas)
         self.q_tile = int(q_tile)
+        self.l2_carry = l2_carry
         self.use_pdl = bool(use_pdl)
         self.threads = eff_threads
         self.tile_keys = (eff_threads // 32) * 16
@@ -3581,11 +3641,12 @@ class MultiQueryFusedMXFP4:
             cute.make_layout((self.q_tile * weight_pairs_per_row,)),
             byte_alignment=16,
         )
+        carry_rows = 1 if self.l2_carry else self.q_tile
         carry_val = smem.allocate_tensor(
-            Uint16, cute.make_layout((self.q_tile * carry_cap,)), byte_alignment=16
+            Uint16, cute.make_layout((carry_rows * carry_cap,)), byte_alignment=16
         )
         carry_idx = smem.allocate_tensor(
-            Int32, cute.make_layout((self.q_tile * carry_cap,)), byte_alignment=16
+            Int32, cute.make_layout((carry_rows * carry_cap,)), byte_alignment=16
         )
         hist = smem.allocate_tensor(
             Uint16, cute.make_layout((1025,)), byte_alignment=16
@@ -3759,7 +3820,9 @@ class MultiQueryFusedMXFP4:
                                         _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT
                                     ):
                                         small_cap = Int32(
-                                            _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
+                                            _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP_2CTA
+                                            if cutlass.const_expr(self.threads == 512)
+                                            else _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
                                         )
                                 eff_cap = cutlass.min(eff_cap, small_cap)
                         eff_ctas = cutlass.max(
@@ -3780,7 +3843,9 @@ class MultiQueryFusedMXFP4:
                                     _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT
                                 ):
                                     small_cap = Int32(
-                                        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
+                                        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP_2CTA
+                                        if cutlass.const_expr(self.threads == 512)
+                                        else _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
                                     )
                             eff_cap = cutlass.min(eff_cap, small_cap)
                     eff_ctas = cutlass.max(
@@ -4422,17 +4487,38 @@ class MultiQueryFusedMXFP4:
                                             Int32(1),
                                         )
                                 wbase = cute.arch.shuffle_sync(wbase, Int32(0))
-                                cbase = ql * Int32(carry_cap)
-                                if acc0:
-                                    slot = wbase + Int32(cute.arch.popc(m0 & lt_mask))
-                                    carry_val[cbase + slot] = Uint16(u0)
-                                    carry_idx[cbase + slot] = col0
-                                if acc1:
-                                    slot = (
-                                        wbase + n0 + Int32(cute.arch.popc(m1 & lt_mask))
-                                    )
-                                    carry_val[cbase + slot] = Uint16(u1)
-                                    carry_idx[cbase + slot] = col1
+                                if cutlass.const_expr(self.l2_carry):
+                                    gbase = Int64(row_base + ql) * Int64(carry_cap)
+                                    if acc0:
+                                        slot = wbase + Int32(
+                                            cute.arch.popc(m0 & lt_mask)
+                                        )
+                                        partial_values[gbase + Int64(slot)] = Uint16(u0)
+                                        partial_indices[gbase + Int64(slot)] = col0
+                                    if acc1:
+                                        slot = (
+                                            wbase
+                                            + n0
+                                            + Int32(cute.arch.popc(m1 & lt_mask))
+                                        )
+                                        partial_values[gbase + Int64(slot)] = Uint16(u1)
+                                        partial_indices[gbase + Int64(slot)] = col1
+                                else:
+                                    cbase = ql * Int32(carry_cap)
+                                    if acc0:
+                                        slot = wbase + Int32(
+                                            cute.arch.popc(m0 & lt_mask)
+                                        )
+                                        carry_val[cbase + slot] = Uint16(u0)
+                                        carry_idx[cbase + slot] = col0
+                                    if acc1:
+                                        slot = (
+                                            wbase
+                                            + n0
+                                            + Int32(cute.arch.popc(m1 & lt_mask))
+                                        )
+                                        carry_val[cbase + slot] = Uint16(u1)
+                                        carry_idx[cbase + slot] = col1
 
                     cute.arch.sync_threads()
                     # Fast path: when no query exceeded carry_cap - tile_keys on this tile,
@@ -4444,19 +4530,52 @@ class MultiQueryFusedMXFP4:
                         for ql in cutlass.range(actual_q, unroll=1):
                             cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
                             if cnt > Int32(carry_cap - self.tile_keys):
-                                new_cnt, new_cut = _trim_smem_u16_512(
-                                    carry_val,
-                                    carry_idx,
-                                    ql * Int32(carry_cap),
-                                    cnt,
-                                    tx,
-                                    hist,
-                                    out_slots,
-                                    scalars,
-                                    threads=self.threads,
-                                    hist_u16=True,
-                                    slots_u16=True,
-                                )
+                                if cutlass.const_expr(self.l2_carry):
+                                    gbase = Int64(row_base + ql) * Int64(carry_cap)
+                                    i_l = tx
+                                    while i_l < cnt:
+                                        carry_val[i_l] = Uint16(
+                                            partial_values[gbase + Int64(i_l)]
+                                        )
+                                        carry_idx[i_l] = Int32(
+                                            partial_indices[gbase + Int64(i_l)]
+                                        )
+                                        i_l += Int32(self.threads)
+                                    cute.arch.sync_threads()
+                                    new_cnt, new_cut = _trim_smem_u16_512(
+                                        carry_val,
+                                        carry_idx,
+                                        Int32(0),
+                                        cnt,
+                                        tx,
+                                        hist,
+                                        out_slots,
+                                        scalars,
+                                        threads=self.threads,
+                                        hist_u16=True,
+                                        slots_u16=True,
+                                    )
+                                    if tx < new_cnt:
+                                        partial_values[gbase + Int64(tx)] = Uint16(
+                                            carry_val[tx]
+                                        )
+                                        partial_indices[gbase + Int64(tx)] = Int32(
+                                            carry_idx[tx]
+                                        )
+                                else:
+                                    new_cnt, new_cut = _trim_smem_u16_512(
+                                        carry_val,
+                                        carry_idx,
+                                        ql * Int32(carry_cap),
+                                        cnt,
+                                        tx,
+                                        hist,
+                                        out_slots,
+                                        scalars,
+                                        threads=self.threads,
+                                        hist_u16=True,
+                                        slots_u16=True,
+                                    )
                                 if tx == Int32(0):
                                     _smem_st_i32(scalars_addr, Int32(4) + ql, new_cnt)
                                     _smem_st_i32(
@@ -4476,52 +4595,87 @@ class MultiQueryFusedMXFP4:
                 for ql in cutlass.range(actual_q, unroll=1):
                     r = row_base + ql
                     cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
-                    if cnt > Int32(512):
-                        cnt, _ = _trim_smem_u16_512(
-                            carry_val,
-                            carry_idx,
-                            ql * Int32(carry_cap),
-                            cnt,
-                            tx,
-                            hist,
-                            out_slots,
-                            scalars,
-                            threads=self.threads,
-                            hist_u16=True,
-                            slots_u16=True,
-                        )
-                    if cutlass.const_expr(self.ctas > 1):
-                        pbase = (
-                            Int64(r) * Int64(self.partial_stride) + Int64(partition)
-                        ) * Int64(512)
-                        if tx < cnt:
-                            partial_values[pbase + Int64(tx)] = Uint16(
-                                carry_val[ql * Int32(carry_cap) + tx]
+                    if cutlass.const_expr(self.l2_carry):
+                        gbase = Int64(r) * Int64(carry_cap)
+                        i_l = tx
+                        while i_l < cnt:
+                            carry_val[i_l] = Uint16(partial_values[gbase + Int64(i_l)])
+                            carry_idx[i_l] = Int32(partial_indices[gbase + Int64(i_l)])
+                            i_l += Int32(self.threads)
+                        cute.arch.sync_threads()
+                        if cnt > Int32(512):
+                            cnt, _ = _trim_smem_u16_512(
+                                carry_val,
+                                carry_idx,
+                                Int32(0),
+                                cnt,
+                                tx,
+                                hist,
+                                out_slots,
+                                scalars,
+                                threads=self.threads,
+                                hist_u16=True,
+                                slots_u16=True,
                             )
-                            partial_indices[pbase + Int64(tx)] = Int32(
-                                carry_idx[ql * Int32(carry_cap) + tx]
-                            )
-                        if tx == Int32(0):
-                            packed_cnt = (
-                                (cnt & Int32(0xFFFF)) | (eff_ctas << Int32(16))
-                                if partition == Int32(0)
-                                else cnt
-                            )
-                            partial_counts[
-                                Int64(r) * Int64(self.count_stride) + Int64(partition)
-                            ] = packed_cnt
-                    else:
                         _bitonic_sort_512_u16_to_out(
                             out_indices,
                             out_values,
                             r,
                             carry_idx,
                             carry_val,
-                            ql * Int32(carry_cap),
+                            Int32(0),
                             cnt,
                             tx,
                         )
                         cute.arch.sync_threads()
+                    else:
+                        if cnt > Int32(512):
+                            cnt, _ = _trim_smem_u16_512(
+                                carry_val,
+                                carry_idx,
+                                ql * Int32(carry_cap),
+                                cnt,
+                                tx,
+                                hist,
+                                out_slots,
+                                scalars,
+                                threads=self.threads,
+                                hist_u16=True,
+                                slots_u16=True,
+                            )
+                        if cutlass.const_expr(self.ctas > 1):
+                            pbase = (
+                                Int64(r) * Int64(self.partial_stride) + Int64(partition)
+                            ) * Int64(512)
+                            if tx < cnt:
+                                partial_values[pbase + Int64(tx)] = Uint16(
+                                    carry_val[ql * Int32(carry_cap) + tx]
+                                )
+                                partial_indices[pbase + Int64(tx)] = Int32(
+                                    carry_idx[ql * Int32(carry_cap) + tx]
+                                )
+                            if tx == Int32(0):
+                                packed_cnt = (
+                                    (cnt & Int32(0xFFFF)) | (eff_ctas << Int32(16))
+                                    if partition == Int32(0)
+                                    else cnt
+                                )
+                                partial_counts[
+                                    Int64(r) * Int64(self.count_stride)
+                                    + Int64(partition)
+                                ] = packed_cnt
+                        else:
+                            _bitonic_sort_512_u16_to_out(
+                                out_indices,
+                                out_values,
+                                r,
+                                carry_idx,
+                                carry_val,
+                                ql * Int32(carry_cap),
+                                cnt,
+                                tx,
+                            )
+                            cute.arch.sync_threads()
 
             row_base += Int32(self.q_tile)
             if cutlass.const_expr(self.q_tile <= 6):

@@ -203,18 +203,21 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
             )
         width = query.max_candidates or query.max_page_table_width * query.page_size
         if fused.mxfp4_mq_q_tile != 0:
+            wide_l2 = fused.mxfp4_mq_q_tile >= 16
             if (
                 config.fused_merge != FUSED_MERGE_AUTO
                 or query.max_q_rows < 3072
                 or query.num_q_heads > 32
                 or query.max_candidates
                 or width <= 512
+                or (wide_l2 and (query.candidate_topk_blocks or fused.ctas_per_row != 1))
                 or replace(fused, mxfp4_mq_q_tile=0)
                 != default_fused_config(query, _device, ctas_per_row=fused.ctas_per_row)
             ):
                 raise ValueError(
-                    "mxfp4_mq_q_tile override (12..14) requires wide prefill "
-                    "(max_q_rows >= 3072, num_q_heads <= 32, canonical multiquery config)"
+                    "mxfp4_mq_q_tile override (12..24) requires wide prefill "
+                    "(max_q_rows >= 3072, num_q_heads <= 32, canonical multiquery config; "
+                    "q_tile >= 16 requires non-hierarchical ctas=1)"
                 )
         if fused.mxfp4_small_output and (
             config.fused_merge != FUSED_MERGE_AUTO
@@ -450,8 +453,15 @@ def _parameters(query, device):
                     and width > 512
                     and _race_wide_qtile_enabled()
                 ):
-                    for qt in (12, 13, 14):
-                        if device.sm_count <= 0 or query.max_q_rows >= qt * device.sm_count:
+                    wide_qtiles = (
+                        (12, 13, 14, 16, 20, 24)
+                        if (not query.candidate_topk_blocks and ctas == 1)
+                        else (12, 13, 14)
+                    )
+                    for qt in wide_qtiles:
+                        if device.sm_count <= 0 or (
+                            qt >= 16 or query.max_q_rows >= qt * device.sm_count
+                        ):
                             configs.append(
                                 FrozenMapping(
                                     replace(base, mxfp4_mq_q_tile=qt).to_dict()
@@ -481,8 +491,11 @@ def _parameters(query, device):
                 and width > 512
                 and _race_wide_qtile_enabled()
             ):
-                for qt in (12, 13, 14):
-                    if device.sm_count <= 0 or query.max_q_rows >= qt * device.sm_count:
+                wide_qtiles = (12, 13, 14, 16, 20, 24) if ctas == 1 else (12, 13, 14)
+                for qt in wide_qtiles:
+                    if device.sm_count <= 0 or (
+                        qt >= 16 or query.max_q_rows >= qt * device.sm_count
+                    ):
                         configs.append(
                             FrozenMapping(replace(base, mxfp4_mq_q_tile=qt).to_dict())
                         )
@@ -622,7 +635,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=15,
+    candidate_contract_version=16,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),
