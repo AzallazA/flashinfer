@@ -408,7 +408,10 @@ def _a16_default_config(query, device):
     if query.recipe == "nvfp4" and m > 16 and (n + 127) // 128 >= sms / 2:
         if m <= 32:
             tile_m = 32
-        elif m <= 64:
+        elif m <= 64 or (n >= 32768 and m <= 80):
+            # DN28-1: Wide-N NVFP4 A16 (Draft LM head M_dft=48..80, N>=32768)
+            # keeps tile_m=64 fallback alongside NVFP4MultiRowTCGemvKernel
+            # instead of jumping to 1-CTA/SM tile_m=128 at M=65..80.
             tile_m = 64
         else:
             tile_m = 128
@@ -1174,7 +1177,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=71,
+    candidate_contract_version=72,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

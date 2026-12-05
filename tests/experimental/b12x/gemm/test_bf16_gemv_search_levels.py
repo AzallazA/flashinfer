@@ -108,7 +108,7 @@ def test_audit_restores_small_projection_backends_and_preserves_pins():
                 "output_aligned",
             )
         ],
-        ("tc", {"max_rows": 33}),
+        ("tc", {"max_rows": 65}),
         ("tc", {"max_rows": 8, "in_features": 65}),
         ("tc", {"max_rows": 8, "source_dtype": "float32"}),
         ("tc", {"max_rows": 8, "weight_dtype": "float32"}),

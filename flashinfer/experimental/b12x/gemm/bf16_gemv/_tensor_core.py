@@ -13,6 +13,8 @@ CTA before exit (CUDA-graph safe).
 
 from __future__ import annotations
 
+import os
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -45,11 +47,26 @@ from b12x._lib.utils.dsmem import (
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
-TC_MAX_ROWS = 32
+TC_DEFAULT_MAX_ROWS = 64
+TC_MAX_ROWS = TC_DEFAULT_MAX_ROWS
+_TC_HARD_MAX_ROWS = 64
+_TC_MAX_ROWS_ENV = "B12X_BF16_TC_GEMV_MAX_ROWS"
 TC_MAX_WARPS = 8
 TC_K_MULTIPLE = 32
 TC_SPLIT_K_VALUES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 28, 40, 56, 80)
 _LANES = 32
+
+
+def bf16_tc_gemv_max_rows() -> int:
+    """Return active row limit for BF16 TensorCoreGemvKernel (env B12X_BF16_TC_GEMV_MAX_ROWS, default 64)."""
+    raw = os.environ.get(_TC_MAX_ROWS_ENV)
+    if raw is None or not raw.strip():
+        return TC_DEFAULT_MAX_ROWS
+    try:
+        value = int(raw.strip(), 0)
+    except ValueError:
+        return TC_DEFAULT_MAX_ROWS
+    return max(0, min(_TC_HARD_MAX_ROWS, value))
 
 
 def tc_chunk_k(k: int) -> int:
@@ -177,7 +194,7 @@ def _flat(pointer: cute.Pointer):
 
 
 class TensorCoreGemvKernel:
-    """``out[m, n] = alpha * sum_k x[m, k] * w[n, k]`` for up to 32 live rows."""
+    """``out[m, n] = alpha * sum_k x[m, k] * w[n, k]`` for up to 64 live rows."""
 
     def __init__(
         self,
@@ -193,8 +210,8 @@ class TensorCoreGemvKernel:
             raise ValueError(
                 f"tensor-core GEMV requires K to be a positive multiple of {TC_K_MULTIPLE}"
             )
-        if not 1 <= max_rows <= TC_MAX_ROWS:
-            raise ValueError(f"tensor-core GEMV supports 1..{TC_MAX_ROWS} rows")
+        if not 1 <= max_rows <= _TC_HARD_MAX_ROWS:
+            raise ValueError(f"tensor-core GEMV supports 1..{_TC_HARD_MAX_ROWS} rows")
         self.chunk_k = tc_chunk_k(k)
         chunks = int(k) // self.chunk_k
         if split_k <= 0 or chunks % int(split_k):
@@ -308,7 +325,10 @@ class TensorCoreGemvKernel:
         split_chunk_base = Int32(k_split) * self.chunks_per_split
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        for step in cutlass.range_constexpr(self.chunks_per_warp):
+        for step in cutlass.range(
+            self.chunks_per_warp,
+            unroll_full=(self.max_m_tiles <= 4 or self.chunks_per_warp <= 2),
+        ):
             chunk = split_chunk_base + warp * self.chunks_per_warp + step
             if cutlass.const_expr(self.chunk_k == 64):
                 offset = Int64(chunk * 128 + quad * 32)

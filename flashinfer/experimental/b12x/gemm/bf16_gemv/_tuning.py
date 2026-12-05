@@ -108,13 +108,13 @@ def _mma_preferred(query):
 
 
 def _tc_eligible(query):
-    from ._tensor_core import TC_K_MULTIPLE, TC_MAX_ROWS
+    from ._tensor_core import TC_K_MULTIPLE, bf16_tc_gemv_max_rows
 
     return (
         query.source_dtype == query.weight_dtype == "bfloat16"
         and query.output_dtype in ("bfloat16", "float32")
         and query.bias_dtype is None
-        and query.max_rows <= TC_MAX_ROWS
+        and query.max_rows <= bf16_tc_gemv_max_rows()
         and query.in_features % TC_K_MULTIPLE == 0
         and query.source_contiguous
         and query.source_aligned
@@ -183,12 +183,14 @@ def _weight_bytes(query) -> int:
 
 
 def _small_n_excludes_torch(query, weight_bytes: int) -> bool:
-    """Block cuBLASLt 2-kernel split-K on small-N BF16 shapes where single-launch tc is eligible (M<=32, DN27-7)."""
+    """Block cuBLASLt 2-kernel split-K on small-N BF16 shapes where single-launch tc is eligible (M<=64, DN28-5)."""
+    from ._tensor_core import bf16_tc_gemv_max_rows
+
     return (
         _tc_eligible(query)
         and query.source_dtype == query.weight_dtype == "bfloat16"
         and query.out_features <= 512
-        and query.max_rows <= 32
+        and query.max_rows <= bf16_tc_gemv_max_rows()
         and weight_bytes <= (16 << 20)
     )
 
@@ -470,7 +472,11 @@ def _parameters(query, device):
 
     small_n_no_torch = _small_n_excludes_torch(query, weight_bytes)
     wide_lm_no_torch = _wide_lm_head_excludes_torch(query)
-    small_n_mid_m_tc_fallback = small_n_no_torch and query.max_rows > 32
+    from ._tensor_core import bf16_tc_gemv_max_rows
+
+    small_n_mid_m_tc_fallback = (
+        small_n_no_torch and query.max_rows > bf16_tc_gemv_max_rows()
+    )
     prefill_large = (
         query.max_rows >= 17
         and query.out_features >= 8192
@@ -586,7 +592,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=28,
+    candidate_contract_version=29,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
