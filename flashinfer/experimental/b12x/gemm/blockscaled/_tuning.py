@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
 
@@ -355,9 +356,44 @@ def _nvfp4_tc_gemv_default_config(query):
     )
 
 
+def _prefer_nvfp4_a16_over_tc_gemv(query, device) -> bool:
+    """True when wide-N NVFP4 A16 TMA GEMM (t64x128 / t128x128) dominates TC-GEMV.
+
+    DN30-6: For wide-N NVFP4 (e.g. Draft LM head N=43136, K=5120) at M=48..80,
+    single-pass TMA A16 (tile_m=64 for M=48..64, tile_m=128 for M=65..80) reads
+    the 124 MB weight ONCE and beats NVFP4MultiRowTCGemvKernel cleanly.
+    """
+    return (
+        query.recipe == "nvfp4"
+        and device is not None
+        and query.num_tokens >= 48
+        and (query.out_features + 127) // 128 >= device.sm_count / 2
+        and query.source_contiguous
+        and query.source_aligned
+        and query.padded_in_features % 32 == 0
+        and query.out_features % 8 == 0
+    )
+
+
+def dense_gemm_fuse_swiglu_mxfp8_enabled() -> bool:
+    """Return True when MXFP8 SwiGLU projections default to fused SwiGLU+MXFP8 quantization (PF30-6).
+
+    Guarded by ``B12X_DENSE_GEMM_FUSE_SWIGLU_MXFP8`` (default ``"1"``). Eliminates
+    the intermediate BF16 SwiGLU tensor write/read before ``Shared_down``.
+    """
+    return os.environ.get(
+        "B12X_DENSE_GEMM_FUSE_SWIGLU_MXFP8", "1"
+    ).strip().lower() not in ("0", "false", "off", "no")
+
+
 def _default_config(query, device):
+    fuse_swiglu_default = (
+        query.recipe == "mxfp8"
+        and query.source_activation == "swiglu_bf16"
+        and dense_gemm_fuse_swiglu_mxfp8_enabled()
+    )
     if query.activation_mode == "quantized" or query.recipe == "mxfp4":
-        return BlockscaledConfig(mode="quantized")
+        return BlockscaledConfig(mode="quantized", fuse_swiglu=fuse_swiglu_default)
     if mxfp8_a16_tc_gemv_eligible(query, device) and (
         not query.source_contiguous
         or query.num_tokens <= 28
@@ -367,14 +403,18 @@ def _default_config(query, device):
     if _automatic_a16(query, device) or (
         query.recipe == "nvfp4" and not query.activation_scale_available
     ):
-        if nvfp4_a16_tc_gemv_eligible(query, device):
+        if nvfp4_a16_tc_gemv_eligible(
+            query, device
+        ) and not _prefer_nvfp4_a16_over_tc_gemv(query, device):
             return _nvfp4_tc_gemv_default_config(query)
         return _a16_default_config(query, device)
     if query.activation_mode == "a16" or query.recipe in BLOCK_CODECS:
-        if nvfp4_a16_tc_gemv_eligible(query, device):
+        if nvfp4_a16_tc_gemv_eligible(
+            query, device
+        ) and not _prefer_nvfp4_a16_over_tc_gemv(query, device):
             return _nvfp4_tc_gemv_default_config(query)
         return _a16_default_config(query, device)
-    return BlockscaledConfig(mode="quantized")
+    return BlockscaledConfig(mode="quantized", fuse_swiglu=fuse_swiglu_default)
 
 
 def _a16_default_config(query, device):
@@ -1016,7 +1056,7 @@ def _tuning_parameters(query, device):
                 )
             ):
                 return True
-            if 6 <= query.num_tokens <= 28:
+            if 1 <= query.num_tokens <= 28:
                 if parameters["mode"] == "a16" and parameters["a16_backend"] == "auto":
                     return (
                         parameters["tile_m"] == 16
@@ -1025,7 +1065,11 @@ def _tuning_parameters(query, device):
                         and parameters["split_k"] == 1
                         and parameters["mma_warps"] == 4
                     )
-                if parameters["mode"] == "quantized" and query.out_features >= 16384:
+                if (
+                    query.num_tokens >= 6
+                    and parameters["mode"] == "quantized"
+                    and query.out_features >= 16384
+                ):
                     dense = parameters["dense_config"]
                     return (
                         dense is not None
@@ -1042,9 +1086,24 @@ def _tuning_parameters(query, device):
                     )
             return False
         if nvfp4_tc_gemv:
-            if query.num_tokens > 32:
+            if parameters["mode"] != "a16" or parameters["a16_backend"] == "tc_gemv":
                 return True
-            return parameters["mode"] != "a16" or parameters["a16_backend"] == "tc_gemv"
+            if query.num_tokens > 32:
+                if query.out_features >= 16384 and parameters["a16_backend"] == "auto":
+                    allowed_tm = (64, 128) if query.num_tokens > 64 else (32, 64)
+                    return (
+                        parameters["tile_m"] in allowed_tm
+                        and parameters["split_k"] in (1, 2)
+                    )
+                return True
+            if query.out_features >= 16384 and parameters["a16_backend"] == "auto":
+                return (
+                    parameters["tile_m"] == 16
+                    and parameters["tile_n"] in (64, 128)
+                    and parameters["tile_k"] == 256
+                    and parameters["split_k"] == 1
+                )
+            return False
         return True
 
     a16_backends = ("auto",)
@@ -1177,7 +1236,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=73,
+    candidate_contract_version=74,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

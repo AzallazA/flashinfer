@@ -301,6 +301,17 @@ def engram_m32_policy_enabled() -> bool:
     )
 
 
+def dense_gemm_short_k_bk128_enabled() -> bool:
+    """Return True when short-K MXFP8 prefill (K <= 768, e.g. Shared_down) prefers 64x128 BK128 (PF30-6).
+
+    Guarded by ``B12X_DENSE_GEMM_SHORT_K_BK128`` (default ``"1"``). Both
+    ``(64, 128, 128)`` and ``(128, 128, 64)`` remain raced in ``gemm.mm`` tuning.
+    """
+    return os.environ.get(
+        "B12X_DENSE_GEMM_SHORT_K_BK128", "1"
+    ).strip().lower() not in ("0", "false", "off", "no")
+
+
 def _use_high_sm_mxfp8_bk64_prefill(
     expected_m: Optional[int],
     n: int,
@@ -317,8 +328,13 @@ def _use_high_sm_mxfp8_bk64_prefill(
     ):
         return False
     is_wo_a = n == 1024 and k == 4096
+    short_k_bk128 = (
+        dense_gemm_short_k_bk128_enabled()
+        and k <= 768
+        and k % 128 == 0
+    )
     shape_ok = (
-        (n >= 4096 and k <= 1536)
+        (n >= 4096 and k <= 1536 and not short_k_bk128)
         or (n == 4096 and 4096 <= k <= 6144)
         or (n >= 8192 and k <= 6144)
         or (n == 5120 and k in (2048, 4096, 8192))
