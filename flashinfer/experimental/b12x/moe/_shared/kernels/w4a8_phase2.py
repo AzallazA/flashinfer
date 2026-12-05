@@ -19,6 +19,7 @@ from b12x.moe._shared.kernels.routing_ids import local_expert_id
 from b12x.moe._shared.kernels.w4a8_phase1 import (
     w4a8_l2_multitile_enabled,
     w4a8_n256_tma_enabled,
+    w4a8_preload_full_enabled,
 )
 
 from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
@@ -58,14 +59,14 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
 )
 
 
-_W4A8_P2_VALID_GROUP_N = (4, 8, 10, 20, 40)
+_W4A8_P2_VALID_GROUP_N = (4, 8, 10, 16, 20, 40)
 
 
 def w4a8_p2_group_n() -> int:
     """Return the N128 output-tile strip width for M128 W4A8 Phase 2.
 
-    Guarded by ``B12X_W4A8_P2_GROUP_N`` (valid values ``4, 8, 10, 20, 40``;
-    default ``8``, exact divisors of N=5120 -> 40 N128 tiles).
+    Guarded by ``B12X_W4A8_P2_GROUP_N`` (valid values ``4, 8, 10, 16, 20, 40``;
+    default ``8``, exact divisors/strips of N=5120 -> 40 N128 tiles).
     """
     raw = os.getenv("B12X_W4A8_P2_GROUP_N", "").strip()
     if raw:
@@ -115,6 +116,7 @@ class W4A8MaterializedPhase2Kernel:
         n64_tail: bool = False,
         n256_tma_b: bool | None = None,
         l2_multitile: bool | None = None,
+        preload_full: bool | None = None,
         p2_group_n: int | None = None,
         direct_routes: bool = False,
         fused_topk: int = 0,
@@ -188,6 +190,11 @@ class W4A8MaterializedPhase2Kernel:
             w4a8_l2_multitile_enabled()
             if l2_multitile is None
             else bool(l2_multitile)
+        )
+        self.preload_full = (
+            w4a8_preload_full_enabled()
+            if preload_full is None
+            else bool(preload_full)
         )
         eff_p2_group_n = w4a8_p2_group_n() if p2_group_n is None else int(p2_group_n)
         if eff_p2_group_n not in _W4A8_P2_VALID_GROUP_N:
@@ -1440,7 +1447,9 @@ class W4A8MaterializedPhase2Kernel:
                 sync_warp_after=True,
             )
 
-        no_tail_barrier = self.stages >= 3
+        # PF30-2(a): True preload_slices = stages - 1 hides full 2-stage HBM latency
+        # (with safe tail barrier before next_stage wraps to stage).
+        no_tail_barrier = self.stages >= 3 and not self.preload_full
         preload_slices = self.stages - 2 if no_tail_barrier else self.stages - 1
         stage = mbar_stage
         stage_phase = mbar_phase

@@ -1386,12 +1386,16 @@ def _fused_moe_pdl_key(
     del query_payload, config_payload, weight_payload, scale_counts
     from . import _impl
     from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_a_evict_last_enabled,
         w4a8_hoist_shifts_enabled,
         w4a8_l2_multitile_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_group_n,
+        w4a8_p1_n128_4stage_enabled,
         w4a8_p1_n128_enabled,
         w4a8_pdl_enabled,
+        w4a8_preload_full_enabled,
+        w4a8_warp_spec_enabled,
     )
     from b12x.moe._shared.kernels.w4a8_phase2 import w4a8_p2_group_n
 
@@ -1400,8 +1404,12 @@ def _fused_moe_pdl_key(
         w4a8_n256_tma_enabled(),
         w4a8_pdl_enabled(ordinal),
         w4a8_p1_n128_enabled(ordinal),
+        w4a8_p1_n128_4stage_enabled(),
+        w4a8_warp_spec_enabled(),
         w4a8_l2_multitile_enabled(),
         w4a8_hoist_shifts_enabled(),
+        w4a8_preload_full_enabled(),
+        w4a8_a_evict_last_enabled(),
         w4a8_p1_group_n(),
         w4a8_p2_group_n(),
         _impl.moe_asym_csf_phase2_enabled(),
@@ -1414,12 +1422,16 @@ def _fused_moe_split_phase_key(
     del query_payload, config_payload, weight_payload
     from . import _impl
     from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_a_evict_last_enabled,
         w4a8_hoist_shifts_enabled,
         w4a8_l2_multitile_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_group_n,
+        w4a8_p1_n128_4stage_enabled,
         w4a8_p1_n128_enabled,
         w4a8_pdl_enabled,
+        w4a8_preload_full_enabled,
+        w4a8_warp_spec_enabled,
     )
     from b12x.moe._shared.kernels.w4a8_phase2 import w4a8_p2_group_n
 
@@ -1428,8 +1440,12 @@ def _fused_moe_split_phase_key(
         w4a8_n256_tma_enabled(),
         w4a8_pdl_enabled(ordinal),
         w4a8_p1_n128_enabled(ordinal),
+        w4a8_p1_n128_4stage_enabled(),
+        w4a8_warp_spec_enabled(),
         w4a8_l2_multitile_enabled(),
         w4a8_hoist_shifts_enabled(),
+        w4a8_preload_full_enabled(),
+        w4a8_a_evict_last_enabled(),
         w4a8_p1_group_n(),
         w4a8_p2_group_n(),
         _impl.moe_asym_csf_phase2_enabled(),

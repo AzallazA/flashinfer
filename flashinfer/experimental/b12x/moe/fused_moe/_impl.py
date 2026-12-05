@@ -12455,12 +12455,16 @@ def _get_dynamic_kernel(
         swap_ab = False
     dynamic_down_n = align_up(n, 32) if quant_mode == "nvfp4" and n % 32 == 16 else n
     from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_a_evict_last_enabled,
         w4a8_hoist_shifts_enabled,
         w4a8_l2_multitile_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_group_n,
+        w4a8_p1_n128_4stage_enabled,
         w4a8_p1_n128_enabled,
         w4a8_pdl_enabled,
+        w4a8_preload_full_enabled,
+        w4a8_warp_spec_enabled,
     )
     from b12x.moe._shared.kernels.w4a8_phase2 import w4a8_p2_group_n
 
@@ -12493,6 +12497,24 @@ def _get_dynamic_kernel(
         and activation_spec.activation in ("silu", SITU)
         and w4a8_hoist_shifts_enabled()
     )
+    w4a8_preload_full = bool(
+        is_w4a8
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) == 128
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_preload_full_enabled()
+    )
+    w4a8_a_evict_last = bool(
+        is_w4a8
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) == 128
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_a_evict_last_enabled()
+    )
     w4a8_p1_group_n_val = (
         w4a8_p1_group_n()
         if (
@@ -12517,6 +12539,17 @@ def _get_dynamic_kernel(
         )
         else 8
     )
+    w4a8_p1_n128_4stage = bool(
+        is_w4a8
+        and w4a8_repacked
+        and not w4a8_n64_tail
+        and int(n) % 128 == 0
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) == 128
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_p1_n128_4stage_enabled()
+    )
     w4a8_p1_n128 = bool(
         is_w4a8
         and w4a8_repacked
@@ -12526,7 +12559,18 @@ def _get_dynamic_kernel(
         and materialize_intermediate
         and int(mma_tiler_mn[0]) == 128
         and activation_spec.activation in ("silu", SITU)
-        and w4a8_p1_n128_enabled()
+        and (w4a8_p1_n128_enabled() or w4a8_p1_n128_4stage)
+    )
+    w4a8_warp_spec = bool(
+        is_w4a8
+        and w4a8_repacked
+        and not w4a8_p1_n128
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) == 128
+        and activation_spec.activation in ("silu", SITU)
+        and (w4a8_n64_repacked or w4a8_n256_tma)
+        and w4a8_warp_spec_enabled()
     )
     w4a8_pdl = bool(
         is_w4a8
@@ -12584,6 +12628,8 @@ def _get_dynamic_kernel(
         *(("w4a8_n256_tma",) if w4a8_n256_tma else ()),
         *(("w4a8_l2_multitile",) if w4a8_l2_multitile else ()),
         *(("w4a8_hoist_shifts",) if w4a8_hoist_shifts else ()),
+        *(("w4a8_preload_full",) if w4a8_preload_full else ()),
+        *(("w4a8_a_evict_last",) if w4a8_a_evict_last else ()),
         *(
             (("w4a8_p1_group_n", int(w4a8_p1_group_n_val)),)
             if w4a8_p1_group_n_val != 4
@@ -12595,6 +12641,8 @@ def _get_dynamic_kernel(
             else ()
         ),
         *(("w4a8_p1_n128",) if w4a8_p1_n128 else ()),
+        *(("w4a8_p1_n128_4stage",) if w4a8_p1_n128_4stage else ()),
+        *(("w4a8_warp_spec",) if w4a8_warp_spec else ()),
         *(("w4a8_pdl",) if w4a8_pdl else ()),
         *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
     )
@@ -12671,9 +12719,13 @@ def _get_dynamic_kernel(
             kernel_kwargs["w4a8_n256_tma"] = w4a8_n256_tma
             kernel_kwargs["w4a8_l2_multitile"] = w4a8_l2_multitile
             kernel_kwargs["w4a8_hoist_shifts"] = w4a8_hoist_shifts
+            kernel_kwargs["w4a8_preload_full"] = w4a8_preload_full
+            kernel_kwargs["w4a8_a_evict_last"] = w4a8_a_evict_last
             kernel_kwargs["w4a8_p1_group_n"] = w4a8_p1_group_n_val
             kernel_kwargs["w4a8_p2_group_n"] = w4a8_p2_group_n_val
             kernel_kwargs["w4a8_p1_n128"] = w4a8_p1_n128
+            kernel_kwargs["w4a8_p1_n128_4stage"] = w4a8_p1_n128_4stage
+            kernel_kwargs["w4a8_warp_spec"] = w4a8_warp_spec
             kernel_kwargs["w4a8_pdl"] = w4a8_pdl
     elif is_w6a8 or is_w8a8:
         # w6a8_mx keeps the ctor defaults ("e4m3" MXFP8 activations against

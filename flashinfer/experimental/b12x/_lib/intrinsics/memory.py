@@ -1342,6 +1342,63 @@ def create_l2_evict_normal_policy(*, loc=None, ip=None) -> Uint64:
 
 
 @dsl_user_op
+def create_l2_evict_last_policy(*, loc=None, ip=None) -> Uint64:
+    """Create an L2 evict-last policy for heavily reused activation cache lines."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_last.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def prefetch_global_l2_evict_last(
+    gmem_addr: Int64, *, loc=None, ip=None
+) -> None:
+    """Issue a non-faulting L2::evict_last prefetch hint (safe on SM120 / ptxas 12.9)."""
+    llvm.inline_asm(
+        None,
+        [Int64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "prefetch.global.L2::evict_last [$0];",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def cp_async4_shared_global_l2_256b(
+    smem_addr: Int32, gmem_addr: Int64, *, loc=None, ip=None
+) -> None:
+    """16-byte `cp.async.cg.shared.global.L2::256B` copy (no cache_hint desc reg)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.cg.shared.global.L2::256B [$0], [$1], 16;",
+        "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def cp_async_bulk_g2s_mbar_l2hint(
     smem_dst_u32: Int32,
     gmem_src_i64: Int64,
