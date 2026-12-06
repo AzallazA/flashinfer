@@ -61,7 +61,7 @@ class FusedMXFP4Config:
             ("mxfp4_merge_bits", (8, 16)),
             ("mxfp4_histogram_count_bits", (16, 32)),
             ("mxfp4_serial_state_words", (2, 8968)),
-            ("mxfp4_mq_q_tile", (0, 12, 13, 14, 16, 18, 20, 22, 24)),
+            ("mxfp4_mq_q_tile", (0, 12, 13, 14)),
         ):
             if (
                 type(getattr(self, name)) is not int
@@ -223,10 +223,9 @@ def _env_q14_enabled() -> bool:
 
 
 def _race_wide_qtile_enabled() -> bool:
-    """Return True when wide prefill (rows >= 3072) autotuning races q_tile=12..24 (512t).
+    """Return True when wide prefill (rows >= 3072) autotuning races q_tile=12..14 (512t).
 
-    Guarded by ``B12X_DSA_INDEXER_RACE_WIDE_QTILE`` (default ``"0"`` after Wave 30 Gate 2a:
-    q_tile=0 beat 12/14/16/20/24 at both W=4096 and W=131072 on SM120).
+    Guarded by ``B12X_DSA_INDEXER_RACE_WIDE_QTILE`` (default ``"1"``).
     """
     return os.environ.get(
         "B12X_DSA_INDEXER_RACE_WIDE_QTILE", "0"
@@ -234,14 +233,14 @@ def _race_wide_qtile_enabled() -> bool:
 
 
 def _env_prefill_q_tile() -> int | None:
-    """Optional env override for prefill q_tile (e.g. 12..24 for 512t)."""
+    """Optional env override for prefill q_tile (e.g. 12 for 512t/carry_cap=960)."""
     raw = os.environ.get("B12X_DSA_INDEXER_PREFILL_QTILE", "").strip()
     if raw:
         try:
             val = int(raw)
         except ValueError:
             return None
-        if val in (8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 22, 24):
+        if val in (8, 9, 10, 11, 12, 13, 14):
             return val
     if os.environ.get("B12X_DSA_INDEXER_Q12", "0").strip().lower() in (
         "1",
@@ -324,26 +323,6 @@ def multiquery_q_tile(
     return 4
 
 
-def multiquery_decode_512t_2cta(
-    rows: int,
-    width: int,
-    q_tile: int,
-    heads: int,
-    sms: int,
-) -> bool:
-    """Return True when MultiQuery decode should use 512-thread 2-CTA/SM mode (DN30-3)."""
-    from .mxfp4 import dsa_decode_512t_2cta_enabled
-
-    return (
-        dsa_decode_512t_2cta_enabled()
-        and int(q_tile) <= 6
-        and int(rows) <= 64
-        and int(heads) <= 32
-        and int(width) >= 8192
-        and int(sms) >= 64
-    )
-
-
 def multiquery_ctas(
     rows: int,
     width: int,
@@ -352,38 +331,13 @@ def multiquery_ctas(
     *,
     hierarchical: bool = False,
     num_groups: int | None = None,
-    two_cta_per_sm: bool = False,
 ) -> int:
-    """Choose K-split CTA count per query group for multi-query scoring."""
+    """Choose K-split CTA count per query group for 1024-thread multi-query scoring."""
     groups = (
         int(num_groups)
         if num_groups is not None and num_groups > 0
         else (rows + q_tile - 1) // q_tile
     )
-    if two_cta_per_sm:
-        tiles256 = max(1, (width + 255) // 256)
-        target_ctas = 2 * sms
-        wave = max(1, target_ctas // max(1, groups))
-        if hierarchical:
-            if groups <= 4:
-                if sms >= 128:
-                    cap = min(wave, target_ctas if width >= 98304 else 256)
-                elif sms >= 64:
-                    cap = min(wave, 192 if width >= 98304 else 128)
-                else:
-                    cap = 96 if width >= 131072 else 64
-                return max(1, min(tiles256, cap))
-            return max(1, min(tiles256, wave))
-        if groups <= 4:
-            if sms >= 128:
-                cap = min(wave, target_ctas if width >= 98304 else 256)
-            elif sms >= 64:
-                cap = min(wave, 192 if width >= 98304 else 128)
-            else:
-                cap = 64
-        else:
-            cap = wave
-        return max(1, min(tiles256, min(wave, cap)))
     tiles512 = max(1, (width + 511) // 512)
     wave = max(1, sms // max(1, groups))
     if hierarchical:
