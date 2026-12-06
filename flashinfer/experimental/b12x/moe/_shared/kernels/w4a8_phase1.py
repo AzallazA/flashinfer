@@ -86,11 +86,11 @@ def w4a8_n256_tma_enabled() -> bool:
 def w4a8_l2_multitile_enabled() -> bool:
     """Use L2::evict_normal (instead of evict_first) on multi-tile experts.
 
-    Opt-in via ``B12X_W4A8_L2_MULTITILE=1`` (default ``"0"`` in Wave 30.3: wins
-    at 600W uncapped prefill, but pulls higher watts into the 450W power cap on
-    sustained 128K-512K prefill).
+    Wave 30.3 3-way cooled (37/39/41C @ 450W) A/B/C proved L2_MULTITILE=1 on
+    Phase 1 (with P2_L2_MULTITILE=0, P1_GROUP_N=12, P2_GROUP_N=8) wins
+    +546..+761 tok/s at 450W and +446..+1,588 tok/s (66.0K) at 600W.
     """
-    return os.getenv("B12X_W4A8_L2_MULTITILE", "0").strip().lower() not in (
+    return os.getenv("B12X_W4A8_L2_MULTITILE", "1").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -101,10 +101,10 @@ def w4a8_l2_multitile_enabled() -> bool:
 def w4a8_hoist_shifts_enabled() -> bool:
     """Hoist k_half=1 ``>> 16`` scale shifts out of the W4A8 Phase 1 MMA loop.
 
-    Guarded by ``B12X_W4A8_HOIST_SHIFTS`` (default ``"1"`` restored in Wave 30.3
-    to match Wave 29's 450W power-capped 128K-512K prefill efficiency).
+    Guarded by ``B12X_W4A8_HOIST_SHIFTS`` (default ``"0"``: verified winner in
+    Wave 30.3 3-way cooled 450W prefill A/B/C alongside L2_MULTITILE=1).
     """
-    return os.getenv("B12X_W4A8_HOIST_SHIFTS", "1").strip().lower() not in (
+    return os.getenv("B12X_W4A8_HOIST_SHIFTS", "0").strip().lower() not in (
         "0",
         "false",
         "no",
