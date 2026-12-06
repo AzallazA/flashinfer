@@ -390,6 +390,33 @@ def _validate_plain_addend(
         )
 
 
+def _validate_plain_live_rows(inp: torch.Tensor, live_rows: torch.Tensor) -> int:
+    if not isinstance(live_rows, torch.Tensor):
+        raise TypeError("live_rows must be a torch.Tensor")
+    if live_rows.device != inp.device:
+        raise ValueError("live_rows tensor must be on the same device as the input")
+    if live_rows.dtype != torch.int32:
+        raise ValueError(
+            f"live_rows tensor must have dtype torch.int32, got {live_rows.dtype}"
+        )
+    if (
+        live_rows.ndim not in (0, 1)
+        or live_rows.numel() != 1
+        or not live_rows.is_contiguous()
+    ):
+        raise ValueError(
+            "live_rows tensor must be a contiguous 1-element int32 scalar or [1] tensor"
+        )
+    if live_rows.data_ptr() % 4 != 0:
+        raise ValueError("live_rows tensor must be 4-byte aligned")
+    if inp.ndim < 2 or inp.shape[0] <= 0:
+        raise ValueError("live_rows trimming requires a non-empty >=2D input tensor")
+    row_bytes = (inp.numel() // int(inp.shape[0])) * inp.element_size()
+    if row_bytes <= 0 or row_bytes % 16 != 0:
+        raise ValueError("live_rows trimming requires 16-byte-aligned row stride")
+    return row_bytes // 16
+
+
 def _align_up(value: int, alignment: int) -> int:
     return ((int(value) + int(alignment) - 1) // int(alignment)) * int(alignment)
 
@@ -3339,10 +3366,12 @@ class PCIeOneshotAllReduce:
         launchers,
         *,
         addend: Optional[torch.Tensor] = None,
+        live_rows: Optional[torch.Tensor] = None,
     ) -> None:
         launcher, state = self._prepared_launcher(launchers, inp)
         call = query.call
         has_addend = bool(call.get("has_addend", False))
+        has_live_rows = bool(call.get("has_live_rows", False))
         if has_addend:
             if addend is None:
                 raise ValueError(
@@ -3351,13 +3380,29 @@ class PCIeOneshotAllReduce:
             _validate_plain_addend(inp, out, addend)
         elif addend is not None:
             raise ValueError("plain all-reduce plan does not accept an addend tensor")
+        row_packs = 0
+        if has_live_rows:
+            if live_rows is None:
+                raise ValueError(
+                    "trimmed live_rows all-reduce plan requires a live_rows tensor"
+                )
+            row_packs = _validate_plain_live_rows(inp, live_rows)
+        elif live_rows is not None:
+            raise ValueError(
+                "plain all-reduce plan does not accept a live_rows tensor"
+            )
         plan = state.plain_graph_plans.get(self._ext._plain_graph_plan_key(inp))
         if plan is None:
             raise RuntimeError(
                 "oneshot graph resources were not bound during preparation"
             )
         table_address, _ = self._ext._select_table(state, inp.data_ptr())
-        kwargs = {"addend_address": addend.data_ptr()} if has_addend else {}
+        kwargs: dict[str, int] = {}
+        if has_addend:
+            kwargs["addend_address"] = addend.data_ptr()
+        if has_live_rows:
+            kwargs["live_rows_address"] = live_rows.data_ptr()
+            kwargs["row_packs"] = row_packs
         with torch.cuda.device(inp.device):
             launcher(
                 table_address,
@@ -3467,6 +3512,7 @@ class PCIeOneshotAllReduce:
         plan: Plan,
         out: Optional[torch.Tensor] = None,
         addend: Optional[torch.Tensor] = None,
+        live_rows: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         with _device_guard(self.device):
@@ -3475,6 +3521,7 @@ class PCIeOneshotAllReduce:
                 plan=plan,
                 out=out,
                 addend=addend,
+                live_rows=live_rows,
                 peer_input_ptrs=peer_input_ptrs,
             )
 
@@ -3485,6 +3532,7 @@ class PCIeOneshotAllReduce:
         plan: Plan,
         out: Optional[torch.Tensor] = None,
         addend: Optional[torch.Tensor] = None,
+        live_rows: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         if self._closed:
@@ -3506,10 +3554,12 @@ class PCIeOneshotAllReduce:
         _validate_plain_io(inp, out)
         state = require_prepared(plan, "comm.pcie", self.device)
         state.require_runtime(self)
+        kwargs = {}
         if addend is not None:
-            state.run_plain(inp, out, addend=addend)
-        else:
-            state.run_plain(inp, out)
+            kwargs["addend"] = addend
+        if live_rows is not None:
+            kwargs["live_rows"] = live_rows
+        state.run_plain(inp, out, **kwargs)
         return out
 
     def all_reduce_fused_add_rms_norm(
@@ -4357,6 +4407,7 @@ class PCIeOneshotAllReducePool:
         plan: Plan,
         out: Optional[torch.Tensor] = None,
         addend: Optional[torch.Tensor] = None,
+        live_rows: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
         stream: object = None,
         channel_id: Optional[str] = None,
@@ -4367,6 +4418,7 @@ class PCIeOneshotAllReducePool:
                 plan=plan,
                 out=out,
                 addend=addend,
+                live_rows=live_rows,
                 peer_input_ptrs=peer_input_ptrs,
                 stream=stream,
                 channel_id=channel_id,
@@ -4379,6 +4431,7 @@ class PCIeOneshotAllReducePool:
         plan: Plan,
         out: Optional[torch.Tensor] = None,
         addend: Optional[torch.Tensor] = None,
+        live_rows: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
         stream: object = None,
         channel_id: Optional[str] = None,
@@ -4393,6 +4446,7 @@ class PCIeOneshotAllReducePool:
                     plan=plan,
                     out=out,
                     addend=addend,
+                    live_rows=live_rows,
                     peer_input_ptrs=peer_input_ptrs,
                 )
         return channel.all_reduce(
@@ -4400,6 +4454,7 @@ class PCIeOneshotAllReducePool:
             plan=plan,
             out=out,
             addend=addend,
+            live_rows=live_rows,
             peer_input_ptrs=peer_input_ptrs,
         )
 

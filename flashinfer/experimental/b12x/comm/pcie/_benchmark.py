@@ -247,6 +247,11 @@ class _ReductionInputs:
             if call.get("has_addend", False) and not self.owner and not self.fused
             else None
         )
+        self.plain_live_rows = (
+            torch.tensor([shape[0]], dtype=torch.int32, device=device)
+            if call.get("has_live_rows", False) and not self.owner and not self.fused
+            else None
+        )
         if self.owner:
             from ._owner_preparation import prepared_call
 
@@ -315,10 +320,12 @@ class _ReductionInputs:
                 **addend_kwargs,
             )
         if not self.fused:
-            if self.plain_addend is None:
-                state.run_plain(self.source, self.out)
-            else:
-                state.run_plain(self.source, self.out, self.plain_addend)
+            kwargs = {}
+            if self.plain_addend is not None:
+                kwargs["addend"] = self.plain_addend
+            if self.plain_live_rows is not None:
+                kwargs["live_rows"] = self.plain_live_rows
+            state.run_plain(self.source, self.out, **kwargs)
             return self.out
         state.run_fused(
             self.source,
