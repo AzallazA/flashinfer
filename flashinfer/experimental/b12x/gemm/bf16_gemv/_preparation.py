@@ -10,7 +10,7 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.dsmem import sm120_dsmem_context_key
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
-from b12x.preparation import FrozenMapping, MemoryRequirements, Plan, PreparedCall
+from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ._tuning import TUNING, GemvConfig, GemvQuery
@@ -147,130 +147,15 @@ def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 @dataclass(frozen=True)
-class _GemvCallBinding:
-    """Per-call binding owning any dedicated persistent split-K flags buffer.
-
-    Never shared on ``_GemvExecutionState`` because ``bf16_gemv.plan()`` uses
-    ``Plan(shared=True)``, so distinct concurrent calls sharing a ``Plan``
-    (e.g. ``project_values`` and ``project_gates`` on two streams) must never
-    alias mutable split-K flag storage.
-    """
-
-    state: _GemvExecutionState
-    x: torch.Tensor | None = None
-    weight: torch.Tensor | None = None
-    out: torch.Tensor | None = None
-    bias: torch.Tensor | None = None
-    alpha: float | None = None
-    workspace: torch.Tensor | None = None
-    persistent_flags: torch.Tensor | None = None
-
-    def run(
-        self,
-        x=None,
-        weight=None,
-        *,
-        out=None,
-        bias=None,
-        alpha=None,
-        workspace=None,
-    ):
-        src = self.x if x is None else x
-        rhs = self.weight if weight is None else weight
-        if src is None or rhs is None:
-            raise ValueError("bound projection call requires x and weight")
-        return self.state.run(
-            src,
-            rhs,
-            out=self.out if out is None else out,
-            bias=self.bias if bias is None else bias,
-            alpha=self.alpha if alpha is None else alpha,
-            workspace=self.workspace if workspace is None else workspace,
-            flags=self.persistent_flags,
-        )
-
-
-@dataclass(frozen=True)
 class _GemvExecutionState:
     query: GemvQuery
     device: torch.device
     launcher: object
     tc_split_k: int = 1
     required_workspace: int = 0
-    persistent_flags_bytes: int = 0
+    persistent_flags: torch.Tensor | None = None
 
-    def allocate_persistent_flags(self) -> torch.Tensor | None:
-        """Allocate a dedicated, pre-zeroed self-resetting flags tensor for one call site."""
-        if not self.persistent_flags_bytes:
-            return None
-        from ._tensor_core import bf16_tc_gemv_persistent_flags_enabled
-
-        if not bf16_tc_gemv_persistent_flags_enabled():
-            return None
-        return torch.zeros(
-            self.persistent_flags_bytes // 4,
-            dtype=torch.uint32,
-            device=self.device,
-        )
-
-    def bind(
-        self,
-        x=None,
-        weight=None,
-        *,
-        out=None,
-        bias=None,
-        alpha=None,
-        workspace=None,
-        flags=None,
-    ) -> _GemvCallBinding:
-        """Create a per-call binding with its own dedicated persistent_flags buffer."""
-        call_flags = self.allocate_persistent_flags() if flags is None else flags
-        return _GemvCallBinding(
-            state=self,
-            x=x,
-            weight=weight,
-            out=out,
-            bias=bias,
-            alpha=alpha,
-            workspace=workspace,
-            persistent_flags=call_flags,
-        )
-
-    def prepare_call(
-        self,
-        x,
-        weight,
-        *,
-        out=None,
-        bias=None,
-        alpha=None,
-        workspace=None,
-        flags=None,
-    ) -> PreparedCall:
-        """Create a PreparedCall with a non-aliased per-call persistent_flags buffer."""
-        binding = self.bind(
-            x,
-            weight,
-            out=out,
-            bias=bias,
-            alpha=alpha,
-            workspace=workspace,
-            flags=flags,
-        )
-        return PreparedCall(run=binding.run, output=out, owners=(binding,))
-
-    def run(
-        self,
-        x,
-        weight,
-        *,
-        out=None,
-        bias=None,
-        alpha=None,
-        workspace=None,
-        flags=None,
-    ):
+    def run(self, x, weight, *, out=None, bias=None, alpha=None, workspace=None):
         from ._kernel import _validate
 
         query = self.query
@@ -344,12 +229,10 @@ class _GemvExecutionState:
                 )
                 from ._tensor_core import bf16_tc_gemv_persistent_flags_enabled
 
-                # Only use persistent self-resetting flags when the caller owns
-                # a dedicated per-call flags buffer (never shared on Plan state).
-                call_flags = (
-                    flags
+                flags = (
+                    self.persistent_flags
                     if (
-                        flags is not None
+                        self.persistent_flags is not None
                         and bf16_tc_gemv_persistent_flags_enabled()
                     )
                     else None
@@ -360,7 +243,7 @@ class _GemvExecutionState:
                     out,
                     bias,
                     scratch=scratch,
-                    flags=call_flags,
+                    flags=flags,
                     alpha=query.alpha,
                 )
             else:
@@ -430,7 +313,7 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         resolved = torch.device("cuda", device.ordinal)
         tc_split_k = 1
         required_workspace = 0
-        persistent_flags_bytes = 0
+        persistent_flags = None
         if (
             selection.config.backend == "tc"
             and selection.config.split_k > 1
@@ -438,6 +321,7 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         ):
             from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
             from ._tensor_core import (
+                bf16_tc_gemv_persistent_flags_enabled,
                 tc_splitk_flags_bytes,
                 tc_splitk_workspace_bytes,
             )
@@ -446,13 +330,17 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
             required_workspace = tc_splitk_workspace_bytes(
                 query.max_rows, query.out_features, tc_split_k
             )
-            persistent_flags_bytes = max(
-                128,
-                align_up(
-                    tc_splitk_flags_bytes(query.out_features, tc_split_k),
-                    SCRATCH_ALIGN_BYTES,
-                ),
-            )
+            if bf16_tc_gemv_persistent_flags_enabled():
+                flags_nbytes = max(
+                    128,
+                    align_up(
+                        tc_splitk_flags_bytes(query.out_features, tc_split_k),
+                        SCRATCH_ALIGN_BYTES,
+                    ),
+                )
+                persistent_flags = torch.zeros(
+                    flags_nbytes // 4, dtype=torch.uint32, device=resolved
+                )
         return attach_programs(
             _GemvExecutionState(
                 query,
@@ -460,7 +348,7 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
                 programs["gemv"],
                 tc_split_k=tc_split_k,
                 required_workspace=required_workspace,
-                persistent_flags_bytes=persistent_flags_bytes,
+                persistent_flags=persistent_flags,
             ),
             programs,
         )

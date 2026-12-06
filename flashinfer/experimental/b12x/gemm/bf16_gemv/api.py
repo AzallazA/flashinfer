@@ -8,7 +8,6 @@ import torch
 
 from ..._lib.gating import default_is_supported
 from ...preparation import Plan
-from ...preparation.types import require_prepared
 from . import META
 from ._kernel import SMALL_M_MAX
 from ._preparation import (  # noqa: F401
@@ -46,31 +45,6 @@ def is_disabled() -> bool:
         "1",
         "true",
         "yes",
-    )
-
-
-def bind(
-    plan: Plan,
-    x: torch.Tensor | None = None,
-    weight: torch.Tensor | None = None,
-    *,
-    out: torch.Tensor | None = None,
-    bias: torch.Tensor | None = None,
-    alpha: float | None = None,
-    workspace: torch.Tensor | None = None,
-    flags: torch.Tensor | None = None,
-):
-    """Create a per-call binding with its own dedicated persistent_flags buffer."""
-    device = x.device if x is not None else (out.device if out is not None else None)
-    state = require_prepared(plan, "gemm.bf16_gemv", device)
-    return state.bind(
-        x,
-        weight,
-        out=out,
-        bias=bias,
-        alpha=alpha,
-        workspace=workspace,
-        flags=flags,
     )
 
 
@@ -122,7 +96,6 @@ __all__ = [
     "GemvQuery",
     "GemvConfig",
     "plan",
-    "bind",
     "query_from_call",
     "mm",
     "is_supported",

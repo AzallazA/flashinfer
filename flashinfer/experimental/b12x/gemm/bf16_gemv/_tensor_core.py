@@ -59,13 +59,12 @@ _LANES = 32
 
 
 def bf16_tc_gemv_persistent_flags_enabled() -> bool:
-    """Return True when BF16 TC split-K uses a per-call self-resetting zero flags buffer.
+    """Return True when BF16 TC split-K uses a plan-owned self-resetting zero flags buffer.
 
     Guarded by ``B12X_BF16_TC_GEMV_PERSISTENT_FLAGS`` (default ``"1"``).
     The kernel self-resets ``flags[n_tile] = 0`` via ``st.global.release.gpu.u32``
-    before exit, so reusing a dedicated per-call pre-zeroed 128 B buffer
-    eliminates per-launch ``zero_u32_async`` (``cudaMemsetAsync``) graph nodes
-    without aliasing across concurrent calls sharing a ``Plan(shared=True)``.
+    before exit, so reusing a pre-zeroed 128 B buffer eliminates per-launch
+    ``zero_u32_async`` (``cudaMemsetAsync``) graph nodes and dead-air bubbles.
     """
     return os.environ.get(_TC_PERSISTENT_FLAGS_ENV, "1").strip().lower() not in (
         "0",
