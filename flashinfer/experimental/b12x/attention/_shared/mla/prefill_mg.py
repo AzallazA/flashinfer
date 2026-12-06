@@ -1712,15 +1712,17 @@ def _unpack_dsv41_scales_4x_sm120(
         [Uint32(sc_word).ir_value(loc=loc, ip=ip)],
         f"""
         {{
-            .reg .b16 sf_lo, sf_hi;
+            .reg .b16 sf_lo, sf_hi, h0, h1, h2, h3;
             .reg .b32 p01, p23;
             mov.b32 {{sf_lo, sf_hi}}, $4;
             cvt.rn.bf16x2.{scale_type} p01, sf_lo;
             cvt.rn.bf16x2.{scale_type} p23, sf_hi;
-            prmt.b32 $0, p01, p01, 0x1010;
-            prmt.b32 $1, p01, p01, 0x3232;
-            prmt.b32 $2, p23, p23, 0x1010;
-            prmt.b32 $3, p23, p23, 0x3232;
+            mov.b32 {{h0, h1}}, p01;
+            mov.b32 {{h2, h3}}, p23;
+            mov.b32 $0, {{h0, h0}};
+            mov.b32 $1, {{h1, h1}};
+            mov.b32 $2, {{h2, h2}};
+            mov.b32 $3, {{h3, h3}};
         }}
         """,
         "=r,=r,=r,=r,r",
@@ -1815,7 +1817,7 @@ def _pv_pair08_to_bf16x2_sm120(
         f"""
         {{
             .reg .b{source_bits} q0, q8;
-            .reg .b16 sf;
+            .reg .b16 sf, s0, s8;
             .reg .b32 v0, v8, sf_pair, f08, f0, f8;
             cvt.u{source_bits}.u32 q0, $2;
             cvt.u{source_bits}.u32 q8, $4;
@@ -1824,8 +1826,9 @@ def _pv_pair08_to_bf16x2_sm120(
             prmt.b32 sf_pair, $3, $5, $6;
             cvt.u16.u32 sf, sf_pair;
             cvt.rn.bf16x2.{scale_type} f08, sf;
-            prmt.b32 f0, f08, f08, 0x1010;
-            prmt.b32 f8, f08, f08, 0x3232;
+            mov.b32 {{s0, s8}}, f08;
+            mov.b32 f0, {{s0, s0}};
+            mov.b32 f8, {{s8, s8}};
             mul.bf16x2 $0, v0, f0;
             mul.bf16x2 $1, v8, f8;
         }}
