@@ -86,11 +86,11 @@ def w4a8_n256_tma_enabled() -> bool:
 def w4a8_l2_multitile_enabled() -> bool:
     """Use L2::evict_normal (instead of evict_first) on multi-tile experts.
 
-    Wave 30 Gate 2a SM120 A/B on DS41 E=384, M=9216, K=5120, N=768, top_k=6
-    measured -39.7 us/layer (2897.5 -> 2857.8 us, num_regs=234, 0B stack)
-    when combined with P1_GROUP_N=12, P2_GROUP_N=10, PRELOAD_FULL=0.
+    Opt-in via ``B12X_W4A8_L2_MULTITILE=1`` (default ``"0"`` in Wave 30.3: wins
+    at 600W uncapped prefill, but pulls higher watts into the 450W power cap on
+    sustained 128K-512K prefill).
     """
-    return os.getenv("B12X_W4A8_L2_MULTITILE", "1").strip().lower() not in (
+    return os.getenv("B12X_W4A8_L2_MULTITILE", "0").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -101,10 +101,10 @@ def w4a8_l2_multitile_enabled() -> bool:
 def w4a8_hoist_shifts_enabled() -> bool:
     """Hoist k_half=1 ``>> 16`` scale shifts out of the W4A8 Phase 1 MMA loop.
 
-    Guarded by ``B12X_W4A8_HOIST_SHIFTS`` (default ``"0"`` after Wave 30 Gate 2a:
-    2863.7 us vs 2862.7 us).
+    Guarded by ``B12X_W4A8_HOIST_SHIFTS`` (default ``"1"`` restored in Wave 30.3
+    to match Wave 29's 450W power-capped 128K-512K prefill efficiency).
     """
-    return os.getenv("B12X_W4A8_HOIST_SHIFTS", "0").strip().lower() not in (
+    return os.getenv("B12X_W4A8_HOIST_SHIFTS", "1").strip().lower() not in (
         "0",
         "false",
         "no",
