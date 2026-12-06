@@ -32,6 +32,7 @@ from b12x.moe._shared.kernels.w4a8_phase1 import (
 from b12x.moe._shared.kernels.w4a8_phase2 import (
     W4A8MaterializedPhase2Kernel,
     w4a8_p2_group_n as _w4a8_p2_group_n_default,
+    w4a8_p2_l2_multitile_enabled as _w4a8_p2_l2_multitile_default,
 )
 from b12x._lib.dense_gemm.config import _expand_packed_b_stage_smem
 from b12x._lib.dense_gemm.config import _reshape_acc_to_mn
@@ -663,7 +664,7 @@ class MoEDynamicKernelBackend:
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
                 n256_tma_b=self.w4a8_n256_tma,
-                l2_multitile=self.w4a8_l2_multitile,
+                l2_multitile=(self.w4a8_l2_multitile and _w4a8_p2_l2_multitile_default()),
                 preload_full=self.w4a8_preload_full,
                 p2_group_n=self.w4a8_p2_group_n,
                 use_pdl=self.w4a8_pdl,

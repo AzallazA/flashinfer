@@ -66,17 +66,34 @@ def w4a8_p2_group_n() -> int:
     """Return the N128 output-tile strip width for M128 W4A8 Phase 2.
 
     Guarded by ``B12X_W4A8_P2_GROUP_N`` (valid values ``4, 8, 10, 16, 20, 40``;
-    default ``10`` locked after Wave 30 Gate 2a SM120 A/B for N=5120 -> 40 N128 tiles).
+    default ``8`` after Wave 30.1 full-graph nsys diff: P2_GROUP_N=10 + L2_MULTITILE
+    regressed W4A8MaterializedPhase2Kernel by +21.1 us/launch on real prefill18432).
     """
     raw = os.getenv("B12X_W4A8_P2_GROUP_N", "").strip()
     if raw:
         try:
             val = int(raw)
         except ValueError:
-            return 10
+            return 8
         if val in _W4A8_P2_VALID_GROUP_N:
             return val
-    return 10
+    return 8
+
+
+def w4a8_p2_l2_multitile_enabled() -> bool:
+    """Return True when W4A8 Phase 2 uses L2 evict-normal hints on multi-tile experts.
+
+    Guarded by ``B12X_W4A8_P2_L2_MULTITILE`` (default ``"0"``: Phase 1 benefits from
+    ``B12X_W4A8_L2_MULTITILE=1`` (-12.1 us/launch), whereas Phase 2 N=5120 thrashes L2
+    and regresses +21.1 us/launch when evict-normal is enabled).
+    """
+    return os.getenv("B12X_W4A8_P2_L2_MULTITILE", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 class W4A8MaterializedPhase2Kernel:
@@ -187,7 +204,7 @@ class W4A8MaterializedPhase2Kernel:
             and not self.direct_routes
         )
         self.l2_multitile = (
-            w4a8_l2_multitile_enabled()
+            w4a8_p2_l2_multitile_enabled()
             if l2_multitile is None
             else bool(l2_multitile)
         )

@@ -12466,7 +12466,10 @@ def _get_dynamic_kernel(
         w4a8_preload_full_enabled,
         w4a8_warp_spec_enabled,
     )
-    from b12x.moe._shared.kernels.w4a8_phase2 import w4a8_p2_group_n
+    from b12x.moe._shared.kernels.w4a8_phase2 import (
+        w4a8_p2_group_n,
+        w4a8_p2_l2_multitile_enabled,
+    )
 
     w4a8_n64_tail = bool(w4a8_n64_repacked and int(n) % 128)
     w4a8_n256_tma = bool(
@@ -12627,6 +12630,7 @@ def _get_dynamic_kernel(
         *(("prequantized_input",) if prequantized_input else ()),
         *(("w4a8_n256_tma",) if w4a8_n256_tma else ()),
         *(("w4a8_l2_multitile",) if w4a8_l2_multitile else ()),
+        *(("w4a8_p2_l2_multitile",) if (w4a8_l2_multitile and w4a8_p2_l2_multitile_enabled()) else ()),
         *(("w4a8_hoist_shifts",) if w4a8_hoist_shifts else ()),
         *(("w4a8_preload_full",) if w4a8_preload_full else ()),
         *(("w4a8_a_evict_last",) if w4a8_a_evict_last else ()),
