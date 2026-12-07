@@ -86,15 +86,17 @@ def mhc_fused_fast_mma_enabled() -> bool:
 def mhc_res_cs_store_enabled() -> bool:
     """Return True when prefill lagged _FusedPartial uses streaming ``st.global.cs`` for ``res_out`` (PF30.9-4D(a)).
 
-    Guarded by ``B12X_MHC_RES_CS_STORE`` (default ``"1"``). Keeps ``y_out`` hot
-    in L2 for ``_FusedFinalize``. Never activates for decode (``steps_per_split == 1``).
+    Guarded by ``B12X_MHC_RES_CS_STORE`` (default ``"0"``). Wave 30.9 v2 SM120
+    cold-L2 profiling with in-place ``res_out == res_in`` showed ``st.global.cs``
+    prematurely evicts dirty in-place residual lines (``+5.1 us`` at ``M=3072``,
+    ``+3.1 us`` at ``M=1408``) and biases hot-L2 autotune toward ``k_splits=40``.
+    Never activates for decode (``steps_per_split == 1``).
     """
-    return os.getenv("B12X_MHC_RES_CS_STORE", "1").strip().lower() not in (
-        "",
-        "0",
-        "false",
-        "no",
-        "off",
+    return os.getenv("B12X_MHC_RES_CS_STORE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
 
 

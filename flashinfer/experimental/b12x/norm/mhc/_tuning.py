@@ -423,7 +423,13 @@ def _fused_k_splits_candidates(query):
     total_steps = query.hidden_size // 32
     if query.max_tokens < 512:
         return (total_steps,)
-    pool = (4, 8, 10, 16, 20, 40, 80) if mhc_wave_align_enabled(query) else (8, 10, 16, 20, 40, 80)
+    # Wave 30.9 v2: At M >= 1024, cap k_splits <= 20 so hot-L2 Stage 1 never picks
+    # ks=40/80 (12.8-25.6 MB partial scratch that thrashes cold L2 and inflates pool0
+    # by ~10 MiB; cold-L2 M=3072 ks=10=260.1us beats ks=40=271.4us).
+    if query.max_tokens >= 1024 and mhc_wave_align_enabled(query):
+        pool = (8, 10, 16, 20)
+    else:
+        pool = (8, 10, 16, 20, 40, 80)
     cands = tuple(ks for ks in pool if total_steps % ks == 0)
     if query.max_tokens < 1024:
         return (*cands, total_steps) if cands else (total_steps,)
@@ -537,7 +543,15 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
     if _fused_eligible(query) and pin is None:
         if query.lagged_mix:
             backends = ("tf32_fused",)
-            if tf32 and query.max_tokens >= _LAGGED_TMA_MIN_TOKENS:
+            # Wave 30.9 v2: On prefill M >= 1024, single-pass tf32_fused beats 3-kernel
+            # tf32_tma by -48.5 us cold-L2 at M=1408 (-53 us at M=3072) AND enables
+            # FusedFinalizeMxfp8 (-11 us) + zero extra gram/proj scratch; do not let
+            # hot-L2 Stage 1 race tf32_tma ahead of tf32_fused when wave_align is on.
+            if (
+                tf32
+                and query.max_tokens >= _LAGGED_TMA_MIN_TOKENS
+                and not (query.max_tokens >= 1024 and mhc_wave_align_enabled(query))
+            ):
                 backends += ("tf32_tma",)
                 if gram_proj_ok:
                     backends += ("tf32_gram_proj",)

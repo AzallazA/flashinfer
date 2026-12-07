@@ -2303,19 +2303,20 @@ def _prequant_route_hist_kernel(
 
 
 def prequant_lpt_buckets_enabled() -> bool:
-    """Enable 2-bucket Largest-Expert-First (LPT) tile ordering in prefill route prefix (PF30.9-2E).
+    """Opt-in 2-bucket Largest-Expert-First (LPT) tile ordering in prefill route prefix (PF30.9-2E).
 
-    Guarded by ``B12X_PREQUANT_LPT_BUCKETS`` (default ``"1"``). Emits Bucket 0
-    (``count > 64`` multi-tile/large experts with all tiles of each expert kept
-    strictly contiguous for 100% L2 weight locality) first, and Bucket 1
-    (``1 <= count <= 64`` small tail-filler experts) last. Decode ``M <= 96``
-    does not use ``_prequant_route_prefix_kernel``.
+    Guarded by ``B12X_PREQUANT_LPT_BUCKETS`` (default ``"0"``). Wave 30.9 v2 SM120
+    nsys + prequantized MXFP8 ``route_planner="triton"`` profiling on exact TP3
+    ``N=512`` showed that splitting ``count > 64`` vs ``1..64`` scrambles monotonic
+    expert-ID order and destroys L2/DRAM weight locality in ``W4A8_P1`` (costing
+    ``+66..102 us``/layer at ``M=4224`` and ``+66 us``/layer at ``M=9216``). Keep
+    opt-in (``"1"``) only; decode ``M <= 96`` does not use ``_prequant_route_prefix_kernel``.
     """
-    return os.getenv("B12X_PREQUANT_LPT_BUCKETS", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
+    return os.getenv("B12X_PREQUANT_LPT_BUCKETS", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
 
 
