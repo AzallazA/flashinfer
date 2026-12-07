@@ -92,7 +92,6 @@ class SmallNGemvKernel:
         self,
         n: int,
         k: int,
-        bf16_operands: bool,
         has_bias: bool,
         rows_per_tile: int = SMALL_M_MAX,
         block_threads: int = _THREADS,
@@ -100,7 +99,6 @@ class SmallNGemvKernel:
         use_pdl: bool = False,
     ):
         self.n, self.k = int(n), int(k)
-        self.bf16_operands = bool(bf16_operands)
         self.has_bias = bool(has_bias)
         self.has_alpha = bool(has_alpha)
         self.use_pdl = bool(use_pdl)
@@ -186,7 +184,11 @@ class SmallNGemvKernel:
             acc[r] = Float32(0.0)
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        if cutlass.const_expr(self.bf16_operands and self.k % 8 == 0):
+        if cutlass.const_expr(
+            source.element_type == BFloat16
+            and weight.element_type == BFloat16
+            and self.k % 8 == 0
+        ):
             if vector_loads != Int32(0):
                 w_col_addr = get_ptr_as_int64(weight, w_base)
                 if (w_col_addr & Int64(31)) == Int64(0):
@@ -348,7 +350,7 @@ class SmallNGemvKernel:
             w_addr = get_ptr_as_int64(
                 weight, w_base + Int64(index) * weight_column_stride
             )
-            if cutlass.const_expr(self.bf16_operands):
+            if cutlass.const_expr(weight.element_type == BFloat16):
                 value = Float32(
                     ld_global_bf16(w_addr)
                     if cutlass.const_expr(self.use_pdl)
@@ -368,7 +370,7 @@ class SmallNGemvKernel:
                         s_val = Float32(source[s_off])
                     else:
                         s_addr = get_ptr_as_int64(source, s_off)
-                        if cutlass.const_expr(self.bf16_operands):
+                        if cutlass.const_expr(source.element_type == BFloat16):
                             s_val = Float32(ld_global_nc_bf16(s_addr))
                         else:
                             s_val = ld_global_nc_f32(s_addr)
@@ -822,7 +824,6 @@ def _compile_projection_cached(
         kernel = kernel_type(
             n,
             k,
-            x_type == w_type == torch.bfloat16,
             bias_dtype is not None,
             rows_per_tile,
             block_threads,

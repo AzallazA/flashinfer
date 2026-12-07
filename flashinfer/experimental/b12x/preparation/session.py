@@ -17,6 +17,7 @@ import hashlib
 import math
 import os
 import pickle
+import re
 import threading
 import time
 import uuid
@@ -408,14 +409,319 @@ def _plans_of(request):
     return (plan,)
 
 
-def _default_compile_workers(device):
-    identity = device.identity
-    spark = (
-        identity is not None
-        and identity.vendor == "nvidia"
-        and identity.product_name in {"gb10", "nvidia gb10"}
+_SPARK_DEFAULT_COMPILE_WORKERS = 4
+_DISCRETE_BASE_COMPILE_WORKERS = 8
+_DISCRETE_MAX_COMPILE_WORKERS = 16
+_HOST_OS_HEADROOM_BYTES = 8 << 30
+_COMPILE_WORKER_RAM_BYTES = 2 << 30
+_LOW_VRAM_RECLAIM_MAX_BYTES = 2 << 30
+_LOW_VRAM_RECLAIM_MIN_BYTES = 256 << 20
+
+
+_MOUNTINFO_OCTAL_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape_mountinfo(field: str) -> str:
+    return _MOUNTINFO_OCTAL_ESCAPE.sub(lambda match: chr(int(match.group(1), 8)), field)
+
+
+def _read_lf_lines(path: Path) -> list[str]:
+    return [
+        raw.decode("utf-8", errors="surrogateescape")
+        for raw in path.read_bytes().split(b"\n")
+    ]
+
+
+def _iter_cgroup_v2_dirs(
+    cgroups: Path = Path("/proc/self/cgroup"),
+    mounts: Path = Path("/proc/self/mountinfo"),
+    *,
+    private_ns_mount: Path = Path("/sys/fs/cgroup"),
+):
+    try:
+        cgroup_lines = _read_lf_lines(cgroups)
+        mount_lines = _read_lf_lines(mounts)
+    except OSError:
+        return
+    group = next(
+        (line.split(":", 2)[2] for line in cgroup_lines if line.startswith("0::")),
+        None,
     )
-    return int(os.environ.get("B12X_COMPILE_WORKERS", "4" if spark else "8"))
+    if group is None:
+        return
+    group_path = Path("/" + group.lstrip("/"))
+    cgroup2_mounts: list[tuple[Path, Path]] = []
+    for line in mount_lines:
+        parts = line.split(" - ", 1)
+        if len(parts) != 2:
+            continue
+        left, right = parts
+        fs_type = right.split(" ", 1)[0]
+        if fs_type != "cgroup2":
+            continue
+        fields = left.split(" ")
+        if len(fields) < 5:
+            continue
+        subtree_root = Path("/" + _unescape_mountinfo(fields[3]).lstrip("/"))
+        mount_point = Path(_unescape_mountinfo(fields[4]))
+        cgroup2_mounts.append((subtree_root, mount_point))
+
+    def _walk(start: Path, stop: Path):
+        if not start.is_dir():
+            return
+        current = start
+        while True:
+            yield current
+            if current == stop or current.parent == current:
+                break
+            current = current.parent
+
+    # Private cgroup namespace: /proc/self/cgroup is namespace-relative while the
+    # canonical container mount (/sys/fs/cgroup) reports a non-root host subtree_root.
+    # Check it first and return immediately so an extra host-root mount with a
+    # colliding child directory cannot misattribute unrelated host limits.
+    ns_rel = group_path.relative_to("/")
+    for subtree_root, mount_point in cgroup2_mounts:
+        if subtree_root != Path("/") and mount_point == private_ns_mount:
+            start = mount_point / ns_rel
+            if start.is_dir():
+                yield from _walk(start, mount_point)
+                return
+
+    for subtree_root, mount_point in cgroup2_mounts:
+        try:
+            rel = group_path.relative_to(subtree_root)
+        except ValueError:
+            continue
+        start = mount_point / rel
+        if not start.is_dir():
+            continue
+        yield from _walk(start, mount_point)
+
+
+def _cgroup_v2_cpu_quota(
+    cgroups: Path = Path("/proc/self/cgroup"),
+    mounts: Path = Path("/proc/self/mountinfo"),
+    *,
+    private_ns_mount: Path = Path("/sys/fs/cgroup"),
+) -> int | None:
+    limits: list[int] = []
+    for current in _iter_cgroup_v2_dirs(
+        cgroups, mounts, private_ns_mount=private_ns_mount
+    ):
+        try:
+            fields = (current / "cpu.max").read_text().split()
+            if len(fields) >= 2 and fields[0] != "max":
+                quota = int(fields[0])
+                period = int(fields[1])
+                if quota > 0 and period > 0:
+                    limits.append(max(1, (quota + period - 1) // period))
+        except (OSError, ValueError):
+            pass
+    return min(limits) if limits else None
+
+
+def _parse_cpuset_list(text: str) -> int | None:
+    text = text.strip()
+    if not text:
+        return None
+    total = 0
+    for token in text.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "-" in token:
+            parts = token.split("-", 1)
+            start, end = int(parts[0]), int(parts[1])
+            if end < start or start < 0:
+                return None
+            total += end - start + 1
+        else:
+            if int(token) < 0:
+                return None
+            total += 1
+    return total if total > 0 else None
+
+
+def _cgroup_v2_cpuset_count(
+    cgroups: Path = Path("/proc/self/cgroup"),
+    mounts: Path = Path("/proc/self/mountinfo"),
+    *,
+    private_ns_mount: Path = Path("/sys/fs/cgroup"),
+) -> int | None:
+    counts: list[int] = []
+    for current in _iter_cgroup_v2_dirs(
+        cgroups, mounts, private_ns_mount=private_ns_mount
+    ):
+        try:
+            parsed = _parse_cpuset_list((current / "cpuset.cpus.effective").read_text())
+            if parsed is not None:
+                counts.append(parsed)
+        except (OSError, ValueError):
+            pass
+    return min(counts) if counts else None
+
+
+def _affinity_cpu_count() -> int | None:
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            affinity = len(os.sched_getaffinity(0))
+            if affinity > 0:
+                return affinity
+        except OSError:
+            pass
+    return None
+
+
+def _effective_cpu_count() -> int:
+    count = _affinity_cpu_count()
+    if count is None:
+        count = max(1, os.cpu_count() or 1)
+    quota = _cgroup_v2_cpu_quota()
+    if quota is not None:
+        return max(1, min(count, quota))
+    return count
+
+
+def _cgroup_v2_inactive_file_bytes(directory: Path) -> int:
+    try:
+        lines = _read_lf_lines(directory / "memory.stat")
+    except OSError:
+        return 0
+    for line in lines:
+        if line.startswith("inactive_file "):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return max(0, int(parts[1]))
+                except ValueError:
+                    return 0
+    return 0
+
+
+def _cgroup_v2_available_bytes(
+    cgroups: Path = Path("/proc/self/cgroup"),
+    mounts: Path = Path("/proc/self/mountinfo"),
+    *,
+    private_ns_mount: Path = Path("/sys/fs/cgroup"),
+) -> int | None:
+    remaining: list[int] = []
+    for current in _iter_cgroup_v2_dirs(
+        cgroups, mounts, private_ns_mount=private_ns_mount
+    ):
+        try:
+            raw_max = (current / "memory.max").read_text().strip()
+            if raw_max != "max":
+                limit = int(raw_max)
+                raw_cur = (current / "memory.current").read_text().strip()
+                used = max(0, int(raw_cur) - _cgroup_v2_inactive_file_bytes(current))
+                remaining.append(max(0, limit - used))
+        except (OSError, ValueError):
+            pass
+    return min(remaining) if remaining else None
+
+
+def _available_host_memory_bytes(meminfo: Path = Path("/proc/meminfo")) -> int | None:
+    avail = None
+    try:
+        for line in _read_lf_lines(meminfo):
+            if line.startswith("MemAvailable:"):
+                fields = line.split()
+                if len(fields) >= 2:
+                    avail = int(fields[1]) * 1024
+                break
+    except (OSError, ValueError):
+        avail = None
+    cgroup_avail = _cgroup_v2_available_bytes()
+    if avail is None:
+        return cgroup_avail
+    if cgroup_avail is None:
+        return avail
+    return min(avail, cgroup_avail)
+
+
+def _is_integrated_device(device: DetectedDevice) -> bool:
+    if device.ordinal is None:
+        return False
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+        return bool(torch.cuda.get_device_properties(device.ordinal).is_integrated)
+    except Exception:
+        return False
+
+
+def _local_co_tenants() -> int:
+    raw = os.environ.get("LOCAL_WORLD_SIZE")
+    if raw is None:
+        return 1
+    try:
+        value = int(raw)
+    except ValueError:
+        return 1
+    return max(1, value)
+
+
+def _per_rank_cpu_count(co_tenants: int) -> int:
+    effective = _effective_cpu_count()
+    if co_tenants <= 1:
+        return effective
+    affinity = _affinity_cpu_count()
+    host_cpus = os.cpu_count() or 0
+    cpuset_cpus = _cgroup_v2_cpuset_count()
+    if host_cpus > 0 and cpuset_cpus is not None:
+        pool_cpus = min(host_cpus, cpuset_cpus)
+    else:
+        pool_cpus = cpuset_cpus if cpuset_cpus is not None else host_cpus
+    if (
+        affinity is not None
+        and pool_cpus > 0
+        and 0 < affinity * co_tenants <= pool_cpus
+    ):
+        # Affinity is partitioned within the visible host/cpuset pool; keep per-rank
+        # affinity, but still divide any shared cgroup cpu.max quota across co-tenants.
+        per_rank = min(effective, affinity)
+    else:
+        per_rank = max(1, effective // co_tenants)
+    quota = _cgroup_v2_cpu_quota()
+    if quota is not None:
+        per_rank = min(per_rank, max(1, quota // co_tenants))
+    return max(1, per_rank)
+
+
+def _default_compile_workers(device):
+    override = os.environ.get("B12X_COMPILE_WORKERS")
+    if override is not None:
+        return int(override)
+    identity = device.identity
+    if identity is None:
+        return _DISCRETE_BASE_COMPILE_WORKERS
+    spark = identity.vendor == "nvidia" and identity.product_name in {
+        "gb10",
+        "nvidia gb10",
+    }
+    if spark or _is_integrated_device(device):
+        return _SPARK_DEFAULT_COMPILE_WORKERS
+    co_tenants = _local_co_tenants()
+    cpus = _per_rank_cpu_count(co_tenants)
+    if cpus >= _DISCRETE_BASE_COMPILE_WORKERS:
+        cpu_cap = min(
+            _DISCRETE_MAX_COMPILE_WORKERS,
+            max(_DISCRETE_BASE_COMPILE_WORKERS, cpus // 4),
+        )
+    else:
+        cpu_cap = cpus
+    available_ram = _available_host_memory_bytes()
+    if available_ram is not None:
+        ram_cap = max(
+            1,
+            (available_ram - _HOST_OS_HEADROOM_BYTES)
+            // (co_tenants * _COMPILE_WORKER_RAM_BYTES),
+        )
+        return max(1, min(cpu_cap, ram_cap))
+    return max(1, cpu_cap)
 
 
 class PreparationSession:
@@ -2488,22 +2794,104 @@ class PreparationJob:
                 pool.submit_plans(missing, required=required)
         return programs
 
-    def _wait_programs(self, programs, current=None):
+    def _require_compile_pool(self):
+        pool = self.session._pool
+        if pool is None:
+            raise LookupError("required compiler artifacts are unavailable")
+        return pool
+
+    def _check_pool_ready(self, pool, programs):
+        if not pool.ready(tuple(programs)):
+            return False
+        if self._programs_available(programs):
+            return True
+        raise RuntimeError("compiler completed without publishing required artifacts")
+
+    def _wait_for_programs(
+        self,
+        programs,
+        current=None,
+        *,
+        stop_on_cancel=False,
+        warmup_return=False,
+        check_pending=False,
+        recheck_ready=False,
+    ):
         while not self._programs_available(programs):
-            if self._warmup_only:
-                return
-            pool = self.session._pool
-            if pool is None:
-                raise LookupError("required compiler artifacts are unavailable")
-            if pool.ready(tuple(programs)) and not self._programs_available(programs):
-                raise RuntimeError(
-                    "compiler completed without publishing required artifacts"
-                )
+            if warmup_return and self._warmup_only:
+                return True
+            if stop_on_cancel and self.session._stop.is_set():
+                return False
+            pool = self._require_compile_pool()
+            if self._check_pool_ready(pool, programs) and recheck_ready:
+                break
             yield from self._pump_pipeline(current)
+            if stop_on_cancel and self.session._stop.is_set():
+                return False
+            if recheck_ready and self._programs_available(programs):
+                break
             yield "compile"
-        if self.session._pool is not None:
+        if stop_on_cancel and self.session._stop.is_set():
+            return False
+        if check_pending and self.session._pool is not None:
             # Surface a factory failure even if another job published shared code.
             self.session._pool.pending
+        return True
+
+    def _wait_programs(self, programs, current=None):
+        yield from self._wait_for_programs(
+            programs, current, warmup_return=True, check_pending=True
+        )
+
+    def _retained_programs(self):
+        return frozenset(
+            program
+            for plan in self.session._plans
+            if plan.prepared is not None
+            for program in plan.prepared.programs
+        )
+
+    def _reclaim_device_pressure(
+        self,
+        *,
+        release_eviction: bool = True,
+        extra_keep: frozenset = frozenset(),
+        clear_cache: bool = True,
+    ) -> None:
+        from b12x._lib.program_cache import reclaim_device_memory
+
+        if release_eviction:
+            self._release_race_resources()
+        # evict_unretained() and reclaim_device_memory() also union
+        # retained_program_keys(), keeping live trials' programs and stack limits
+        # intact even during mid-batch OOM recovery.
+        keep = self._retained_programs() | extra_keep
+        self.session._synchronize()
+        if clear_cache:
+            self._program_cache.clear()
+        evict_unretained(keep)
+        with self.session._gpu_scope():
+            reclaim_device_memory(keep, stack_limit=self._stack_limit)
+
+    def _maybe_reclaim_device_pressure(self) -> bool:
+        ordinal = self.session.device.ordinal
+        if ordinal is None or not self._benchmarked:
+            return False
+        try:
+            import torch
+
+            free_bytes, total_bytes = torch.cuda.mem_get_info(ordinal)
+        except Exception:
+            return False
+        threshold = min(
+            _LOW_VRAM_RECLAIM_MAX_BYTES,
+            max(_LOW_VRAM_RECLAIM_MIN_BYTES, int(total_bytes) // 20),
+        )
+        if int(free_bytes) >= threshold:
+            return False
+        with self._timing.span("low_vram_reclamation"):
+            self._reclaim_device_pressure(release_eviction=True)
+        return True
 
     def _instantiate(
         self,
@@ -2519,79 +2907,130 @@ class PreparationJob:
     ):
         import torch
 
-        from ._measurement import no_compilation
+        from ._measurement import _is_cuda_oom, no_compilation
 
-        compilation = nullcontext() if compile_directly else no_compilation()
-        with (
-            _plan_scope(request.plan),
-            self.session._gpu_scope(),
-            compilation,
-            retain_compiled_programs() as retained,
-            observe_programs() as used,
-        ):
-            # Prepared resources outlive the caller's profiling scope and must
-            # remain mutable during later serving warmup and graph replay.
+        def _wrap_error(error):
+            message = (
+                f"{request.name} failed to prepare with configuration "
+                f"{selection.config!r} ({selection.source}): {error}"
+            )
             try:
-                with torch.inference_mode(False), torch.no_grad():
-                    try:
-                        with self._timing.span("materialize"):
-                            state = request.plan._materialize(
-                                selection, self.session.device
-                            )
-                    except CandidateResourceIneligibleError as error:
-                        if not reject_unlaunchable:
-                            raise
-                        self.session._synchronize()
-                        raise _CandidateLaunchRejected(str(error)) from error
-                    with self._timing.span("bind"):
-                        call = factory(state)
-                    guard = _CallGuard(call)
-                    self._temporaries.append(guard.finish)
-                rejected = None
+                return type(error)(message)
+            except Exception:
+                return RuntimeError(message)
+
+        for attempt in range(2):
+            guard = None
+            state = call = None
+            rejected = None
+            reclaim_retry = False
+            compilation = nullcontext() if compile_directly else no_compilation()
+            with (
+                _plan_scope(request.plan),
+                self.session._gpu_scope(),
+                compilation,
+                retain_compiled_programs() as retained,
+                observe_programs() as used,
+            ):
+                # Prepared resources outlive the caller's profiling scope and must
+                # remain mutable during later serving warmup and graph replay.
                 try:
-                    if prime:
-                        with self._timing.span("prime"):
-                            _prime(call)
+                    with torch.inference_mode(False), torch.no_grad():
+                        try:
+                            with self._timing.span("materialize"):
+                                state = request.plan._materialize(
+                                    selection, self.session.device
+                                )
+                        except CandidateResourceIneligibleError as error:
+                            if not reject_unlaunchable:
+                                raise
+                            rejected = error
+                        if rejected is None:
+                            with self._timing.span("bind"):
+                                call = factory(state)
+                            guard = _CallGuard(call)
+                            self._temporaries.append(guard.finish)
+                    if rejected is None:
+                        try:
+                            if prime:
+                                with self._timing.span("prime"):
+                                    _prime(call)
+                        except Exception as error:
+                            if not reject_unlaunchable or not (
+                                _cooperative_launch_rejected(error)
+                                or isinstance(error, CandidateResourceIneligibleError)
+                            ):
+                                raise
+                            rejected = error
+                    if rejected is None and synchronize:
+                        self.session._synchronize()
+                except _CandidateLaunchRejected:
+                    raise
                 except Exception as error:
-                    if not reject_unlaunchable or not (
-                        _cooperative_launch_rejected(error)
-                        or isinstance(error, CandidateResourceIneligibleError)
+                    if (
+                        attempt == 0
+                        and request.collective is None
+                        and _is_cuda_oom(error)
                     ):
-                        raise
-                    rejected = error
+                        reclaim_retry = True
+                    else:
+                        raise _wrap_error(error) from error
                 if rejected is not None:
                     # Drain preceding launches before restoring scratch. Cleanup
-                    # runs outside the handler so its failures remain fatal.
-                    self.session._synchronize()
-                    guard.finish()
-                    self._temporaries.remove(guard.finish)
+                    # runs outside the retriable handler so its failures stay fatal
+                    # while preserving prepare error context.
+                    try:
+                        self.session._synchronize()
+                        if guard is not None:
+                            guard.finish()
+                            self._temporaries.remove(guard.finish)
+                            guard = None
+                    except Exception as cleanup_error:
+                        raise _wrap_error(cleanup_error) from cleanup_error
                     reason = (
                         "CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE (720)"
                         if _cooperative_launch_rejected(rejected)
                         else str(rejected)
                     )
                     raise _CandidateLaunchRejected(reason) from rejected
-                if synchronize:
-                    self.session._synchronize()
-            except _CandidateLaunchRejected:
-                raise
-            except Exception as error:
-                message = (
-                    f"{request.name} failed to prepare with configuration "
-                    f"{selection.config!r} ({selection.source}): {error}"
+                if reclaim_retry:
+                    # Clean up any partial guard inside _gpu_scope() before dropping
+                    # retain_compiled_programs() and reclaiming device memory.
+                    if guard is not None:
+                        try:
+                            self.session._synchronize()
+                            guard.finish()
+                            self._temporaries.remove(guard.finish)
+                            guard = None
+                        except Exception as cleanup_error:
+                            raise _wrap_error(cleanup_error) from cleanup_error
+                    state = call = None
+            if reclaim_retry:
+                # Release attempt 0's _RetainedPrograms handle before reclaiming so
+                # its unshared modules, stack reservations, and (for direct compiles)
+                # preparation memos are evicted. Under compile_directly=False,
+                # no_compilation() still allows disk-artifact reload on retry while
+                # self._retained_programs() and retained_program_keys() keep prepared
+                # plans and live sibling trials pinned.
+                retained = None
+                used = None
+                # _instantiate runs outside _measure (before batch measurement or on
+                # finalization), so releasing _race_eviction cannot split a race batch.
+                with self._timing.span("oom_reclamation"):
+                    self._reclaim_device_pressure(
+                        release_eviction=True,
+                        extra_keep=frozenset(),
+                        clear_cache=compile_directly,
+                    )
+                continue
+            if compile_directly:
+                expected.update(used)
+            if used - expected:
+                raise RuntimeError(
+                    f"preparation used undeclared programs for {request.name}"
                 )
-                try:
-                    wrapped = type(error)(message)
-                except Exception:
-                    wrapped = RuntimeError(message)
-                raise wrapped from error
-        if compile_directly:
-            expected.update(used)
-        if used - expected:
-            raise RuntimeError(
-                f"preparation used undeclared programs for {request.name}"
-            )
-        return state, call, guard, retained
+            return state, call, guard, retained
+        raise AssertionError("unreachable")
 
     def _call(
         self,
@@ -2630,18 +3069,12 @@ class PreparationJob:
         programs = obligation.programs[self._payload(obligation, config)]
         if not self._programs_available(programs):
             yield from self._compile(obligation, config, required=True)
-        while not self._programs_available(programs):
-            if self.session._stop.is_set():
-                return None
-            pool = self.session._pool
-            if pool is None:
-                raise LookupError("required compiler artifacts are unavailable")
-            if pool.ready(tuple(programs)) and not self._programs_available(programs):
-                raise RuntimeError(
-                    "compiler completed without publishing required artifacts"
-                )
-            yield from self._pump_pipeline(obligation)
-            yield "compile"
+        if not (
+            yield from self._wait_for_programs(
+                programs, obligation, stop_on_cancel=True
+            )
+        ):
+            return None
         selection = self._selection(obligation, config, "tuned", assignment)
         state, call, guard, retained = self._call(
             obligation,
@@ -2942,9 +3375,46 @@ class PreparationJob:
         champion = None
         live = []
         rejected_count = 0
+        completed = False
+        promoted_required: set[int] = set()
+        in_pending_promoted = 0
+
+        def _first_ready_pos(prefetched):
+            if prefetched:
+                for pos, (cand_index, (_, cand_config)) in enumerate(pending):
+                    if cand_index not in prefetched:
+                        continue
+                    if self._programs_available(
+                        obligation.programs[self._payload(obligation, cand_config)]
+                    ):
+                        return pos
+            for pos, (_, (_, cand_config)) in enumerate(pending):
+                if self._programs_available(
+                    obligation.programs[self._payload(obligation, cand_config)]
+                ):
+                    return pos
+            return None
+
         try:
             if pending and best_index is not None:
                 assignment, config = obligation.candidates[best_index]
+                champ_programs = obligation.programs[self._payload(obligation, config)]
+                if not self._programs_available(champ_programs):
+                    wait_started = time.perf_counter()
+                    try:
+                        yield from self._compile(obligation, config, required=True)
+                        ready = yield from self._wait_for_programs(
+                            champ_programs,
+                            obligation,
+                            stop_on_cancel=True,
+                            recheck_ready=True,
+                        )
+                    finally:
+                        ledger.add_phase("compile", time.perf_counter() - wait_started)
+                    if not ready:
+                        return None
+                if self.session._stop.is_set():
+                    return None
                 try:
                     champion = yield from self._trial(
                         obligation, best_index, assignment, config
@@ -2968,13 +3438,120 @@ class PreparationJob:
                 self._completed_rounds = self._total_rounds = self._active_count = 0
                 self._latest_round_us = ()
                 pending, cold = self._ready_first(obligation, pending)
-                self._prefetch(obligation, pending[: len(pending) - cold])
-                if cold and len(pending) - cold < self.session.race_batch:
-                    for _, (_, config) in pending[len(pending) - cold :]:
-                        yield from self._compile(obligation, config, required=True)
+                ready_count = len(pending) - cold
+                initial_ready = pending[: min(ready_count, self.session.race_batch)]
+                self._prefetch(obligation, initial_ready)
+                prefetched_indices = {cand_index for cand_index, _ in initial_ready}
+                if cold and ready_count < self.session.race_batch:
+                    deficit = self.session.race_batch - ready_count
+                    compile_promote_started = time.perf_counter()
+                    try:
+                        promoted_now = 0
+                        for cand_index, (_, config) in pending[ready_count:]:
+                            if cand_index in promoted_required:
+                                promoted_now += 1
+                            else:
+                                yield from self._compile(
+                                    obligation, config, required=True
+                                )
+                                promoted_required.add(cand_index)
+                                in_pending_promoted += 1
+                                promoted_now += 1
+                            if promoted_now >= deficit:
+                                break
+                    finally:
+                        ledger.add_phase(
+                            "compile", time.perf_counter() - compile_promote_started
+                        )
                 batch = []
                 while pending and len(batch) < self.session.race_batch:
-                    index, (assignment, config) = pending.pop(0)
+                    ready_pos = None
+                    while ready_pos is None:
+                        if self.session._stop.is_set():
+                            return None
+                        # Prefer candidates already prefetched for this batch so
+                        # every prefetched load is consumed before race timing.
+                        ready_pos = _first_ready_pos(prefetched_indices)
+                        if ready_pos is not None:
+                            break
+                        # Ensure at least the remaining batch deficit is promoted
+                        # (e.g. after launch rejections or when compile_workers == 0).
+                        needed = self.session.race_batch - len(batch)
+                        if in_pending_promoted < min(needed, len(pending)):
+                            promote_started = time.perf_counter()
+                            try:
+                                for cand_index, (_, cand_config) in pending:
+                                    if cand_index in promoted_required:
+                                        continue
+                                    yield from self._compile(
+                                        obligation, cand_config, required=True
+                                    )
+                                    promoted_required.add(cand_index)
+                                    in_pending_promoted += 1
+                                    if in_pending_promoted >= min(needed, len(pending)):
+                                        break
+                            finally:
+                                ledger.add_phase(
+                                    "compile", time.perf_counter() - promote_started
+                                )
+                            continue
+                        pool = self._require_compile_pool()
+                        for pos, (cand_index, (_, cand_config)) in enumerate(pending):
+                            if cand_index not in promoted_required:
+                                continue
+                            cand_programs = obligation.programs[
+                                self._payload(obligation, cand_config)
+                            ]
+                            if self._check_pool_ready(pool, cand_programs):
+                                ready_pos = pos
+                                break
+                        if ready_pos is not None:
+                            break
+                        wait_started = time.perf_counter()
+                        try:
+                            yield from self._pump_pipeline(obligation)
+                            if self.session._stop.is_set():
+                                return None
+                            ready_pos = _first_ready_pos(prefetched_indices)
+                            if ready_pos is not None:
+                                break
+                            yield "compile"
+                        finally:
+                            ledger.add_phase(
+                                "compile", time.perf_counter() - wait_started
+                            )
+                    # Prefetch newly ready peers up to the remaining capacity
+                    # of this batch so every prefetched candidate is consumed
+                    # before race timing begins.
+                    slots_after_current = self.session.race_batch - len(batch) - 1
+                    if slots_after_current > 0:
+                        selected_index = pending[ready_pos][0]
+                        already_prefetched = len(prefetched_indices) - (
+                            1 if selected_index in prefetched_indices else 0
+                        )
+                        need_prefetch = slots_after_current - already_prefetched
+                        if need_prefetch > 0:
+                            ready_peers = []
+                            for idx, item in enumerate(pending):
+                                if idx == ready_pos or item[0] in prefetched_indices:
+                                    continue
+                                if self._programs_available(
+                                    obligation.programs[
+                                        self._payload(obligation, item[1][1])
+                                    ]
+                                ):
+                                    ready_peers.append(item)
+                                    if len(ready_peers) >= need_prefetch:
+                                        break
+                            if ready_peers:
+                                self._prefetch(obligation, ready_peers)
+                                prefetched_indices.update(
+                                    cand_index for cand_index, _ in ready_peers
+                                )
+                    index, (assignment, config) = pending.pop(ready_pos)
+                    prefetched_indices.discard(index)
+                    if index in promoted_required:
+                        in_pending_promoted -= 1
                     trial_started = time.perf_counter()
                     try:
                         trial = yield from self._trial(
@@ -3127,6 +3704,7 @@ class PreparationJob:
                 )
             if best_index is None:
                 if rank_count > 1:
+                    completed = True
                     return TuningRequirement(
                         obligation.key,
                         self.session._tuning_ranks,
@@ -3160,6 +3738,7 @@ class PreparationJob:
                     ),
                 }
             if rank_count > 1:
+                completed = True
                 return TuningRequirement(
                     obligation.key,
                     self.session._tuning_ranks,
@@ -3180,11 +3759,14 @@ class PreparationJob:
                 )
             selection = self._selection(obligation, config, "tuned", assignment)
             obligation.cache_pending = rejected_count == 0
+            completed = True
             return selection
         finally:
             closers = [self.session._synchronize, discard_prefetched_cute_objects]
             closers.extend(trial.close for trial in live)
             _close_all(closers)
+            if completed:
+                self._maybe_reclaim_device_pressure()
 
     def _publish(
         self,
@@ -4002,12 +4584,7 @@ class PreparationJob:
             self._compilations = summary.cute_compilations + summary.triton_compilations
         from b12x._lib.program_cache import evict_unretained
 
-        keep = frozenset(
-            program
-            for plan in self.session._plans
-            if plan.prepared is not None
-            for program in plan.prepared.programs
-        )
+        keep = self._retained_programs()
         self.session._synchronize()
         self._program_cache.clear()
         evict_unretained(keep)

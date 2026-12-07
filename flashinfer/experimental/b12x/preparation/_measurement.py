@@ -348,6 +348,33 @@ class RaceMeasurements:
     scored_rounds: tuple[int, ...] = ()
 
 
+_L2_FLUSH_MIN_BYTES = 32 << 20
+_L2_FLUSH_HEADROOM_BYTES = 64 << 20
+
+
+def _is_cuda_oom(error: BaseException) -> bool:
+    import torch
+
+    cuda_oom = getattr(torch.cuda, "OutOfMemoryError", None)
+    generic_oom = getattr(torch, "OutOfMemoryError", None)
+    if (
+        cuda_oom is not None
+        and cuda_oom is not generic_oom
+        and isinstance(error, cuda_oom)
+    ):
+        return True
+    if (generic_oom is not None and isinstance(error, generic_oom)) or isinstance(
+        error, RuntimeError
+    ):
+        text = str(error).lower()
+        return (
+            ("out of memory" in text and "cuda" in text)
+            or "cuda_error_out_of_memory" in text
+            or "cudaerrormemoryallocation" in text
+        )
+    return False
+
+
 def _l2_flush_fn(device: object, *, enabled: bool):
     if not enabled:
         return None
@@ -355,12 +382,46 @@ def _l2_flush_fn(device: object, *, enabled: bool):
 
     properties = torch.cuda.get_device_properties(device)
     flush_bytes = max(2 * int(properties.L2_cache_size), 64 << 20)
-    buffer = torch.ones(
-        (flush_bytes + 3) // 4,
-        dtype=torch.float32,
-        device=device,
-    )
-    reduction = torch.empty((), dtype=torch.float32, device=device)
+    try:
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+    except Exception:
+        free_bytes = None
+    if (
+        free_bytes is not None
+        and int(free_bytes) < flush_bytes + _L2_FLUSH_HEADROOM_BYTES
+        and torch.cuda.is_available()
+        and torch.cuda.is_initialized()
+    ):
+        torch.cuda.empty_cache()
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(device)
+        except Exception:
+            free_bytes = None
+    if (
+        free_bytes is not None
+        and int(free_bytes) < flush_bytes + _L2_FLUSH_HEADROOM_BYTES
+    ):
+        flush_bytes = max(
+            _L2_FLUSH_MIN_BYTES,
+            min(flush_bytes, int(free_bytes) - _L2_FLUSH_HEADROOM_BYTES),
+        )
+    buffer = reduction = None
+    for attempt in range(2):
+        try:
+            buffer = torch.ones(
+                (flush_bytes + 3) // 4,
+                dtype=torch.float32,
+                device=device,
+            )
+            reduction = torch.empty((), dtype=torch.float32, device=device)
+            break
+        except Exception as error:
+            if attempt == 0 and _is_cuda_oom(error):
+                buffer = reduction = None
+                if torch.cuda.is_available() and torch.cuda.is_initialized():
+                    torch.cuda.empty_cache()
+                continue
+            raise
 
     def flush() -> None:
         torch.sum(buffer, dim=0, out=reduction)
