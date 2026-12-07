@@ -301,6 +301,16 @@ def engram_m32_policy_enabled() -> bool:
     )
 
 
+def mxfp8_128x256_enabled() -> bool:
+    """Return True when prefill-isolated MXFP8 128x256x64 tile is enabled (B12X_GEMM_MXFP8_128X256)."""
+    return os.environ.get("B12X_GEMM_MXFP8_128X256", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
 def _use_high_sm_mxfp8_bk64_prefill(
     expected_m: Optional[int],
     n: int,
@@ -311,7 +321,7 @@ def _use_high_sm_mxfp8_bk64_prefill(
 ) -> bool:
     if (
         expected_m is None
-        or expected_m < 1024
+        or expected_m < 512
         or k is None
         or _use_low_sm_dense_tactics(sm_count)
     ):
@@ -322,8 +332,9 @@ def _use_high_sm_mxfp8_bk64_prefill(
         or (n == 4096 and 4096 <= k <= 6144)
         or (n >= 8192 and k <= 6144)
         or (n == 5120 and k in (2048, 4096, 8192))
-        or (n == 6400 and k in (2048, 6144) and _engram_bk64_enabled())
+        or (n == 6400 and k in (2048, 5120, 6144) and _engram_bk64_enabled())
         or (n == 2048 and k == 5120)
+        or (n == 1536 and k == 5120)
         or (is_wo_a and batch >= 2)
         or (expected_m >= 4096 and n == 1792 and k == 5120)
     )
@@ -335,14 +346,20 @@ def _use_high_sm_mxfp8_bk64_prefill(
     if expected_m < 2048 or is_wo_a:
         if sm_count < 128:
             return False
-        # Grouped wo_a (l=4, M=1280 -> 320 CTAs) and wo_b (4096x4096, M=1280 -> 320 CTAs;
-        # DS41 5120x8192, M=1024 -> 320 CTAs) sit at ~1.7x SMs on 188-SM parts;
-        # general shapes require >= 2x SMs.
-        min_ctas = (
-            (3 * sm_count) // 2
-            if is_wo_a or (n == 4096 and k == 4096) or (n == 5120 and k == 8192)
-            else 2 * sm_count
-        )
+        if expected_m < 1024 and not is_wo_a:
+            # Wave 30.8 PF30.8-1A: g=634/g=652 prefill chunks (512 <= expected_m < 1024)
+            # fill >= 1 full SM wave on 188-SM parts for q_b/wo_b/sh_dn/engram_proj
+            # while keeping narrow-N shapes (e.g. sh_up N=1536) on 64x128/BK128.
+            min_ctas = sm_count
+        else:
+            # Grouped wo_a (l=4, M=1280 -> 320 CTAs) and wo_b (4096x4096, M=1280 -> 320 CTAs;
+            # DS41 5120x8192, M=1024 -> 320 CTAs) sit at ~1.7x SMs on 188-SM parts;
+            # general shapes require >= 2x SMs.
+            min_ctas = (
+                (3 * sm_count) // 2
+                if is_wo_a or (n == 4096 and k == 4096) or (n == 5120 and k == 8192)
+                else 2 * sm_count
+            )
         return cta_count >= min_ctas
     return True
 

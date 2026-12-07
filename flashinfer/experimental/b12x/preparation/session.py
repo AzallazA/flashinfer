@@ -3413,27 +3413,310 @@ class PreparationJob:
         self._selection_counts[source] = self._selection_counts.get(source, 0) + 1
         self._completed_requests += 1
 
+    _PLAYOFF_MAX_FINALISTS = 3
+
+    def _shard_playoff_enabled(self) -> bool:
+        """Return True when multi-GPU sharded tuning runs a same-GPU playoff on rank 0."""
+        if len(self.session._tuning_ranks) <= 1:
+            return False
+        if getattr(self.session, "_replica_coordinator", None) is not None:
+            return False
+        raw = os.environ.get("B12X_SHARD_PLAYOFF")
+        if raw is not None and raw.strip() != "":
+            return raw.strip().lower() not in ("0", "false", "off", "no")
+        # Default ON in distributed CollectivePreparation sessions (TP3);
+        # remain off in bare single-process unit-test sessions without a
+        # collective coordinator unless explicitly enabled via B12X_SHARD_PLAYOFF=1.
+        return (
+            getattr(self.session, "_coordinator", None) is not None
+            or self.session.collective_barrier is not None
+        )
+
+    def _consolidate_playoff(self, playoff_items):
+        """Re-benchmark up to 3 shard champions head-to-head on rank 0.
+
+        Protocol (deadlock-free across all ranks in ``self.session._tuning_ranks``):
+          1. All ranks exchange compact shard-champion summaries via
+             ``CollectiveTuningRequirement(batch_key, ranks, "playoff_gather", ...)``.
+          2. ``root_rank = ranks[0]`` compiles and benchmarks up to 3 unique
+             finalists per obligation head-to-head on GPU 0 (skipping single-
+             champion obligations), while peer ranks wait at step 3.
+          3. All ranks synchronize at
+             ``CollectiveTuningRequirement(batch_key, ranks, "playoff_result", ...)``
+             to receive the rank-0 winner (or cancellation status).
+        """
+        ranks = tuple(self.session._tuning_ranks)
+        root_rank = ranks[0]
+        is_root = self.session._tuning_rank == root_rank
+        batch_key = digest(
+            {"shard_playoff": [contribution.key for _, contribution in playoff_items]}
+        )
+        gather_payload = {
+            "stopped": bool(self.session._stop.is_set()),
+            "entries": [
+                {
+                    "key": contribution.key,
+                    "candidate_index": contribution.candidate_index,
+                    "latency_us": (
+                        None
+                        if contribution.latency_us is None
+                        else float(contribution.latency_us)
+                    ),
+                    "rejected_count": int(contribution.rejected_count),
+                    "scratch_nbytes": contribution.scratch_nbytes,
+                    "fastest_latency_us": contribution.fastest_latency_us,
+                }
+                for _, contribution in playoff_items
+            ],
+        }
+        self._phase = "shard playoff"
+        gathered = yield CollectiveTuningRequirement(
+            batch_key, ranks, "playoff_gather", gather_payload
+        )
+        if any(bool(peer.payload.get("stopped")) for peer in gathered):
+            return None
+
+        playoff_stopped = False
+        winners_payload = {}
+        if is_root:
+            saved_active_request = self._active_request
+            saved_candidates_prepared = self._candidates_prepared
+            try:
+                for item_idx, (obligation, contribution) in enumerate(playoff_items):
+                    if self.session._stop.is_set():
+                        playoff_stopped = True
+                        break
+                    peer_entries = []
+                    for peer in gathered:
+                        entries = peer.payload["entries"]
+                        if item_idx >= len(entries):
+                            raise ValueError(
+                                "shard playoff gather length mismatch across ranks"
+                            )
+                        entry = entries[item_idx]
+                        if entry["key"] != contribution.key:
+                            raise ValueError(
+                                "shard playoff gather key mismatch across ranks"
+                            )
+                        peer_entries.append(entry)
+                    total_rejected = sum(
+                        int(entry["rejected_count"]) for entry in peer_entries
+                    )
+                    best_by_candidate = {}
+                    for entry in peer_entries:
+                        cand_idx = entry["candidate_index"]
+                        if cand_idx is None:
+                            continue
+                        cand_idx = int(cand_idx)
+                        if cand_idx < 0 or cand_idx >= len(obligation.candidates):
+                            raise ValueError(
+                                "shard playoff candidate index is outside legal catalog"
+                            )
+                        lat = float(entry["latency_us"])
+                        prev = best_by_candidate.get(cand_idx)
+                        if prev is None or lat < prev:
+                            best_by_candidate[cand_idx] = lat
+                    if not best_by_candidate:
+                        raise RuntimeError(
+                            f"no launchable candidates across tuning shards for "
+                            f"{obligation.request.name}"
+                        )
+                    finalists = sorted(
+                        best_by_candidate.items(),
+                        key=lambda pair: (pair[1], pair[0]),
+                    )[: self._PLAYOFF_MAX_FINALISTS]
+                    if len(finalists) == 1:
+                        win_idx, win_lat = finalists[0]
+                        winners_payload[contribution.key] = {
+                            "candidate_index": win_idx,
+                            "latency_us": float(win_lat),
+                            "rejected_count": total_rejected,
+                        }
+                        continue
+
+                    self._active_request = obligation.request
+                    self._phase = "shard playoff"
+                    trials = []
+                    try:
+                        for cand_idx, _ in finalists:
+                            if self.session._stop.is_set():
+                                playoff_stopped = True
+                                break
+                            _, config = obligation.candidates[cand_idx]
+                            yield from self._compile(obligation, config, required=True)
+                        if playoff_stopped:
+                            break
+                        for cand_idx, _ in finalists:
+                            if self.session._stop.is_set():
+                                playoff_stopped = True
+                                break
+                            assignment, config = obligation.candidates[cand_idx]
+                            try:
+                                trial = yield from self._trial(
+                                    obligation, cand_idx, assignment, config
+                                )
+                            except _CandidateLaunchRejected as error:
+                                logger.warning(
+                                    "Shard playoff skipped %s candidate %d on rank %d: %s",
+                                    obligation.request.name,
+                                    cand_idx,
+                                    root_rank,
+                                    error,
+                                )
+                                continue
+                            if trial is None:
+                                playoff_stopped = True
+                                break
+                            trials.append(trial)
+                        if playoff_stopped:
+                            break
+                        if len(trials) >= 2:
+                            measurement = yield from self._measure(
+                                trials,
+                                champion=False,
+                                confirmation_margin=self._confirmation_margin(
+                                    obligation
+                                ),
+                            )
+                            if measurement is None:
+                                playoff_stopped = True
+                                break
+                            if self._scratch_policy(obligation) is not None:
+                                best_pos = self._prefer_scratch(
+                                    obligation,
+                                    [
+                                        (float(lat), trial.index)
+                                        for trial, lat in zip(
+                                            trials,
+                                            measurement.latencies_us,
+                                            strict=True,
+                                        )
+                                    ],
+                                    None,
+                                )
+                            else:
+                                best_pos = min(
+                                    range(len(trials)),
+                                    key=lambda pos: (
+                                        measurement.latencies_us[pos],
+                                        trials[pos].index,
+                                    ),
+                                )
+                            win_idx = trials[best_pos].index
+                            win_lat = float(measurement.latencies_us[best_pos])
+                            self._timing.record(
+                                "shard_playoff",
+                                request=obligation.request.name,
+                                candidates=[trial.index for trial in trials],
+                                latencies_us=[
+                                    float(lat) for lat in measurement.latencies_us
+                                ],
+                                winner=win_idx,
+                            )
+                        elif len(trials) == 1:
+                            win_idx = trials[0].index
+                            win_lat = float(best_by_candidate[win_idx])
+                        else:
+                            win_idx, win_lat = finalists[0]
+                        winners_payload[contribution.key] = {
+                            "candidate_index": win_idx,
+                            "latency_us": float(win_lat),
+                            "rejected_count": total_rejected,
+                        }
+                    finally:
+                        closers = [
+                            self.session._synchronize,
+                            discard_prefetched_cute_objects,
+                        ]
+                        closers.extend(trial.close for trial in trials)
+                        _close_all(closers)
+                        self._program_cache.clear()
+                        evict_unretained(())
+            finally:
+                self._active_request = saved_active_request
+                self._candidates_prepared = saved_candidates_prepared
+
+        result_payload = (
+            {"root": True, "stopped": playoff_stopped, "winners": winners_payload}
+            if is_root
+            else {}
+        )
+        self._phase = "consolidating"
+        broadcast = yield CollectiveTuningRequirement(
+            batch_key, ranks, "playoff_result", result_payload
+        )
+        root_result = next(
+            (peer.payload for peer in broadcast if peer.payload.get("root")),
+            None,
+        )
+        if root_result is None:
+            raise ValueError("shard playoff broadcast missing root result payload")
+        if root_result.get("stopped"):
+            return None
+        winners = root_result["winners"]
+        resolved = {}
+        for obligation, contribution in playoff_items:
+            info = winners[contribution.key]
+            win_idx = int(info["candidate_index"])
+            if win_idx < 0 or win_idx >= len(obligation.candidates):
+                raise ValueError("shard playoff winner index is outside legal catalog")
+            assignment, _ = obligation.candidates[win_idx]
+            resolved[contribution.key] = TuningRequirement(
+                contribution.key,
+                ranks,
+                FrozenMapping(assignment),
+                float(info["latency_us"]),
+                win_idx,
+                rejected_count=int(info["rejected_count"]),
+                finalist_policy=None,
+            )
+        return resolved
+
     def _consolidate(self, pending, selections):
         if not pending:
             return
-        contributions = tuple(item[1] for item in pending)
-        self._phase = "consolidating"
-        received = yield _TuningBatch(contributions)
+        playoff_winners = None
+        playoff_stopped = False
+        playoff_keys = set()
+        if self._shard_playoff_enabled():
+            playoff_items = [
+                item for item in pending if item[0].request.finalist_policy is None
+            ]
+            if playoff_items:
+                playoff_winners = yield from self._consolidate_playoff(playoff_items)
+                playoff_keys = {item[1].key for item in playoff_items}
+                if playoff_winners is None:
+                    playoff_stopped = True
+        passthrough = [
+            item for item in pending if item[1].key not in playoff_keys
+        ]
         by_key = {}
-        for contribution in received:
-            by_key.setdefault(contribution.key, []).append(contribution)
+        if passthrough:
+            contributions = tuple(item[1] for item in passthrough)
+            self._phase = "consolidating"
+            received = yield _TuningBatch(contributions)
+            for contribution in received:
+                by_key.setdefault(contribution.key, []).append(contribution)
         for obligation, contribution in pending:
             configuration = obligation.configuration
-            if self.session._stop.is_set():
+            if self.session._stop.is_set() or (
+                playoff_stopped and contribution.key in playoff_keys
+            ):
                 obligation.selection = self._selection(
                     obligation, configuration.default, "default"
                 )
             else:
-                peers = by_key[contribution.key]
-                if obligation.request.finalist_policy is not None:
-                    winner = self._consolidate_finalists(obligation, peers)
+                if (
+                    playoff_winners is not None
+                    and contribution.key in playoff_winners
+                ):
+                    winner = playoff_winners[contribution.key]
                 else:
-                    (winner,) = peers
+                    peers = by_key[contribution.key]
+                    if obligation.request.finalist_policy is not None:
+                        winner = self._consolidate_finalists(obligation, peers)
+                    else:
+                        (winner,) = peers
                 if winner.finalist_policy != obligation.request.finalist_policy:
                     raise ValueError(
                         "consolidated finalist policy differs from declaration"

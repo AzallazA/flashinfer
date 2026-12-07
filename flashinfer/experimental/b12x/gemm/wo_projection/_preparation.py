@@ -218,6 +218,8 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             config.wo_b_evict_first,
             config.wo_a_large_m_unroll,
             config.wo_b_large_m_unroll,
+            config.wo_a_preserve_raster,
+            config.wo_b_preserve_raster,
             config.programmatic_serialization,
         )
         if key not in ordinary:
@@ -280,6 +282,8 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 a_options["swap_ab"] = True
             if config.wo_a_large_m_unroll is not None:
                 a_options["_large_m_unroll_override"] = config.wo_a_large_m_unroll
+            if config.wo_a_preserve_raster is not None:
+                a_options["_preserve_raster_override"] = config.wo_a_preserve_raster
             if config.wo_a_evict_first:
                 a_options["_evict_first"] = True
             if config.programmatic_serialization:
@@ -328,6 +332,8 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 b_options["swap_ab"] = True
             if config.wo_b_large_m_unroll is not None:
                 b_options["_large_m_unroll_override"] = config.wo_b_large_m_unroll
+            if config.wo_b_preserve_raster is not None:
+                b_options["_preserve_raster_override"] = config.wo_b_preserve_raster
             if config.wo_b_evict_first:
                 b_options["_evict_first"] = True
             if config.programmatic_serialization:

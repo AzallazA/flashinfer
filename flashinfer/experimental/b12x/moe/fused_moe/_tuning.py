@@ -1375,11 +1375,16 @@ def _tuning_parameters(query, device):
         and not moe_w4a8_prefill_csf_inline_enabled()
     ):
         extra_values["csf_inline_scales"] = (False,)
-        # Wave 26 PF26-5: allow csf_inline_phase2=False (reg=232) to participate
-        # in tuning at M=3072..6144 (fixing 64K prefill), while keeping wide-M
-        # (M > 6144, e.g. M=9216) locked to Phase-2 inline CSF + max_active_clusters=None
-        # (preserving Wave 25 v5 e1c9d28a).
-        if query.num_tokens <= 6144:
+        # Wave 26 PF26-5 / Wave 30.8 PF30.8-1B: allow csf_inline_phase2=False
+        # (reg=232) to participate in tuning strictly below 4096 tokens
+        # (e.g. M=3072 fixing 64K prefill), while locking M>=4096 (M=4224
+        # prefill8448, M=6144, M=9216) to Phase-2 inline CSF so
+        # async_csf_reuses_across_halves=True is preserved (eliminating 4x
+        # redundant nvfp4_csf_Pair launches).
+        csf_p2_race_max = int(
+            os.environ.get("B12X_MOE_CSF_INLINE_PHASE2_RACE_MAX_TOKENS", "4095")
+        )
+        if query.num_tokens <= csf_p2_race_max:
             extra_values["csf_inline_phase2"] = (False, True)
         else:
             extra_values["csf_inline_phase2"] = (True,)

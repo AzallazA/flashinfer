@@ -21,6 +21,7 @@ from b12x.moe._shared.kernels.w4a8_phase1 import (
     w4a8_ldmatrix_fused_mma_enabled,
     w4a8_n256_tma_enabled,
     w4a8_preload_full_enabled,
+    w4a8_tm64_ldmatrix_enabled,
 )
 
 from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
@@ -45,7 +46,10 @@ from b12x._lib.intrinsics.mma import (
     e2m1x8_to_qmma_e2m1x8,
     mxfp8_mma_m16n8k32_f32_e2m1,
 )
-from b12x.moe._shared.kernels._w4a8_mma import mxfp8_mma_m16n32k32_e2m1
+from b12x.moe._shared.kernels._w4a8_mma import (
+    mxfp8_mma_m16n32k32_e2m1,
+    w4a8_mma_side_effects_enabled,
+)
 from b12x._lib.intrinsics.atomics import (
     atomic_add_global_i32,
     ld_shared_u32,
@@ -142,6 +146,8 @@ class W4A8MaterializedPhase2Kernel:
         preload_full: bool | None = None,
         p2_group_n: int | None = None,
         ldmatrix_fused_mma: bool | None = None,
+        mma_side_effects: bool | None = None,
+        tm64_ldmatrix: bool | None = None,
         direct_routes: bool = False,
         fused_topk: int = 0,
         use_pdl: bool = False,
@@ -151,6 +157,16 @@ class W4A8MaterializedPhase2Kernel:
         self.direct_routes = bool(direct_routes)
         self.fused_topk = int(fused_topk)
         self.use_pdl = bool(use_pdl)
+        self.mma_side_effects = (
+            w4a8_mma_side_effects_enabled()
+            if mma_side_effects is None
+            else bool(mma_side_effects)
+        )
+        self.tm64_ldmatrix = (
+            w4a8_tm64_ldmatrix_enabled()
+            if tm64_ldmatrix is None
+            else bool(tm64_ldmatrix)
+        )
         self.fused_groups = 2 if self.fused_topk else 1
         self._route_buffer_slots = self.fused_groups
         if self.direct_routes and self.fused_topk <= 0:
@@ -168,20 +184,31 @@ class W4A8MaterializedPhase2Kernel:
                 "materialized phase 2 source_tile_m must be 16, 64, or 128, "
                 f"got {source_tile_m}"
             )
+        self.fast_m64_src = bool(
+            source_tile_m == 64
+            and trellis_bits is None
+            and not self.direct_routes
+            and self.tm64_ldmatrix
+        )
+        self.fast_k64_path = bool(
+            (source_tile_m == 128 or self.fast_m64_src)
+            and trellis_bits is None
+            and not self.direct_routes
+        )
         if source_tile_m in (1, 16):
             self.tile_m = 16
             self.tile_k = type(self).tile_k
             self.num_warps = 4
             self.stages = 2
             self.launch_cta_budget = 2
-        elif source_tile_m == 128 and trellis_bits is None and not self.direct_routes:
-            self.tile_m = 128
+        elif self.fast_k64_path:
+            self.tile_m = 128 if source_tile_m == 128 else 64
             self.tile_k = 64
             self.num_warps = 4
             self.stages = 3
             self.launch_cta_budget = 2
             assert self.fused_groups == 1, (
-                "M128 phase 2 work stealing requires single-group CTAs"
+                "M64/M128 fast K64 phase 2 work stealing requires single-group CTAs"
             )
         else:
             self.tile_m = type(self).tile_m
@@ -191,7 +218,7 @@ class W4A8MaterializedPhase2Kernel:
             self.launch_cta_budget = 2
         self.threads_per_cta = self.num_warps * 32
         self.tile_n = type(self).tile_n
-        self.a_row_stride = 64 if self.tile_m == 128 else self.tile_k
+        self.a_row_stride = 64 if self.fast_k64_path else self.tile_k
         self.a_payload_bytes = (
             self.tile_k if self.direct_routes else self.tile_m * self.a_row_stride
         )
@@ -226,7 +253,7 @@ class W4A8MaterializedPhase2Kernel:
             else bool(ldmatrix_fused_mma)
         )
         self.ldmatrix_fused_mma = bool(
-            eff_ldmatrix_fused_mma and self.tile_m == 128
+            eff_ldmatrix_fused_mma and self.fast_k64_path
         )
         eff_p2_group_n = w4a8_p2_group_n() if p2_group_n is None else int(p2_group_n)
         if eff_p2_group_n not in _W4A8_P2_VALID_GROUP_N:
@@ -242,7 +269,7 @@ class W4A8MaterializedPhase2Kernel:
         if self.use_tma_b:
             self.shared_bytes = self.mbar_offset + self.stages * 8
         self.epi_meta_offset = ((self.shared_bytes + 15) // 16) * 16
-        if self.tile_m == 128 and not self.direct_routes:
+        if self.fast_k64_path and not self.direct_routes:
             # Dedicated SMEM for token_map (tile_m * 4 B) and token_weights
             # (tile_m * 4 B) preloaded via cp.async during the final K64 slice,
             # disjoint from stages, mbarriers, and epilogue staging.
@@ -266,6 +293,31 @@ class W4A8MaterializedPhase2Kernel:
             self.trellis_lut_offset = self.shared_bytes
             if not self.trellis_direct_lut:
                 self.shared_words = (self.shared_bytes + 4096 + 3) // 4
+
+    @property
+    def __cache_key__(self):
+        return (
+            self.source_tile_m,
+            self.tile_m,
+            self.tile_n,
+            self.tile_k,
+            self.deterministic_output,
+            self.trellis_bits,
+            self.trellis_direct_lut,
+            self.n64_repacked,
+            self.n64_tail,
+            self.use_tma_b,
+            self.l2_multitile,
+            self.preload_full,
+            self.p2_group_n,
+            self.ldmatrix_fused_mma,
+            self.mma_side_effects,
+            self.tm64_ldmatrix,
+            self.direct_routes,
+            self.fused_topk,
+            self.use_pdl,
+            self.csf_inline,
+        )
 
     @property
     def _csf_sfb_stage_bytes(self) -> int:
@@ -327,7 +379,7 @@ class W4A8MaterializedPhase2Kernel:
             or self.fused_topk == 0
             or (self.direct_routes and self.fused_groups == 2 and self.num_warps == 4)
         )
-        assert not (self.tile_m == 128 and self.fused_groups > 1)
+        assert not (self.fast_k64_path and self.fused_groups > 1)
         grid_z = max_active_clusters * Int32(self.launch_cta_budget)
         if cutlass.const_expr(self.direct_routes):
             grid_z = num_pairs * packed_output_tiles * Int32(256 // self.tile_n)
@@ -1711,6 +1763,7 @@ class W4A8MaterializedPhase2Kernel:
                             sfb_reg[0], sfb_reg[1], sfb_reg[2], sfb_reg[3],
                             bid_a=kb,
                             bid_b=kb,
+                            side_effects=self.mma_side_effects,
                         )
                         f0[0], f0[1], f0[2], f0[3] = d00, d01, d02, d03
                         f1[0], f1[1], f1[2], f1[3] = d10, d11, d12, d13
@@ -2130,7 +2183,7 @@ class W4A8MaterializedPhase2Kernel:
             return
         num_experts = Int32(expert_tile_base.shape[0] - 1)
         use_dyn = (
-            self.tile_m == 128 and self.fused_groups == 1 and task_head is not None
+            self.fast_k64_path and self.fused_groups == 1 and task_head is not None
         )
         slot_shared = None
         if cutlass.const_expr(use_dyn):
@@ -2200,7 +2253,7 @@ class W4A8MaterializedPhase2Kernel:
                     slot_shared[next_slot_buf] = next_slot_val
             output_tile = Int32(0)
             source_half = Int32(0)
-            if cutlass.const_expr(self.tile_m == 128):
+            if cutlass.const_expr(self.fast_k64_path):
                 # Strip output_tiles in even groups (default 8 -> 1024 BF16 cols;
                 # env B12X_W4A8_P2_GROUP_N in {4, 8, 10, 20, 40}) so the active
                 # scatter_output slice stays L2-resident across all expert
@@ -2305,6 +2358,29 @@ class W4A8MaterializedPhase2Kernel:
                     else:
                         mbar_stage, mbar_phase = self._run_task_m128(
                             *task_args, 128, **task_kw
+                        )
+                elif cutlass.const_expr(self.fast_k64_path and self.tile_m == 64):
+                    task_kw = dict(
+                        mbar_base=mbar_base,
+                        l2_policy=l2_policy,
+                        mbar_stage=mbar_stage,
+                        mbar_phase=mbar_phase,
+                    )
+                    if valid_rows <= Int32(16):
+                        mbar_stage, mbar_phase = self._run_task_m128(
+                            *task_args, 16, **task_kw
+                        )
+                    elif valid_rows <= Int32(32):
+                        mbar_stage, mbar_phase = self._run_task_m128(
+                            *task_args, 32, **task_kw
+                        )
+                    elif valid_rows <= Int32(48):
+                        mbar_stage, mbar_phase = self._run_task_m128(
+                            *task_args, 48, **task_kw
+                        )
+                    else:
+                        mbar_stage, mbar_phase = self._run_task_m128(
+                            *task_args, 64, **task_kw
                         )
                 else:
                     self._run_task(*task_args)

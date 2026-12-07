@@ -895,6 +895,8 @@ def _compile_multiquery_dense(
         bool(obj.hoist_qs_scales),
         bool(obj.long_ctx_uncap),
         bool(obj.page_prefetch),
+        *(("omma_reorder",) if obj.omma_reorder else ()),
+        *(("pack4b",) if obj.pack4b else ()),
     )
     merge_spec_key = (*base_key, bool(prefilter), int(obj.merge_splits_active))
     local = b12x_compile(
@@ -1111,7 +1113,7 @@ def _compile_hierarchical(query, config, facts):
 
 
 def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
-    del query_payload, config_payload
+    del config_payload
     from .fused_indexer import (
         dsa_fused_indexer_compact_smem_enabled,
         dsa_fused_self_reset_enabled,
@@ -1127,12 +1129,15 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_indexer_page_prefetch_enabled,
         dsa_mq_hoist_qs_enabled,
         dsa_mq_merge_split_enabled,
+        dsa_mq_omma_reorder_enabled,
+        dsa_mq_pack4b_enabled,
         dsa_mq_specialize_enabled,
         dsa_small_group_long_ctx_uncap_enabled,
         dsa_straggler_balance_enabled,
     )
 
-    return (
+    is_prefill_mq = int(dict(query_payload).get("max_q_rows", 0)) >= 16
+    base = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
         dsa_indexer_min_keys_per_cta(),
         dsa_hier_merge_split2_enabled(),
@@ -1148,6 +1153,11 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_small_group_long_ctx_uncap_enabled(),
         dsa_indexer_page_prefetch_enabled(),
     )
+    if is_prefill_mq:
+        return base + (
+            ("w308_mq", dsa_mq_omma_reorder_enabled(), dsa_mq_pack4b_enabled()),
+        )
+    return base
 
 
 @program_cache(scope="preparation", context_key=_fused_mxfp4_env_key)

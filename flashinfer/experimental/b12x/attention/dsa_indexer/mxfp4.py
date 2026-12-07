@@ -2182,6 +2182,34 @@ def _pack_and_order_bf16_pair(tot0, tot1, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _ld_shared_v2_u32_offset(
+    smem_addr: Uint32, offset: int, *, loc=None, ip=None
+):
+    """Load 64 bits (2 x uint32) from shared memory with a compile-time immediate byte offset."""
+    off = int(offset)
+    asm = (
+        f"ld.shared.v2.u32 {{$0, $1}}, [$2+{off}];"
+        if off
+        else "ld.shared.v2.u32 {$0, $1}, [$2];"
+    )
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(smem_addr).ir_value(loc=loc, ip=ip)],
+        asm,
+        "=r,=r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
 @cute.jit
 def _smem_red_i32(base: Int32, idx: Int32, val: Int32):
     red_add_shared_i32(base + idx * Int32(4), val)
@@ -2287,6 +2315,7 @@ def _radix_select_u16_to_slots(
     ids_base: Int64 = Int64(0),
     hist_u16: cutlass.Constexpr[bool] = False,
     slots_u16: cutlass.Constexpr[bool] = False,
+    packed_u32: cutlass.Constexpr[bool] = False,
 ):
     """Select exact top-k valid (> -inf) slots from BF16 raw uint16 values.
 
@@ -2320,7 +2349,10 @@ def _radix_select_u16_to_slots(
     while base < n_total:
         i = base + tx
         if i < n_total:
-            key = _bf16_bits_to_ordered(Uint32(vals_u16[base_offset + Int64(i)]))
+            raw_v = Uint32(vals_u16[base_offset + Int64(i)])
+            if cutlass.const_expr(packed_u32):
+                raw_v = raw_v & Uint32(0xFFFF)
+            key = _bf16_bits_to_ordered(raw_v)
             if cutlass.const_expr(priority_index is not None):
                 if cutlass.const_expr(ids_for_priority is not None):
                     if Int32(ids_for_priority[ids_base + Int64(i)]) == priority_index:
@@ -2367,7 +2399,10 @@ def _radix_select_u16_to_slots(
             i = base + tx
             acc = False
             if i < n_total:
-                key = _bf16_bits_to_ordered(Uint32(vals_u16[base_offset + Int64(i)]))
+                raw_v = Uint32(vals_u16[base_offset + Int64(i)])
+                if cutlass.const_expr(packed_u32):
+                    raw_v = raw_v & Uint32(0xFFFF)
+                key = _bf16_bits_to_ordered(raw_v)
                 if cutlass.const_expr(priority_index is not None):
                     if cutlass.const_expr(ids_for_priority is not None):
                         if (
@@ -2410,7 +2445,10 @@ def _radix_select_u16_to_slots(
             i = base + tx
             acc_gt = False
             if i < n_total:
-                key = _bf16_bits_to_ordered(Uint32(vals_u16[base_offset + Int64(i)]))
+                raw_v = Uint32(vals_u16[base_offset + Int64(i)])
+                if cutlass.const_expr(packed_u32):
+                    raw_v = raw_v & Uint32(0xFFFF)
+                key = _bf16_bits_to_ordered(raw_v)
                 if cutlass.const_expr(priority_index is not None):
                     if cutlass.const_expr(ids_for_priority is not None):
                         if (
@@ -2479,7 +2517,10 @@ def _radix_select_u16_to_slots(
             acc_gt = False
             acc_eq = False
             if i < n_total:
-                key = _bf16_bits_to_ordered(Uint32(vals_u16[base_offset + Int64(i)]))
+                raw_v = Uint32(vals_u16[base_offset + Int64(i)])
+                if cutlass.const_expr(packed_u32):
+                    raw_v = raw_v & Uint32(0xFFFF)
+                key = _bf16_bits_to_ordered(raw_v)
                 if cutlass.const_expr(priority_index is not None):
                     if cutlass.const_expr(ids_for_priority is not None):
                         if (
@@ -2564,6 +2605,108 @@ def _trim_smem_u16_512(
         carry_idx[base + tx] = ri
     cute.arch.sync_threads()
     return selected_count, cutoff_key
+
+
+@cute.jit
+def _trim_smem_packed_u32_512(
+    carry_packed,
+    base: Int32,
+    count: Int32,
+    tx: Int32,
+    hist,
+    out_slots,
+    scalars,
+    threads: cutlass.Constexpr[int] = 512,
+    hist_u16: cutlass.Constexpr[bool] = False,
+    slots_u16: cutlass.Constexpr[bool] = False,
+):
+    """Trim a 4B packed ``(rel_idx_u16 << 16) | bf16_u16`` carry buffer in-place to top-512."""
+    selected_count, cutoff_key = _radix_select_u16_to_slots(
+        carry_packed,
+        Int64(base),
+        count,
+        512,
+        tx,
+        hist,
+        out_slots,
+        scalars,
+        threads=threads,
+        hist_u16=hist_u16,
+        slots_u16=slots_u16,
+        packed_u32=True,
+    )
+    rp = Uint32(0x0000FF80)
+    if tx < selected_count:
+        src = Int32(out_slots[tx])
+        rp = Uint32(carry_packed[base + src])
+    cute.arch.sync_threads()
+    if tx < selected_count:
+        carry_packed[base + tx] = rp
+    cute.arch.sync_threads()
+    return selected_count, cutoff_key
+
+
+@cute.jit
+def _bitonic_sort_512_packed_u32_to_out(
+    out_indices,
+    out_values,
+    row: Int32,
+    carry_packed,
+    base: Int32,
+    count: Int32,
+    begin: Int32,
+    tx: Int32,
+):
+    """Sort up to 512 packed ``(rel_idx_u16 << 16) | bf16_u16`` slots ascending by pos."""
+    if tx < Int32(512):
+        pos = Int32(2147483647)
+        val = Uint32(0xFF80)
+        if tx < count:
+            pk = Uint32(carry_packed[base + tx])
+            raw_val = pk & Uint32(0xFFFF)
+            if raw_val != Uint32(0xFF80):
+                pos = begin + Int32(pk >> Uint32(16))
+                val = raw_val
+        cute.arch.barrier(barrier_id=1, number_of_threads=512)
+        for level in cutlass.range_constexpr(1, 10):
+            for stage in cutlass.range_constexpr(level):
+                stride = 1 << (level - 1 - stage)
+                other_pos = Int32(2147483647)
+                other_val = Uint32(0xFF80)
+                if cutlass.const_expr(stride < 32):
+                    other_pos = cute.arch.shuffle_sync_bfly(pos, offset=stride)
+                    other_val = cute.arch.shuffle_sync_bfly(val, offset=stride)
+                else:
+                    store_pk = (
+                        ((Uint32(pos - begin) << Uint32(16)) | val)
+                        if (val != Uint32(0xFF80))
+                        else Uint32(0x0000FF80)
+                    )
+                    carry_packed[base + tx] = store_pk
+                    cute.arch.barrier(barrier_id=1, number_of_threads=512)
+                    partner = tx ^ Int32(stride)
+                    other_pk = Uint32(carry_packed[base + partner])
+                    other_val = other_pk & Uint32(0xFFFF)
+                    other_pos = (
+                        (begin + Int32(other_pk >> Uint32(16)))
+                        if (other_val != Uint32(0xFF80))
+                        else Int32(2147483647)
+                    )
+                    cute.arch.barrier(barrier_id=1, number_of_threads=512)
+                ascending = (tx & Int32(1 << level)) == Int32(0)
+                lower = (tx & Int32(stride)) == Int32(0)
+                take_min = ascending == lower
+                if ((pos > other_pos) & take_min) | (
+                    (pos < other_pos) & (not take_min)
+                ):
+                    pos = other_pos
+                    val = other_val
+        valid = pos != Int32(2147483647)
+        out_off = Int64(row) * Int64(512) + Int64(tx)
+        out_indices[out_off] = pos if valid else Int32(-1)
+        out_values[out_off] = (
+            u32_as_f32(val << Uint32(16)) if valid else Float32(-float("inf"))
+        )
 
 
 @cute.jit
@@ -2738,6 +2881,31 @@ def dsa_mq_hoist_qs_enabled() -> bool:
     """
     return os.environ.get(
         "B12X_DSA_INDEXER_MQ_HOIST_QS", "1"
+    ).strip().lower() not in ("0", "false", "off", "no")
+
+
+def dsa_mq_omma_reorder_enabled() -> bool:
+    """Return True when MultiQueryFusedMXFP4 reorders OMMA.SF.16864 to (k=0: ht=0..3), (k=1: ht=0..3).
+
+    Guarded by ``B12X_DSA_MXFP4_OMMA_REORDER`` (default ``"0"``: Wave 30.8 SM120
+    microbench showed +0.4%..+1.9% slowdown and pushed q_tile=11 stack 16B -> 40B).
+    """
+    return os.environ.get(
+        "B12X_DSA_MXFP4_OMMA_REORDER", "0"
+    ).strip().lower() not in ("0", "false", "off", "no")
+
+
+def dsa_mq_pack4b_enabled() -> bool:
+    """Return True when MultiQueryFusedMXFP4 packs carry slots to 4 B ((rel_idx_u16 << 16) | score_u16).
+
+    Guarded by ``B12X_DSA_MXFP4_PACK4B`` (default ``"1"``). Active at runtime
+    whenever ``cta_span <= 65536`` (with an exact SMEM-aliased 6 B/slot
+    fallback whenever ``cta_span > 65536``) for prefill (``q_tile >= 8``).
+    Unlocks ``q_tile=11, carry_cap=1664`` (640 headroom slots, 2-tile barrier
+    batching -> -50% BAR.SYNC, -50% carry STS).
+    """
+    return os.environ.get(
+        "B12X_DSA_MXFP4_PACK4B", "1"
     ).strip().lower() not in ("0", "false", "off", "no")
 
 
@@ -3101,10 +3269,43 @@ def _multiquery_dense_threads(q_tile: int, threads: int | None = None) -> int:
     return int(threads)
 
 
+def _multiquery_dense_carry_cap_6b_alias(carry_cap_4b: int) -> int:
+    """Max 8-aligned 6 B/slot carry_cap fitting inside a ``carry_cap_4b * 4`` B slab."""
+    return ((int(carry_cap_4b) * 4) // 6) // 8 * 8
+
+
 def _multiquery_dense_carry_cap(
-    heads: int, q_tile: int, threads: int | None = None
+    heads: int,
+    q_tile: int,
+    threads: int | None = None,
+    *,
+    pack4b: bool = False,
 ) -> int:
     eff_threads = _multiquery_dense_threads(q_tile, threads)
+    if pack4b and int(q_tile) >= 8:
+        if eff_threads == 512:
+            if int(heads) <= 32:
+                if int(q_tile) == 12:
+                    return 1480
+                if int(q_tile) == 13:
+                    return 1320
+                if int(q_tile) >= 14:
+                    return 1184
+            return 1152 if int(q_tile) >= 12 else 1536
+        if int(heads) <= 32:
+            if int(q_tile) >= 11:
+                # q_tile=11, heads<=32, 4 B/slot: carry_cap=1664 uses 101,168 B <= 101,376 B
+                # (640 headroom slots, 2-tile BAR.SYNC batching, 6B alias=1104 >= 1024).
+                return 1664
+            if int(q_tile) == 10:
+                return 1888
+            if int(q_tile) == 9:
+                return 2160
+            return 2504
+        if int(q_tile) == 8:
+            return 1944
+        if int(q_tile) == 9:
+            return 1600
     if eff_threads == 512:
         # 16 warps score 256 keys/tile:
         #   q_tile=12, heads<=32: carry_cap=960 (192 headroom slots, 99,312 B <= 101,376 B)
@@ -3139,19 +3340,30 @@ def _multiquery_dense_smem_bytes(
     threads: int | None = None,
     *,
     weighted_split: bool = False,
+    pack4b: bool = False,
 ) -> int:
     def _align16(nbytes: int) -> int:
         return ((int(nbytes) + 15) // 16) * 16
 
     num_ht = (int(heads) + 7) // 8
     weight_pairs_per_row = (int(heads) + 1) // 2
-    carry_cap = _multiquery_dense_carry_cap(heads, q_tile, threads)
+    use_pack4b = bool(pack4b and int(q_tile) >= 8)
+    carry_cap = _multiquery_dense_carry_cap(
+        heads, q_tile, threads, pack4b=use_pack4b
+    )
+    carry_bytes = (
+        _align16(int(q_tile) * carry_cap * 4)
+        if use_pack4b
+        else (
+            _align16(int(q_tile) * carry_cap * 2)
+            + _align16(int(q_tile) * carry_cap * 4)
+        )
+    )
     return (
         _align16(int(q_tile) * num_ht * 128 * 4)
         + _align16(int(q_tile) * num_ht * 8 * 4)
         + _align16(int(q_tile) * weight_pairs_per_row * 4)
-        + _align16(int(q_tile) * carry_cap * 2)
-        + _align16(int(q_tile) * carry_cap * 4)
+        + carry_bytes
         + _align16(1025 * 2)
         + _align16(512 * 2)
         + _align16((7 + 2 * int(q_tile)) * 4)
@@ -3188,6 +3400,8 @@ class MultiQueryFusedMXFP4:
         hoist_qs_scales: bool | None = None,
         long_ctx_uncap: bool | None = None,
         page_prefetch: bool | None = None,
+        omma_reorder: bool | None = None,
+        pack4b: bool | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -3217,8 +3431,24 @@ class MultiQueryFusedMXFP4:
             else (int(ctas) if use_weighted else 0)
         )
         eff_threads = _multiquery_dense_threads(q_tile, threads)
+        # Default pack4b strictly to q_tile == 8 (M=1408 8K/32K C=8: -9.1%..-11.6%, stack=0B)
+        # unless explicitly passed pack4b=True, avoiding the +2.3%..+4.1% 6B-fallback tax on
+        # M=3072 256K/512K where ctas=2 has cta_span > 65536.
+        eff_pack4b = bool(
+            (
+                (dsa_mq_pack4b_enabled() and int(q_tile) == 8)
+                if pack4b is None
+                else bool(pack4b)
+            )
+            and int(q_tile) >= 8
+            and (int(heads) <= 32 or int(q_tile) <= 9)
+        )
         smem_bytes = _multiquery_dense_smem_bytes(
-            heads, q_tile, eff_threads, weighted_split=use_weighted
+            heads,
+            q_tile,
+            eff_threads,
+            weighted_split=use_weighted,
+            pack4b=eff_pack4b,
         )
         if smem_bytes > _MULTIQUERY_MAX_SMEM_BYTES:
             raise ValueError(
@@ -3264,6 +3494,37 @@ class MultiQueryFusedMXFP4:
             dsa_indexer_page_prefetch_enabled()
             if page_prefetch is None
             else bool(page_prefetch)
+        )
+        self.omma_reorder = bool(
+            (
+                dsa_mq_omma_reorder_enabled()
+                if omma_reorder is None
+                else bool(omma_reorder)
+            )
+            and self.q_tile >= 8
+            and self.heads >= 16
+        )
+        self.pack4b = eff_pack4b
+
+    def local_compile_key(self) -> tuple:
+        """Return complete compile cache key including Wave 30.8 OMMA reorder & pack4b toggles."""
+        return (
+            self.heads,
+            self.page_size,
+            self.ctas,
+            self.q_tile,
+            bool(self.use_pdl),
+            int(self.min_keys_per_cta),
+            bool(self.weighted_split),
+            int(self.launch_ctas),
+            int(self.merge_splits_active),
+            bool(self.specialize_shared_page_table),
+            bool(self.specialize_pool_vec_aligned),
+            bool(self.hoist_qs_scales),
+            bool(self.long_ctx_uncap),
+            bool(self.page_prefetch),
+            bool(self.omma_reorder),
+            bool(self.pack4b),
         )
 
     @cute.jit
@@ -3612,7 +3873,14 @@ class MultiQueryFusedMXFP4:
         smem = cutlass.utils.SmemAllocator()
         num_ht = (self.heads + 7) // 8
         weight_pairs_per_row = (self.heads + 1) // 2
-        carry_cap = _multiquery_dense_carry_cap(self.heads, self.q_tile, self.threads)
+        carry_cap = _multiquery_dense_carry_cap(
+            self.heads, self.q_tile, self.threads, pack4b=self.pack4b
+        )
+        carry_cap_6b = (
+            _multiquery_dense_carry_cap_6b_alias(carry_cap)
+            if self.pack4b
+            else carry_cap
+        )
         trim_flag_off = Int32(4 + 2 * self.q_tile)
         # Vectorized 128-bit Q layout: [q_tile, num_ht, 32_lanes, 4_kchunks].
         q_smem = smem.allocate_tensor(
@@ -3626,12 +3894,31 @@ class MultiQueryFusedMXFP4:
             cute.make_layout((self.q_tile * weight_pairs_per_row,)),
             byte_alignment=16,
         )
-        carry_val = smem.allocate_tensor(
-            Uint16, cute.make_layout((self.q_tile * carry_cap,)), byte_alignment=16
-        )
-        carry_idx = smem.allocate_tensor(
-            Int32, cute.make_layout((self.q_tile * carry_cap,)), byte_alignment=16
-        )
+        if cutlass.const_expr(self.pack4b):
+            carry_packed = smem.allocate_tensor(
+                Uint32, cute.make_layout((self.q_tile * carry_cap,)), byte_alignment=16
+            )
+            # Zero-extra-SMEM 6 B/slot fallback views inside the same slab for cta_span > 65536.
+            carry_val = cute.make_tensor(
+                cute.recast_ptr(carry_packed.iterator, dtype=Uint16),
+                cute.make_layout((self.q_tile * carry_cap_6b,)),
+            )
+            carry_idx = cute.make_tensor(
+                cute.recast_ptr(
+                    carry_packed.iterator
+                    + Int32((self.q_tile * carry_cap_6b) // 2),
+                    dtype=Int32,
+                ),
+                cute.make_layout((self.q_tile * carry_cap_6b,)),
+            )
+        else:
+            carry_packed = None
+            carry_val = smem.allocate_tensor(
+                Uint16, cute.make_layout((self.q_tile * carry_cap,)), byte_alignment=16
+            )
+            carry_idx = smem.allocate_tensor(
+                Int32, cute.make_layout((self.q_tile * carry_cap,)), byte_alignment=16
+            )
         hist = smem.allocate_tensor(
             Uint16, cute.make_layout((1025,)), byte_alignment=16
         )
@@ -3946,7 +4233,11 @@ class MultiQueryFusedMXFP4:
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode != Int32(1)
                 )
-                k_pool_groups = Int64(1) if shared_page_table else Int64(num_groups)
+                k_pool_groups = (
+                    Int64(1)
+                    if shared_page_table
+                    else Int64(cutlass.max(num_requests, Int32(1)))
+                )
                 evict_k = ((num_groups <= Int32(2)) & (max_extent > Int32(16384))) | (
                     k_pool_groups * Int64(max_extent) * Int64(68)
                     > Int64(96 * 1024 * 1024)
@@ -3967,6 +4258,27 @@ class MultiQueryFusedMXFP4:
                         * Int64(16),
                     )
                 )
+                cta_span = end - begin
+                if cutlass.const_expr(self.pack4b):
+                    use_pack4b = cta_span <= Int32(65536)
+                    eff_carry_cap = (
+                        Int32(carry_cap) if use_pack4b else Int32(carry_cap_6b)
+                    )
+                    batch2 = (
+                        use_pack4b
+                        if cutlass.const_expr(carry_cap >= 512 + 2 * self.tile_keys)
+                        else cutlass.Boolean(False)
+                    )
+                    trim_thresh = (
+                        eff_carry_cap - Int32(2 * self.tile_keys)
+                        if batch2
+                        else eff_carry_cap - Int32(self.tile_keys)
+                    )
+                else:
+                    use_pack4b = cutlass.Boolean(False)
+                    eff_carry_cap = Int32(carry_cap)
+                    batch2 = cutlass.Boolean(False)
+                    trim_thresh = Int32(carry_cap - self.tile_keys)
 
                 prow0_idx = Int32(0)
                 prow0_valid = cutlass.Boolean(True)
@@ -4004,13 +4316,14 @@ class MultiQueryFusedMXFP4:
                             if shared_page_table
                             else Int64(prow0_chk) * page_row_stride
                         )
+                        pair_phase = Int32(0)
                         while tile + Int32(self.tile_keys) <= fast_end:
                             next_trim_slot = (
                                 trim_slot + Int32(1)
                                 if trim_slot < Int32(2)
                                 else Int32(0)
                             )
-                            if tx == Int32(0):
+                            if (tx == Int32(0)) & (pair_phase == Int32(0)):
                                 _smem_st_i32(
                                     scalars_addr,
                                     trim_flag_off + next_trim_slot,
@@ -4095,57 +4408,132 @@ class MultiQueryFusedMXFP4:
                                         qs_row_addr
                                     )
                                     sfb_vals = (sfb0, sfb1, sfb2, sfb3)
-                                for head_tile in cutlass.range_constexpr(num_ht):
-                                    ht_idx = q_row_ht + Int32(head_tile)
-                                    q_addr = q_smem_lane_addr + Uint32(
-                                        ht_idx << Int32(9)
+                                if cutlass.const_expr(self.omma_reorder):
+                                    q_row_addr = q_smem_lane_addr + Uint32(
+                                        q_row_ht << Int32(9)
                                     )
-                                    b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
                                     if cutlass.const_expr(self.hoist_qs_scales):
-                                        sfb = sfb_vals[head_tile]
+                                        sfb_ht = sfb_vals
                                     else:
-                                        sfb = Uint32(
-                                            qs_smem[(ht_idx << Int32(3)) + lane_row]
+                                        sfb_ht = tuple(
+                                            Uint32(
+                                                qs_smem[
+                                                    ((q_row_ht + Int32(ht)) << Int32(3))
+                                                    + lane_row
+                                                ]
+                                            )
+                                            for ht in range(num_ht)
                                         )
-                                    d0, d1, d2, d3 = _mxfp4_mma(
-                                        Float32(0.0),
-                                        Float32(0.0),
-                                        Float32(0.0),
-                                        Float32(0.0),
-                                        a0_0,
-                                        a1_0,
-                                        a2_0,
-                                        a3_0,
-                                        b0_0,
-                                        b1_0,
-                                        sfa,
-                                        sfb,
-                                        scale_byte_id=0,
-                                    )
-                                    d0, d1, d2, d3 = _mxfp4_mma(
-                                        d0,
-                                        d1,
-                                        d2,
-                                        d3,
-                                        a0_1,
-                                        a1_1,
-                                        a2_1,
-                                        a3_1,
-                                        b0_1,
-                                        b1_1,
-                                        sfa,
-                                        sfb,
-                                        scale_byte_id=2,
-                                    )
-                                    w_word = w_vals[head_tile]
-                                    p_lo = _fused_bf16_products_word(
-                                        d0, d1, w_word, fused_relu=True
-                                    )
-                                    p_hi = _fused_bf16_products_word(
-                                        d2, d3, w_word, fused_relu=True
-                                    )
-                                    tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
-                                    tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
+                                    # Pass 1: k=0 across all head tiles (no acc RAW stall, immediate LDS.64 offsets).
+                                    d_acc = []
+                                    for head_tile in cutlass.range_constexpr(num_ht):
+                                        b0_0, b1_0 = _ld_shared_v2_u32_offset(
+                                            q_row_addr, head_tile * 512
+                                        )
+                                        d_acc.append(
+                                            _mxfp4_mma(
+                                                Float32(0.0),
+                                                Float32(0.0),
+                                                Float32(0.0),
+                                                Float32(0.0),
+                                                a0_0,
+                                                a1_0,
+                                                a2_0,
+                                                a3_0,
+                                                b0_0,
+                                                b1_0,
+                                                sfa,
+                                                sfb_ht[head_tile],
+                                                scale_byte_id=0,
+                                            )
+                                        )
+                                    # Pass 2: k=1 across all head tiles.
+                                    for head_tile in cutlass.range_constexpr(num_ht):
+                                        b0_1, b1_1 = _ld_shared_v2_u32_offset(
+                                            q_row_addr, head_tile * 512 + 8
+                                        )
+                                        d0, d1, d2, d3 = d_acc[head_tile]
+                                        d_acc[head_tile] = _mxfp4_mma(
+                                            d0,
+                                            d1,
+                                            d2,
+                                            d3,
+                                            a0_1,
+                                            a1_1,
+                                            a2_1,
+                                            a3_1,
+                                            b0_1,
+                                            b1_1,
+                                            sfa,
+                                            sfb_ht[head_tile],
+                                            scale_byte_id=2,
+                                        )
+                                    # Pass 3: ReLU + weighted BF16 accumulation in exact ht order.
+                                    for head_tile in cutlass.range_constexpr(num_ht):
+                                        d0, d1, d2, d3 = d_acc[head_tile]
+                                        w_word = w_vals[head_tile]
+                                        p_lo = _fused_bf16_products_word(
+                                            d0, d1, w_word, fused_relu=True
+                                        )
+                                        p_hi = _fused_bf16_products_word(
+                                            d2, d3, w_word, fused_relu=True
+                                        )
+                                        tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
+                                        tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
+                                else:
+                                    for head_tile in cutlass.range_constexpr(num_ht):
+                                        ht_idx = q_row_ht + Int32(head_tile)
+                                        q_addr = q_smem_lane_addr + Uint32(
+                                            ht_idx << Int32(9)
+                                        )
+                                        b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(
+                                            q_addr
+                                        )
+                                        if cutlass.const_expr(self.hoist_qs_scales):
+                                            sfb = sfb_vals[head_tile]
+                                        else:
+                                            sfb = Uint32(
+                                                qs_smem[(ht_idx << Int32(3)) + lane_row]
+                                            )
+                                        d0, d1, d2, d3 = _mxfp4_mma(
+                                            Float32(0.0),
+                                            Float32(0.0),
+                                            Float32(0.0),
+                                            Float32(0.0),
+                                            a0_0,
+                                            a1_0,
+                                            a2_0,
+                                            a3_0,
+                                            b0_0,
+                                            b1_0,
+                                            sfa,
+                                            sfb,
+                                            scale_byte_id=0,
+                                        )
+                                        d0, d1, d2, d3 = _mxfp4_mma(
+                                            d0,
+                                            d1,
+                                            d2,
+                                            d3,
+                                            a0_1,
+                                            a1_1,
+                                            a2_1,
+                                            a3_1,
+                                            b0_1,
+                                            b1_1,
+                                            sfa,
+                                            sfb,
+                                            scale_byte_id=2,
+                                        )
+                                        w_word = w_vals[head_tile]
+                                        p_lo = _fused_bf16_products_word(
+                                            d0, d1, w_word, fused_relu=True
+                                        )
+                                        p_hi = _fused_bf16_products_word(
+                                            d2, d3, w_word, fused_relu=True
+                                        )
+                                        tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
+                                        tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
                                 cut_q = Uint32(
                                     _smem_ld_i32(
                                         scalars_addr, Int32(4 + self.q_tile) + ql
@@ -4169,63 +4557,145 @@ class MultiQueryFusedMXFP4:
                                         wbase = _smem_xadd_i32(
                                             scalars_addr, Int32(4) + ql, wn
                                         )
-                                        if wbase + wn > Int32(
-                                            carry_cap - self.tile_keys
-                                        ):
+                                        if wbase + wn > trim_thresh:
                                             _smem_st_i32(
                                                 scalars_addr,
                                                 trim_flag_off + trim_slot,
                                                 Int32(1),
                                             )
                                     wbase = cute.arch.shuffle_sync(wbase, Int32(0))
-                                    cbase = ql * Int32(carry_cap)
-                                    if acc0:
-                                        slot = wbase + Int32(
-                                            cute.arch.popc(m0 & lt_mask)
-                                        )
-                                        carry_val[cbase + slot] = Uint16(u0)
-                                        carry_idx[cbase + slot] = col0
-                                    if acc1:
-                                        slot = (
-                                            wbase
-                                            + n0
-                                            + Int32(cute.arch.popc(m1 & lt_mask))
-                                        )
-                                        carry_val[cbase + slot] = Uint16(u1)
-                                        carry_idx[cbase + slot] = col1
-                            cute.arch.sync_threads()
-                            if _smem_ld_i32(
-                                scalars_addr, trim_flag_off + trim_slot
-                            ) != Int32(0):
-                                for ql in cutlass.range(actual_q, unroll=1):
-                                    cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
-                                    if cnt > Int32(carry_cap - self.tile_keys):
-                                        new_cnt, new_cut = _trim_smem_u16_512(
-                                            carry_val,
-                                            carry_idx,
-                                            ql * Int32(carry_cap),
-                                            cnt,
-                                            tx,
-                                            hist,
-                                            out_slots,
-                                            scalars,
-                                            threads=self.threads,
-                                            hist_u16=True,
-                                            slots_u16=True,
-                                        )
-                                        if tx == Int32(0):
-                                            _smem_st_i32(
-                                                scalars_addr, Int32(4) + ql, new_cnt
+                                    cbase = ql * eff_carry_cap
+                                    if cutlass.const_expr(self.pack4b):
+                                        if use_pack4b:
+                                            if acc0:
+                                                slot = wbase + Int32(
+                                                    cute.arch.popc(m0 & lt_mask)
+                                                )
+                                                carry_packed[cbase + slot] = (
+                                                    Uint32(col0 - begin) << Uint32(16)
+                                                ) | u0
+                                            if acc1:
+                                                slot = (
+                                                    wbase
+                                                    + n0
+                                                    + Int32(
+                                                        cute.arch.popc(m1 & lt_mask)
+                                                    )
+                                                )
+                                                carry_packed[cbase + slot] = (
+                                                    Uint32(col1 - begin) << Uint32(16)
+                                                ) | u1
+                                        else:
+                                            if acc0:
+                                                slot = wbase + Int32(
+                                                    cute.arch.popc(m0 & lt_mask)
+                                                )
+                                                carry_val[cbase + slot] = Uint16(u0)
+                                                carry_idx[cbase + slot] = col0
+                                            if acc1:
+                                                slot = (
+                                                    wbase
+                                                    + n0
+                                                    + Int32(
+                                                        cute.arch.popc(m1 & lt_mask)
+                                                    )
+                                                )
+                                                carry_val[cbase + slot] = Uint16(u1)
+                                                carry_idx[cbase + slot] = col1
+                                    else:
+                                        if acc0:
+                                            slot = wbase + Int32(
+                                                cute.arch.popc(m0 & lt_mask)
                                             )
-                                            _smem_st_i32(
-                                                scalars_addr,
-                                                Int32(4 + self.q_tile) + ql,
-                                                Int32(new_cut),
+                                            carry_val[cbase + slot] = Uint16(u0)
+                                            carry_idx[cbase + slot] = col0
+                                        if acc1:
+                                            slot = (
+                                                wbase
+                                                + n0
+                                                + Int32(cute.arch.popc(m1 & lt_mask))
                                             )
-                                        cute.arch.sync_threads()
+                                            carry_val[cbase + slot] = Uint16(u1)
+                                            carry_idx[cbase + slot] = col1
+                            skip_sync = (
+                                batch2
+                                & (pair_phase == Int32(0))
+                                & (tile + Int32(2 * self.tile_keys) <= fast_end)
+                            )
+                            if skip_sync:
+                                pair_phase = Int32(1)
+                            else:
+                                cute.arch.sync_threads()
+                                if _smem_ld_i32(
+                                    scalars_addr, trim_flag_off + trim_slot
+                                ) != Int32(0):
+                                    for ql in cutlass.range(actual_q, unroll=1):
+                                        cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
+                                        if cnt > trim_thresh:
+                                            new_cnt = Int32(0)
+                                            new_cut = Uint32(0)
+                                            if cutlass.const_expr(self.pack4b):
+                                                if use_pack4b:
+                                                    new_cnt, new_cut = (
+                                                        _trim_smem_packed_u32_512(
+                                                            carry_packed,
+                                                            ql * eff_carry_cap,
+                                                            cnt,
+                                                            tx,
+                                                            hist,
+                                                            out_slots,
+                                                            scalars,
+                                                            threads=self.threads,
+                                                            hist_u16=True,
+                                                            slots_u16=True,
+                                                        )
+                                                    )
+                                                else:
+                                                    new_cnt, new_cut = (
+                                                        _trim_smem_u16_512(
+                                                            carry_val,
+                                                            carry_idx,
+                                                            ql * eff_carry_cap,
+                                                            cnt,
+                                                            tx,
+                                                            hist,
+                                                            out_slots,
+                                                            scalars,
+                                                            threads=self.threads,
+                                                            hist_u16=True,
+                                                            slots_u16=True,
+                                                        )
+                                                    )
+                                            else:
+                                                new_cnt, new_cut = _trim_smem_u16_512(
+                                                    carry_val,
+                                                    carry_idx,
+                                                    ql * Int32(carry_cap),
+                                                    cnt,
+                                                    tx,
+                                                    hist,
+                                                    out_slots,
+                                                    scalars,
+                                                    threads=self.threads,
+                                                    hist_u16=True,
+                                                    slots_u16=True,
+                                                )
+                                            if tx == Int32(0):
+                                                _smem_st_i32(
+                                                    scalars_addr,
+                                                    Int32(4) + ql,
+                                                    new_cnt,
+                                                )
+                                                _smem_st_i32(
+                                                    scalars_addr,
+                                                    Int32(4 + self.q_tile) + ql,
+                                                    Int32(new_cut),
+                                                )
+                                            cute.arch.sync_threads()
+                                trim_slot = next_trim_slot
+                                pair_phase = Int32(0)
                             if cutlass.const_expr(self.page_prefetch):
                                 pref_p0 = next_pref_p0
-                            trim_slot = next_trim_slot
                             tile += Int32(self.tile_keys)
                 while tile < end:
                     next_trim_slot = (
@@ -4610,78 +5080,170 @@ class MultiQueryFusedMXFP4:
                                         sfb6,
                                         sfb7,
                                     )
-                            for head_tile in cutlass.range_constexpr(num_ht):
-                                ht_idx = q_row_ht + Int32(head_tile)
-                                q_addr = q_smem_lane_addr + Uint32(ht_idx << Int32(9))
-                                b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
-                                if cutlass.const_expr(self.hoist_qs_scales):
-                                    sfb = sfb_vals[head_tile]
-                                else:
-                                    sfb = Uint32(
-                                        qs_smem[(ht_idx << Int32(3)) + lane_row]
+                            if cutlass.const_expr(self.omma_reorder):
+                                q_row_addr = q_smem_lane_addr + Uint32(
+                                    q_row_ht << Int32(9)
+                                )
+                                for ht_base in cutlass.range_constexpr(0, num_ht, 4):
+                                    ht_chunk = min(4, num_ht - ht_base)
+                                    if cutlass.const_expr(self.hoist_qs_scales):
+                                        sfb_blk = tuple(
+                                            sfb_vals[ht_base + j]
+                                            for j in range(ht_chunk)
+                                        )
+                                    else:
+                                        sfb_blk = tuple(
+                                            Uint32(
+                                                qs_smem[
+                                                    (
+                                                        (q_row_ht + Int32(ht_base + j))
+                                                        << Int32(3)
+                                                    )
+                                                    + lane_row
+                                                ]
+                                            )
+                                            for j in range(ht_chunk)
+                                        )
+                                    d_acc = []
+                                    for j in cutlass.range_constexpr(ht_chunk):
+                                        b0_0, b1_0 = _ld_shared_v2_u32_offset(
+                                            q_row_addr, (ht_base + j) * 512
+                                        )
+                                        d_acc.append(
+                                            _mxfp4_mma(
+                                                Float32(0.0),
+                                                Float32(0.0),
+                                                Float32(0.0),
+                                                Float32(0.0),
+                                                a0_0,
+                                                a1_0,
+                                                a2_0,
+                                                a3_0,
+                                                b0_0,
+                                                b1_0,
+                                                sfa,
+                                                sfb_blk[j],
+                                                scale_byte_id=0,
+                                            )
+                                        )
+                                    for j in cutlass.range_constexpr(ht_chunk):
+                                        b0_1, b1_1 = _ld_shared_v2_u32_offset(
+                                            q_row_addr, (ht_base + j) * 512 + 8
+                                        )
+                                        d0, d1, d2, d3 = d_acc[j]
+                                        d_acc[j] = _mxfp4_mma(
+                                            d0,
+                                            d1,
+                                            d2,
+                                            d3,
+                                            a0_1,
+                                            a1_1,
+                                            a2_1,
+                                            a3_1,
+                                            b0_1,
+                                            b1_1,
+                                            sfa,
+                                            sfb_blk[j],
+                                            scale_byte_id=2,
+                                        )
+                                    for j in cutlass.range_constexpr(ht_chunk):
+                                        head_tile = ht_base + j
+                                        d0, d1, d2, d3 = d_acc[j]
+                                        if cutlass.const_expr(pf_vec_w):
+                                            w_word = w_vals[head_tile]
+                                        else:
+                                            w_idx = Int32(head_tile * 4) + lane_w_off
+                                            w_word = Uint32(
+                                                w_smem[
+                                                    ql * Int32(weight_pairs_per_row)
+                                                    + w_idx
+                                                ]
+                                            )
+                                        p_lo = _fused_bf16_products_word(
+                                            d0, d1, w_word, fused_relu=True
+                                        )
+                                        p_hi = _fused_bf16_products_word(
+                                            d2, d3, w_word, fused_relu=True
+                                        )
+                                        tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
+                                        tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
+                            else:
+                                for head_tile in cutlass.range_constexpr(num_ht):
+                                    ht_idx = q_row_ht + Int32(head_tile)
+                                    q_addr = q_smem_lane_addr + Uint32(
+                                        ht_idx << Int32(9)
                                     )
-                                d0, d1, d2, d3 = _mxfp4_mma(
-                                    Float32(0.0),
-                                    Float32(0.0),
-                                    Float32(0.0),
-                                    Float32(0.0),
-                                    a0_0,
-                                    a1_0,
-                                    a2_0,
-                                    a3_0,
-                                    b0_0,
-                                    b1_0,
-                                    sfa,
-                                    sfb,
-                                    scale_byte_id=0,
-                                )
-                                d0, d1, d2, d3 = _mxfp4_mma(
-                                    d0,
-                                    d1,
-                                    d2,
-                                    d3,
-                                    a0_1,
-                                    a1_1,
-                                    a2_1,
-                                    a3_1,
-                                    b0_1,
-                                    b1_1,
-                                    sfa,
-                                    sfb,
-                                    scale_byte_id=2,
-                                )
-                                if cutlass.const_expr(pf_vec_w):
-                                    w_word = w_vals[head_tile]
-                                else:
-                                    w_idx = Int32(head_tile * 4) + lane_w_off
-                                    w_word = Uint32(0)
-                                    if cutlass.const_expr(self.heads >= 8):
-                                        w_word = Uint32(
-                                            w_smem[
-                                                ql * Int32(weight_pairs_per_row) + w_idx
-                                            ]
+                                    b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
+                                    if cutlass.const_expr(self.hoist_qs_scales):
+                                        sfb = sfb_vals[head_tile]
+                                    else:
+                                        sfb = Uint32(
+                                            qs_smem[(ht_idx << Int32(3)) + lane_row]
                                         )
-                                    elif w_idx < Int32(weight_pairs_per_row):
-                                        w_word = Uint32(
-                                            w_smem[
-                                                ql * Int32(weight_pairs_per_row) + w_idx
-                                            ]
-                                        )
-                                p_lo = _fused_bf16_products_word(
-                                    d0, d1, w_word, fused_relu=True
-                                )
-                                p_hi = _fused_bf16_products_word(
-                                    d2, d3, w_word, fused_relu=True
-                                )
-                                # P2a: Accumulate per-lane across head_tiles, then
-                                # run a single 2-step quad tree reduction after the
-                                # loop (-83% shuffles for 32-head DS4.1).
-                                if cutlass.const_expr(self.heads == 1):
-                                    tot0 += u32_as_f32(p_lo << Uint32(16))
-                                    tot1 += u32_as_f32(p_hi << Uint32(16))
-                                else:
-                                    tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
-                                    tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
+                                    d0, d1, d2, d3 = _mxfp4_mma(
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        a0_0,
+                                        a1_0,
+                                        a2_0,
+                                        a3_0,
+                                        b0_0,
+                                        b1_0,
+                                        sfa,
+                                        sfb,
+                                        scale_byte_id=0,
+                                    )
+                                    d0, d1, d2, d3 = _mxfp4_mma(
+                                        d0,
+                                        d1,
+                                        d2,
+                                        d3,
+                                        a0_1,
+                                        a1_1,
+                                        a2_1,
+                                        a3_1,
+                                        b0_1,
+                                        b1_1,
+                                        sfa,
+                                        sfb,
+                                        scale_byte_id=2,
+                                    )
+                                    if cutlass.const_expr(pf_vec_w):
+                                        w_word = w_vals[head_tile]
+                                    else:
+                                        w_idx = Int32(head_tile * 4) + lane_w_off
+                                        w_word = Uint32(0)
+                                        if cutlass.const_expr(self.heads >= 8):
+                                            w_word = Uint32(
+                                                w_smem[
+                                                    ql * Int32(weight_pairs_per_row)
+                                                    + w_idx
+                                                ]
+                                            )
+                                        elif w_idx < Int32(weight_pairs_per_row):
+                                            w_word = Uint32(
+                                                w_smem[
+                                                    ql * Int32(weight_pairs_per_row)
+                                                    + w_idx
+                                                ]
+                                            )
+                                    p_lo = _fused_bf16_products_word(
+                                        d0, d1, w_word, fused_relu=True
+                                    )
+                                    p_hi = _fused_bf16_products_word(
+                                        d2, d3, w_word, fused_relu=True
+                                    )
+                                    # P2a: Accumulate per-lane across head_tiles, then
+                                    # run a single 2-step quad tree reduction after the
+                                    # loop (-83% shuffles for 32-head DS4.1).
+                                    if cutlass.const_expr(self.heads == 1):
+                                        tot0 += u32_as_f32(p_lo << Uint32(16))
+                                        tot1 += u32_as_f32(p_hi << Uint32(16))
+                                    else:
+                                        tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
+                                        tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
                             if cutlass.const_expr(min(4, weight_pairs_per_row) >= 2):
                                 tot0 += cute.arch.shuffle_sync_down(tot0, offset=1)
                                 tot1 += cute.arch.shuffle_sync_down(tot1, offset=1)
@@ -4721,27 +5283,65 @@ class MultiQueryFusedMXFP4:
                                     wbase = _smem_xadd_i32(
                                         scalars_addr, Int32(4) + ql, wn
                                     )
-                                    if wbase + wn > Int32(carry_cap - self.tile_keys):
+                                    if wbase + wn > trim_thresh:
                                         _smem_st_i32(
                                             scalars_addr,
                                             trim_flag_off + trim_slot,
                                             Int32(1),
                                         )
                                 wbase = cute.arch.shuffle_sync(wbase, Int32(0))
-                                cbase = ql * Int32(carry_cap)
-                                if acc0:
-                                    slot = wbase + Int32(cute.arch.popc(m0 & lt_mask))
-                                    carry_val[cbase + slot] = Uint16(u0)
-                                    carry_idx[cbase + slot] = col0
-                                if acc1:
-                                    slot = (
-                                        wbase + n0 + Int32(cute.arch.popc(m1 & lt_mask))
-                                    )
-                                    carry_val[cbase + slot] = Uint16(u1)
-                                    carry_idx[cbase + slot] = col1
+                                cbase = ql * eff_carry_cap
+                                if cutlass.const_expr(self.pack4b):
+                                    if use_pack4b:
+                                        if acc0:
+                                            slot = wbase + Int32(
+                                                cute.arch.popc(m0 & lt_mask)
+                                            )
+                                            carry_packed[cbase + slot] = (
+                                                Uint32(col0 - begin) << Uint32(16)
+                                            ) | u0
+                                        if acc1:
+                                            slot = (
+                                                wbase
+                                                + n0
+                                                + Int32(cute.arch.popc(m1 & lt_mask))
+                                            )
+                                            carry_packed[cbase + slot] = (
+                                                Uint32(col1 - begin) << Uint32(16)
+                                            ) | u1
+                                    else:
+                                        if acc0:
+                                            slot = wbase + Int32(
+                                                cute.arch.popc(m0 & lt_mask)
+                                            )
+                                            carry_val[cbase + slot] = Uint16(u0)
+                                            carry_idx[cbase + slot] = col0
+                                        if acc1:
+                                            slot = (
+                                                wbase
+                                                + n0
+                                                + Int32(cute.arch.popc(m1 & lt_mask))
+                                            )
+                                            carry_val[cbase + slot] = Uint16(u1)
+                                            carry_idx[cbase + slot] = col1
+                                else:
+                                    if acc0:
+                                        slot = wbase + Int32(
+                                            cute.arch.popc(m0 & lt_mask)
+                                        )
+                                        carry_val[cbase + slot] = Uint16(u0)
+                                        carry_idx[cbase + slot] = col0
+                                    if acc1:
+                                        slot = (
+                                            wbase
+                                            + n0
+                                            + Int32(cute.arch.popc(m1 & lt_mask))
+                                        )
+                                        carry_val[cbase + slot] = Uint16(u1)
+                                        carry_idx[cbase + slot] = col1
 
                     cute.arch.sync_threads()
-                    # Fast path: when no query exceeded carry_cap - tile_keys on this tile,
+                    # Fast path: when no query exceeded trim_thresh on this tile,
                     # skip reading per-query counts and proceed directly to the next
                     # tile with a single barrier (3-slot trim_flag prevents WAR races).
                     if _smem_ld_i32(scalars_addr, trim_flag_off + trim_slot) != Int32(
@@ -4749,20 +5349,51 @@ class MultiQueryFusedMXFP4:
                     ):
                         for ql in cutlass.range(actual_q, unroll=1):
                             cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
-                            if cnt > Int32(carry_cap - self.tile_keys):
-                                new_cnt, new_cut = _trim_smem_u16_512(
-                                    carry_val,
-                                    carry_idx,
-                                    ql * Int32(carry_cap),
-                                    cnt,
-                                    tx,
-                                    hist,
-                                    out_slots,
-                                    scalars,
-                                    threads=self.threads,
-                                    hist_u16=True,
-                                    slots_u16=True,
-                                )
+                            if cnt > trim_thresh:
+                                new_cnt = Int32(0)
+                                new_cut = Uint32(0)
+                                if cutlass.const_expr(self.pack4b):
+                                    if use_pack4b:
+                                        new_cnt, new_cut = _trim_smem_packed_u32_512(
+                                            carry_packed,
+                                            ql * eff_carry_cap,
+                                            cnt,
+                                            tx,
+                                            hist,
+                                            out_slots,
+                                            scalars,
+                                            threads=self.threads,
+                                            hist_u16=True,
+                                            slots_u16=True,
+                                        )
+                                    else:
+                                        new_cnt, new_cut = _trim_smem_u16_512(
+                                            carry_val,
+                                            carry_idx,
+                                            ql * eff_carry_cap,
+                                            cnt,
+                                            tx,
+                                            hist,
+                                            out_slots,
+                                            scalars,
+                                            threads=self.threads,
+                                            hist_u16=True,
+                                            slots_u16=True,
+                                        )
+                                else:
+                                    new_cnt, new_cut = _trim_smem_u16_512(
+                                        carry_val,
+                                        carry_idx,
+                                        ql * Int32(carry_cap),
+                                        cnt,
+                                        tx,
+                                        hist,
+                                        out_slots,
+                                        scalars,
+                                        threads=self.threads,
+                                        hist_u16=True,
+                                        slots_u16=True,
+                                    )
                                 if tx == Int32(0):
                                     _smem_st_i32(scalars_addr, Int32(4) + ql, new_cnt)
                                     _smem_st_i32(
@@ -4783,30 +5414,76 @@ class MultiQueryFusedMXFP4:
                     r = row_base + ql
                     cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
                     if cnt > Int32(512):
-                        cnt, _ = _trim_smem_u16_512(
-                            carry_val,
-                            carry_idx,
-                            ql * Int32(carry_cap),
-                            cnt,
-                            tx,
-                            hist,
-                            out_slots,
-                            scalars,
-                            threads=self.threads,
-                            hist_u16=True,
-                            slots_u16=True,
-                        )
+                        if cutlass.const_expr(self.pack4b):
+                            if use_pack4b:
+                                cnt, _ = _trim_smem_packed_u32_512(
+                                    carry_packed,
+                                    ql * eff_carry_cap,
+                                    cnt,
+                                    tx,
+                                    hist,
+                                    out_slots,
+                                    scalars,
+                                    threads=self.threads,
+                                    hist_u16=True,
+                                    slots_u16=True,
+                                )
+                            else:
+                                cnt, _ = _trim_smem_u16_512(
+                                    carry_val,
+                                    carry_idx,
+                                    ql * eff_carry_cap,
+                                    cnt,
+                                    tx,
+                                    hist,
+                                    out_slots,
+                                    scalars,
+                                    threads=self.threads,
+                                    hist_u16=True,
+                                    slots_u16=True,
+                                )
+                        else:
+                            cnt, _ = _trim_smem_u16_512(
+                                carry_val,
+                                carry_idx,
+                                ql * Int32(carry_cap),
+                                cnt,
+                                tx,
+                                hist,
+                                out_slots,
+                                scalars,
+                                threads=self.threads,
+                                hist_u16=True,
+                                slots_u16=True,
+                            )
                     if cutlass.const_expr(self.ctas > 1):
                         pbase = (
                             Int64(r) * Int64(self.partial_stride) + Int64(partition)
                         ) * Int64(512)
                         if tx < cnt:
-                            partial_values[pbase + Int64(tx)] = Uint16(
-                                carry_val[ql * Int32(carry_cap) + tx]
-                            )
-                            partial_indices[pbase + Int64(tx)] = Int32(
-                                carry_idx[ql * Int32(carry_cap) + tx]
-                            )
+                            if cutlass.const_expr(self.pack4b):
+                                if use_pack4b:
+                                    pk = Uint32(carry_packed[ql * eff_carry_cap + tx])
+                                    partial_values[pbase + Int64(tx)] = Uint16(
+                                        pk & Uint32(0xFFFF)
+                                    )
+                                    partial_indices[pbase + Int64(tx)] = begin + Int32(
+                                        pk >> Uint32(16)
+                                    )
+                                else:
+                                    partial_values[pbase + Int64(tx)] = Uint16(
+                                        carry_val[ql * eff_carry_cap + tx]
+                                    )
+                                    partial_indices[pbase + Int64(tx)] = Int32(
+                                        carry_idx[ql * eff_carry_cap + tx]
+                                    )
+                            else:
+                                partial_values[pbase + Int64(tx)] = Uint16(
+                                    carry_val[ql * Int32(carry_cap) + tx]
+                                )
+                                partial_indices[pbase + Int64(tx)] = Int32(
+                                    carry_idx[ql * Int32(carry_cap) + tx]
+                                )
                         if tx == Int32(0):
                             packed_cnt = (
                                 (cnt & Int32(0xFFFF)) | (eff_ctas << Int32(16))
@@ -4817,16 +5494,40 @@ class MultiQueryFusedMXFP4:
                                 Int64(r) * Int64(self.count_stride) + Int64(partition)
                             ] = packed_cnt
                     else:
-                        _bitonic_sort_512_u16_to_out(
-                            out_indices,
-                            out_values,
-                            r,
-                            carry_idx,
-                            carry_val,
-                            ql * Int32(carry_cap),
-                            cnt,
-                            tx,
-                        )
+                        if cutlass.const_expr(self.pack4b):
+                            if use_pack4b:
+                                _bitonic_sort_512_packed_u32_to_out(
+                                    out_indices,
+                                    out_values,
+                                    r,
+                                    carry_packed,
+                                    ql * eff_carry_cap,
+                                    cnt,
+                                    begin,
+                                    tx,
+                                )
+                            else:
+                                _bitonic_sort_512_u16_to_out(
+                                    out_indices,
+                                    out_values,
+                                    r,
+                                    carry_idx,
+                                    carry_val,
+                                    ql * eff_carry_cap,
+                                    cnt,
+                                    tx,
+                                )
+                        else:
+                            _bitonic_sort_512_u16_to_out(
+                                out_indices,
+                                out_values,
+                                r,
+                                carry_idx,
+                                carry_val,
+                                ql * Int32(carry_cap),
+                                cnt,
+                                tx,
+                            )
                         cute.arch.sync_threads()
 
             row_base += Int32(self.q_tile)

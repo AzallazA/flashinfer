@@ -57,10 +57,13 @@ from b12x._lib.dense_gemm.config import (
     _B12X_DENSE_ATOM_24,
     _DENSE_FUSED_QUANT,
     _DenseGemmPolicy,
+    _dense_gemm_exact_swizzle_enabled,
+    _dense_gemm_oob_tile_skip_enabled,
     _dense_gemm_policy_for,
     _max_active_clusters_for,
     _tile_major_cluster_limit,
 )
+from b12x._lib.dense_gemm._prefill_128x256 import Prefill128x256Mxfp8Kernel
 from b12x._lib.dense_gemm.kernel import DenseGemmKernel
 from b12x._lib.dense_gemm.policy import _select_default_dense_gemm_plan
 
@@ -110,6 +113,8 @@ class _DenseGemmLaunch:
         rope_dim: int = 0,
         rope_split: bool = False,
         rope_inverse: bool = False,
+        swizzle_cap: int = 16,
+        split_k_all_m: bool = False,
     ):
         self._weight_only = weight_only
         self._mma_warps = mma_warps
@@ -122,6 +127,10 @@ class _DenseGemmLaunch:
         self._rope_dim = int(rope_dim)
         self._rope_split = bool(rope_split)
         self._rope_inverse = bool(rope_inverse)
+        self._swizzle_cap = int(swizzle_cap)
+        self._split_k_all_m = bool(split_k_all_m)
+        self._exact_swizzle = _dense_gemm_exact_swizzle_enabled()
+        self._oob_tile_skip = _dense_gemm_oob_tile_skip_enabled()
         self._storage_k = k // (
             block_codec(weight_only).pack_factor
             if weight_only in BLOCK_CODECS
@@ -176,6 +185,33 @@ class _DenseGemmLaunch:
                 )
         else:
             self._b_tile_n = 0
+        self._use_prefill_128x256 = (
+            mma_tiler_mn == (128, 256)
+            and tile_k == 64
+            and k % 128 == 0
+            and ab_dtype == cutlass.Float8E4M3FN
+            and sf_dtype == cutlass.Float8E8M0FNU
+            and sf_vec_size == 32
+            and load_path == "tma"
+            and not swap_ab
+            and not self._plain_fp8
+            and not self._block_fp8
+            and weight_only is None
+            and not b_tile_major
+            and not quantize_c
+            and not sfb_k_reuse
+            and not programmatic_serialization
+            and not evict_first
+            and not self._has_residual
+            and self._rope_dim == 0
+            and policy.split_k_slices == 1
+            and not self._split_k_all_m
+        )
+        if mma_tiler_mn == (128, 256) and not self._use_prefill_128x256:
+            raise TypeError(
+                "dense_gemm (128, 256) tile requires unswapped MXFP8 BK64 TMA "
+                "without split-K, residual/RoPE, quantized C, PDL, or evict-first"
+            )
         if not DenseGemmKernel.can_implement(
             ab_dtype,
             sf_dtype,
@@ -278,6 +314,22 @@ class _DenseGemmLaunch:
                 self._rope_split,
                 self._rope_inverse,
             )
+        if self._swizzle_cap != 16:
+            key = key + (("swizzle_cap", self._swizzle_cap),)
+        if self._split_k_all_m:
+            key = key + (("split_k_all_m", True),)
+        if (
+            self._ab_dtype == cutlass.Float8E4M3FN
+            and self._tile_k == 64
+            and not self._exact_swizzle
+        ):
+            key = key + (("exact_swizzle", False),)
+        if (
+            self._ab_dtype == cutlass.Float8E4M3FN
+            and self._tile_k == 64
+            and not self._oob_tile_skip
+        ):
+            key = key + (("oob_tile_skip", False),)
         return key
 
     @cute.jit
@@ -433,6 +485,26 @@ class _DenseGemmLaunch:
             sfa_tensor = cute.make_tensor(sfa_ptr, layout=cute.make_layout((1,)))
             sfb_tensor = cute.make_tensor(sfb_ptr, layout=cute.make_layout((1,)))
         policy = self._policy
+        if cutlass.const_expr(self._use_prefill_128x256):
+            Prefill128x256Mxfp8Kernel(
+                sf_vec_size=self._sf_vec_size,
+                large_m_unroll=policy.large_m_unroll,
+                preserve_raster=policy.preserve_raster,
+                alpha_is_one=self._alpha_is_one,
+                swizzle_cap=self._swizzle_cap,
+                exact_swizzle=self._exact_swizzle,
+                oob_tile_skip=self._oob_tile_skip,
+            )(
+                a_tensor,
+                b_tensor,
+                sfa_tensor,
+                sfb_tensor,
+                c_tensor,
+                alpha_tensor,
+                self._max_active_clusters,
+                current_stream,
+            )
+            return
         DenseGemmKernel(
             sf_vec_size=self._sf_vec_size,
             mma_tiler_mn=self._mma_tiler_mn,
@@ -474,6 +546,10 @@ class _DenseGemmLaunch:
             rope_dim=self._rope_dim,
             rope_split=self._rope_split,
             rope_inverse=self._rope_inverse,
+            swizzle_cap=self._swizzle_cap,
+            exact_swizzle=self._exact_swizzle,
+            oob_tile_skip=self._oob_tile_skip,
+            split_k_all_m=self._split_k_all_m,
         )(
             a_tensor,
             a_tensor,
@@ -643,6 +719,26 @@ class _StridedADenseGemmLaunch(_DenseGemmLaunch):
         sfa_tensor = cute.make_tensor(sfa_ptr, layout=cute.make_layout((1,)))
         sfb_tensor = cute.make_tensor(sfb_ptr, layout=cute.make_layout((1,)))
         policy = self._policy
+        if cutlass.const_expr(self._use_prefill_128x256):
+            Prefill128x256Mxfp8Kernel(
+                sf_vec_size=self._sf_vec_size,
+                large_m_unroll=policy.large_m_unroll,
+                preserve_raster=policy.preserve_raster,
+                alpha_is_one=self._alpha_is_one,
+                swizzle_cap=self._swizzle_cap,
+                exact_swizzle=self._exact_swizzle,
+                oob_tile_skip=self._oob_tile_skip,
+            )(
+                a_tensor,
+                b_tensor,
+                sfa_tensor,
+                sfb_tensor,
+                c_tensor,
+                alpha_tensor,
+                self._max_active_clusters,
+                current_stream,
+            )
+            return
         DenseGemmKernel(
             sf_vec_size=self._sf_vec_size,
             mma_tiler_mn=self._mma_tiler_mn,
@@ -680,6 +776,10 @@ class _StridedADenseGemmLaunch(_DenseGemmLaunch):
             rope_dim=self._rope_dim,
             rope_split=self._rope_split,
             rope_inverse=self._rope_inverse,
+            swizzle_cap=self._swizzle_cap,
+            exact_swizzle=self._exact_swizzle,
+            oob_tile_skip=self._oob_tile_skip,
+            split_k_all_m=self._split_k_all_m,
         )(
             a_tensor,
             a_tensor,
@@ -1957,6 +2057,8 @@ def _get_compiled_dense_gemm(
     rope_inverse: bool = False,
     device_ordinal: Optional[int] = None,
     strided_a: bool = False,
+    swizzle_cap: int = 16,
+    split_k_all_m: bool = False,
 ) -> Callable:
     def _make_runtime_pointers(
         input_tensors: Optional[List[torch.Tensor]],
@@ -2119,6 +2221,8 @@ def _get_compiled_dense_gemm(
         rope_dim=rope_dim,
         rope_split=rope_split,
         rope_inverse=rope_inverse,
+        swizzle_cap=swizzle_cap,
+        split_k_all_m=split_k_all_m,
     )
     if weight_only is not None and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("A16 dense GEMM must be prewarmed before CUDA graph capture")

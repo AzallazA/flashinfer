@@ -59,12 +59,14 @@ _MEMOP_DONE_TP4_FLAG_BASE = 256
 PCIE_DMA_AG_SUPPORTS_1HOP = True
 PCIE_DMA_AG_SUPPORTS_ASYMMETRIC_SHARDS = True
 PCIE_DMA_AG_SUPPORTS_SCRATCH_VIEWS = True
+PCIE_DMA_AG_SUPPORTS_TO_DST = True
 PCIE_DMA_RS_SUPPORTS_1HOP = True
 PCIE_DMA_RS_SUPPORTS_PIECE_SLICE = True
 PCIE_DMA_SUPPORTS_PHASE_LOCK = True
 PCIE_DMA_SUPPORTS_RS_AG_SLOTS = True
 PCIE_DMA_A2A_SUPPORTS_MEMOP = True
 PCIE_DMA_A2A_SUPPORTS_SM_LOCAL_COPY = True
+PCIE_DMA_A2A_SUPPORTS_ZERO_SM = True
 _AG_SINGLE_PIECE_MAX_BYTES = 3 << 20
 
 
@@ -315,6 +317,21 @@ def _env_rs_phase_lock() -> bool:
     if raw in ("0", "false", "off", "no"):
         return False
     raise ValueError(f"unrecognized B12X_PCIE_DMA_RS_PHASE_LOCK value: {raw!r}")
+
+
+def _env_a2a_zero_sm() -> bool:
+    """Return True when all_to_all uses Copy-Engine 1D D2D ``dma_copy`` (0 SMs) instead of SM ``dma_sm_copy``.
+
+    Defaults to on (``B12X_PCIE_A2A_ZERO_SM=1``) so concurrent multi-wave compute
+    kernels (e.g. 376-CTA ``MoE_W4A8``) never starve A2A local/receive copies.
+    Set to ``0`` to revert to SM ``dma_sm_copy``.
+    """
+    raw = os.getenv("B12X_PCIE_A2A_ZERO_SM", "1").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"unrecognized B12X_PCIE_A2A_ZERO_SM value: {raw!r}")
 
 
 def _normalize_piece_slice(
@@ -648,6 +665,7 @@ class PCIeDmaAllReduce:
         ) and self._fp8 not in ("a2a", "i8_a2a", "mx_a2a")
         self._use_ag_1hop = _env_ag_1hop()
         self._use_rs_1hop = _env_rs_1hop()
+        self._use_a2a_zero_sm = _env_a2a_zero_sm()
         self._use_ag_phase_lock: Optional[bool] = None
         self._use_rs_phase_lock: Optional[bool] = None
         self._pieces_override = int(os.getenv("B12X_PCIE_DMA_PIECES", "0"))
@@ -1035,6 +1053,46 @@ class PCIeDmaAllReduce:
         if segments is not None:
             kwargs["segments"] = segments
         return state.run_all_gather(inp, out=out, **kwargs)
+
+    def all_gather_to_dst(
+        self,
+        inp: torch.Tensor,
+        *,
+        plan: Plan,
+        out: Optional[torch.Tensor] = None,
+        shard_bytes_per_rank: Optional[Sequence[int]] = None,
+        segments: Optional[Sequence[torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        """Zero-SM Copy-Engine all-gather directly into ``out`` (0 ``CopyLaunch`` SMs).
+
+        Identical semantics and synchronization to :meth:`all_gather`, but uses
+        Copy-Engine 1D D2D ``dma_copy`` (``cudaMemcpyAsync``) for own-shard and
+        received-piece placement instead of SM-launched ``dma_sm_copy`` so
+        concurrent saturated compute kernels never starve placement copies.
+        """
+        state = require_prepared(plan, "comm.pcie", self.device)
+        if not hasattr(state, "require_runtime") or not hasattr(
+            state, "run_all_gather"
+        ):
+            raise TypeError("plan does not contain a prepared DMA channel")
+        state.require_runtime(self)
+        if not self.should_all_gather(inp):
+            raise ValueError(
+                "input does not satisfy ring allgather requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
+            )
+        if out is None:
+            out = torch.empty(
+                (self.world_size, *inp.shape), dtype=inp.dtype, device=inp.device
+            )
+        return self._run_prepared_all_gather(
+            inp,
+            out=out,
+            state=state,
+            shard_bytes_per_rank=shard_bytes_per_rank,
+            segments=segments,
+            zero_sm_copy=True,
+        )
 
     def all_gather_to_scratch(
         self,
@@ -1577,6 +1635,7 @@ class PCIeDmaAllReduce:
         state,
         shard_bytes_per_rank: Optional[Sequence[int]] = None,
         segments: Optional[Sequence[torch.Tensor]] = None,
+        zero_sm_copy: bool = False,
     ) -> torch.Tensor:
         state.require_runtime(self)
         torch.cuda.set_device(self.device)
@@ -1650,19 +1709,25 @@ class PCIeDmaAllReduce:
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
         use_1hop = world == 3 and getattr(self, "_use_ag_1hop", _env_ag_1hop())
+        local_copy = kernels.dma_copy if zero_sm_copy else kernels.dma_sm_copy
         self._input_ready.record(main)
         local_stream.wait_event(self._input_ready)
-        # Copy local shard into output[rank] on local_stream via SM copy so
-        # local D2D traffic never competes with PCIe Copy Engine transfers.
+        # Copy local shard into output[rank] on local_stream via SM copy by default
+        # (or Copy-Engine dma_copy when zero_sm_copy=True to avoid SM starvation).
         if local_bytes > 0:
             with torch.cuda.stream(local_stream):
                 if src_segments is not None:
                     local_copy_fn = (
-                        kernels.dma_sm_copy
-                        if all(
-                            ((ptr | nbytes) & 15) == 0 for ptr, nbytes in src_segments
+                        kernels.dma_copy
+                        if zero_sm_copy
+                        else (
+                            kernels.dma_sm_copy
+                            if all(
+                                ((ptr | nbytes) & 15) == 0
+                                for ptr, nbytes in src_segments
+                            )
+                            else kernels.dma_copy
                         )
-                        else kernels.dma_copy
                     )
                     _emit_segmented_dma_copy(
                         local_copy_fn,
@@ -1672,7 +1737,7 @@ class PCIeDmaAllReduce:
                         local_bytes,
                     )
                 else:
-                    kernels.dma_sm_copy(base + rank * shard_bytes, in_base, local_bytes)
+                    local_copy(base + rank * shard_bytes, in_base, local_bytes)
 
         if use_1hop:
             ag_ready = getattr(self, "_ag_ready", self._input_ready)
@@ -1780,7 +1845,7 @@ class PCIeDmaAllReduce:
                         if src_len > 0:
                             with torch.cuda.stream(local_stream):
                                 local_stream.wait_event(lev)
-                                kernels.dma_sm_copy(
+                                local_copy(
                                     base + src_peer * shard_bytes + src_off,
                                     self._scratch_ptr(rank, k) + src_off,
                                     src_len,
@@ -1847,7 +1912,7 @@ class PCIeDmaAllReduce:
                         if p_len > 0:
                             with torch.cuda.stream(local_stream):
                                 local_stream.wait_event(lev)
-                                kernels.dma_sm_copy(
+                                local_copy(
                                     base + src_peer * shard_bytes + p_off,
                                     self._scratch_ptr(rank, k) + p_off,
                                     p_len,
@@ -1935,7 +2000,7 @@ class PCIeDmaAllReduce:
                 if recv_len > 0:
                     with torch.cuda.stream(local_stream):
                         local_stream.wait_event(add_done[p])
-                        kernels.dma_sm_copy(
+                        local_copy(
                             piece_ptr(recv_chunk, p),
                             scratch_piece(rank, k, p),
                             recv_len,
@@ -2657,9 +2722,12 @@ class PCIeDmaAllReduce:
             )
 
         # Entry handshake across every peer prevents overwriting peer scratch
-        # slots still being read by a preceding ring collective or replay,
-        # while overlapping the local self-copy on main via SM copy so local
-        # D2D traffic never serializes with peer PCIe Copy Engine transfers.
+        # slots still being read by a preceding ring collective or replay.
+        # In zero-SM mode (PF30.8-2A, default ON), local/receive placement uses
+        # Copy-Engine 1D D2D dma_copy (0 SMs) so concurrent saturated compute
+        # kernels (e.g. 376-CTA MoE_W4A8) cannot starve AllToAll copies.
+        use_a2a_zero_sm = getattr(self, "_use_a2a_zero_sm", _env_a2a_zero_sm())
+        a2a_local_copy = kernels.dma_copy if use_a2a_zero_sm else kernels.dma_sm_copy
         if use_memop:
             kernels.dma_memop_barrier_sys()
             for step in range(steps):
@@ -2667,7 +2735,7 @@ class PCIeDmaAllReduce:
                 rslot = ready_base + step
                 kernels.dma_copy(self._flag_ptr(src_peer, rslot), const_one, 4)
             if not in_place:
-                kernels.dma_sm_copy(
+                a2a_local_copy(
                     out_base + rank * slice_bytes,
                     in_base + rank * slice_bytes,
                     slice_bytes,
@@ -2684,7 +2752,7 @@ class PCIeDmaAllReduce:
                     self._counter_ptr(self._send_counters, rslot),
                 )
             if not in_place:
-                kernels.dma_sm_copy(
+                a2a_local_copy(
                     out_base + rank * slice_bytes,
                     in_base + rank * slice_bytes,
                     slice_bytes,
@@ -2735,7 +2803,7 @@ class PCIeDmaAllReduce:
                 src_peer = (rank - 1 - step) % world
                 fslot = data_slot(step, p)
                 self._wait_flags((fslot,), use_memop)
-                kernels.dma_sm_copy(
+                a2a_local_copy(
                     out_base + src_peer * slice_bytes + p * piece_bytes,
                     self._scratch_ptr(rank, step) + p * piece_bytes,
                     piece_bytes,

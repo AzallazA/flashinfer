@@ -672,6 +672,562 @@ class _EngramMixBlocks4:
                     output[base + offset] = BFloat16(values[item] + gate * value)
 
 
+class _FusedPostEngramMixBlocks4:
+    """Prefill-only fused ``MHCPost + EngramMixBlocks4`` CuTeDSL kernel (Wave 30.8 PF30.8-4C).
+
+    One CTA per token processes all 4 residual streams simultaneously:
+      1. Computes ``h_bf16[t, s, c] = BF16(prev_post[t, s] * x[t, c]
+            + sum_{k=0..3} prev_comb[t, k, s] * prev_res[t, k, c])``
+         (bit-identical to ``MHCPost`` before Engram mixing), caching ``h_bf16`` in
+         4 separate constexpr-indexed ``rmem_tensor((pack_items, 4), Uint32)`` arrays
+         (48 regs for H=5120 -> 0 B CUDA stack).
+      2. Streams ``K_0..K_3`` from ``(b0, b1, b2, b3)`` and ``norm_weights`` to
+         accumulate all 12 RMSNorm/dot partials, reducing all 12 in 2 barriers
+         (400 B SMEM) with threads 0..3 computing all 4 stream gates in parallel.
+      3. Reads the shared value vector ``V`` ONCE per pack (eliminating 3/4 redundant
+         ``V`` reads vs 4-CTA-per-token ``_EngramMixBlocks4``) and writes all 4
+         mixed output streams. Safe even when ``output`` aliases ``prev_res`` because
+         Pass 1 completes all reads of ``prev_res[token]`` before Barrier #1.
+
+    Strictly prefill-only; decode ``_EngramMixBlocks4`` is untouched.
+    """
+
+    _PACK_ELEMENTS = 8
+    _STREAMS = 4
+
+    def __init__(
+        self,
+        hidden_size: int,
+        block_out: int,
+        has_mask: bool,
+        vectorized: bool = True,
+        streams: int = 4,
+    ) -> None:
+        self.streams = int(streams)
+        if self.streams != self._STREAMS:
+            raise ValueError(
+                f"_FusedPostEngramMixBlocks4 requires streams={self._STREAMS}, got {self.streams}"
+            )
+        self.hidden_size = int(hidden_size)
+        self.block_out = int(block_out)
+        if 4 * self.block_out != (self.streams + 1) * self.hidden_size:
+            raise ValueError(
+                f"4 * block_out ({4 * self.block_out}) must equal "
+                f"(streams + 1) * hidden_size ({(self.streams + 1) * self.hidden_size})"
+            )
+        self.has_mask = bool(has_mask)
+        self.vectorized = (
+            bool(vectorized)
+            and (self.hidden_size % self._PACK_ELEMENTS == 0)
+            and (self.block_out % self._PACK_ELEMENTS == 0)
+        )
+        self.packs = self.hidden_size // self._PACK_ELEMENTS
+        self.block_packs = self.block_out // self._PACK_ELEMENTS
+        self.pack_items = (self.packs + _THREADS - 1) // _THREADS
+        self.items = (self.hidden_size + _THREADS - 1) // _THREADS
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        prev_res: cute.Pointer,
+        prev_post: cute.Pointer,
+        prev_comb: cute.Pointer,
+        b0: cute.Pointer,
+        b1: cute.Pointer,
+        b2: cute.Pointer,
+        b3: cute.Pointer,
+        norm_weights: cute.Pointer,
+        token_mask: cute.Pointer,
+        output: cute.Pointer,
+        eps: Float32,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            x,
+            prev_res,
+            prev_post,
+            prev_comb,
+            b0,
+            b1,
+            b2,
+            b3,
+            norm_weights,
+            token_mask,
+            output,
+            eps,
+        ).launch(
+            grid=(rows, 1, 1),
+            block=(_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: cute.Pointer,
+        prev_res: cute.Pointer,
+        prev_post: cute.Pointer,
+        prev_comb: cute.Pointer,
+        b0: cute.Pointer,
+        b1: cute.Pointer,
+        b2: cute.Pointer,
+        b3: cute.Pointer,
+        norm_weights: cute.Pointer,
+        token_mask: cute.Pointer,
+        output: cute.Pointer,
+        eps: Float32,
+    ) -> None:
+        token_i, _, _ = cute.arch.block_idx()
+        thread_i, _, _ = cute.arch.thread_idx()
+        token = Int64(token_i)
+        thread = Int32(thread_i)
+        lane = Int32(cute.arch.lane_idx())
+        warp = Int32(cute.arch.warp_idx())
+
+        allocator = cutlass.utils.SmemAllocator()
+        red_smem = allocator.allocate_tensor(
+            Float32, cute.make_layout((12, _WARPS)), byte_alignment=16
+        )
+        gate_storage = allocator.allocate_tensor(
+            Float32, cute.make_layout((4,)), byte_alignment=16
+        )
+
+        # Load per-token post (4) and comb (4x4, layout [src_k, dst_s]) scalars once per CTA.
+        post_base = token * Int64(4)
+        p0 = Float32(prev_post[post_base + Int64(0)])
+        p1 = Float32(prev_post[post_base + Int64(1)])
+        p2 = Float32(prev_post[post_base + Int64(2)])
+        p3 = Float32(prev_post[post_base + Int64(3)])
+
+        comb_base = token * Int64(16)
+        c00 = Float32(prev_comb[comb_base + Int64(0)])
+        c01 = Float32(prev_comb[comb_base + Int64(1)])
+        c02 = Float32(prev_comb[comb_base + Int64(2)])
+        c03 = Float32(prev_comb[comb_base + Int64(3)])
+        c10 = Float32(prev_comb[comb_base + Int64(4)])
+        c11 = Float32(prev_comb[comb_base + Int64(5)])
+        c12 = Float32(prev_comb[comb_base + Int64(6)])
+        c13 = Float32(prev_comb[comb_base + Int64(7)])
+        c20 = Float32(prev_comb[comb_base + Int64(8)])
+        c21 = Float32(prev_comb[comb_base + Int64(9)])
+        c22 = Float32(prev_comb[comb_base + Int64(10)])
+        c23 = Float32(prev_comb[comb_base + Int64(11)])
+        c30 = Float32(prev_comb[comb_base + Int64(12)])
+        c31 = Float32(prev_comb[comb_base + Int64(13)])
+        c32 = Float32(prev_comb[comb_base + Int64(14)])
+        c33 = Float32(prev_comb[comb_base + Int64(15)])
+
+        h_sq0 = Float32(0.0)
+        h_sq1 = Float32(0.0)
+        h_sq2 = Float32(0.0)
+        h_sq3 = Float32(0.0)
+        k_sq0 = Float32(0.0)
+        k_sq1 = Float32(0.0)
+        k_sq2 = Float32(0.0)
+        k_sq3 = Float32(0.0)
+        dot0 = Float32(0.0)
+        dot1 = Float32(0.0)
+        dot2 = Float32(0.0)
+        dot3 = Float32(0.0)
+
+        if cutlass.const_expr(self.vectorized):
+            x_addr = Int64(x.toint())
+            res_addr = Int64(prev_res.toint())
+            b0_addr = Int64(b0.toint())
+            b1_addr = Int64(b1.toint())
+            b2_addr = Int64(b2.toint())
+            b3_addr = Int64(b3.toint())
+            weight_addr = Int64(norm_weights.toint())
+            output_addr = Int64(output.toint())
+
+            hidden_bytes = Int64(self.hidden_size * 2)
+            weight_row_bytes = Int64(self.hidden_size * 4)
+            x_row_bytes = x_addr + token * hidden_bytes
+            res_tok_bytes = res_addr + token * Int64(4) * hidden_bytes
+            out_tok_bytes = output_addr + token * Int64(4) * hidden_bytes
+            blk_row_bytes = token * Int64(self.block_out * 2)
+
+            h0_words = cute.make_rmem_tensor((self.pack_items, 4), Uint32)
+            h1_words = cute.make_rmem_tensor((self.pack_items, 4), Uint32)
+            h2_words = cute.make_rmem_tensor((self.pack_items, 4), Uint32)
+            h3_words = cute.make_rmem_tensor((self.pack_items, 4), Uint32)
+
+            for item in cutlass.range_constexpr(self.pack_items):
+                pack = thread + Int32(item * _THREADS)
+                if pack < Int32(self.packs):
+                    p64 = pack.to(Int64)
+                    p_off = p64 * Int64(16)
+                    xw = ld_global_v4_u32(x_row_bytes + p_off)
+                    r0w = ld_global_v4_u32(res_tok_bytes + p_off)
+                    r1w = ld_global_v4_u32(res_tok_bytes + hidden_bytes + p_off)
+                    r2w = ld_global_v4_u32(
+                        res_tok_bytes + Int64(2) * hidden_bytes + p_off
+                    )
+                    r3w = ld_global_v4_u32(
+                        res_tok_bytes + Int64(3) * hidden_bytes + p_off
+                    )
+                    for wd in cutlass.range_constexpr(4):
+                        x_0, x_1 = bfloat2_to_float2_scaled(xw[wd], Float32(1.0))
+                        r0_0, r0_1 = bfloat2_to_float2_scaled(r0w[wd], Float32(1.0))
+                        r1_0, r1_1 = bfloat2_to_float2_scaled(r1w[wd], Float32(1.0))
+                        r2_0, r2_1 = bfloat2_to_float2_scaled(r2w[wd], Float32(1.0))
+                        r3_0, r3_1 = bfloat2_to_float2_scaled(r3w[wd], Float32(1.0))
+                        h0_words[item, wd] = pack_f32x2_to_bfloat2(
+                            p0 * x_0 + c00 * r0_0 + c10 * r1_0 + c20 * r2_0 + c30 * r3_0,
+                            p0 * x_1 + c00 * r0_1 + c10 * r1_1 + c20 * r2_1 + c30 * r3_1,
+                        )
+                        h1_words[item, wd] = pack_f32x2_to_bfloat2(
+                            p1 * x_0 + c01 * r0_0 + c11 * r1_0 + c21 * r2_0 + c31 * r3_0,
+                            p1 * x_1 + c01 * r0_1 + c11 * r1_1 + c21 * r2_1 + c31 * r3_1,
+                        )
+                        h2_words[item, wd] = pack_f32x2_to_bfloat2(
+                            p2 * x_0 + c02 * r0_0 + c12 * r1_0 + c22 * r2_0 + c32 * r3_0,
+                            p2 * x_1 + c02 * r0_1 + c12 * r1_1 + c22 * r2_1 + c32 * r3_1,
+                        )
+                        h3_words[item, wd] = pack_f32x2_to_bfloat2(
+                            p3 * x_0 + c03 * r0_0 + c13 * r1_0 + c23 * r2_0 + c33 * r3_0,
+                            p3 * x_1 + c03 * r0_1 + c13 * r1_1 + c23 * r2_1 + c33 * r3_1,
+                        )
+
+                    for s_id in cutlass.range_constexpr(4):
+                        g_pack = Int64(s_id * self.packs) + p64
+                        blk_id = g_pack // Int64(self.block_packs)
+                        blk_pack = g_pack - blk_id * Int64(self.block_packs)
+                        k_ptr = b0_addr
+                        if blk_id == Int64(1):
+                            k_ptr = b1_addr
+                        elif blk_id == Int64(2):
+                            k_ptr = b2_addr
+                        elif blk_id >= Int64(3):
+                            k_ptr = b3_addr
+                        kw = ld_global_v4_u32(
+                            k_ptr + blk_row_bytes + blk_pack * Int64(16)
+                        )
+                        w_base = (
+                            weight_addr
+                            + Int64(s_id) * weight_row_bytes
+                            + p64 * Int64(32)
+                        )
+                        w_lo = ld_global_v4_u32(w_base)
+                        w_hi = ld_global_v4_u32(w_base + Int64(16))
+                        for wd in cutlass.range_constexpr(4):
+                            if cutlass.const_expr(s_id == 0):
+                                hw_wd = h0_words[item, wd]
+                            elif cutlass.const_expr(s_id == 1):
+                                hw_wd = h1_words[item, wd]
+                            elif cutlass.const_expr(s_id == 2):
+                                hw_wd = h2_words[item, wd]
+                            else:
+                                hw_wd = h3_words[item, wd]
+                            hh0, hh1 = bfloat2_to_float2_scaled(hw_wd, Float32(1.0))
+                            kk0, kk1 = bfloat2_to_float2_scaled(kw[wd], Float32(1.0))
+                            if cutlass.const_expr(wd < 2):
+                                ww0 = u32_as_f32(w_lo[wd * 2])
+                                ww1 = u32_as_f32(w_lo[wd * 2 + 1])
+                            else:
+                                ww0 = u32_as_f32(w_hi[(wd - 2) * 2])
+                                ww1 = u32_as_f32(w_hi[(wd - 2) * 2 + 1])
+                            hs_inc = hh0 * hh0 + hh1 * hh1
+                            ks_inc = kk0 * kk0 + kk1 * kk1
+                            dp_inc = (hh0 * ww0) * kk0 + (hh1 * ww1) * kk1
+                            if cutlass.const_expr(s_id == 0):
+                                h_sq0 += hs_inc
+                                k_sq0 += ks_inc
+                                dot0 += dp_inc
+                            elif cutlass.const_expr(s_id == 1):
+                                h_sq1 += hs_inc
+                                k_sq1 += ks_inc
+                                dot1 += dp_inc
+                            elif cutlass.const_expr(s_id == 2):
+                                h_sq2 += hs_inc
+                                k_sq2 += ks_inc
+                                dot2 += dp_inc
+                            else:
+                                h_sq3 += hs_inc
+                                k_sq3 += ks_inc
+                                dot3 += dp_inc
+
+            # 12 warp reductions -> 2-barrier parallel 4-stream gate computation.
+            w_h0 = warp_reduce(h_sq0, _add)
+            w_h1 = warp_reduce(h_sq1, _add)
+            w_h2 = warp_reduce(h_sq2, _add)
+            w_h3 = warp_reduce(h_sq3, _add)
+            w_k0 = warp_reduce(k_sq0, _add)
+            w_k1 = warp_reduce(k_sq1, _add)
+            w_k2 = warp_reduce(k_sq2, _add)
+            w_k3 = warp_reduce(k_sq3, _add)
+            w_d0 = warp_reduce(dot0, _add)
+            w_d1 = warp_reduce(dot1, _add)
+            w_d2 = warp_reduce(dot2, _add)
+            w_d3 = warp_reduce(dot3, _add)
+            if lane == Int32(0):
+                red_smem[Int32(0), warp] = w_h0
+                red_smem[Int32(1), warp] = w_h1
+                red_smem[Int32(2), warp] = w_h2
+                red_smem[Int32(3), warp] = w_h3
+                red_smem[Int32(4), warp] = w_k0
+                red_smem[Int32(5), warp] = w_k1
+                red_smem[Int32(6), warp] = w_k2
+                red_smem[Int32(7), warp] = w_k3
+                red_smem[Int32(8), warp] = w_d0
+                red_smem[Int32(9), warp] = w_d1
+                red_smem[Int32(10), warp] = w_d2
+                red_smem[Int32(11), warp] = w_d3
+            cute.arch.sync_threads()
+
+            if thread < Int32(4):
+                h_tot = Float32(0.0)
+                k_tot = Float32(0.0)
+                d_tot = Float32(0.0)
+                for w_idx in cutlass.range_constexpr(_WARPS):
+                    h_tot += Float32(red_smem[thread, Int32(w_idx)])
+                    k_tot += Float32(red_smem[thread + Int32(4), Int32(w_idx)])
+                    d_tot += Float32(red_smem[thread + Int32(8), Int32(w_idx)])
+                rstd = cute.math.rsqrt(
+                    h_tot / Float32(self.hidden_size) + eps, fastmath=True
+                ) * cute.math.rsqrt(
+                    k_tot / Float32(self.hidden_size) + eps, fastmath=True
+                )
+                dot = d_tot * rstd * Float32(self.hidden_size**-0.5)
+                magnitude = cute.math.sqrt(
+                    fmax_f32(fabs_f32(dot), Float32(1.0e-6)), fastmath=True
+                )
+                signed = u32_as_f32(
+                    (_float_bits(magnitude) & Uint32(0x7FFFFFFF))
+                    | (_float_bits(dot) & Uint32(0x80000000))
+                )
+                gate = _sigmoid(signed)
+                if cutlass.const_expr(self.has_mask):
+                    if not token_mask[token]:
+                        gate = Float32(0.0)
+                gate_storage[thread] = gate
+            cute.arch.sync_threads()
+            g0 = Float32(gate_storage[0])
+            g1 = Float32(gate_storage[1])
+            g2 = Float32(gate_storage[2])
+            g3 = Float32(gate_storage[3])
+
+            # Pass 2: Read shared V ONCE per pack and write all 4 mixed streams.
+            for item in cutlass.range_constexpr(self.pack_items):
+                pack = thread + Int32(item * _THREADS)
+                if pack < Int32(self.packs):
+                    p64 = pack.to(Int64)
+                    p_off = p64 * Int64(16)
+                    v_pack = Int64(self.streams * self.packs) + p64
+                    v_blk_id = v_pack // Int64(self.block_packs)
+                    v_blk_pack = v_pack - v_blk_id * Int64(self.block_packs)
+                    v_ptr = b0_addr
+                    if v_blk_id == Int64(1):
+                        v_ptr = b1_addr
+                    elif v_blk_id == Int64(2):
+                        v_ptr = b2_addr
+                    elif v_blk_id >= Int64(3):
+                        v_ptr = b3_addr
+                    vw = ld_global_v4_u32(
+                        v_ptr + blk_row_bytes + v_blk_pack * Int64(16)
+                    )
+                    v0_0, v0_1 = bfloat2_to_float2_scaled(vw[0], Float32(1.0))
+                    v1_0, v1_1 = bfloat2_to_float2_scaled(vw[1], Float32(1.0))
+                    v2_0, v2_1 = bfloat2_to_float2_scaled(vw[2], Float32(1.0))
+                    v3_0, v3_1 = bfloat2_to_float2_scaled(vw[3], Float32(1.0))
+
+                    for s_id in cutlass.range_constexpr(4):
+                        if cutlass.const_expr(s_id == 0):
+                            gs = g0
+                            w0 = h0_words[item, 0]
+                            w1 = h0_words[item, 1]
+                            w2 = h0_words[item, 2]
+                            w3 = h0_words[item, 3]
+                        elif cutlass.const_expr(s_id == 1):
+                            gs = g1
+                            w0 = h1_words[item, 0]
+                            w1 = h1_words[item, 1]
+                            w2 = h1_words[item, 2]
+                            w3 = h1_words[item, 3]
+                        elif cutlass.const_expr(s_id == 2):
+                            gs = g2
+                            w0 = h2_words[item, 0]
+                            w1 = h2_words[item, 1]
+                            w2 = h2_words[item, 2]
+                            w3 = h2_words[item, 3]
+                        else:
+                            gs = g3
+                            w0 = h3_words[item, 0]
+                            w1 = h3_words[item, 1]
+                            w2 = h3_words[item, 2]
+                            w3 = h3_words[item, 3]
+                        a0, a1 = bfloat2_to_float2_scaled(w0, Float32(1.0))
+                        o0 = pack_f32x2_to_bfloat2(a0 + gs * v0_0, a1 + gs * v0_1)
+                        b0_, b1_ = bfloat2_to_float2_scaled(w1, Float32(1.0))
+                        o1 = pack_f32x2_to_bfloat2(b0_ + gs * v1_0, b1_ + gs * v1_1)
+                        c0_, c1_ = bfloat2_to_float2_scaled(w2, Float32(1.0))
+                        o2 = pack_f32x2_to_bfloat2(c0_ + gs * v2_0, c1_ + gs * v2_1)
+                        d0_, d1_ = bfloat2_to_float2_scaled(w3, Float32(1.0))
+                        o3 = pack_f32x2_to_bfloat2(d0_ + gs * v3_0, d1_ + gs * v3_1)
+                        st_global_v4_u32(
+                            out_tok_bytes + Int64(s_id) * hidden_bytes + p_off,
+                            o0,
+                            o1,
+                            o2,
+                            o3,
+                        )
+        else:
+            hidden64 = Int64(self.hidden_size)
+            x_base = token * hidden64
+            res_base = token * Int64(4) * hidden64
+            blk_row_base = token * Int64(self.block_out)
+
+            h0_vals = cute.make_rmem_tensor((self.items,), Float32)
+            h1_vals = cute.make_rmem_tensor((self.items,), Float32)
+            h2_vals = cute.make_rmem_tensor((self.items,), Float32)
+            h3_vals = cute.make_rmem_tensor((self.items,), Float32)
+
+            for item in cutlass.range_constexpr(self.items):
+                column = thread + Int32(item * _THREADS)
+                if column < Int32(self.hidden_size):
+                    col64 = column.to(Int64)
+                    xv = Float32(x[x_base + col64])
+                    r0 = Float32(prev_res[res_base + col64])
+                    r1 = Float32(prev_res[res_base + hidden64 + col64])
+                    r2 = Float32(prev_res[res_base + Int64(2) * hidden64 + col64])
+                    r3 = Float32(prev_res[res_base + Int64(3) * hidden64 + col64])
+                    hv0 = Float32(
+                        BFloat16(p0 * xv + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3)
+                    )
+                    hv1 = Float32(
+                        BFloat16(p1 * xv + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3)
+                    )
+                    hv2 = Float32(
+                        BFloat16(p2 * xv + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3)
+                    )
+                    hv3 = Float32(
+                        BFloat16(p3 * xv + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3)
+                    )
+                    h0_vals[item] = hv0
+                    h1_vals[item] = hv1
+                    h2_vals[item] = hv2
+                    h3_vals[item] = hv3
+
+                    for s_id in cutlass.range_constexpr(4):
+                        gcol = Int64(s_id) * hidden64 + col64
+                        blk_id = gcol // Int64(self.block_out)
+                        blk_col = gcol - blk_id * Int64(self.block_out)
+                        kv = Float32(0.0)
+                        if blk_id == Int64(0):
+                            kv = Float32(b0[blk_row_base + blk_col])
+                        elif blk_id == Int64(1):
+                            kv = Float32(b1[blk_row_base + blk_col])
+                        elif blk_id == Int64(2):
+                            kv = Float32(b2[blk_row_base + blk_col])
+                        else:
+                            kv = Float32(b3[blk_row_base + blk_col])
+                        wv = Float32(norm_weights[Int64(s_id) * hidden64 + col64])
+                        if cutlass.const_expr(s_id == 0):
+                            h_sq0 += hv0 * hv0
+                            k_sq0 += kv * kv
+                            dot0 += (hv0 * wv) * kv
+                        elif cutlass.const_expr(s_id == 1):
+                            h_sq1 += hv1 * hv1
+                            k_sq1 += kv * kv
+                            dot1 += (hv1 * wv) * kv
+                        elif cutlass.const_expr(s_id == 2):
+                            h_sq2 += hv2 * hv2
+                            k_sq2 += kv * kv
+                            dot2 += (hv2 * wv) * kv
+                        else:
+                            h_sq3 += hv3 * hv3
+                            k_sq3 += kv * kv
+                            dot3 += (hv3 * wv) * kv
+
+            w_h0 = warp_reduce(h_sq0, _add)
+            w_h1 = warp_reduce(h_sq1, _add)
+            w_h2 = warp_reduce(h_sq2, _add)
+            w_h3 = warp_reduce(h_sq3, _add)
+            w_k0 = warp_reduce(k_sq0, _add)
+            w_k1 = warp_reduce(k_sq1, _add)
+            w_k2 = warp_reduce(k_sq2, _add)
+            w_k3 = warp_reduce(k_sq3, _add)
+            w_d0 = warp_reduce(dot0, _add)
+            w_d1 = warp_reduce(dot1, _add)
+            w_d2 = warp_reduce(dot2, _add)
+            w_d3 = warp_reduce(dot3, _add)
+            if lane == Int32(0):
+                red_smem[Int32(0), warp] = w_h0
+                red_smem[Int32(1), warp] = w_h1
+                red_smem[Int32(2), warp] = w_h2
+                red_smem[Int32(3), warp] = w_h3
+                red_smem[Int32(4), warp] = w_k0
+                red_smem[Int32(5), warp] = w_k1
+                red_smem[Int32(6), warp] = w_k2
+                red_smem[Int32(7), warp] = w_k3
+                red_smem[Int32(8), warp] = w_d0
+                red_smem[Int32(9), warp] = w_d1
+                red_smem[Int32(10), warp] = w_d2
+                red_smem[Int32(11), warp] = w_d3
+            cute.arch.sync_threads()
+
+            if thread < Int32(4):
+                h_tot = Float32(0.0)
+                k_tot = Float32(0.0)
+                d_tot = Float32(0.0)
+                for w_idx in cutlass.range_constexpr(_WARPS):
+                    h_tot += Float32(red_smem[thread, Int32(w_idx)])
+                    k_tot += Float32(red_smem[thread + Int32(4), Int32(w_idx)])
+                    d_tot += Float32(red_smem[thread + Int32(8), Int32(w_idx)])
+                rstd = cute.math.rsqrt(
+                    h_tot / Float32(self.hidden_size) + eps, fastmath=True
+                ) * cute.math.rsqrt(
+                    k_tot / Float32(self.hidden_size) + eps, fastmath=True
+                )
+                dot = d_tot * rstd * Float32(self.hidden_size**-0.5)
+                magnitude = cute.math.sqrt(
+                    fmax_f32(fabs_f32(dot), Float32(1.0e-6)), fastmath=True
+                )
+                signed = u32_as_f32(
+                    (_float_bits(magnitude) & Uint32(0x7FFFFFFF))
+                    | (_float_bits(dot) & Uint32(0x80000000))
+                )
+                gate = _sigmoid(signed)
+                if cutlass.const_expr(self.has_mask):
+                    if not token_mask[token]:
+                        gate = Float32(0.0)
+                gate_storage[thread] = gate
+            cute.arch.sync_threads()
+            g0 = Float32(gate_storage[0])
+            g1 = Float32(gate_storage[1])
+            g2 = Float32(gate_storage[2])
+            g3 = Float32(gate_storage[3])
+
+            for item in cutlass.range_constexpr(self.items):
+                column = thread + Int32(item * _THREADS)
+                if column < Int32(self.hidden_size):
+                    col64 = column.to(Int64)
+                    v_gcol = Int64(self.streams) * hidden64 + col64
+                    v_blk_id = v_gcol // Int64(self.block_out)
+                    v_blk_col = v_gcol - v_blk_id * Int64(self.block_out)
+                    value = Float32(0.0)
+                    if v_blk_id == Int64(0):
+                        value = Float32(b0[blk_row_base + v_blk_col])
+                    elif v_blk_id == Int64(1):
+                        value = Float32(b1[blk_row_base + v_blk_col])
+                    elif v_blk_id == Int64(2):
+                        value = Float32(b2[blk_row_base + v_blk_col])
+                    else:
+                        value = Float32(b3[blk_row_base + v_blk_col])
+                    output[res_base + col64] = BFloat16(h0_vals[item] + g0 * value)
+                    output[res_base + hidden64 + col64] = BFloat16(
+                        h1_vals[item] + g1 * value
+                    )
+                    output[res_base + Int64(2) * hidden64 + col64] = BFloat16(
+                        h2_vals[item] + g2 * value
+                    )
+                    output[res_base + Int64(3) * hidden64 + col64] = BFloat16(
+                        h3_vals[item] + g3 * value
+                    )
+
+
 class _ScaledSilu:
     def __init__(self, streams: int, lowrank: int) -> None:
         self.streams = int(streams)
@@ -1659,6 +2215,242 @@ def supports_engram_mix_blocks4() -> bool:
     return True
 
 
+def supports_fused_post_engram_mix_blocks4() -> bool:
+    return True
+
+
+def _fused_post_engram_mix_blocks4_key(
+    hidden_size: int,
+    block_out: int,
+    has_mask: bool,
+    vectorized: bool,
+    streams: int = 4,
+) -> tuple[object, ...]:
+    return (
+        "fused_post_engram_mix_blocks4",
+        int(streams),
+        int(hidden_size),
+        int(block_out),
+        bool(has_mask),
+        bool(vectorized),
+    )
+
+
+def _fused_post_engram_mix_blocks4_pointer_dtypes(
+    has_mask: bool,
+) -> tuple[torch.dtype, ...]:
+    return (
+        torch.bfloat16,  # x
+        torch.bfloat16,  # prev_res
+        torch.float32,   # prev_post
+        torch.float32,   # prev_comb
+        torch.bfloat16,  # b0
+        torch.bfloat16,  # b1
+        torch.bfloat16,  # b2
+        torch.bfloat16,  # b3
+        torch.float32,   # norm_weights
+        torch.bool if has_mask else torch.bfloat16,  # token_mask (or dummy)
+        torch.bfloat16,  # output
+    )
+
+
+def compile_fused_post_engram_mix_blocks4(
+    hidden_size: int,
+    has_mask: bool,
+    device: torch.device,
+    *,
+    streams: int = 4,
+    block_out: int | None = None,
+    vectorized: bool | None = None,
+) -> Callable[..., None]:
+    streams_i = int(streams)
+    hidden_i = int(hidden_size)
+    if block_out is None:
+        if ((streams_i + 1) * hidden_i) % 4 != 0:
+            raise ValueError(
+                f"(streams + 1) * hidden_size ({(streams_i + 1) * hidden_i}) must be divisible by 4"
+            )
+        block_out_i = ((streams_i + 1) * hidden_i) // 4
+    else:
+        block_out_i = int(block_out)
+    vec = (
+        (hidden_i % _FusedPostEngramMixBlocks4._PACK_ELEMENTS == 0)
+        and (block_out_i % _FusedPostEngramMixBlocks4._PACK_ELEMENTS == 0)
+        if vectorized is None
+        else bool(vectorized)
+    )
+    key = _fused_post_engram_mix_blocks4_key(
+        hidden_i, block_out_i, bool(has_mask), vec, streams=streams_i
+    )
+    return _compile(
+        key,
+        _FusedPostEngramMixBlocks4(
+            hidden_i,
+            block_out_i,
+            bool(has_mask),
+            vectorized=vec,
+            streams=streams_i,
+        ),
+        11,
+        device,
+        has_eps=True,
+        runtime_ints=1,
+        pointer_dtypes=_fused_post_engram_mix_blocks4_pointer_dtypes(bool(has_mask)),
+    )
+
+
+def fused_post_engram_mix_blocks4(
+    x: torch.Tensor,
+    prev_res: torch.Tensor,
+    prev_post: torch.Tensor,
+    prev_comb: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    norm_weights: torch.Tensor,
+    token_mask: torch.Tensor | None,
+    output: torch.Tensor,
+    *,
+    eps: float,
+    streams: int = 4,
+    hidden_size: int | None = None,
+) -> None:
+    """Prefill-only fused ``MHCPost + EngramMixBlocks4`` execution (PF30.8-4C)."""
+    streams_i = int(streams)
+    if streams_i != _FusedPostEngramMixBlocks4._STREAMS:
+        raise ValueError(
+            f"fused_post_engram_mix_blocks4 requires streams=4, got {streams_i}"
+        )
+    rows = int(x.shape[0])
+    resolved_hidden = int(x.shape[1]) if hidden_size is None else int(hidden_size)
+    if x.ndim != 2 or int(x.shape[1]) != resolved_hidden or x.dtype != torch.bfloat16 or not x.is_contiguous():
+        raise ValueError(
+            f"x must be contiguous BF16 [M, {resolved_hidden}], got {tuple(x.shape)} {x.dtype}"
+        )
+    if prev_res.dtype != torch.bfloat16 or not prev_res.is_contiguous() or int(prev_res.numel()) != rows * 4 * resolved_hidden:
+        raise ValueError(
+            f"prev_res must be contiguous BF16 with shape [M, 4, H] or [M, 4*H], got {tuple(prev_res.shape)} {prev_res.dtype}"
+        )
+    if output.dtype != torch.bfloat16 or not output.is_contiguous() or int(output.numel()) != rows * 4 * resolved_hidden:
+        raise ValueError(
+            f"output must be contiguous BF16 with shape [M, 4, H] or [M, 4*H], got {tuple(output.shape)} {output.dtype}"
+        )
+    if prev_post.shape != (rows, 4) or prev_post.dtype != torch.float32 or not prev_post.is_contiguous():
+        raise ValueError(
+            f"prev_post must be contiguous FP32 [{rows}, 4], got {tuple(prev_post.shape)} {prev_post.dtype}"
+        )
+    if prev_comb.shape != (rows, 4, 4) or prev_comb.dtype != torch.float32 or not prev_comb.is_contiguous():
+        raise ValueError(
+            f"prev_comb must be contiguous FP32 [{rows}, 4, 4], got {tuple(prev_comb.shape)} {prev_comb.dtype}"
+        )
+    if norm_weights.dtype != torch.float32 or not norm_weights.is_contiguous() or int(norm_weights.numel()) != 4 * resolved_hidden:
+        raise ValueError(
+            f"norm_weights must be contiguous FP32 [4, {resolved_hidden}], got {tuple(norm_weights.shape)} {norm_weights.dtype}"
+        )
+    if token_mask is not None and (token_mask.shape != (rows,) or token_mask.dtype != torch.bool or not token_mask.is_contiguous()):
+        raise ValueError(
+            f"token_mask must be contiguous bool [{rows}], got {tuple(token_mask.shape)} {token_mask.dtype}"
+        )
+    block_out = int(b0.shape[1])
+    for blk in (b0, b1, b2, b3):
+        if blk.shape != (rows, block_out) or blk.dtype != torch.bfloat16 or not blk.is_contiguous():
+            raise ValueError(
+                f"engram blocks must be contiguous BF16 [{rows}, {block_out}], got {tuple(blk.shape)} {blk.dtype}"
+            )
+    if rows == 0:
+        return
+    aligned = all(
+        (t.data_ptr() & 15) == 0
+        for t in (x, prev_res, b0, b1, b2, b3, norm_weights, output)
+    )
+    vectorized = (
+        aligned
+        and (resolved_hidden % _FusedPostEngramMixBlocks4._PACK_ELEMENTS == 0)
+        and (block_out % _FusedPostEngramMixBlocks4._PACK_ELEMENTS == 0)
+    )
+    key = _fused_post_engram_mix_blocks4_key(
+        resolved_hidden, block_out, token_mask is not None, vectorized, streams=streams_i
+    )
+    _run(
+        key,
+        _FusedPostEngramMixBlocks4(
+            resolved_hidden,
+            block_out,
+            token_mask is not None,
+            vectorized=vectorized,
+            streams=streams_i,
+        ),
+        (
+            x,
+            prev_res,
+            prev_post,
+            prev_comb,
+            b0,
+            b1,
+            b2,
+            b3,
+            norm_weights,
+            x if token_mask is None else token_mask,
+            output,
+        ),
+        eps=float(eps),
+        runtime_ints=(rows,),
+    )
+
+
+@torch.library.custom_op(
+    "b12x::hyperconnection_fused_post_engram_mix_blocks4",
+    mutates_args=("output",),
+)
+def _fused_post_engram_mix_blocks4_op(
+    x: torch.Tensor,
+    prev_res: torch.Tensor,
+    prev_post: torch.Tensor,
+    prev_comb: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    norm_weights: torch.Tensor,
+    token_mask: torch.Tensor | None,
+    output: torch.Tensor,
+    eps: float,
+) -> None:
+    fused_post_engram_mix_blocks4(
+        x,
+        prev_res,
+        prev_post,
+        prev_comb,
+        b0,
+        b1,
+        b2,
+        b3,
+        norm_weights,
+        token_mask,
+        output,
+        eps=float(eps),
+    )
+
+
+@_fused_post_engram_mix_blocks4_op.register_fake
+def _fused_post_engram_mix_blocks4_op_fake(
+    x: torch.Tensor,
+    prev_res: torch.Tensor,
+    prev_post: torch.Tensor,
+    prev_comb: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    norm_weights: torch.Tensor,
+    token_mask: torch.Tensor | None,
+    output: torch.Tensor,
+    eps: float,
+) -> None:
+    pass
+
+
 def engram_mix_blocks4(
     state: torch.Tensor,
     b0: torch.Tensor,
@@ -1755,10 +2547,13 @@ __all__ = [
     "clear_caches",
     "combine",
     "combine_norm",
+    "compile_fused_post_engram_mix_blocks4",
     "engram_mix",
     "engram_mix_blocks4",
+    "fused_post_engram_mix_blocks4",
     "gate_mean",
     "grouped_rmsnorm",
     "scaled_silu",
     "supports_engram_mix_blocks4",
+    "supports_fused_post_engram_mix_blocks4",
 ]

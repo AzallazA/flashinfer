@@ -7,11 +7,28 @@ Kept isolated from ``b12x._lib.intrinsics.mma`` so unrelated GEMM/decode kernels
 do not see a source-dependency hash change when W4A8 prefill intrinsics evolve.
 """
 
+import os
 from typing import Tuple
 
 from cutlass import Float32, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+
+def w4a8_mma_side_effects_enabled() -> bool:
+    """Keep fused 4-MMA inline asm ordered against ``ldmatrix`` (PF30.8-1C).
+
+    Guarded by ``B12X_W4A8_MMA_SIDE_EFFECTS`` (default ``"1"`` ->
+    ``has_side_effects=True``). Prevents LLVM/ptxas from hoisting all 8
+    ``LDSM`` loads across M-blocks ahead of the fused QMMA blocks and causing
+    124-153 R->R MOV quad-fragmentation thrash.
+    """
+    return os.getenv("B12X_W4A8_MMA_SIDE_EFFECTS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def _mxfp8_mma_4x_m16n8k32_f32_e2m1_impl(
@@ -27,6 +44,7 @@ def _mxfp8_mma_4x_m16n8k32_f32_e2m1_impl(
     tid_a: int,
     bid_b: int,
     tid_b: int,
+    side_effects: bool | None = None,
     *,
     loc=None,
     ip=None,
@@ -102,12 +120,17 @@ def _mxfp8_mma_4x_m16n8k32_f32_e2m1_impl(
             sfb_vals[3],
         )
     ] + [Float32(v).ir_value(loc=loc, ip=ip) for v in d_vals]
+    use_side_effects = (
+        w4a8_mma_side_effects_enabled()
+        if side_effects is None
+        else bool(side_effects)
+    )
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.f32()] * 16),
         operands,
         asm,
         constraints,
-        has_side_effects=False,
+        has_side_effects=use_side_effects,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -158,6 +181,7 @@ def mxfp8_mma_m16n16k32_gate_up_e2m1(
     tid_a: int = 0,
     bid_b: int = 0,
     tid_b: int = 0,
+    side_effects: bool | None = None,
     *,
     loc=None,
     ip=None,
@@ -181,6 +205,7 @@ def mxfp8_mma_m16n16k32_gate_up_e2m1(
         tid_a,
         bid_b,
         tid_b,
+        side_effects=side_effects,
         loc=loc,
         ip=ip,
     )
@@ -225,6 +250,7 @@ def mxfp8_mma_m16n32k32_e2m1(
     tid_a: int = 0,
     bid_b: int = 0,
     tid_b: int = 0,
+    side_effects: bool | None = None,
     *,
     loc=None,
     ip=None,
@@ -248,6 +274,14 @@ def mxfp8_mma_m16n32k32_e2m1(
         tid_a,
         bid_b,
         tid_b,
+        side_effects=side_effects,
         loc=loc,
         ip=ip,
     )
+
+
+__all__ = [
+    "mxfp8_mma_m16n16k32_gate_up_e2m1",
+    "mxfp8_mma_m16n32k32_e2m1",
+    "w4a8_mma_side_effects_enabled",
+]

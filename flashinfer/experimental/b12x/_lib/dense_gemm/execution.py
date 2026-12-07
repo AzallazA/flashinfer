@@ -299,6 +299,7 @@ def dense_gemm(
     _tile_k_override: Optional[int] = None,
     _split_k_slices_override: Optional[int] = None,
     _large_m_unroll_override: Optional[bool] = None,
+    _preserve_raster_override: Optional[bool] = None,
     _target_occupancy_override: Optional[int] = None,
     _split_k_workspace: Optional[torch.Tensor] = None,
     allow_bf16_atomic_reduction: bool = True,
@@ -718,6 +719,28 @@ def dense_gemm(
         _validate_mxfp8_bk64_plan(
             tile_k, mma_tiler_mn, swap_ab, allow_short_m=(k % 128 != 0)
         )
+    if mma_tiler_mn == (128, 256):
+        if (
+            not is_mxfp8
+            or block_fp8
+            or plain_fp8
+            or is_mxfp6
+            or tile_k != 64
+            or k % 128 != 0
+            or load_path != "tma"
+            or swap_ab
+            or rhs_values_tiled is not None
+            or _quantized_c is not None
+            or sfb_k_replicated
+            or residual is not None
+            or rope_cos_sin is not None
+            or rope_dim > 0
+            or (_split_k_slices_override not in (None, 1))
+        ):
+            raise ValueError(
+                "dense_gemm (128, 256) tile requires unswapped MXFP8 BK64 TMA "
+                "without split-K, tiled RHS, quantized C, residual, or RoPE"
+            )
     # k-reuse relies on SFB being the 128x128-block weight operand; with
     # swap_ab the smem B slot holds activations, so force it off there.
     sfb_k_reuse = bool(sfb_k_replicated) and not swap_ab and is_mxfp8
@@ -739,6 +762,7 @@ def dense_gemm(
         generalize_block_fp8_split_k=block_fp8,
         allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
     )
+    split_k_all_m = False
     if _split_k_slices_override is not None:
         mxfp8_autotune = (
             is_mxfp8
@@ -755,19 +779,46 @@ def dense_gemm(
                 "_split_k_slices_override is restricted to MXFP8 or block-FP8 "
                 "autotuning"
             )
-        if _split_k_slices_override not in (1, 2, 4):
+        if _split_k_slices_override not in (1, 2, 4, 5, 8):
             raise ValueError(
-                "FP8 _split_k_slices_override must be 1, 2, or 4, got "
+                "FP8 _split_k_slices_override must be 1, 2, 4, 5, or 8, got "
                 f"{_split_k_slices_override}"
             )
         if _split_k_slices_override > 1:
-            row_limit = 16 if mxfp8_autotune else 8
-            if m > row_limit or m > mma_tiler_mn[0] or l != 1 or swap_ab:
+            non_split_ctas = (
+                ((m + mma_tiler_mn[0] - 1) // mma_tiler_mn[0])
+                * ((n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1])
+                * l
+            )
+            m128_multi_m_split_k = (
+                mxfp8_autotune
+                and m == 128
+                and mma_tiler_mn[0] == 64
+                and _split_k_slices_override in (2, 4)
+                and non_split_ctas < sm_count
+                and l == 1
+                and not swap_ab
+            )
+            row_limit = (
+                128
+                if m128_multi_m_split_k
+                else (mma_tiler_mn[0] if non_split_ctas < sm_count else 16)
+                if mxfp8_autotune
+                else 8
+            )
+            if (
+                m > row_limit
+                or (not m128_multi_m_split_k and m > mma_tiler_mn[0])
+                or l != 1
+                or swap_ab
+            ):
                 raise ValueError(
                     f"split-K FP8 autotuning requires M<={row_limit} within one M tile, "
                     f"L=1, and an unswapped plan; got M={m}, L={l}, "
                     f"tile={mma_tiler_mn}, swap_ab={swap_ab}"
                 )
+            if m128_multi_m_split_k:
+                split_k_all_m = True
             if k % (tile_k * _split_k_slices_override):
                 raise ValueError(
                     "split-K FP8 autotuning requires the staged K-tile count "
@@ -811,6 +862,22 @@ def dense_gemm(
             split_k_atomic_bf16=policy.split_k_atomic_bf16,
             large_m_unroll=_large_m_unroll_override,
             preserve_raster=policy.preserve_raster,
+        )
+    if _preserve_raster_override is not None:
+        if not is_mxfp8 or is_mxfp6 or block_fp8 or plain_fp8:
+            raise ValueError(
+                "_preserve_raster_override is restricted to MXFP8 autotuning"
+            )
+        if not isinstance(_preserve_raster_override, bool):
+            raise ValueError("_preserve_raster_override must be a bool")
+        policy = _DenseGemmPolicy(
+            single_work_tile_per_cta=policy.single_work_tile_per_cta,
+            direct_one_m_tile_scheduler=policy.direct_one_m_tile_scheduler,
+            use_m1_non_tma=policy.use_m1_non_tma,
+            split_k_slices=policy.split_k_slices,
+            split_k_atomic_bf16=policy.split_k_atomic_bf16,
+            large_m_unroll=policy.large_m_unroll,
+            preserve_raster=_preserve_raster_override,
         )
     split_k_slices = policy.split_k_slices
     if swap_ab and split_k_slices != 1:
@@ -1117,7 +1184,24 @@ def dense_gemm(
             residual_gpu=residual,
             rope_cos_sin_gpu=rope_cos_sin,
         )
-    if out is None and not plain_fp8:
+    plan_m = expected_m if expected_m is not None else m
+    swizzle_cap = (
+        8
+        if (
+            is_mxfp8
+            and not block_fp8
+            and not plain_fp8
+            and not is_mxfp6
+            and tile_k == 64
+            and not swap_ab
+            and mma_tiler_mn in ((128, 128), (128, 256))
+            and 1024 <= plan_m < 4096
+            and (policy.preserve_raster or not policy.large_m_unroll)
+        )
+        else 16
+    )
+    direct_extra_launch = swizzle_cap != 16 or split_k_all_m
+    if out is None and not plain_fp8 and not direct_extra_launch:
         # No caller-owned output buffer: functional launch (allocate + return
         # inside the opaque op). The compile graph then carries no
         # auto_functionalized dense node mutating a (possibly strided) caller
@@ -1194,8 +1278,8 @@ def dense_gemm(
         out if split_k_atomic_bf16 else split_scratch if split_k_output else out
     )
     assert c_tensor_gpu is not None
-    if plain_fp8:
-        compiled_plain_fp8 = _get_compiled_dense_gemm(
+    if plain_fp8 or direct_extra_launch:
+        compiled_direct = _get_compiled_dense_gemm(
             n=n,
             k=k,
             l=l,
@@ -1217,13 +1301,16 @@ def dense_gemm(
             sm_version="sm_120",
             load_path=load_path,
             swap_ab=swap_ab,
-            sfb_k_reuse=False,
-            b_tile_major=False,
+            sfb_k_reuse=False if plain_fp8 else sfb_k_reuse,
+            b_tile_major=False if plain_fp8 else (rhs_values_tiled is not None),
             alpha_is_one=alpha_is_one,
-            plain_fp8=True,
+            plain_fp8=plain_fp8,
             block_fp8=block_fp8,
+            target_occupancy_override=_target_occupancy_override,
+            swizzle_cap=swizzle_cap,
+            split_k_all_m=split_k_all_m,
         )
-        compiled_plain_fp8(
+        compiled_direct(
             a_tensor_gpu=a_torch,
             b_tensor_gpu=b_launch_torch,
             sfa_tensor_gpu=sfa_torch,

@@ -61,7 +61,7 @@ class FusedMXFP4Config:
             ("mxfp4_merge_bits", (8, 16)),
             ("mxfp4_histogram_count_bits", (16, 32)),
             ("mxfp4_serial_state_words", (2, 8968)),
-            ("mxfp4_mq_q_tile", (0, 12, 13, 14)),
+            ("mxfp4_mq_q_tile", (0, 8, 9, 10, 11, 12, 13, 14)),
         ):
             if (
                 type(getattr(self, name)) is not int
@@ -259,7 +259,7 @@ def _single_wave_prefill_q_tile(rows: int, sms: int, *, heads: int = 32) -> int:
     override_q = _env_prefill_q_tile()
     if override_q is not None and heads <= 32 and sms > 0 and rows >= override_q * sms:
         return override_q
-    max_q = 11 if heads <= 32 else 8
+    max_q = 9 if heads <= 32 else 8
     if sms > 0 and 4 * sms < rows <= max_q * sms:
         for candidate in range(5, max_q + 1):
             if (rows + candidate - 1) // candidate <= sms:
@@ -268,6 +268,9 @@ def _single_wave_prefill_q_tile(rows: int, sms: int, *, heads: int = 32) -> int:
         # When max_q (11) produces ~1.4-1.5x SM groups (e.g. rows=3072, sms=188
         # -> 280 groups), pairing it with ctas=2 gives 560 CTAs = 2.98 waves
         # (99.3% SM util) with maximum K-page reuse (-18% to -25% K-loads).
+        # With Wave 30.8 4 B packed carry (B12X_DSA_MXFP4_PACK4B=1), q_tile=11
+        # unlocks carry_cap=1664 (101,168 B <= 101,376 B, 640 headroom slots,
+        # -50% BAR.SYNC via 2-tile batching, -50% carry STS).
         if heads <= 32:
             g_max = (rows + max_q - 1) // max_q
             if (11 * sms) // 4 <= g_max * 2 <= 3 * sms and g_max < (3 * sms) // 2:

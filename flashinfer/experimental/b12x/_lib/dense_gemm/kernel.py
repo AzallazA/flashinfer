@@ -103,6 +103,7 @@ from b12x._lib.dense_gemm.config import (
     _PACKED_B_EXPAND_AHEAD,
     _emit_plain_fp8_dense_mma_k_block,
     _expand_packed_b_stage_smem,
+    _largest_pow2_divisor,
     _reshape_acc_to_mn,
 )
 
@@ -188,6 +189,10 @@ class DenseGemmKernel:
         rope_dim: int = 0,
         rope_split: bool = False,
         rope_inverse: bool = False,
+        swizzle_cap: int = 16,
+        exact_swizzle: bool = True,
+        oob_tile_skip: bool = True,
+        split_k_all_m: bool = False,
     ):
         if weight_only not in (None, "nvfp4", "mxfp8", "iq2_xs", "iq2_xxs", "q8_0"):
             raise ValueError("weight_only must be nvfp4, mxfp8, or iq2_xs")
@@ -368,6 +373,10 @@ class DenseGemmKernel:
         self.split_k_atomic_bf16 = split_k_atomic_bf16
         self.large_m_unroll = large_m_unroll
         self.preserve_raster = preserve_raster
+        self.swizzle_cap = int(swizzle_cap)
+        self.exact_swizzle = bool(exact_swizzle)
+        self.oob_tile_skip = bool(oob_tile_skip)
+        self.split_k_all_m = bool(split_k_all_m)
         self.use_m1_non_tma_a = use_m1_non_tma_a
         self.use_m1_non_tma_c = use_m1_non_tma_c
         self.use_m1_non_tma_sfa = use_m1_non_tma_sfa
@@ -1019,7 +1028,7 @@ class DenseGemmKernel:
             self.direct_one_m_tile_scheduler,
             self.split_k_slices,
             self.large_m_unroll,
-            self.a16,
+            self.a16 or self.split_k_all_m,
             self.a_dtype == cutlass.Float8E4M3FN
             and self.sf_vec_size == 32
             and self.mxfp6_fmt_a is None
@@ -1029,6 +1038,8 @@ class DenseGemmKernel:
             self.a_dtype == cutlass.Float4E2M1FN
             and self.sf_vec_size == 16
             and not self.a16,
+            self.swizzle_cap,
+            self.exact_swizzle,
         )
 
         # Unused (never traced) when b_packed is off; pass the expanded layout
@@ -1947,13 +1958,24 @@ class DenseGemmKernel:
                 k_tile_iter_cnt = k_tiles_per_split
 
         # Tile scheduler
+        num_ctas_n = (
+            directC_mnl.shape[1] + self.tile_shape_mnk[1] - 1
+        ) // self.tile_shape_mnk[1]
+        has_phantom_n_tiles = (
+            not self.single_work_tile_per_cta
+            and not self.direct_one_m_tile_scheduler
+            and tile_sched_params.swizzle_size > 1
+            and num_ctas_n % tile_sched_params.swizzle_size != 0
+        )
         if cutlass.const_expr(self.direct_one_m_tile_scheduler):
             direct_tile_valid = Int32(block_idx[2]) < Int32(
                 tile_sched_params.problem_shape_ntile_mnl[1]
             )
             work_tile = WorkTileInfo(
                 (
-                    Int32(block_idx[0]) if self.a16 else Int32(0),
+                    Int32(block_idx[0])
+                    if (self.a16 or self.split_k_all_m)
+                    else Int32(0),
                     Int32(block_idx[2]),
                     Int32(0),
                 ),
@@ -1964,6 +1986,13 @@ class DenseGemmKernel:
                 tile_sched_params, block_idx, cute.arch.grid_dim()
             )
             work_tile = tile_sched.initial_work_tile_info()
+            if cutlass.const_expr(self.oob_tile_skip and has_phantom_n_tiles):
+                while (
+                    work_tile.is_valid_tile
+                    and work_tile.tile_idx[1] >= Int32(num_ctas_n)
+                ):
+                    tile_sched.advance_to_next_work()
+                    work_tile = tile_sched.get_current_work()
 
         # Pipeline states
         mainloop_producer_state = pipeline.make_pipeline_state(
@@ -3762,6 +3791,15 @@ class DenseGemmKernel:
                     else:
                         tile_sched.advance_to_next_work()
                         work_tile = tile_sched.get_current_work()
+                        if cutlass.const_expr(
+                            self.oob_tile_skip and has_phantom_n_tiles
+                        ):
+                            while (
+                                work_tile.is_valid_tile
+                                and work_tile.tile_idx[1] >= Int32(num_ctas_n)
+                            ):
+                                tile_sched.advance_to_next_work()
+                                work_tile = tile_sched.get_current_work()
                     if has_multi_epi_store and cutlass.const_expr(
                         self.split_k_slices == 1 and not self.quantize_c
                     ):
@@ -5182,6 +5220,13 @@ class DenseGemmKernel:
                 else:
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
+                    if cutlass.const_expr(self.oob_tile_skip and has_phantom_n_tiles):
+                        while (
+                            work_tile.is_valid_tile
+                            and work_tile.tile_idx[1] >= Int32(num_ctas_n)
+                        ):
+                            tile_sched.advance_to_next_work()
+                            work_tile = tile_sched.get_current_work()
 
             mainloop_pipeline.producer_tail(mainloop_producer_state)
         return
@@ -5408,6 +5453,8 @@ class DenseGemmKernel:
         mxfp8: bool = False,
         preserve_raster: bool = False,
         native_nvfp4: bool = False,
+        swizzle_cap: int = 16,
+        exact_swizzle: bool = True,
     ) -> tuple:
         c_shape = cute.slice_(tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
@@ -5419,8 +5466,11 @@ class DenseGemmKernel:
             and (not large_m_unroll or (mxfp8 and preserve_raster))
             else 1
         )
-        if mxfp8 and swizzle_size == 16 and num_ctas_mnl[1] % 16 == 8:
-            swizzle_size = 8
+        if mxfp8 and swizzle_size == 16:
+            if exact_swizzle:
+                swizzle_size = _largest_pow2_divisor(num_ctas_mnl[1], swizzle_cap)
+            elif num_ctas_mnl[1] % 16 == 8:
+                swizzle_size = 8
         if cutlass.const_expr(
             native_nvfp4
             and tile_shape_mnk in ((128, 128, 128), (128, 128, 256))
@@ -5581,6 +5631,16 @@ class DenseGemmKernel:
                 (32, 128),
             ):
                 if mma_check_mn[0] % 64 != 0 or mma_check_mn[1] % 64 != 0:
+                    return False
+            if mma_check_mn[0] > 128 or mma_check_mn[1] > 128:
+                if not (
+                    ab_dtype == cutlass.Float8E4M3FN
+                    and sf_vec_size == 32
+                    and not block_fp8
+                    and not swap_ab
+                    and load_path == "tma"
+                    and mma_tiler_mn == (128, 256)
+                ):
                     return False
         elif ab_dtype == cutlass.Float4E2M1FN:
             small_nvfp4 = (

@@ -87,6 +87,36 @@ def _dense_gemm_bk64_min_k() -> int:
             return val
     return 768
 
+
+def _dense_gemm_exact_swizzle_enabled() -> bool:
+    """Return True when MXFP8 BK64 uses exact power-of-2 divisor swizzle_size (0% phantom tiles)."""
+    return os.getenv("B12X_DENSE_GEMM_EXACT_SWIZZLE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def _dense_gemm_oob_tile_skip_enabled() -> bool:
+    """Return True when persistent scheduler skips OOB phantom N-tiles before the K-loop."""
+    return os.getenv("B12X_DENSE_GEMM_OOB_TILE_SKIP", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def _largest_pow2_divisor(n: int, cap: int) -> int:
+    """Largest power-of-2 divisor of ``n`` not exceeding ``cap`` (minimum 1)."""
+    if n <= 0 or cap <= 1:
+        return 1
+    swiz = cap
+    while swiz > 1 and n % swiz != 0:
+        swiz //= 2
+    return swiz
+
 # MX-FP6 decode uses at most three mainloop stages when two CTAs share an SM.
 _FP6_DECODE_TILE = (16, 64)
 
@@ -425,10 +455,10 @@ def _dense_gemm_policy_for(
     high_sm_bk64_unroll = (
         generalize_mxfp8_split_k
         and not _use_low_sm_dense_tactics(sm_count)
-        and mma_tiler_mn == (128, 128)
+        and mma_tiler_mn in ((128, 128), (128, 256))
         and tile_k == 64
         and expected_m is not None
-        and expected_m >= 1024
+        and expected_m >= 512
         and k >= _dense_gemm_bk64_min_k()
     )
     if high_sm_bk64_unroll:
@@ -475,7 +505,7 @@ def _dense_gemm_policy_for(
         ),
         preserve_raster=(
             generalize_mxfp8_split_k
-            and mma_tiler_mn == (128, 128)
+            and mma_tiler_mn in ((128, 128), (128, 256))
             and tile_k == 64
             and expected_m is not None
             and expected_m >= 4096

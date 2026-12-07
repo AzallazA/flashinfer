@@ -393,3 +393,119 @@ def plan_hyperconnection(caps, *, invocation=FrozenMapping(), override=None):
         _memory_requirements=lambda config, device: MemoryRequirements(),
         _materialize=partial(_materialize, caps, query),
     )
+
+
+@program_cache(scope="preparation")
+def compile_fused_post_engram_mix_blocks4(
+    hidden_size: int,
+    has_mask: bool,
+    ordinal: int,
+    *,
+    streams: int = 4,
+    vectorized: bool = True,
+):
+    """Compile prefill-only ``_FusedPostEngramMixBlocks4`` without allocating tensor storage."""
+    from . import _cute as native
+
+    device = torch.device("cuda", int(ordinal))
+    return native.compile_fused_post_engram_mix_blocks4(
+        int(hidden_size),
+        bool(has_mask),
+        device,
+        streams=int(streams),
+        vectorized=bool(vectorized),
+    )
+
+
+def fused_post_engram_mix_blocks4_compile_job(
+    hidden_size: int,
+    has_mask: bool,
+    *,
+    streams: int = 4,
+    vectorized: bool = True,
+) -> CompileJob:
+    """Return a ``CompileJob`` for prefill-only ``_FusedPostEngramMixBlocks4``."""
+    return CompileJob.create(
+        "b12x.norm.hyperconnection._preparation:compile_fused_post_engram_mix_blocks4",
+        int(hidden_size),
+        bool(has_mask),
+        CompileJob.DEVICE_ORDINAL,
+        streams=int(streams),
+        vectorized=bool(vectorized),
+    )
+
+
+def prepare_fused_post_engram_mix_blocks4(
+    hidden_size: int,
+    has_mask: bool,
+    device: torch.device,
+    *,
+    eps: float,
+    streams: int = 4,
+    vectorized: bool = True,
+):
+    """Prepare a prefill-only compiled launcher for ``_FusedPostEngramMixBlocks4`` (PF30.8-4C).
+
+    Returns a callable ``invoke(x, prev_res, prev_post, prev_comb, b0, b1, b2, b3,
+    norm_weights, token_mask, output)`` with attached ``__b12x_programs__`` that
+    replays directly through ``run_compiled`` (CUDA graph & ``torch.compile`` safe).
+    """
+    from . import _cute as native
+
+    dev = torch.device(device)
+    ordinal = 0 if dev.index is None else int(dev.index)
+    compiled = compile_fused_post_engram_mix_blocks4(
+        int(hidden_size),
+        bool(has_mask),
+        ordinal,
+        streams=int(streams),
+        vectorized=bool(vectorized),
+    )
+    eps_f = float(eps)
+    expect_mask = bool(has_mask)
+
+    def invoke(
+        x: torch.Tensor,
+        prev_res: torch.Tensor,
+        prev_post: torch.Tensor,
+        prev_comb: torch.Tensor,
+        b0: torch.Tensor,
+        b1: torch.Tensor,
+        b2: torch.Tensor,
+        b3: torch.Tensor,
+        norm_weights: torch.Tensor,
+        token_mask: torch.Tensor | None,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        if expect_mask and token_mask is None:
+            raise ValueError(
+                "prepared fused_post_engram_mix_blocks4 requires token_mask when prepared with has_mask=True"
+            )
+        if not expect_mask and token_mask is not None:
+            raise ValueError(
+                "prepared fused_post_engram_mix_blocks4 received token_mask when prepared with has_mask=False"
+            )
+        rows = int(x.shape[0])
+        if rows == 0:
+            return output
+        mask_arg = x if token_mask is None else token_mask
+        args = (
+            native._pointer(x),
+            native._pointer(prev_res),
+            native._pointer(prev_post),
+            native._pointer(prev_comb),
+            native._pointer(b0),
+            native._pointer(b1),
+            native._pointer(b2),
+            native._pointer(b3),
+            native._pointer(norm_weights),
+            native._pointer(mask_arg),
+            native._pointer(output),
+            eps_f,
+            rows,
+            current_cuda_stream(),
+        )
+        run_compiled(compiled, args)
+        return output
+
+    return attach_programs(invoke, compiled)

@@ -69,6 +69,18 @@ class CollectiveQuery:
     inplace: bool = False
 
 
+def _is_trimmed_wide_plain(call) -> bool:
+    """Return True when ``call`` is a trimmed live_rows oneshot >= 1 MiB (e.g. 128-row suffix)."""
+    if not call.get("has_live_rows", False):
+        return False
+    from .pcie_oneshot import pcie_oneshot_is_trimmed_wide
+
+    return pcie_oneshot_is_trimmed_wide(
+        int(call.get("size_packs", 0)),
+        has_live_rows=True,
+    )
+
+
 def _configs(query, device=None):
     for name, payload in query.alternatives.items():
         call = payload["call"]
@@ -167,8 +179,15 @@ def _configs(query, device=None):
                         active_blocks=active,
                     )
             continue
+        trimmed_wide = _is_trimmed_wide_plain(call)
         if name in ("remote_push_full", "remote_push_rsag"):
-            pr_max = int(payload["setup"].get("payload_ready_max_blocks", blocks))
+            from .pcie_oneshot import _MAX_BLOCKS
+
+            pr_max = (
+                _MAX_BLOCKS
+                if trimmed_wide
+                else int(payload["setup"].get("payload_ready_max_blocks", blocks))
+            )
             yield CollectiveConfig(
                 implementation=name, threads=threads, blocks=min(blocks, pr_max)
             )
@@ -190,23 +209,32 @@ def _configs(query, device=None):
                 "remote_push_rsag",
             )
         ):
-            from .pcie_oneshot import _MAX_BLOCKS
+            from .pcie_oneshot import (
+                _MAX_BLOCKS,
+                _TRIMMED_WIDE_GRIDS,
+                _TRIMMED_WIDE_MIN_BLOCKS,
+            )
 
             max_blocks = _MAX_BLOCKS
-            if name in ("remote_push_full", "remote_push_rsag"):
+            if name in ("remote_push_full", "remote_push_rsag") and not trimmed_wide:
                 max_blocks = int(
                     payload["setup"].get("payload_ready_max_blocks", _MAX_BLOCKS)
                 )
-            base_grids = tuple(
-                g for g in (1, 2, 4, 8, 16, 32, _MAX_BLOCKS) if g <= max_blocks
-            )
+            if trimmed_wide:
+                base_grids = tuple(g for g in _TRIMMED_WIDE_GRIDS if g <= max_blocks)
+            else:
+                base_grids = tuple(
+                    g for g in (1, 2, 4, 8, 16, 32, _MAX_BLOCKS) if g <= max_blocks
+                )
             if max_blocks not in base_grids:
                 base_grids = (*base_grids, max_blocks)
             units = int(call["size_packs"]) * (2 if name == "tp2_remote_push" else 1)
             for count_threads in (32, 64, 128, 256, 512):
+                derived = min(max_blocks, max(1, -(-units // count_threads)))
                 grids = (
-                    *base_grids,
-                    min(max_blocks, max(1, -(-units // count_threads))),
+                    (*base_grids, derived)
+                    if (not trimmed_wide or derived >= _TRIMMED_WIDE_MIN_BLOCKS)
+                    else base_grids
                 )
                 for count_blocks in dict.fromkeys(grids):
                     yield CollectiveConfig(
@@ -289,8 +317,10 @@ def _efficient_plain_grid(query, value):
     call = query.alternatives[name]["call"]
     if not call.get("stage_input") or call.get("dtype") not in ("float16", "bfloat16"):
         return True
-    from .pcie_oneshot import _MAX_BLOCKS
+    from .pcie_oneshot import _MAX_BLOCKS, _TRIMMED_WIDE_MIN_BLOCKS
 
+    if _is_trimmed_wide_plain(call):
+        return value["blocks"] >= _TRIMMED_WIDE_MIN_BLOCKS
     max_blocks = _MAX_BLOCKS
     if name in ("remote_push_full", "remote_push_rsag"):
         max_blocks = int(
@@ -595,6 +625,8 @@ def _bucket(query):
         )
         if call.get("has_addend", False):
             alternatives[name]["has_addend"] = True
+        if call.get("has_live_rows", False):
+            alternatives[name]["has_live_rows"] = True
         if setup.get("payload_ready_max_blocks", 36) != 36:
             alternatives[name]["payload_ready_max_blocks"] = int(
                 setup["payload_ready_max_blocks"]
@@ -741,6 +773,20 @@ def oneshot_alternatives(query, runtime):
     alternatives = {}
     field = "transport" if query.surface.endswith(".all_reduce") else "mode"
     selected = query.call[field]
+    trimmed_wide = field == "transport" and _is_trimmed_wide_plain(query.call)
+    wide_blocks = 0
+    if trimmed_wide:
+        from .pcie_oneshot import _MAX_BLOCKS, pcie_oneshot_trimmed_wide_blocks
+
+        wide_blocks = pcie_oneshot_trimmed_wide_blocks(
+            int(query.call["size_packs"]),
+            int(query.call["threads"]),
+            max_blocks=_MAX_BLOCKS,
+        )
+        sel_call = dict(query.call)
+        sel_call["blocks"] = wide_blocks
+        sel_call["eager_blocks"] = wide_blocks
+        query = replace(query, call=FrozenMapping(sel_call))
     alternatives[selected] = (query, runtime)
     if not query.call["stage_input"]:
         return alternatives
@@ -802,8 +848,11 @@ def oneshot_alternatives(query, runtime):
         ):
             call.update(threads=128, blocks=min(36, -(-call["size_packs"] // 128)))
         if field == "transport" and mode in ("remote_push_full", "remote_push_rsag"):
-            pr_max = int(query.setup.get("payload_ready_max_blocks", 36))
-            call.update(threads=256, blocks=min(16, pr_max))
+            if trimmed_wide:
+                call.update(threads=256, blocks=wide_blocks)
+            else:
+                pr_max = int(query.setup.get("payload_ready_max_blocks", 36))
+                call.update(threads=256, blocks=min(16, pr_max))
         if mode not in alternatives:
             alternatives[mode] = (replace(query, call=FrozenMapping(call)), runtime)
     return alternatives

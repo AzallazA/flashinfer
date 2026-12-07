@@ -53,7 +53,57 @@ _PAYLOAD_READY_DEFAULT_BLOCK_LIMIT = 24
 _ONESHOT_BLOCK_LIMIT_ENV = "B12X_PCIE_ONESHOT_BLOCK_LIMIT"
 _ONESHOT_WIDE_EXEMPT_PACKS_ENV = "B12X_PCIE_ONESHOT_WIDE_EXEMPT_PACKS"
 _ONESHOT_WIDE_EXEMPT_DEFAULT_PACKS = 262_144  # 4 MiB: exempt wide-M prefill (>=4 MiB) from decode CTA cap
+_ONESHOT_TRIMMED_WIDE_GX_ENV = "B12X_PCIE_TRIMMED_WIDE_GX"
+_ONESHOT_TRIMMED_WIDE_BLOCKS_ENV = "B12X_PCIE_TRIMMED_WIDE_BLOCKS"
+_TRIMMED_WIDE_MIN_PACKS = 65_536  # 1 MiB (> M=64 decode 40,960 packs; covers 128-row 1.25 MiB suffix)
+_TRIMMED_WIDE_MIN_BLOCKS = 24
+_TRIMMED_WIDE_DEFAULT_BLOCKS = 32
+_TRIMMED_WIDE_GRIDS = (24, 32, 36)
 _SINGLE_CHANNEL_ID = "__single__"
+
+
+def pcie_oneshot_trimmed_wide_gx_enabled() -> bool:
+    """Return True when trimmed live_rows oneshot (>=1 MiB, e.g. 128-row suffix) uses gx=24..36 (PF30.8-2F)."""
+    raw = os.getenv(_ONESHOT_TRIMMED_WIDE_GX_ENV, "1").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"unrecognized {_ONESHOT_TRIMMED_WIDE_GX_ENV} value: {raw!r}")
+
+
+def pcie_oneshot_is_trimmed_wide(
+    size_packs: int,
+    *,
+    has_live_rows: bool = False,
+) -> bool:
+    """Return True for trimmed live_rows payloads >= 1 MiB (never triggers on decode M<=64)."""
+    return bool(
+        has_live_rows
+        and int(size_packs) >= _TRIMMED_WIDE_MIN_PACKS
+        and pcie_oneshot_trimmed_wide_gx_enabled()
+    )
+
+
+def pcie_oneshot_trimmed_wide_blocks(
+    size_packs: int,
+    threads: int,
+    *,
+    max_blocks: int | None = None,
+) -> int:
+    """Select default CTA count in [24, 36] for trimmed wide oneshot (default 32)."""
+    cap = _MAX_BLOCKS if max_blocks is None else min(int(max_blocks), _MAX_BLOCKS)
+    raw = os.getenv(_ONESHOT_TRIMMED_WIDE_BLOCKS_ENV)
+    if raw is not None and raw.strip():
+        target = int(raw.strip(), 0)
+        if target < _TRIMMED_WIDE_MIN_BLOCKS or target > cap:
+            raise ValueError(
+                f"{_ONESHOT_TRIMMED_WIDE_BLOCKS_ENV} must be in [{_TRIMMED_WIDE_MIN_BLOCKS}, {cap}]"
+            )
+    else:
+        target = min(_TRIMMED_WIDE_DEFAULT_BLOCKS, cap)
+    needed = max(1, (int(size_packs) + int(threads) - 1) // int(threads))
+    return max(min(_TRIMMED_WIDE_MIN_BLOCKS, cap), min(target, needed))
 
 
 def pcie_oneshot_wide_exempt_packs(
@@ -1698,11 +1748,19 @@ class _CuTeOneshotBackend:
         state.plain_graph_plans.clear()
 
     @staticmethod
-    def _launch_geometry(size_packs: int) -> tuple[int, int]:
+    def _launch_geometry(
+        size_packs: int,
+        *,
+        has_live_rows: bool = False,
+    ) -> tuple[int, int]:
         # Longer payloads need enough outstanding peer loads to fill PCIe.
         bulk = size_packs >= 2048
         threads = int(os.getenv("B12X_PCIE_ONESHOT_THREADS", "512" if bulk else "256"))
         threads = min(512, max(64, (threads // 32) * 32))
+        if pcie_oneshot_is_trimmed_wide(size_packs, has_live_rows=has_live_rows):
+            return threads, pcie_oneshot_trimmed_wide_blocks(
+                size_packs, threads, max_blocks=_MAX_BLOCKS
+            )
         exempt_packs = pcie_oneshot_wide_exempt_packs()
         if exempt_packs > 0 and size_packs >= exempt_packs:
             block_limit = _MAX_BLOCKS

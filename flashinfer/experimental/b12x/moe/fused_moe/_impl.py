@@ -12458,12 +12458,15 @@ def _get_dynamic_kernel(
         w4a8_a_evict_last_enabled,
         w4a8_hoist_shifts_enabled,
         w4a8_l2_multitile_enabled,
+        w4a8_mma_side_effects_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_group_n,
         w4a8_p1_n128_4stage_enabled,
         w4a8_p1_n128_enabled,
+        w4a8_p1_small_m_splitk_enabled,
         w4a8_pdl_enabled,
         w4a8_preload_full_enabled,
+        w4a8_tm64_ldmatrix_enabled,
         w4a8_warp_spec_enabled,
     )
     from b12x.moe._shared.kernels.w4a8_phase2 import (
@@ -12575,6 +12578,31 @@ def _get_dynamic_kernel(
         and (w4a8_n64_repacked or w4a8_n256_tma)
         and w4a8_warp_spec_enabled()
     )
+    w4a8_mma_se = bool(
+        is_w4a8
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_mma_side_effects_enabled()
+    )
+    w4a8_tm64_ldm = bool(
+        is_w4a8
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) == 64
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_tm64_ldmatrix_enabled()
+    )
+    w4a8_p1_sm_sk = bool(
+        is_w4a8
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_p1_small_m_splitk_enabled()
+    )
     w4a8_pdl = bool(
         is_w4a8
         and w4a8_repacked
@@ -12648,6 +12676,9 @@ def _get_dynamic_kernel(
         *(("w4a8_p1_n128_4stage",) if w4a8_p1_n128_4stage else ()),
         *(("w4a8_warp_spec",) if w4a8_warp_spec else ()),
         *(("w4a8_pdl",) if w4a8_pdl else ()),
+        *(("w4a8_mma_se",) if w4a8_mma_se else ()),
+        *(("w4a8_tm64_ldm",) if w4a8_tm64_ldm else ()),
+        *(("w4a8_p1_sm_sk",) if w4a8_p1_sm_sk else ()),
         *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
     )
     reuse_compiled = _first_env(
