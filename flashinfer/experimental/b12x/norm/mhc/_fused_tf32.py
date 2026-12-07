@@ -11,12 +11,24 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
+import torch
 from cutlass import Float32, Int32, Int64, Uint32, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
-from b12x._lib.compile_plan import compile_only_launches_enabled
+from b12x._lib.compile_plan import (
+    compile_only_launches,
+    compile_only_launches_enabled,
+    load_programs,
+)
 from b12x._lib.compiler import DimKey, KernelCompileSpec, run_compiled, tensor_key
+from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
+from b12x._lib.intrinsics.conversion import (
+    cvt_f32x4_to_e4m3x4,
+    pow2_ceil_ue8m0,
+    ue8m0_to_output_scale,
+)
+from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
     cp_async_u32_shared_global,
@@ -26,6 +38,8 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_u32,
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
+    st_global_u32,
+    st_global_v2_u32,
     st_shared_v4_u32,
     u32_as_f32,
 )
@@ -61,6 +75,36 @@ def mhc_fused_fast_mma_enabled() -> bool:
     for decode (``steps_per_split == 1``).
     """
     return os.getenv("B12X_MHC_FUSED_FAST_MMA", "1").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def mhc_res_cs_store_enabled() -> bool:
+    """Return True when prefill lagged _FusedPartial uses streaming ``st.global.cs`` for ``res_out`` (PF30.9-4D(a)).
+
+    Guarded by ``B12X_MHC_RES_CS_STORE`` (default ``"1"``). Keeps ``y_out`` hot
+    in L2 for ``_FusedFinalize``. Never activates for decode (``steps_per_split == 1``).
+    """
+    return os.getenv("B12X_MHC_RES_CS_STORE", "1").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def mhc_finalize_mxfp8_enabled() -> bool:
+    """Return True when prefill _FusedFinalize may fuse MXFP8 quantization epilogue (PF30.9-4D(c)).
+
+    Guarded by ``B12X_MHC_FINALIZE_MXFP8`` (default ``"1"``). Prefill-only
+    (``k_splits < hidden // 32``); decode stays 100% untouched.
+    """
+    return os.getenv("B12X_MHC_FINALIZE_MXFP8", "1").strip().lower() not in (
         "",
         "0",
         "false",
@@ -370,6 +414,68 @@ def _st_global_v4_u32_aligned(
     )
 
 
+@dsl_user_op
+def _st_global_cs_v4_u32_aligned(
+    addr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Single-instruction 16-byte-aligned streaming (.cs) 128-bit global store."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_global_wb_v4_u32_aligned(
+    addr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Single-instruction 16-byte-aligned write-back (.wb) 128-bit global store."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.wb.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _warp_oct_allreduce_sum(value: Float32) -> Float32:
     value = _warp_quad_allreduce_sum(value)
@@ -396,6 +502,7 @@ class _FusedPartial:
         lagged=True,
         g_steps=None,
         fast_mma=None,
+        res_cs_store=None,
     ):
         self.hidden = int(hidden)
         self.pre_only = bool(pre_only)
@@ -420,6 +527,11 @@ class _FusedPartial:
         self.fast_mma = bool(
             eff_fast_mma and self.steps_per_split > 1 and self.tile_m >= 64
         )
+        eff_res_cs = (
+            mhc_res_cs_store_enabled() if res_cs_store is None else bool(res_cs_store)
+        )
+        # Decode (steps_per_split == 1) keeps legacy streaming store unmodified.
+        self.res_cs_store = bool(eff_res_cs) if self.steps_per_split > 1 else True
         if g_steps is not None:
             self.g_steps = int(g_steps)
             if self.g_steps not in (1, 2, 4):
@@ -809,26 +921,117 @@ class _FusedPartial:
                         o3w[3],
                     )
                 else:
-                    _st_global_cs_v4_u32(
-                        out_base + row_res_off, o0w[0], o0w[1], o0w[2], o0w[3]
-                    )
-                    _st_global_cs_v4_u32(
-                        out_base + row_res_off + h_bytes, o1w[0], o1w[1], o1w[2], o1w[3]
-                    )
-                    _st_global_cs_v4_u32(
-                        out_base + row_res_off + Int64(2) * h_bytes,
-                        o2w[0],
-                        o2w[1],
-                        o2w[2],
-                        o2w[3],
-                    )
-                    _st_global_cs_v4_u32(
-                        out_base + row_res_off + Int64(3) * h_bytes,
-                        o3w[0],
-                        o3w[1],
-                        o3w[2],
-                        o3w[3],
-                    )
+                    if const_expr(self.steps_per_split > 1):
+                        write_out = (not self.pre_only) or (res_base != out_base)
+                        if write_out:
+                            out_aligned = (out_base & Int64(15)) == Int64(0)
+                            if const_expr(self.res_cs_store):
+                                if out_aligned:
+                                    _st_global_cs_v4_u32_aligned(
+                                        out_base + row_res_off, o0w[0], o0w[1], o0w[2], o0w[3]
+                                    )
+                                    _st_global_cs_v4_u32_aligned(
+                                        out_base + row_res_off + h_bytes, o1w[0], o1w[1], o1w[2], o1w[3]
+                                    )
+                                    _st_global_cs_v4_u32_aligned(
+                                        out_base + row_res_off + Int64(2) * h_bytes,
+                                        o2w[0],
+                                        o2w[1],
+                                        o2w[2],
+                                        o2w[3],
+                                    )
+                                    _st_global_cs_v4_u32_aligned(
+                                        out_base + row_res_off + Int64(3) * h_bytes,
+                                        o3w[0],
+                                        o3w[1],
+                                        o3w[2],
+                                        o3w[3],
+                                    )
+                                else:
+                                    _st_global_cs_v4_u32(
+                                        out_base + row_res_off, o0w[0], o0w[1], o0w[2], o0w[3]
+                                    )
+                                    _st_global_cs_v4_u32(
+                                        out_base + row_res_off + h_bytes, o1w[0], o1w[1], o1w[2], o1w[3]
+                                    )
+                                    _st_global_cs_v4_u32(
+                                        out_base + row_res_off + Int64(2) * h_bytes,
+                                        o2w[0],
+                                        o2w[1],
+                                        o2w[2],
+                                        o2w[3],
+                                    )
+                                    _st_global_cs_v4_u32(
+                                        out_base + row_res_off + Int64(3) * h_bytes,
+                                        o3w[0],
+                                        o3w[1],
+                                        o3w[2],
+                                        o3w[3],
+                                    )
+                            else:
+                                if out_aligned:
+                                    _st_global_wb_v4_u32_aligned(
+                                        out_base + row_res_off, o0w[0], o0w[1], o0w[2], o0w[3]
+                                    )
+                                    _st_global_wb_v4_u32_aligned(
+                                        out_base + row_res_off + h_bytes, o1w[0], o1w[1], o1w[2], o1w[3]
+                                    )
+                                    _st_global_wb_v4_u32_aligned(
+                                        out_base + row_res_off + Int64(2) * h_bytes,
+                                        o2w[0],
+                                        o2w[1],
+                                        o2w[2],
+                                        o2w[3],
+                                    )
+                                    _st_global_wb_v4_u32_aligned(
+                                        out_base + row_res_off + Int64(3) * h_bytes,
+                                        o3w[0],
+                                        o3w[1],
+                                        o3w[2],
+                                        o3w[3],
+                                    )
+                                else:
+                                    _st_global_wb_v4_u32(
+                                        out_base + row_res_off, o0w[0], o0w[1], o0w[2], o0w[3]
+                                    )
+                                    _st_global_wb_v4_u32(
+                                        out_base + row_res_off + h_bytes, o1w[0], o1w[1], o1w[2], o1w[3]
+                                    )
+                                    _st_global_wb_v4_u32(
+                                        out_base + row_res_off + Int64(2) * h_bytes,
+                                        o2w[0],
+                                        o2w[1],
+                                        o2w[2],
+                                        o2w[3],
+                                    )
+                                    _st_global_wb_v4_u32(
+                                        out_base + row_res_off + Int64(3) * h_bytes,
+                                        o3w[0],
+                                        o3w[1],
+                                        o3w[2],
+                                        o3w[3],
+                                    )
+                    else:
+                        _st_global_cs_v4_u32(
+                            out_base + row_res_off, o0w[0], o0w[1], o0w[2], o0w[3]
+                        )
+                        _st_global_cs_v4_u32(
+                            out_base + row_res_off + h_bytes, o1w[0], o1w[1], o1w[2], o1w[3]
+                        )
+                        _st_global_cs_v4_u32(
+                            out_base + row_res_off + Int64(2) * h_bytes,
+                            o2w[0],
+                            o2w[1],
+                            o2w[2],
+                            o2w[3],
+                        )
+                        _st_global_cs_v4_u32(
+                            out_base + row_res_off + Int64(3) * h_bytes,
+                            o3w[0],
+                            o3w[1],
+                            o3w[2],
+                            o3w[3],
+                        )
                 for wd in cutlass.range_constexpr(4):
                     r0_lo = u32_as_f32(o0w[wd] << Uint32(16))
                     r0_hi = u32_as_f32(o0w[wd] & Uint32(0xFFFF0000))
@@ -1080,30 +1283,109 @@ class _FusedPartial:
                 else:
                     write_out = (not self.pre_only) or (res_base != out_base)
                     if write_out:
-                        _st_global_cs_v4_u32(
-                            out_base + row_res_off, r0w[0], r0w[1], r0w[2], r0w[3]
-                        )
-                        _st_global_cs_v4_u32(
-                            out_base + row_res_off + h_bytes,
-                            r1w[0],
-                            r1w[1],
-                            r1w[2],
-                            r1w[3],
-                        )
-                        _st_global_cs_v4_u32(
-                            out_base + row_res_off + Int64(2) * h_bytes,
-                            r2w[0],
-                            r2w[1],
-                            r2w[2],
-                            r2w[3],
-                        )
-                        _st_global_cs_v4_u32(
-                            out_base + row_res_off + Int64(3) * h_bytes,
-                            r3w[0],
-                            r3w[1],
-                            r3w[2],
-                            r3w[3],
-                        )
+                        out_aligned = (out_base & Int64(15)) == Int64(0)
+                        if const_expr(self.res_cs_store):
+                            if out_aligned:
+                                _st_global_cs_v4_u32_aligned(
+                                    out_base + row_res_off, r0w[0], r0w[1], r0w[2], r0w[3]
+                                )
+                                _st_global_cs_v4_u32_aligned(
+                                    out_base + row_res_off + h_bytes,
+                                    r1w[0],
+                                    r1w[1],
+                                    r1w[2],
+                                    r1w[3],
+                                )
+                                _st_global_cs_v4_u32_aligned(
+                                    out_base + row_res_off + Int64(2) * h_bytes,
+                                    r2w[0],
+                                    r2w[1],
+                                    r2w[2],
+                                    r2w[3],
+                                )
+                                _st_global_cs_v4_u32_aligned(
+                                    out_base + row_res_off + Int64(3) * h_bytes,
+                                    r3w[0],
+                                    r3w[1],
+                                    r3w[2],
+                                    r3w[3],
+                                )
+                            else:
+                                _st_global_cs_v4_u32(
+                                    out_base + row_res_off, r0w[0], r0w[1], r0w[2], r0w[3]
+                                )
+                                _st_global_cs_v4_u32(
+                                    out_base + row_res_off + h_bytes,
+                                    r1w[0],
+                                    r1w[1],
+                                    r1w[2],
+                                    r1w[3],
+                                )
+                                _st_global_cs_v4_u32(
+                                    out_base + row_res_off + Int64(2) * h_bytes,
+                                    r2w[0],
+                                    r2w[1],
+                                    r2w[2],
+                                    r2w[3],
+                                )
+                                _st_global_cs_v4_u32(
+                                    out_base + row_res_off + Int64(3) * h_bytes,
+                                    r3w[0],
+                                    r3w[1],
+                                    r3w[2],
+                                    r3w[3],
+                                )
+                        else:
+                            if out_aligned:
+                                _st_global_wb_v4_u32_aligned(
+                                    out_base + row_res_off, r0w[0], r0w[1], r0w[2], r0w[3]
+                                )
+                                _st_global_wb_v4_u32_aligned(
+                                    out_base + row_res_off + h_bytes,
+                                    r1w[0],
+                                    r1w[1],
+                                    r1w[2],
+                                    r1w[3],
+                                )
+                                _st_global_wb_v4_u32_aligned(
+                                    out_base + row_res_off + Int64(2) * h_bytes,
+                                    r2w[0],
+                                    r2w[1],
+                                    r2w[2],
+                                    r2w[3],
+                                )
+                                _st_global_wb_v4_u32_aligned(
+                                    out_base + row_res_off + Int64(3) * h_bytes,
+                                    r3w[0],
+                                    r3w[1],
+                                    r3w[2],
+                                    r3w[3],
+                                )
+                            else:
+                                _st_global_wb_v4_u32(
+                                    out_base + row_res_off, r0w[0], r0w[1], r0w[2], r0w[3]
+                                )
+                                _st_global_wb_v4_u32(
+                                    out_base + row_res_off + h_bytes,
+                                    r1w[0],
+                                    r1w[1],
+                                    r1w[2],
+                                    r1w[3],
+                                )
+                                _st_global_wb_v4_u32(
+                                    out_base + row_res_off + Int64(2) * h_bytes,
+                                    r2w[0],
+                                    r2w[1],
+                                    r2w[2],
+                                    r2w[3],
+                                )
+                                _st_global_wb_v4_u32(
+                                    out_base + row_res_off + Int64(3) * h_bytes,
+                                    r3w[0],
+                                    r3w[1],
+                                    r3w[2],
+                                    r3w[3],
+                                )
                 inc0, inc1, inc2, inc3 = Float32(0), Float32(0), Float32(0), Float32(0)
                 if const_expr(self.lagged):
                     inc_lane = (
@@ -1374,30 +1656,109 @@ class _FusedPartial:
                 else:
                     write_out = (not self.pre_only) or (res_base != out_base)
                     if write_out:
-                        _st_global_cs_v4_u32(
-                            out_base + row_res_off, r0w[0], r0w[1], r0w[2], r0w[3]
-                        )
-                        _st_global_cs_v4_u32(
-                            out_base + row_res_off + h_bytes,
-                            r1w[0],
-                            r1w[1],
-                            r1w[2],
-                            r1w[3],
-                        )
-                        _st_global_cs_v4_u32(
-                            out_base + row_res_off + Int64(2) * h_bytes,
-                            r2w[0],
-                            r2w[1],
-                            r2w[2],
-                            r2w[3],
-                        )
-                        _st_global_cs_v4_u32(
-                            out_base + row_res_off + Int64(3) * h_bytes,
-                            r3w[0],
-                            r3w[1],
-                            r3w[2],
-                            r3w[3],
-                        )
+                        out_aligned = (out_base & Int64(15)) == Int64(0)
+                        if const_expr(self.res_cs_store):
+                            if out_aligned:
+                                _st_global_cs_v4_u32_aligned(
+                                    out_base + row_res_off, r0w[0], r0w[1], r0w[2], r0w[3]
+                                )
+                                _st_global_cs_v4_u32_aligned(
+                                    out_base + row_res_off + h_bytes,
+                                    r1w[0],
+                                    r1w[1],
+                                    r1w[2],
+                                    r1w[3],
+                                )
+                                _st_global_cs_v4_u32_aligned(
+                                    out_base + row_res_off + Int64(2) * h_bytes,
+                                    r2w[0],
+                                    r2w[1],
+                                    r2w[2],
+                                    r2w[3],
+                                )
+                                _st_global_cs_v4_u32_aligned(
+                                    out_base + row_res_off + Int64(3) * h_bytes,
+                                    r3w[0],
+                                    r3w[1],
+                                    r3w[2],
+                                    r3w[3],
+                                )
+                            else:
+                                _st_global_cs_v4_u32(
+                                    out_base + row_res_off, r0w[0], r0w[1], r0w[2], r0w[3]
+                                )
+                                _st_global_cs_v4_u32(
+                                    out_base + row_res_off + h_bytes,
+                                    r1w[0],
+                                    r1w[1],
+                                    r1w[2],
+                                    r1w[3],
+                                )
+                                _st_global_cs_v4_u32(
+                                    out_base + row_res_off + Int64(2) * h_bytes,
+                                    r2w[0],
+                                    r2w[1],
+                                    r2w[2],
+                                    r2w[3],
+                                )
+                                _st_global_cs_v4_u32(
+                                    out_base + row_res_off + Int64(3) * h_bytes,
+                                    r3w[0],
+                                    r3w[1],
+                                    r3w[2],
+                                    r3w[3],
+                                )
+                        else:
+                            if out_aligned:
+                                _st_global_wb_v4_u32_aligned(
+                                    out_base + row_res_off, r0w[0], r0w[1], r0w[2], r0w[3]
+                                )
+                                _st_global_wb_v4_u32_aligned(
+                                    out_base + row_res_off + h_bytes,
+                                    r1w[0],
+                                    r1w[1],
+                                    r1w[2],
+                                    r1w[3],
+                                )
+                                _st_global_wb_v4_u32_aligned(
+                                    out_base + row_res_off + Int64(2) * h_bytes,
+                                    r2w[0],
+                                    r2w[1],
+                                    r2w[2],
+                                    r2w[3],
+                                )
+                                _st_global_wb_v4_u32_aligned(
+                                    out_base + row_res_off + Int64(3) * h_bytes,
+                                    r3w[0],
+                                    r3w[1],
+                                    r3w[2],
+                                    r3w[3],
+                                )
+                            else:
+                                _st_global_wb_v4_u32(
+                                    out_base + row_res_off, r0w[0], r0w[1], r0w[2], r0w[3]
+                                )
+                                _st_global_wb_v4_u32(
+                                    out_base + row_res_off + h_bytes,
+                                    r1w[0],
+                                    r1w[1],
+                                    r1w[2],
+                                    r1w[3],
+                                )
+                                _st_global_wb_v4_u32(
+                                    out_base + row_res_off + Int64(2) * h_bytes,
+                                    r2w[0],
+                                    r2w[1],
+                                    r2w[2],
+                                    r2w[3],
+                                )
+                                _st_global_wb_v4_u32(
+                                    out_base + row_res_off + Int64(3) * h_bytes,
+                                    r3w[0],
+                                    r3w[1],
+                                    r3w[2],
+                                    r3w[3],
+                                )
                 inc0, inc1, inc2, inc3 = Float32(0), Float32(0), Float32(0), Float32(0)
                 if const_expr(self.lagged):
                     inc_lane = (
@@ -2850,6 +3211,466 @@ class _FusedFinalize:
             cute.arch.griddepcontrol_launch_dependents()
 
 
+class _FusedFinalizeMxfp8:
+    """Prefill-only fused mHC finalize + RMSNorm + MXFP8 E4M3/UE8M0 quantizer.
+
+    Matches ``_FusedFinalize`` followed by ``MXFP8RowsQuantLaunch`` bit-for-bit:
+    rounds ``y * inv * norm`` through BF16 (optionally eliding the global BF16
+    store when ``write_bf16=False`` to halve L2 writes on non-compressor layers)
+    and directly writes E4M3 ``fp8_values [M, H]`` + F8_128x4 UE8M0
+    ``fp8_scale_mma`` in a single pass.
+    """
+
+    def __init__(
+        self,
+        hidden,
+        rms_eps,
+        hc_eps,
+        norm_eps,
+        sinkhorn_iters,
+        k_splits,
+        *,
+        write_bf16=False,
+        min_amax=0.0,
+        num_warps=None,
+    ):
+        self.hidden = int(hidden)
+        self.rms_eps = float(rms_eps)
+        self.hc_eps = float(hc_eps)
+        self.norm_eps = float(norm_eps)
+        self.sinkhorn_iters = int(sinkhorn_iters)
+        self.write_bf16 = bool(write_bf16)
+        self.min_amax = float(min_amax)
+        if self.min_amax not in (0.0, 1e-4):
+            raise ValueError(
+                f"fused finalize MXFP8 min_amax must be 0.0 or 1e-4, got {min_amax!r}"
+            )
+        if self.hidden <= 0 or self.hidden % 128 != 0:
+            raise ValueError(
+                f"fused finalize MXFP8 requires hidden divisible by 128, got {self.hidden}"
+            )
+        total_steps = self.hidden // 32
+        self.total_steps = total_steps
+        self.splits = total_steps if k_splits is None else int(k_splits)
+        if self.splits <= 0 or total_steps % self.splits != 0:
+            raise ValueError(
+                f"fused TF32 finalize MXFP8 k_splits={self.splits} must divide "
+                f"hidden // 32 ({total_steps})"
+            )
+        if num_warps is not None:
+            self.num_warps = int(num_warps)
+        elif self.splits < total_steps and self.hidden % 1280 == 0:
+            self.num_warps = 6
+        else:
+            self.num_warps = 16
+        if self.num_warps < 2:
+            raise ValueError(
+                f"fused finalize MXFP8 requires at least 2 warps, got {self.num_warps}"
+            )
+        self.active_warps = min(self.num_warps, self.splits)
+        self.k_tiles = self.hidden // 128
+
+    @cute.jit
+    def _quantize_and_store_mxfp8(
+        self,
+        p0: Uint32,
+        p1: Uint32,
+        p2: Uint32,
+        p3: Uint32,
+        pack: Int32,
+        lane: Int32,
+        fp8_row_base: Int64,
+        scale_mma_row_base: Int64,
+    ):
+        total_packs = Int32(self.hidden // 8)
+        in_bounds = pack < total_packs
+        qv0 = u32_as_f32(p0 << Uint32(16))
+        qv1 = u32_as_f32(p0 & Uint32(0xFFFF0000))
+        qv2 = u32_as_f32(p1 << Uint32(16))
+        qv3 = u32_as_f32(p1 & Uint32(0xFFFF0000))
+        qv4 = u32_as_f32(p2 << Uint32(16))
+        qv5 = u32_as_f32(p2 & Uint32(0xFFFF0000))
+        qv6 = u32_as_f32(p3 << Uint32(16))
+        qv7 = u32_as_f32(p3 & Uint32(0xFFFF0000))
+
+        # Keep all warp shuffles outside `if in_bounds:` so partial tail chunks
+        # stay warp-uniform under full-mask shfl.sync.
+        max_abs = fabs_f32(qv0)
+        max_abs = fmax_f32(max_abs, fabs_f32(qv1))
+        max_abs = fmax_f32(max_abs, fabs_f32(qv2))
+        max_abs = fmax_f32(max_abs, fabs_f32(qv3))
+        max_abs = fmax_f32(max_abs, fabs_f32(qv4))
+        max_abs = fmax_f32(max_abs, fabs_f32(qv5))
+        max_abs = fmax_f32(max_abs, fabs_f32(qv6))
+        max_abs = fmax_f32(max_abs, fabs_f32(qv7))
+        for shift in cutlass.range_constexpr(2):
+            max_abs = fmax_f32(
+                max_abs,
+                cute.arch.shuffle_sync_bfly(max_abs, offset=1 << shift),
+            )
+        if const_expr(self.min_amax > 0.0):
+            max_abs = fmax_f32(max_abs, Float32(self.min_amax))
+        if pack >= total_packs:
+            max_abs = Float32(0.0)
+        _, scale_byte = pow2_ceil_ue8m0(
+            max_abs * Float32(1.0 / FLOAT8_E4M3_MAX)
+        )
+        if max_abs == Float32(0.0):
+            scale_byte = Uint32(127)
+        if in_bounds:
+            inv_scale = ue8m0_to_output_scale(scale_byte)
+            q0 = cvt_f32x4_to_e4m3x4(
+                qv0 * inv_scale,
+                qv1 * inv_scale,
+                qv2 * inv_scale,
+                qv3 * inv_scale,
+            )
+            q1 = cvt_f32x4_to_e4m3x4(
+                qv4 * inv_scale,
+                qv5 * inv_scale,
+                qv6 * inv_scale,
+                qv7 * inv_scale,
+            )
+            st_global_v2_u32(
+                fp8_row_base + Int64(pack) * Int64(8),
+                q0,
+                q1,
+            )
+        half_lane0 = (lane >> Int32(4)) << Int32(4)
+        sb0 = scale_byte & Uint32(0xFF)
+        sb1 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(4))
+        sb2 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(8))
+        sb3 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(12))
+        packed_sf = (
+            sb0
+            | (sb1 << Uint32(8))
+            | (sb2 << Uint32(16))
+            | (sb3 << Uint32(24))
+        )
+        if in_bounds and (lane & Int32(15)) == Int32(0):
+            st_global_u32(
+                scale_mma_row_base + Int64(pack >> Int32(4)) * Int64(512),
+                packed_sf,
+            )
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Tensor,
+        partials: cute.Tensor,
+        scale: cute.Tensor,
+        bias: cute.Tensor,
+        norm: cute.Tensor,
+        y: cute.Tensor,
+        pre: cute.Tensor,
+        post: cute.Tensor,
+        comb: cute.Tensor,
+        fp8_values: cute.Tensor,
+        fp8_scale_mma: cute.Tensor,
+        tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            residual,
+            partials,
+            scale,
+            bias,
+            norm,
+            y,
+            pre,
+            post,
+            comb,
+            fp8_values,
+            fp8_scale_mma,
+        ).launch(
+            grid=(tokens, 1, 1),
+            block=(self.num_warps * 32, 1, 1),
+            stream=stream,
+            use_pdl=_FUSED_PDL,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        residual: cute.Tensor,
+        partials: cute.Tensor,
+        scale: cute.Tensor,
+        bias: cute.Tensor,
+        norm: cute.Tensor,
+        y: cute.Tensor,
+        pre: cute.Tensor,
+        post: cute.Tensor,
+        comb: cute.Tensor,
+        fp8_values: cute.Tensor,
+        fp8_scale_mma: cute.Tensor,
+    ):
+        if const_expr(_FUSED_PDL):
+            cute.arch.griddepcontrol_wait()
+        row, _, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        lane = tid % 32
+        warp = tid // 32
+
+        smem = utils.SmemAllocator()
+        warp_partials = smem.allocate_tensor(
+            Float32, cute.make_layout((self.num_warps, 32), stride=(32, 1)), 16
+        )
+
+        # Phase 1: identical split reduction tree to _FusedFinalize (0 ULP match).
+        if lane < 26:
+            acc = Float32(0)
+            if const_expr(self.splits % self.num_warps == 0):
+                splits_per_warp = self.splits // self.num_warps
+                start = warp * Int32(splits_per_warp)
+                for step in cutlass.range_constexpr(splits_per_warp):
+                    acc += Float32(partials[row, start + step, lane])
+            else:
+                s = warp
+                while s < Int32(self.splits):
+                    acc += Float32(partials[row, s, lane])
+                    s += Int32(self.num_warps)
+            warp_partials[warp, lane] = acc
+        cute.arch.sync_threads()
+
+        # Phase 2: warp 0 finishes Sinkhorn + pre/post/comb while warps 1..N-1
+        # fuse RMSNorm + MXFP8 E4M3/UE8M0 quantization concurrently.
+        if warp == 0:
+            value = Float32(0)
+            if lane < 25:
+                for w in cutlass.range_constexpr(self.active_warps):
+                    value += warp_partials[w, lane]
+            square = Float32(cute.arch.shuffle_sync(value, Int32(0)))
+            inv = cute.math.rsqrt(
+                square / Float32(4 * self.hidden) + Float32(self.rms_eps), fastmath=True
+            )
+            prevalue = Float32(cute.arch.shuffle_sync(value, lane + 1))
+            postvalue = Float32(cute.arch.shuffle_sync(value, lane + 5))
+            cvalue = Float32(cute.arch.shuffle_sync(value, lane + 9))
+            if lane < 4:
+                pre[row, lane] = Float32(1) / (
+                    Float32(1)
+                    + cute.math.exp(
+                        -(prevalue * inv * Float32(scale[0]) + Float32(bias[lane])),
+                        fastmath=True,
+                    )
+                ) + Float32(self.hc_eps)
+                post[row, lane] = Float32(2) / (
+                    Float32(1)
+                    + cute.math.exp(
+                        -(
+                            postvalue * inv * Float32(scale[1])
+                            + Float32(bias[lane + 4])
+                        ),
+                        fastmath=True,
+                    )
+                )
+            if lane < 16:
+                cvalue = cvalue * inv * Float32(scale[2]) + Float32(bias[lane + 8])
+            rowmax = _warp_quad_allreduce_max(cvalue)
+            cvalue = cute.math.exp(cvalue - rowmax, fastmath=True)
+            rowsum = _warp_quad_allreduce_sum(cvalue)
+            cvalue = cvalue * cute.arch.rcp_approx(rowsum) + Float32(self.hc_eps)
+            colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
+            cvalue *= cute.arch.rcp_approx(colsum)
+            for _ in cutlass.range_constexpr(self.sinkhorn_iters - 1):
+                rowsum = _warp_quad_allreduce_sum(cvalue) + Float32(self.hc_eps)
+                cvalue *= cute.arch.rcp_approx(rowsum)
+                colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
+                cvalue *= cute.arch.rcp_approx(colsum)
+            if lane < 16:
+                comb[row, lane // 4, lane % 4] = cvalue
+        else:
+            sq = warp_partials[lane, 25] if lane < self.active_warps else Float32(0)
+            square = _warp_allreduce_sum(sq)
+            inv = cute.math.rsqrt(
+                square / Float32(self.hidden) + Float32(self.norm_eps),
+                fastmath=True,
+            )
+            ntid = tid - Int32(32)
+            nthreads = (self.num_warps - 1) * 32
+            total_packs = self.hidden // 8
+            pack_iters = (total_packs + nthreads - 1) // nthreads
+            y_row_base = get_ptr_as_int64(y, Int64(0)) + Int64(row) * Int64(
+                self.hidden * 2
+            )
+            norm_base = get_ptr_as_int64(norm, Int64(0))
+            fp8_row_base = get_ptr_as_int64(fp8_values, Int64(0)) + Int64(row) * Int64(
+                self.hidden
+            )
+            row32 = row & Int32(31)
+            row4 = (row >> Int32(5)) & Int32(3)
+            tile_m = row >> Int32(7)
+            mma_row_base = (
+                row32 * Int32(16)
+                + row4 * Int32(4)
+                + tile_m * Int32(self.k_tiles * 512)
+            )
+            scale_mma_row_base = get_ptr_as_int64(fp8_scale_mma, Int64(0)) + Int64(
+                mma_row_base
+            )
+            y_aligned = (y_row_base & Int64(15)) == Int64(0)
+            norm_aligned = (norm_base & Int64(15)) == Int64(0)
+
+            if y_aligned and norm_aligned:
+                for chunk in cutlass.range_constexpr(pack_iters):
+                    pack = Int32(chunk * nthreads) + ntid
+                    in_bounds = pack < Int32(total_packs)
+                    p0 = Uint32(0)
+                    p1 = Uint32(0)
+                    p2 = Uint32(0)
+                    p3 = Uint32(0)
+                    if in_bounds:
+                        byte_off = Int64(pack) * Int64(16)
+                        yaddr = y_row_base + byte_off
+                        yw = ld_global_v4_u32(yaddr)
+                        if const_expr(norm.element_type == cutlass.BFloat16):
+                            ww = ld_global_v4_u32(norm_base + byte_off)
+                            p0 = _pack_bf16_pair(
+                                u32_as_f32(yw[0] << Uint32(16))
+                                * inv
+                                * u32_as_f32(ww[0] << Uint32(16)),
+                                u32_as_f32(yw[0] & Uint32(0xFFFF0000))
+                                * inv
+                                * u32_as_f32(ww[0] & Uint32(0xFFFF0000)),
+                            )
+                            p1 = _pack_bf16_pair(
+                                u32_as_f32(yw[1] << Uint32(16))
+                                * inv
+                                * u32_as_f32(ww[1] << Uint32(16)),
+                                u32_as_f32(yw[1] & Uint32(0xFFFF0000))
+                                * inv
+                                * u32_as_f32(ww[1] & Uint32(0xFFFF0000)),
+                            )
+                            p2 = _pack_bf16_pair(
+                                u32_as_f32(yw[2] << Uint32(16))
+                                * inv
+                                * u32_as_f32(ww[2] << Uint32(16)),
+                                u32_as_f32(yw[2] & Uint32(0xFFFF0000))
+                                * inv
+                                * u32_as_f32(ww[2] & Uint32(0xFFFF0000)),
+                            )
+                            p3 = _pack_bf16_pair(
+                                u32_as_f32(yw[3] << Uint32(16))
+                                * inv
+                                * u32_as_f32(ww[3] << Uint32(16)),
+                                u32_as_f32(yw[3] & Uint32(0xFFFF0000))
+                                * inv
+                                * u32_as_f32(ww[3] & Uint32(0xFFFF0000)),
+                            )
+                        else:
+                            wlo = ld_global_v4_u32(
+                                norm_base + Int64(pack) * Int64(32)
+                            )
+                            whi = ld_global_v4_u32(
+                                norm_base + Int64(pack) * Int64(32) + Int64(16)
+                            )
+                            p0 = _pack_bf16_pair(
+                                u32_as_f32(yw[0] << Uint32(16))
+                                * inv
+                                * u32_as_f32(wlo[0]),
+                                u32_as_f32(yw[0] & Uint32(0xFFFF0000))
+                                * inv
+                                * u32_as_f32(wlo[1]),
+                            )
+                            p1 = _pack_bf16_pair(
+                                u32_as_f32(yw[1] << Uint32(16))
+                                * inv
+                                * u32_as_f32(wlo[2]),
+                                u32_as_f32(yw[1] & Uint32(0xFFFF0000))
+                                * inv
+                                * u32_as_f32(wlo[3]),
+                            )
+                            p2 = _pack_bf16_pair(
+                                u32_as_f32(yw[2] << Uint32(16))
+                                * inv
+                                * u32_as_f32(whi[0]),
+                                u32_as_f32(yw[2] & Uint32(0xFFFF0000))
+                                * inv
+                                * u32_as_f32(whi[1]),
+                            )
+                            p3 = _pack_bf16_pair(
+                                u32_as_f32(yw[3] << Uint32(16))
+                                * inv
+                                * u32_as_f32(whi[2]),
+                                u32_as_f32(yw[3] & Uint32(0xFFFF0000))
+                                * inv
+                                * u32_as_f32(whi[3]),
+                            )
+                        if const_expr(self.write_bf16):
+                            _st_global_v4_u32_aligned(yaddr, p0, p1, p2, p3)
+                    self._quantize_and_store_mxfp8(
+                        p0,
+                        p1,
+                        p2,
+                        p3,
+                        pack,
+                        lane,
+                        fp8_row_base,
+                        scale_mma_row_base,
+                    )
+            else:
+                for chunk in cutlass.range_constexpr(pack_iters):
+                    pack = Int32(chunk * nthreads) + ntid
+                    in_bounds = pack < Int32(total_packs)
+                    p0 = Uint32(0)
+                    p1 = Uint32(0)
+                    p2 = Uint32(0)
+                    p3 = Uint32(0)
+                    if in_bounds:
+                        byte_off = Int64(pack) * Int64(16)
+                        yaddr = y_row_base + byte_off
+                        yw = _ld_global_v4_u32_safe(yaddr)
+                        col_base = pack * Int32(8)
+                        p0 = _pack_bf16_pair(
+                            u32_as_f32(yw[0] << Uint32(16))
+                            * inv
+                            * Float32(norm[col_base]),
+                            u32_as_f32(yw[0] & Uint32(0xFFFF0000))
+                            * inv
+                            * Float32(norm[col_base + Int32(1)]),
+                        )
+                        p1 = _pack_bf16_pair(
+                            u32_as_f32(yw[1] << Uint32(16))
+                            * inv
+                            * Float32(norm[col_base + Int32(2)]),
+                            u32_as_f32(yw[1] & Uint32(0xFFFF0000))
+                            * inv
+                            * Float32(norm[col_base + Int32(3)]),
+                        )
+                        p2 = _pack_bf16_pair(
+                            u32_as_f32(yw[2] << Uint32(16))
+                            * inv
+                            * Float32(norm[col_base + Int32(4)]),
+                            u32_as_f32(yw[2] & Uint32(0xFFFF0000))
+                            * inv
+                            * Float32(norm[col_base + Int32(5)]),
+                        )
+                        p3 = _pack_bf16_pair(
+                            u32_as_f32(yw[3] << Uint32(16))
+                            * inv
+                            * Float32(norm[col_base + Int32(6)]),
+                            u32_as_f32(yw[3] & Uint32(0xFFFF0000))
+                            * inv
+                            * Float32(norm[col_base + Int32(7)]),
+                        )
+                        if const_expr(self.write_bf16):
+                            _st_global_v4_u32_safe(yaddr, p0, p1, p2, p3)
+                    self._quantize_and_store_mxfp8(
+                        p0,
+                        p1,
+                        p2,
+                        p3,
+                        pack,
+                        lane,
+                        fp8_row_base,
+                        scale_mma_row_base,
+                    )
+
+        if const_expr(_FUSED_PDL):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
+
+
 @cache
 def _partial(
     hidden,
@@ -2860,6 +3681,7 @@ def _partial(
     lagged,
     g_steps=None,
     fast_mma=None,
+    res_cs_store=None,
 ):
     return _FusedPartial(
         hidden,
@@ -2870,6 +3692,7 @@ def _partial(
         lagged=lagged,
         g_steps=g_steps,
         fast_mma=fast_mma,
+        res_cs_store=res_cs_store,
     )
 
 
@@ -2898,22 +3721,55 @@ def _finalize(
     )
 
 
+@cache
+def _finalize_mxfp8(
+    hidden,
+    rms_eps,
+    hc_eps,
+    norm_eps,
+    sinkhorn_iters,
+    k_splits,
+    write_bf16,
+    min_amax,
+    num_warps=None,
+):
+    return _FusedFinalizeMxfp8(
+        hidden,
+        rms_eps,
+        hc_eps,
+        norm_eps,
+        sinkhorn_iters,
+        k_splits=k_splits,
+        write_bf16=write_bf16,
+        min_amax=min_amax,
+        num_warps=num_warps,
+    )
+
+
 def _compact_tensor(value):
-    dtype = cutlass.BFloat16 if value.element_size() == 2 else cutlass.Float32
+    if value.element_size() == 1:
+        dtype = cutlass.Uint8
+        src = value.view(torch.uint8) if value.dtype != torch.uint8 else value
+    elif value.element_size() == 2:
+        dtype = cutlass.BFloat16
+        src = value
+    else:
+        dtype = cutlass.Float32
+        src = value
     if compile_only_launches_enabled() and hasattr(value, "fake_mode"):
         from cutlass.cute.runtime import make_fake_tensor
 
         return make_fake_tensor(
             dtype,
-            (cute.sym_int(32), *value.shape[1:]),
-            tuple(value.stride()),
+            (cute.sym_int(32), *src.shape[1:]),
+            tuple(src.stride()),
             assumed_align=4,
         )
     from cutlass.cute.runtime import from_dlpack
 
-    tensor = from_dlpack(value.detach(), assumed_align=4)
+    tensor = from_dlpack(src.detach(), assumed_align=4)
     tensor = tensor.mark_compact_shape_dynamic(
-        mode=0, stride_order=tuple(range(value.ndim))
+        mode=0, stride_order=tuple(range(src.ndim))
     )
     tensor.element_type = dtype
     return tensor
@@ -2960,11 +3816,15 @@ def partial(
     norm_weight=None,
     g_steps=None,
     fast_mma=None,
+    res_cs_store=None,
     _prepared=None,
 ):
     resolved_splits = residual.shape[-1] // 32 if k_splits is None else int(k_splits)
     eff_fast_mma = (
         mhc_fused_fast_mma_enabled() if fast_mma is None else bool(fast_mma)
+    )
+    eff_res_cs_store = (
+        mhc_res_cs_store_enabled() if res_cs_store is None else bool(res_cs_store)
     )
     # Unused tensors in pre_only or non-lagged modes are bound to valid
     # same-dtype placeholders and guarded by const_expr so they are never read.
@@ -2999,6 +3859,7 @@ def partial(
         lagged,
         g_steps=g_steps,
         fast_mma=eff_fast_mma,
+        res_cs_store=eff_res_cs_store,
     )
     legacy_g_steps = (
         4 if (tile_m == 64 and (residual.shape[-1] // 32 // resolved_splits) % 4 == 0) else 1
@@ -3007,6 +3868,8 @@ def partial(
         constants = constants + (("g_steps", int(kernel.g_steps)),)
     if kernel.fast_mma:
         constants = constants + (("fast_mma", 1),)
+    if kernel.steps_per_split > 1 and kernel.res_cs_store:
+        constants = constants + (("res_cs_store_v2", 1),)
     return _launch(
         kernel,
         "norm.mhc.fused_tf32_partial",
@@ -3077,6 +3940,224 @@ def finalize(
     return _launch(
         kernel,
         "norm.mhc.fused_tf32_finalize",
+        operands,
+        _prepared=_prepared,
+        constants=constants,
+    )
+
+
+_PREPARED_FINALIZE_MXFP8: dict = {}
+
+
+def _finalize_mxfp8_registry_key(
+    *,
+    ordinal: int,
+    hidden: int,
+    norm_dtype: torch.dtype,
+    rms_eps: float,
+    hc_eps: float,
+    norm_eps: float,
+    sinkhorn_iters: int,
+    k_splits: int,
+    write_bf16: bool,
+    min_amax: float,
+    num_warps: int | None = None,
+):
+    resolved_splits = int(k_splits)
+    total_steps = int(hidden) // 32
+    resolved_warps = (
+        int(num_warps)
+        if num_warps is not None
+        else (6 if (resolved_splits < total_steps and int(hidden) % 1280 == 0) else 16)
+    )
+    return (
+        int(ordinal),
+        int(hidden),
+        norm_dtype,
+        float(rms_eps),
+        float(hc_eps),
+        float(norm_eps),
+        int(sinkhorn_iters),
+        resolved_splits,
+        bool(write_bf16),
+        float(min_amax),
+        int(resolved_warps),
+        int(_FUSED_PDL),
+    )
+
+
+def lookup_prepared_finalize_mxfp8(
+    *,
+    ordinal: int,
+    hidden: int,
+    norm_dtype: torch.dtype,
+    rms_eps: float,
+    hc_eps: float,
+    norm_eps: float,
+    sinkhorn_iters: int,
+    k_splits: int,
+    write_bf16: bool,
+    min_amax: float,
+    num_warps: int | None = None,
+):
+    key = _finalize_mxfp8_registry_key(
+        ordinal=ordinal,
+        hidden=hidden,
+        norm_dtype=norm_dtype,
+        rms_eps=rms_eps,
+        hc_eps=hc_eps,
+        norm_eps=norm_eps,
+        sinkhorn_iters=sinkhorn_iters,
+        k_splits=k_splits,
+        write_bf16=write_bf16,
+        min_amax=min_amax,
+        num_warps=num_warps,
+    )
+    return _PREPARED_FINALIZE_MXFP8.get(key)
+
+
+def prepare_finalize_mxfp8(
+    *,
+    ordinal: int,
+    hidden: int,
+    norm_dtype: torch.dtype,
+    rms_eps: float,
+    hc_eps: float,
+    norm_eps: float,
+    sinkhorn_iters: int,
+    k_splits: int,
+    write_bf16: bool,
+    min_amax: float = 0.0,
+    num_warps: int | None = None,
+):
+    """Pre-compile and load ``_FusedFinalizeMxfp8`` freeze-safely via FakeTensors."""
+    key = _finalize_mxfp8_registry_key(
+        ordinal=ordinal,
+        hidden=hidden,
+        norm_dtype=norm_dtype,
+        rms_eps=rms_eps,
+        hc_eps=hc_eps,
+        norm_eps=norm_eps,
+        sinkhorn_iters=sinkhorn_iters,
+        k_splits=k_splits,
+        write_bf16=write_bf16,
+        min_amax=min_amax,
+        num_warps=num_warps,
+    )
+    cached = _PREPARED_FINALIZE_MXFP8.get(key)
+    if cached is not None:
+        return cached
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    device = torch.device("cuda", int(ordinal))
+    h = int(hidden)
+    m = 128
+    splits = int(k_splits)
+    scale_mma_bytes = (h // 128) * 512
+    mode = FakeTensorMode()
+    with mode, compile_only_launches():
+        residual = torch.empty((m, 4, h), dtype=torch.bfloat16, device=device)
+        partials = torch.empty((m, splits, 26), dtype=torch.float32, device=device)
+        scale = torch.empty((3,), dtype=torch.float32, device=device)
+        bias = torch.empty((24,), dtype=torch.float32, device=device)
+        norm_weight = torch.empty((h,), dtype=norm_dtype, device=device)
+        y = torch.empty((m, h), dtype=torch.bfloat16, device=device)
+        pre_out = torch.empty((m, 4), dtype=torch.float32, device=device)
+        post = torch.empty((m, 4), dtype=torch.float32, device=device)
+        comb = torch.empty((m, 4, 4), dtype=torch.float32, device=device)
+        fp8_values = torch.empty((m, h), dtype=torch.float8_e4m3fn, device=device)
+        fp8_scale_mma = torch.empty((scale_mma_bytes,), dtype=torch.uint8, device=device)
+        compiled = finalize_mxfp8(
+            residual=residual,
+            partials=partials,
+            scale=scale,
+            bias=bias,
+            y=y,
+            post=post,
+            comb=comb,
+            norm_weight=norm_weight,
+            pre_out=pre_out,
+            fp8_values=fp8_values,
+            fp8_scale_mma=fp8_scale_mma,
+            rms_eps=rms_eps,
+            hc_eps=hc_eps,
+            norm_eps=norm_eps,
+            sinkhorn_iters=sinkhorn_iters,
+            k_splits=splits,
+            write_bf16=write_bf16,
+            min_amax=min_amax,
+            num_warps=num_warps,
+        )
+    load_programs(compiled)
+    _PREPARED_FINALIZE_MXFP8[key] = compiled
+    return compiled
+
+
+def finalize_mxfp8(
+    *,
+    residual,
+    partials,
+    scale,
+    bias,
+    y,
+    post,
+    comb,
+    norm_weight,
+    fp8_values,
+    fp8_scale_mma,
+    pre_out=None,
+    rms_eps,
+    hc_eps,
+    norm_eps,
+    sinkhorn_iters,
+    k_splits=None,
+    write_bf16=False,
+    min_amax=0.0,
+    num_warps=None,
+    _prepared=None,
+):
+    resolved_splits = residual.shape[-1] // 32 if k_splits is None else int(k_splits)
+    scale_mma_flat = (
+        fp8_scale_mma.reshape(-1) if fp8_scale_mma.ndim != 1 else fp8_scale_mma
+    )
+    operands = dict(
+        residual=residual,
+        partials=partials,
+        scale=scale,
+        bias=bias,
+        norm=norm_weight,
+        y=y,
+        pre=pre_out if pre_out is not None else post,
+        post=post,
+        comb=comb,
+        fp8_values=fp8_values,
+        fp8_scale_mma=scale_mma_flat,
+    )
+    kernel = _finalize_mxfp8(
+        residual.shape[-1],
+        rms_eps,
+        hc_eps,
+        norm_eps,
+        sinkhorn_iters,
+        resolved_splits,
+        bool(write_bf16),
+        float(min_amax),
+        num_warps=num_warps,
+    )
+    constants = (
+        ("rms_eps", float(rms_eps)),
+        ("hc_eps", float(hc_eps)),
+        ("norm_eps", float(norm_eps)),
+        ("sinkhorn_iters", int(sinkhorn_iters)),
+        ("k_splits", resolved_splits),
+        ("write_bf16", int(bool(write_bf16))),
+        ("min_amax", float(min_amax)),
+        ("num_warps", int(kernel.num_warps)),
+        ("pdl", int(_FUSED_PDL)),
+    )
+    return _launch(
+        kernel,
+        "norm.mhc.fused_tf32_finalize_mxfp8",
         operands,
         _prepared=_prepared,
         constants=constants,

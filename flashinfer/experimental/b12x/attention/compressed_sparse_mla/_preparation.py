@@ -625,14 +625,14 @@ class _CompressedSparseMlaPrograms:
 
 
 def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
-    del query_payload, config_payload
+    del config_payload
     from b12x.attention._shared.mla.merge import (
         _mla_reg_merge_large_m_max_chunks,
         _mla_reg_merge_large_m_min_m,
         _mla_reg_merge_max_chunks,
     )
 
-    return (
+    base = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
         sm120_consumer_pdl_enabled(
@@ -646,6 +646,21 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
         _mla_reg_merge_large_m_min_m(),
         _mla_reg_merge_large_m_max_chunks(),
     )
+    if dict(query_payload).get("mode") == "prefill":
+        return base + (
+            (
+                "w309_mla",
+                os.environ.get("B12X_MLA_PREFILL_PREDEQ_PV", "1")
+                not in ("0", "false", "False", "off"),
+                os.environ.get("B12X_MLA_PREFILL_DIRECT_S7", "1")
+                not in ("0", "false", "False", "off"),
+                os.environ.get("B12X_MLA_PREFILL_BALANCED_S0", "1")
+                not in ("0", "false", "False", "off"),
+                os.environ.get("B12X_MLA_FAST_MAP_INDEXED", "1")
+                not in ("0", "false", "False", "off"),
+            ),
+        )
+    return base
 
 
 @program_cache(scope="preparation", context_key=_compressed_sparse_mla_pdl_key)

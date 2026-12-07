@@ -2302,6 +2302,26 @@ def _prequant_route_hist_kernel(
     tl.atomic_add(row_counts + e, 1, mask=valid, sem="relaxed")
 
 
+def prequant_lpt_buckets_enabled() -> bool:
+    """Enable 2-bucket Largest-Expert-First (LPT) tile ordering in prefill route prefix (PF30.9-2E).
+
+    Guarded by ``B12X_PREQUANT_LPT_BUCKETS`` (default ``"1"``). Emits Bucket 0
+    (``count > 64`` multi-tile/large experts with all tiles of each expert kept
+    strictly contiguous for 100% L2 weight locality) first, and Bucket 1
+    (``1 <= count <= 64`` small tail-filler experts) last. Decode ``M <= 96``
+    does not use ``_prequant_route_prefix_kernel``.
+    """
+    return os.getenv("B12X_PREQUANT_LPT_BUCKETS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+_PREQUANT_LPT_BUCKETS_DEFAULT = prequant_lpt_buckets_enabled()
+
+
 @triton.jit
 def _prequant_route_prefix_kernel(
     row_counts,
@@ -2309,6 +2329,7 @@ def _prequant_route_prefix_kernel(
     NUM_EXPERTS: tl.constexpr,
     TILE_M: tl.constexpr,
     BLOCK_E: tl.constexpr,
+    LPT_BUCKETS: tl.constexpr = _PREQUANT_LPT_BUCKETS_DEFAULT,
 ):
     """Compute exclusive physical tile offsets for all experts."""
     experts = tl.arange(0, BLOCK_E)
@@ -2316,9 +2337,25 @@ def _prequant_route_prefix_kernel(
     counts = tl.load(row_counts + experts, mask=expert_mask, other=0)
     tiles = (counts + TILE_M - 1) // TILE_M
     tiles = tl.where(expert_mask, tiles, 0)
-    inclusive = tl.cumsum(tiles, axis=0)
-    tl.store(expert_tile_base + experts, inclusive - tiles, mask=expert_mask)
-    tl.store(expert_tile_base + NUM_EXPERTS, tl.sum(tiles, axis=0))
+    if LPT_BUCKETS:
+        # Bucket 0: count > 64 (large & multi-tile experts, contiguous tiles per expert).
+        # Bucket 1: 1 <= count <= 64 (small tail-filler experts) emitted last.
+        is_large = expert_mask & (counts > 64)
+        tiles_b0 = tl.where(is_large, tiles, 0)
+        tiles_b1 = tl.where(expert_mask & (~is_large), tiles, 0)
+        inc_b0 = tl.cumsum(tiles_b0, axis=0)
+        inc_b1 = tl.cumsum(tiles_b1, axis=0)
+        total_b0 = tl.sum(tiles_b0, axis=0)
+        total_tiles = total_b0 + tl.sum(tiles_b1, axis=0)
+        base_b0 = inc_b0 - tiles_b0
+        base_b1 = total_b0 + inc_b1 - tiles_b1
+        base = tl.where(is_large, base_b0, base_b1)
+        tl.store(expert_tile_base + experts, base, mask=expert_mask)
+        tl.store(expert_tile_base + NUM_EXPERTS, total_tiles)
+    else:
+        inclusive = tl.cumsum(tiles, axis=0)
+        tl.store(expert_tile_base + experts, inclusive - tiles, mask=expert_mask)
+        tl.store(expert_tile_base + NUM_EXPERTS, tl.sum(tiles, axis=0))
 
 
 @triton.jit(do_not_specialize=["live_routes", "gate_tile_cnt"])
@@ -12457,7 +12494,9 @@ def _get_dynamic_kernel(
     from b12x.moe._shared.kernels.w4a8_phase1 import (
         w4a8_a_evict_last_enabled,
         w4a8_hoist_shifts_enabled,
+        w4a8_k128_bid_enabled,
         w4a8_l2_multitile_enabled,
+        w4a8_ldsm_warp_fence_enabled,
         w4a8_mma_side_effects_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_group_n,
@@ -12467,12 +12506,14 @@ def _get_dynamic_kernel(
         w4a8_pdl_enabled,
         w4a8_preload_full_enabled,
         w4a8_tm64_ldmatrix_enabled,
+        w4a8_tma_intermediate_enabled,
         w4a8_warp_spec_enabled,
     )
     from b12x.moe._shared.kernels.w4a8_phase2 import (
         w4a8_p2_group_n,
         w4a8_p2_l2_multitile_enabled,
     )
+    from b12x._lib.quant.csf_inline import csf_inline_branchless_enabled
 
     w4a8_n64_tail = bool(w4a8_n64_repacked and int(n) % 128)
     w4a8_n256_tma = bool(
@@ -12586,6 +12627,41 @@ def _get_dynamic_kernel(
         and activation_spec.activation in ("silu", SITU)
         and w4a8_mma_side_effects_enabled()
     )
+    w4a8_ldsm_warp_fence = bool(
+        is_w4a8
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) in (64, 128)
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_ldsm_warp_fence_enabled()
+    )
+    w4a8_tma_intermediate = bool(
+        is_w4a8
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) == 128
+        and not deterministic_output
+        and activation_spec.activation in ("silu", SITU)
+        and (w4a8_n64_repacked or w4a8_n256_tma)
+        and w4a8_tma_intermediate_enabled()
+    )
+    w4a8_k128_bid = bool(
+        is_w4a8
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) == 128
+        and activation_spec.activation in ("silu", SITU)
+        and w4a8_k128_bid_enabled()
+    )
+    w4a8_csf_branchless = bool(
+        is_w4a8
+        and (csf_inline_scales or csf_inline_phase2)
+        and int(mma_tiler_mn[0]) == 128
+        and csf_inline_branchless_enabled()
+    )
     w4a8_tm64_ldm = bool(
         is_w4a8
         and w4a8_repacked
@@ -12677,6 +12753,10 @@ def _get_dynamic_kernel(
         *(("w4a8_warp_spec",) if w4a8_warp_spec else ()),
         *(("w4a8_pdl",) if w4a8_pdl else ()),
         *(("w4a8_mma_se",) if w4a8_mma_se else ()),
+        *(("w4a8_ldsm_warp_fence",) if w4a8_ldsm_warp_fence else ()),
+        *(("w4a8_tma_intermediate",) if w4a8_tma_intermediate else ()),
+        *(("w4a8_k128_bid",) if w4a8_k128_bid else ()),
+        *(("w4a8_csf_branchless",) if w4a8_csf_branchless else ()),
         *(("w4a8_tm64_ldm",) if w4a8_tm64_ldm else ()),
         *(("w4a8_p1_sm_sk",) if w4a8_p1_sm_sk else ()),
         *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
@@ -13453,6 +13533,7 @@ def _launch_dynamic_flat(
                 NUM_EXPERTS=E,
                 TILE_M=selected_tile_m,
                 BLOCK_E=block_e,
+                LPT_BUCKETS=prequant_lpt_buckets_enabled(),
                 num_warps=4,
             )
             if full_route_plan:

@@ -31,6 +31,43 @@ def w4a8_mma_side_effects_enabled() -> bool:
     )
 
 
+def w4a8_ldsm_warp_fence_enabled() -> bool:
+    """Insert a PTX ``bar.warp.sync 0xffffffff;`` scheduling barrier every 2 M-blocks (PF30.9-2A).
+
+    Guarded by ``B12X_W4A8_LDSM_WARP_FENCE`` (default ``"1"``). Caps ptxas
+    ``LDSM`` hoisting across M-blocks inside ``compute_m >= 64`` K64 loops so
+    live A registers drop from 32 to <= 8, breaking the 141-181 MOV/K64
+    accumulator quad-fragmentation storm and freeing SM registers for co-residency.
+    """
+    return os.getenv("B12X_W4A8_LDSM_WARP_FENCE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+@dsl_user_op
+def w4a8_warp_sched_fence(*, loc=None, ip=None) -> None:
+    """Emit a PTX-level ``bar.warp.sync 0xffffffff;`` scheduling barrier (PF30.9-2A).
+
+    All 32 warp lanes are already converged at ``ldmatrix.sync.aligned`` /
+    ``mma.sync.aligned`` boundaries. This barrier prevents ptxas's latency-hiding
+    scheduler from hoisting later M-blocks' ``LDSM`` loads across earlier QMMAs.
+    """
+    llvm.inline_asm(
+        None,
+        [],
+        "bar.warp.sync 0xffffffff;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 def _mxfp8_mma_4x_m16n8k32_f32_e2m1_impl(
     d_vals: Tuple[Float32, ...],
     a0: Uint32,
@@ -283,5 +320,7 @@ def mxfp8_mma_m16n32k32_e2m1(
 __all__ = [
     "mxfp8_mma_m16n16k32_gate_up_e2m1",
     "mxfp8_mma_m16n32k32_e2m1",
+    "w4a8_ldsm_warp_fence_enabled",
     "w4a8_mma_side_effects_enabled",
+    "w4a8_warp_sched_fence",
 ]

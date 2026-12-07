@@ -534,6 +534,7 @@ class _Pair:
         packed_indices_ptr: cute.Pointer,
         packed_experts_ptr: cute.Pointer,
         packed_count_ptr: cute.Pointer,
+        cta_cap: Int32,
         stream: cuda.CUstream,
     ):
         first = self.first.tensors(f13, e13, p13, o13, lut13, experts, bytes13)
@@ -545,6 +546,12 @@ class _Pair:
         barrier_epoch = cute.make_tensor(
             barrier_epoch_ptr, cute.make_layout((barrier_slots,))
         )
+        total_blocks = capacity * Int32(self.tasks_per_slot) + Int32(
+            self.packed_routes is not None
+        )
+        grid_x = total_blocks
+        if cta_cap > Int32(0) and total_blocks > cta_cap:
+            grid_x = cta_cap
         self.kernel(
             first,
             second,
@@ -564,13 +571,9 @@ class _Pair:
             packed_indices_ptr,
             packed_experts_ptr,
             packed_count_ptr,
+            total_blocks,
         ).launch(
-            grid=(
-                capacity * Int32(self.tasks_per_slot)
-                + Int32(self.packed_routes is not None),
-                1,
-                1,
-            ),
+            grid=(grid_x, 1, 1),
             block=(self.threads, 1, 1),
             stream=stream,
         )
@@ -596,133 +599,150 @@ class _Pair:
         packed_indices_ptr: cute.Pointer,
         packed_experts_ptr: cute.Pointer,
         packed_count_ptr: cute.Pointer,
+        total_blocks: Int32,
     ):
         tid, _, _ = cute.arch.thread_idx()
-        block, _, _ = cute.arch.block_idx()
+        block_id, _, _ = cute.arch.block_idx()
+        grid_dim_x, _, _ = cute.arch.grid_dim()
         shared = None
         if cutlass.const_expr(self.shared_words > 0):
             smem = cutlass.utils.SmemAllocator()
             shared = smem.allocate_tensor(
                 Uint32, cute.make_layout(self.shared_words), byte_alignment=16
             )
-        scale_block = Int32(block)
-        if cutlass.const_expr(self.packed_routes is not None):
-            scale_block -= Int32(1)
-            if block == 0:
-                if capacity == Int32(0):
+        block = Int32(block_id)
+        stride = Int32(grid_dim_x)
+        while block < total_blocks:
+            scale_block = block
+            if cutlass.const_expr(self.packed_routes is not None):
+                scale_block -= Int32(1)
+                if block == Int32(0):
+                    if capacity == Int32(0):
+                        slot_to_reset = Int32(tid)
+                        while slot_to_reset < barrier_slots:
+                            barrier_count[slot_to_reset] = Int32(0)
+                            barrier_epoch[slot_to_reset] = Int32(0)
+                            slot_to_reset += Int32(self.threads)
+                    self.packed_routes.run(
+                        ids,
+                        cute.make_tensor(
+                            packed_indices_ptr,
+                            cute.make_layout(self.packed_routes.slots),
+                        ),
+                        cute.make_tensor(
+                            packed_experts_ptr,
+                            cute.make_layout(self.packed_routes.blocks),
+                        ),
+                        cute.make_tensor(packed_count_ptr, cute.make_layout(1)),
+                        capacity,
+                        experts,
+                        Int32(tid),
+                        self.threads,
+                        shared,
+                    )
+            if scale_block >= Int32(0):
+                # The following MoE launch observes both resets through stream order.
+                # This folds its two fill launches into the scale expansion.
+                if scale_block == Int32(0):
                     slot_to_reset = Int32(tid)
                     while slot_to_reset < barrier_slots:
                         barrier_count[slot_to_reset] = Int32(0)
                         barrier_epoch[slot_to_reset] = Int32(0)
                         slot_to_reset += Int32(self.threads)
-                self.packed_routes.run(
-                    ids,
-                    cute.make_tensor(
-                        packed_indices_ptr, cute.make_layout(self.packed_routes.slots)
-                    ),
-                    cute.make_tensor(
-                        packed_experts_ptr, cute.make_layout(self.packed_routes.blocks)
-                    ),
-                    cute.make_tensor(packed_count_ptr, cute.make_layout(1)),
-                    capacity,
-                    experts,
-                    Int32(tid),
-                    self.threads,
-                    shared,
-                )
-        if scale_block >= Int32(0):
-            # The following MoE launch observes both resets through stream order.
-            # This folds its two fill launches into the scale expansion.
-            if scale_block == 0:
-                slot_to_reset = Int32(tid)
-                while slot_to_reset < barrier_slots:
-                    barrier_count[slot_to_reset] = Int32(0)
-                    barrier_epoch[slot_to_reset] = Int32(0)
-                    slot_to_reset += Int32(self.threads)
-            slot = scale_block // Int32(self.tasks_per_slot)
-            task = scale_block % Int32(self.tasks_per_slot)
-            expert = slot
-            # mode 0: potentially repeated routes; mode 1: unique IDs;
-            # mode 2: expert counts; mode 3: every expert, no route read.
-            if mode != Int32(3):
-                raw = ids[slot].to(Int64)
-                if mode == Int32(2):
-                    if raw <= Int64(0):
-                        expert = Int32(-1)
-                else:
-                    if cutlass.const_expr(self.mapped):
-                        raw = mapped_expert_id(raw, mapping, route_experts, experts)
-                    expert = Int32(-1)
-                    if raw >= Int64(0) and raw < Int64(experts):
-                        expert = raw.to(Int32)
-                    if expert >= Int32(0) and (mode == Int32(0) or self.mapped):
-                        duplicate = Boolean(False)
-                        if cutlass.const_expr(self.packed_routes is not None):
-                            # Fused route capacity fits in <= 2 passes of the CTA threads.
-                            prior = Int32(tid)
-                            while prior < slot:
-                                duplicate = duplicate | (ids[prior].to(Int64) == raw)
-                                prior += Int32(self.threads)
-                        else:
-                            prior = Int32(tid)
-                            while prior < slot:
-                                previous = ids[prior].to(Int64)
-                                if cutlass.const_expr(self.mapped):
-                                    previous = mapped_expert_id(
-                                        previous, mapping, route_experts, experts
-                                    )
-                                duplicate = duplicate | (previous == raw)
-                                prior += Int32(self.threads)
-                        # Every thread participates when this slot maps to a local expert.
-                        if _cta_any(duplicate, self.threads):
+                slot = scale_block // Int32(self.tasks_per_slot)
+                task = scale_block % Int32(self.tasks_per_slot)
+                expert = slot
+                # mode 0: potentially repeated routes; mode 1: unique IDs;
+                # mode 2: expert counts; mode 3: every expert, no route read.
+                if mode != Int32(3):
+                    raw = ids[slot].to(Int64)
+                    if mode == Int32(2):
+                        if raw <= Int64(0):
                             expert = Int32(-1)
-            if expert >= Int32(0) and expert < experts:
-                if cutlass.const_expr(self.fuse_tasks):
-                    if task == Int32(0) and Int32(tid) < Int32(32):
-                        previous = Int32(tid)
-                        prefix = Int32(0)
-                        while previous < expert:
-                            count = counts[previous]
-                            prefix += (count + task_block_m - Int32(1)) // task_block_m
-                            previous += Int32(32)
-                        prefix = cute.arch.warp_reduction_sum(prefix)
-                        tiles = (
-                            counts[expert] + task_block_m - Int32(1)
-                        ) // task_block_m
-                        tile = Int32(tid)
-                        while tile < tiles:
-                            task_expert[prefix + tile] = expert
-                            task_begin[prefix + tile] = tile * task_block_m
-                            tile += Int32(32)
-                if cutlass.const_expr(self.plane_select == 1):
-                    if cutlass.const_expr(self.compact_pair):
-                        self.first.decode(first, expert, task, Int32(tid), shared)
                     else:
-                        self.first.decode(first, expert, task, Int32(tid))
-                elif cutlass.const_expr(self.plane_select == 2):
-                    if cutlass.const_expr(self.compact_pair):
-                        self.second.decode(second, expert, task, Int32(tid), shared)
+                        if cutlass.const_expr(self.mapped):
+                            raw = mapped_expert_id(raw, mapping, route_experts, experts)
+                        expert = Int32(-1)
+                        if raw >= Int64(0) and raw < Int64(experts):
+                            expert = raw.to(Int32)
+                        if expert >= Int32(0) and (mode == Int32(0) or self.mapped):
+                            duplicate = Boolean(False)
+                            if cutlass.const_expr(self.packed_routes is not None):
+                                # Fused route capacity fits in <= 2 passes of the CTA threads.
+                                prior = Int32(tid)
+                                while prior < slot:
+                                    duplicate = duplicate | (
+                                        ids[prior].to(Int64) == raw
+                                    )
+                                    prior += Int32(self.threads)
+                            else:
+                                prior = Int32(tid)
+                                while prior < slot:
+                                    previous = ids[prior].to(Int64)
+                                    if cutlass.const_expr(self.mapped):
+                                        previous = mapped_expert_id(
+                                            previous, mapping, route_experts, experts
+                                        )
+                                    duplicate = duplicate | (previous == raw)
+                                    prior += Int32(self.threads)
+                            # Every thread participates when this slot maps to a local expert.
+                            if _cta_any(duplicate, self.threads):
+                                expert = Int32(-1)
+                if expert >= Int32(0) and expert < experts:
+                    if cutlass.const_expr(self.fuse_tasks):
+                        if task == Int32(0) and Int32(tid) < Int32(32):
+                            previous = Int32(tid)
+                            prefix = Int32(0)
+                            while previous < expert:
+                                count = counts[previous]
+                                prefix += (
+                                    count + task_block_m - Int32(1)
+                                ) // task_block_m
+                                previous += Int32(32)
+                            prefix = cute.arch.warp_reduction_sum(prefix)
+                            tiles = (
+                                counts[expert] + task_block_m - Int32(1)
+                            ) // task_block_m
+                            tile = Int32(tid)
+                            while tile < tiles:
+                                task_expert[prefix + tile] = expert
+                                task_begin[prefix + tile] = tile * task_block_m
+                                tile += Int32(32)
+                    if cutlass.const_expr(self.plane_select == 1):
+                        if cutlass.const_expr(self.compact_pair):
+                            self.first.decode(first, expert, task, Int32(tid), shared)
+                        else:
+                            self.first.decode(first, expert, task, Int32(tid))
+                    elif cutlass.const_expr(self.plane_select == 2):
+                        if cutlass.const_expr(self.compact_pair):
+                            self.second.decode(second, expert, task, Int32(tid), shared)
+                        else:
+                            self.second.decode(second, expert, task, Int32(tid))
+                    elif cutlass.const_expr(self.compact_pair):
+                        # Each CTA executes exactly one plane or route-metadata branch.
+                        if task < Int32(self.first.tasks):
+                            self.first.decode(first, expert, task, Int32(tid), shared)
+                        else:
+                            self.second.decode(
+                                second,
+                                expert,
+                                task - Int32(self.first.tasks),
+                                Int32(tid),
+                                shared,
+                            )
                     else:
-                        self.second.decode(second, expert, task, Int32(tid))
-                elif cutlass.const_expr(self.compact_pair):
-                    # Each CTA executes exactly one plane or route-metadata branch.
-                    if task < Int32(self.first.tasks):
-                        self.first.decode(first, expert, task, Int32(tid), shared)
-                    else:
-                        self.second.decode(
-                            second,
-                            expert,
-                            task - Int32(self.first.tasks),
-                            Int32(tid),
-                            shared,
-                        )
-                else:
-                    if task < Int32(self.first.tasks):
-                        self.first.decode(first, expert, task, Int32(tid))
-                    else:
-                        self.second.decode(
-                            second, expert, task - Int32(self.first.tasks), Int32(tid)
-                        )
+                        if task < Int32(self.first.tasks):
+                            self.first.decode(first, expert, task, Int32(tid))
+                        else:
+                            self.second.decode(
+                                second,
+                                expert,
+                                task - Int32(self.first.tasks),
+                                Int32(tid),
+                            )
+            block += stride
+            if block < total_blocks:
+                cute.arch.sync_threads()
 
 
 @program_cache
@@ -791,6 +811,7 @@ def compile_nvfp4_csf_pair(
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
+        0,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key("quant.nvfp4_csf_pair", 14, key),
     )
@@ -833,13 +854,19 @@ def decode_nvfp4_csf_pair(
     packed_routes=None,
     expert_map=None,
     plane_select=0,
+    cta_cap: int | None = None,
 ):
     """Launch the precompiled pair into caller-owned native NVFP4 scale grids.
 
     Optional task metadata contains counts, expert indices, and row starts. The
     caller clears expert indices to -1 and provides capacity for the sum of
     ceil(count / task_block_m) across experts; inactive row starts are untouched.
+    Optional ``cta_cap`` caps the launched CTA count using a persistent
+    grid-stride loop (0 or None keeps the uncapped one-task-per-CTA grid).
     """
+    if cta_cap is not None and (isinstance(cta_cap, bool) or int(cta_cap) < 0):
+        raise ValueError("NVFP4-CSF cta_cap must be a non-negative integer or None")
+    resolved_cta_cap = 0 if cta_cap is None else int(cta_cap)
     if plane_select not in (0, 1, 2):
         raise ValueError("NVFP4-CSF plane_select must be 0, 1, or 2")
     if first.num_experts != second.num_experts or mode not in (0, 1, 2, 3):
@@ -973,6 +1000,7 @@ def decode_nvfp4_csf_pair(
         capacity,
         mode,
         handle,
+        resolved_cta_cap,
     )
 
 
@@ -1009,6 +1037,7 @@ def _decode_pair_op(
     capacity: int,
     routing_mode: int,
     program_handle: int,
+    cta_cap: int = 0,
 ) -> None:
     program = _LAUNCH_PROGRAMS[program_handle]
 
@@ -1076,6 +1105,7 @@ def _decode_pair_op(
         device_ptr(
             sources[2] if packed_count is None else packed_count, cutlass.Int32, 4
         ),
+        int(cta_cap),
         current_cuda_stream(),
     )
 
@@ -1100,6 +1130,7 @@ def _decode_pair_fake(
     capacity,
     routing_mode,
     program_handle,
+    cta_cap: int = 0,
 ) -> None:
     pass
 
@@ -1204,7 +1235,15 @@ class Nvfp4CsfDecoder:
             ),
         )
 
-    def decode_all(self, out13, out2, *, plane_select: int = 0, active=None):
+    def decode_all(
+        self,
+        out13,
+        out2,
+        *,
+        plane_select: int = 0,
+        active=None,
+        cta_cap: int | None = None,
+    ):
         """Expand every expert on the current stream, as long prefills do."""
         if plane_select not in (0, 1, 2):
             raise ValueError("NVFP4-CSF plane_select must be 0, 1, or 2")
@@ -1215,6 +1254,14 @@ class Nvfp4CsfDecoder:
             if plane_select == 2
             else self.programs
         )
+        resolved_cta_cap = cta_cap
+        if resolved_cta_cap is not None:
+            env_cap = os.getenv("B12X_NVFP4_CSF_CTA_CAP", "").strip()
+            if env_cap:
+                try:
+                    resolved_cta_cap = max(0, int(env_cap))
+                except ValueError:
+                    pass
         ids = self.active if active is None else active
         decode_nvfp4_csf_pair(
             self.first,
@@ -1225,6 +1272,7 @@ class Nvfp4CsfDecoder:
             mode=3,
             program=None if programs is None else programs[0],
             plane_select=plane_select,
+            cta_cap=resolved_cta_cap,
         )
 
     def decode(

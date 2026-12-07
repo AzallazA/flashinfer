@@ -471,9 +471,9 @@ def knob_values(query):
         and query.output_mode == "provided"
         and query.alpha_mode == "unit"
     )
-    mxfp8_prefill_1024 = query.recipe == "mxfp8" and query.max_rows >= 1024
+    mxfp8_prefill_512 = query.recipe == "mxfp8" and query.max_rows >= 512
     mxfp8_128x256_ok = (
-        mxfp8_prefill_1024
+        mxfp8_prefill_512
         and query.in_features % 128 == 0
         and not query.sfb_k_replicated
         and _module__lib_dense_gemm_policy.mxfp8_128x256_enabled()
@@ -510,7 +510,7 @@ def knob_values(query):
             (False, True) if (ready_small_mxfp8 and not query.strided_a) else (False,)
         ),
         evict_first=(False, True) if query.max_rows <= 128 else (False,),
-        preserve_raster=(False, True) if mxfp8_prefill_1024 else (None,),
+        preserve_raster=(False, True) if mxfp8_prefill_512 else (None,),
     )
 
 
@@ -592,7 +592,7 @@ def validate_config(query, config, device):
         )
     if config.tile_n == 256 and (
         query.recipe != "mxfp8"
-        or query.max_rows < 1024
+        or query.max_rows < 512
         or query.in_features % 128 != 0
         or not _module__lib_dense_gemm_policy.mxfp8_128x256_enabled()
         or config.tile_m != 128
@@ -611,12 +611,12 @@ def validate_config(query, config, device):
         )
     ):
         raise ValueError(
-            "MXFP8 128x256x64 tile requires high-SM prefill (max_rows>=1024), "
+            "MXFP8 128x256x64 tile requires high-SM prefill (max_rows>=512), "
             "unswapped BK64 TMA without split-K, PDL, or evict-first"
         )
     if config.preserve_raster is True and (
         query.recipe != "mxfp8"
-        or query.max_rows < 1024
+        or query.max_rows < 512
         or config.tile_m != 128
         or config.tile_n not in (128, 256)
         or config.tile_k != 64
@@ -834,7 +834,7 @@ def default_config(query, device):
         ),
         preserve_raster=(
             bool(p.policy.preserve_raster)
-            if (query.recipe == "mxfp8" and query.max_rows >= 1024)
+            if (query.recipe == "mxfp8" and query.max_rows >= 512)
             else None
         ),
     )
@@ -929,7 +929,7 @@ def _parameters(query, device):
             return True
         return (
             query.recipe == "mxfp8"
-            and query.max_rows >= 1024
+            and query.max_rows >= 512
             and query.in_features % 128 == 0
             and p["tile_m"] == 128
             and p["tile_k"] == 64
@@ -952,7 +952,7 @@ def _parameters(query, device):
             return True
         return (
             query.recipe == "mxfp8"
-            and query.max_rows >= 1024
+            and query.max_rows >= 512
             and p["tile_m"] == 128
             and p["tile_n"] in (128, 256)
             and p["tile_k"] == 64

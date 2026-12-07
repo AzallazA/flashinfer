@@ -117,6 +117,58 @@ def _largest_pow2_divisor(n: int, cap: int) -> int:
         swiz //= 2
     return swiz
 
+
+def _choose_nonpow2_swizzle_n(tiles_n: int, cap: int = 16) -> int:
+    """Choose an N-strip width <= ``cap`` for direct zero-phantom tile mapping.
+
+    Prefers exact divisors of ``tiles_n`` near the L2 A/B reuse sweet spot
+    (e.g. 25->5, 20->5, 16->8, 9->9, 8->8, 7->7, 6->6). Even for large primes
+    without a small divisor, the direct strip mapper clamps the final strip to
+    ``tiles_n - strip_start``, emitting zero phantom CTAs.
+    """
+    if tiles_n <= 1 or cap <= 1:
+        return 1
+    if tiles_n <= min(cap, 10):
+        return tiles_n
+    for d in range(min(cap, 8), 3, -1):
+        if tiles_n % d == 0:
+            return d
+    for d in range(min(cap, 12), 8, -1):
+        if tiles_n % d == 0:
+            return d
+    for d in (3, 2):
+        if d <= cap and tiles_n % d == 0:
+            return d
+    return min(tiles_n, min(cap, 8))
+
+
+def _env_flag_default_on(name: str) -> bool:
+    return os.getenv(name, "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _env_flag_default_off(name: str) -> bool:
+    return os.getenv(name, "0").strip().lower() not in ("", "0", "false", "off", "no")
+
+
+def _prefill_128x256_v2_enabled() -> bool:
+    """Enable Prefill128x256 v2 microarch (default OFF: v1 288-thread beat v2 384-thread on 8/8 SM120 shapes)."""
+    return _env_flag_default_off("B12X_MXFP8_PREFILL128X256_V2")
+
+
+def _prefill_128x256_streamk_enabled() -> bool:
+    """Enable Hybrid DP + Tail-Wave Stream-K on Prefill128x256 (default OFF: pruned by SM120 microbench)."""
+    return _env_flag_default_off("B12X_MXFP8_PREFILL128X256_STREAMK")
+
+
+def _prefill_128x256_quantize_c_enabled() -> bool:
+    """Enable fused quantize_c epilogue on Prefill128x256 (default ON: 0-bit diff, 1.06x win on wo_a M=1408)."""
+    return _env_flag_default_on("B12X_MXFP8_PREFILL128X256_QUANTIZE_C")
+
+
+def _prefill_128x256_swiglu_enabled() -> bool:
+    """Enable prefill-only fused sh_up + SwiGLU + MXFP8Quant on Prefill128x256 (default OFF: v1+SwiGLUQuant u32 faster)."""
+    return _env_flag_default_off("B12X_MXFP8_PREFILL128X256_SWIGLU")
+
 # MX-FP6 decode uses at most three mainloop stages when two CTAs share an SM.
 _FP6_DECODE_TILE = (16, 64)
 

@@ -57,6 +57,7 @@ from b12x._lib.dense_gemm.config import (
     _DENSE_LOAD_PATHS,
     _DenseGemmPolicy,
     _dense_gemm_policy_for,
+    _prefill_128x256_quantize_c_enabled,
     _use_direct_m1_wo_a_inputs,
     _use_direct_sfa_live16,
 )
@@ -594,7 +595,7 @@ def _lower_dense_gemm(
             or load_path != "tma"
             or swap_ab
             or rhs_values_tiled is not None
-            or _quantized_c is not None
+            or (_quantized_c is not None and not _prefill_128x256_quantize_c_enabled())
             or sfb_k_replicated
             or _programmatic_serialization
             or _evict_first
@@ -602,7 +603,7 @@ def _lower_dense_gemm(
         ):
             raise ValueError(
                 "dense_gemm (128, 256) tile requires unswapped MXFP8 BK64 TMA "
-                "without split-K, tiled RHS, quantized C, PDL, or evict-first"
+                "without split-K, tiled RHS, PDL, or evict-first"
             )
     if _programmatic_serialization and (load_path != "tma" or swap_ab or tile_k != 128):
         raise ValueError(
@@ -1113,6 +1114,9 @@ class _DenseExecutionState:
                 quant_c_values_gpu=values,
                 quant_c_scale_rows_gpu=rows if p.quantize_c_write_scale_rows else None,
                 quant_c_scale_mma_gpu=mma,
+                streamk_workspace_gpu=(
+                    split_k_workspace if p.mma_tiler_mn == (128, 256) else None
+                ),
             )
         split = p.policy.split_k_slices > 1
         atomic = split and p.policy.split_k_atomic_bf16
@@ -1131,6 +1135,9 @@ class _DenseExecutionState:
             c_tensor_gpu=out if temporary is None else temporary.permute(1, 2, 0),
             alpha_tensor_gpu=alpha_value,
             stream_int=stream_int,
+            streamk_workspace_gpu=(
+                split_k_workspace if p.mma_tiler_mn == (128, 256) else None
+            ),
         )
         if temporary is not None:
             self.reduction[(triton.cdiv(m * p.n, 1024), 1, 1)](

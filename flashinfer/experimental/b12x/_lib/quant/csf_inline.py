@@ -1,8 +1,11 @@
 """Pipeline-stage readers for the resident compact CSF scale payload."""
 
+import os
+
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Int32, Int64, Uint32, Uint64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import Int32, Int64, T, Uint32, Uint64, dsl_user_op
 
 from b12x._lib.intrinsics.packed import byte_perm
 from b12x._lib.intrinsics.memory import (
@@ -26,8 +29,103 @@ from b12x._lib.quant.csf_blocks import CompactBlockStoragePlane
 COMPACT_1BIT_SLOT_BYTES = 256
 
 
+def csf_inline_branchless_enabled() -> bool:
+    """Enable branchless predicated inline CSF exception patching (PF30.9-2D).
+
+    Guarded by ``B12X_CSF_INLINE_BRANCHLESS`` (default ``"1"``). Replaces the
+    nested ``if diff == nt * row_stride`` branches with predicated ``selp``,
+    hoists ``vo_lo`` out of the exception loop, adds a zero-exception fast-path
+    skip, and eliminates redundant ``bounds_smem`` reloads.
+    """
+    return os.getenv("B12X_CSF_INLINE_BRANCHLESS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+@dsl_user_op
+def _selp_patch_word_eq(
+    old_word: Uint32,
+    diff: Int32,
+    target_diff: Int32,
+    clear_mask: Uint32,
+    ins: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Branchless predicated byte-patch: (old & clear_mask) | ins if diff == target_diff else old."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(old_word).ir_value(loc=loc, ip=ip),
+                Int32(diff).ir_value(loc=loc, ip=ip),
+                Int32(target_diff).ir_value(loc=loc, ip=ip),
+                Uint32(clear_mask).ir_value(loc=loc, ip=ip),
+                Uint32(ins).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .pred p;
+                .reg .b32 patched;
+                setp.eq.s32 p, $2, $3;
+                and.b32 patched, $1, $4;
+                or.b32 patched, patched, $5;
+                selp.b32 $0, patched, $1, p;
+            }
+            """,
+            "=r,r,r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _selp_i32_eq(
+    cond_lhs: Int32,
+    cond_rhs: Int32,
+    val_true: Int32,
+    val_false: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> Int32:
+    """Branchless select: val_true if cond_lhs == cond_rhs else val_false."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int32(cond_lhs).ir_value(loc=loc, ip=ip),
+                Int32(cond_rhs).ir_value(loc=loc, ip=ip),
+                Int32(val_true).ir_value(loc=loc, ip=ip),
+                Int32(val_false).ir_value(loc=loc, ip=ip),
+            ],
+            "{ .reg .pred p; setp.eq.s32 p, $1, $2; selp.s32 $0, $3, $4, p; }",
+            "=r,r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 class CsfInlineReader:
-    def __init__(self, geometry, *, coherent: bool = False):
+    def __init__(
+        self,
+        geometry,
+        *,
+        coherent: bool = False,
+        branchless: bool | None = None,
+    ):
         if len(geometry) != 11 or geometry[3] != 9:
             raise ValueError(
                 "Inline CSF requires native codes and compact group records"
@@ -36,6 +134,9 @@ class CsfInlineReader:
         self.plane.shared_exceptions = True
         self.expert_bytes = self.plane.rows * self.plane.columns
         self.coherent = bool(coherent)
+        # Default False on reader construction so decode kernels remain untouched;
+        # prefill M128 kernels opt in explicitly via branchless=self.csf_inline_branchless.
+        self.branchless = False if branchless is None else bool(branchless)
 
     @cute.jit
     def _ld_u32(self, addr: Int64) -> Uint32:
@@ -448,63 +549,136 @@ class CsfInlineReader:
         nc_always_even: cutlass.Constexpr,
         row_stride: cutlass.Constexpr,
         n_fragments: cutlass.Constexpr,
+        branchless: cutlass.Constexpr = None,
+        preloaded_vo_lo=None,
     ):
         """Patch register-held scale words with staged (<=32) and overflow (>32) exceptions."""
-        staged_count = cutlass.min(end - first, Uint32(32)).to(Int32)
-        pos_align = (first & Uint32(1)).to(Int32)
-        match_mask = (n_fragments - 1) * row_stride
-        for idx in cutlass.range(staged_count, unroll=1):
-            pos = ld_shared_u16_zx_ordered(
-                slot + Int32(64) + ((pos_align + idx) << Int32(1))
-            ).to(Int32)
-            if cutlass.const_expr(nc_always_4):
-                erow = pos >> Int32(2)
-                ecol = pos & Int32(3)
-            elif cutlass.const_expr(nc_always_even):
-                erow = pos >> Int32(1)
-                ecol = pos & Int32(1)
-                if nc == Int32(4):
-                    erow = pos >> Int32(2)
-                    ecol = pos & Int32(3)
-            else:
-                erow = Int32(0)
-                ecol = Int32(0)
-                if nc == Int32(4):
-                    erow = pos >> Int32(2)
-                    ecol = pos & Int32(3)
-                elif nc == Int32(2):
-                    erow = pos >> Int32(1)
-                    ecol = pos & Int32(1)
-                elif nc > Int32(0):
-                    erow = pos // nc
-                    ecol = pos % nc
-            diff = erow - r0
-            if (diff & ~Int32(match_mask)) == Int32(0):
-                vo_lo = ld_shared_u32(
-                    vo_bounds_smem + Int32(self.compact_1bit_vo_offset)
+        use_branchless = (
+            self.branchless
+            if cutlass.const_expr(branchless is None)
+            else bool(branchless)
+        )
+        if cutlass.const_expr(use_branchless):
+            if first < end:
+                vo_lo = (
+                    preloaded_vo_lo
+                    if cutlass.const_expr(preloaded_vo_lo is not None)
+                    else ld_shared_u32(
+                        vo_bounds_smem + Int32(self.compact_1bit_vo_offset)
+                    )
                 )
-                v = ((vo_lo + first) & Uint32(3)).to(Int32) + idx
-                val = (
-                    ld_shared_u32(slot + Int32(132) + ((v >> Int32(2)) << Int32(2)))
-                    >> ((v & Int32(3)) << Int32(3)).to(Uint32)
-                ) & Uint32(255)
-                sh = (ecol << Int32(3)).to(Uint32)
-                clear_mask = ~(Uint32(0xFF) << sh)
-                ins = val << sh
-                for nt in cutlass.range_constexpr(n_fragments):
-                    if diff == Int32(nt * row_stride):
-                        dst_words[nt] = (dst_words[nt] & clear_mask) | ins
-        if first + Uint32(32) < end:
-            vo_lo2, vo_hi2 = ld_shared_v2_u32(
-                vo_bounds_smem + Int32(self.compact_1bit_vo_offset)
-            )
-            vo = ((vo_hi2.to(Uint64) << Uint64(32)) | vo_lo2.to(Uint64)).to(Int64)
-            overflow = (end - first - Uint32(32)).to(Int32)
-            for tail in cutlass.range(overflow, unroll=1):
-                entry = first + Uint32(32) + tail.to(Uint32)
-                pos, val_u8 = self.plane.load_group_record(
-                    storage, entry, vo, coherent=self.coherent
-                )
+                staged_count = cutlass.min(end - first, Uint32(32)).to(Int32)
+                pos_align = (first & Uint32(1)).to(Int32)
+                val_align = ((vo_lo + first) & Uint32(3)).to(Int32)
+                match_mask = (n_fragments - 1) * row_stride
+                for idx in cutlass.range(staged_count, unroll=1):
+                    pos = ld_shared_u16_zx_ordered(
+                        slot + Int32(64) + ((pos_align + idx) << Int32(1))
+                    ).to(Int32)
+                    if cutlass.const_expr(nc_always_4):
+                        erow = pos >> Int32(2)
+                        ecol = pos & Int32(3)
+                    elif cutlass.const_expr(nc_always_even):
+                        erow = _selp_i32_eq(
+                            nc, Int32(4), pos >> Int32(2), pos >> Int32(1)
+                        )
+                        ecol = _selp_i32_eq(
+                            nc, Int32(4), pos & Int32(3), pos & Int32(1)
+                        )
+                    else:
+                        erow = Int32(0)
+                        ecol = Int32(0)
+                        if nc == Int32(4):
+                            erow = pos >> Int32(2)
+                            ecol = pos & Int32(3)
+                        elif nc == Int32(2):
+                            erow = pos >> Int32(1)
+                            ecol = pos & Int32(1)
+                        elif nc > Int32(0):
+                            erow = pos // nc
+                            ecol = pos % nc
+                    diff = erow - r0
+                    if (diff & ~Int32(match_mask)) == Int32(0):
+                        v = val_align + idx
+                        val = (
+                            ld_shared_u32(
+                                slot + Int32(132) + ((v >> Int32(2)) << Int32(2))
+                            )
+                            >> ((v & Int32(3)) << Int32(3)).to(Uint32)
+                        ) & Uint32(255)
+                        sh = (ecol << Int32(3)).to(Uint32)
+                        clear_mask = ~(Uint32(0xFF) << sh)
+                        ins = val << sh
+                        if cutlass.const_expr(n_fragments == 1):
+                            dst_words[0] = (dst_words[0] & clear_mask) | ins
+                        else:
+                            for nt in cutlass.range_constexpr(n_fragments):
+                                dst_words[nt] = _selp_patch_word_eq(
+                                    dst_words[nt],
+                                    diff,
+                                    Int32(nt * row_stride),
+                                    clear_mask,
+                                    ins,
+                                )
+                if first + Uint32(32) < end:
+                    vo_hi2 = ld_shared_u32(
+                        vo_bounds_smem + Int32(self.compact_1bit_vo_offset + 4)
+                    )
+                    vo = (
+                        (vo_hi2.to(Uint64) << Uint64(32)) | vo_lo.to(Uint64)
+                    ).to(Int64)
+                    overflow = (end - first - Uint32(32)).to(Int32)
+                    for tail in cutlass.range(overflow, unroll=1):
+                        entry = first + Uint32(32) + tail.to(Uint32)
+                        pos, val_u8 = self.plane.load_group_record(
+                            storage, entry, vo, coherent=self.coherent
+                        )
+                        if cutlass.const_expr(nc_always_4):
+                            erow = pos >> Int32(2)
+                            ecol = pos & Int32(3)
+                        elif cutlass.const_expr(nc_always_even):
+                            erow = _selp_i32_eq(
+                                nc, Int32(4), pos >> Int32(2), pos >> Int32(1)
+                            )
+                            ecol = _selp_i32_eq(
+                                nc, Int32(4), pos & Int32(3), pos & Int32(1)
+                            )
+                        else:
+                            erow = Int32(0)
+                            ecol = Int32(0)
+                            if nc == Int32(4):
+                                erow = pos >> Int32(2)
+                                ecol = pos & Int32(3)
+                            elif nc == Int32(2):
+                                erow = pos >> Int32(1)
+                                ecol = pos & Int32(1)
+                            elif nc > Int32(0):
+                                erow = pos // nc
+                                ecol = pos % nc
+                        diff = erow - r0
+                        if (diff & ~Int32(match_mask)) == Int32(0):
+                            sh = (ecol << Int32(3)).to(Uint32)
+                            clear_mask = ~(Uint32(0xFF) << sh)
+                            ins = val_u8.to(Uint32) << sh
+                            if cutlass.const_expr(n_fragments == 1):
+                                dst_words[0] = (dst_words[0] & clear_mask) | ins
+                            else:
+                                for nt in cutlass.range_constexpr(n_fragments):
+                                    dst_words[nt] = _selp_patch_word_eq(
+                                        dst_words[nt],
+                                        diff,
+                                        Int32(nt * row_stride),
+                                        clear_mask,
+                                        ins,
+                                    )
+        else:
+            staged_count = cutlass.min(end - first, Uint32(32)).to(Int32)
+            pos_align = (first & Uint32(1)).to(Int32)
+            match_mask = (n_fragments - 1) * row_stride
+            for idx in cutlass.range(staged_count, unroll=1):
+                pos = ld_shared_u16_zx_ordered(
+                    slot + Int32(64) + ((pos_align + idx) << Int32(1))
+                ).to(Int32)
                 if cutlass.const_expr(nc_always_4):
                     erow = pos >> Int32(2)
                     ecol = pos & Int32(3)
@@ -528,12 +702,64 @@ class CsfInlineReader:
                         ecol = pos % nc
                 diff = erow - r0
                 if (diff & ~Int32(match_mask)) == Int32(0):
+                    vo_lo = ld_shared_u32(
+                        vo_bounds_smem + Int32(self.compact_1bit_vo_offset)
+                    )
+                    v = ((vo_lo + first) & Uint32(3)).to(Int32) + idx
+                    val = (
+                        ld_shared_u32(
+                            slot + Int32(132) + ((v >> Int32(2)) << Int32(2))
+                        )
+                        >> ((v & Int32(3)) << Int32(3)).to(Uint32)
+                    ) & Uint32(255)
                     sh = (ecol << Int32(3)).to(Uint32)
                     clear_mask = ~(Uint32(0xFF) << sh)
-                    ins = val_u8.to(Uint32) << sh
+                    ins = val << sh
                     for nt in cutlass.range_constexpr(n_fragments):
                         if diff == Int32(nt * row_stride):
                             dst_words[nt] = (dst_words[nt] & clear_mask) | ins
+            if first + Uint32(32) < end:
+                vo_lo2, vo_hi2 = ld_shared_v2_u32(
+                    vo_bounds_smem + Int32(self.compact_1bit_vo_offset)
+                )
+                vo = (
+                    (vo_hi2.to(Uint64) << Uint64(32)) | vo_lo2.to(Uint64)
+                ).to(Int64)
+                overflow = (end - first - Uint32(32)).to(Int32)
+                for tail in cutlass.range(overflow, unroll=1):
+                    entry = first + Uint32(32) + tail.to(Uint32)
+                    pos, val_u8 = self.plane.load_group_record(
+                        storage, entry, vo, coherent=self.coherent
+                    )
+                    if cutlass.const_expr(nc_always_4):
+                        erow = pos >> Int32(2)
+                        ecol = pos & Int32(3)
+                    elif cutlass.const_expr(nc_always_even):
+                        erow = pos >> Int32(1)
+                        ecol = pos & Int32(1)
+                        if nc == Int32(4):
+                            erow = pos >> Int32(2)
+                            ecol = pos & Int32(3)
+                    else:
+                        erow = Int32(0)
+                        ecol = Int32(0)
+                        if nc == Int32(4):
+                            erow = pos >> Int32(2)
+                            ecol = pos & Int32(3)
+                        elif nc == Int32(2):
+                            erow = pos >> Int32(1)
+                            ecol = pos & Int32(1)
+                        elif nc > Int32(0):
+                            erow = pos // nc
+                            ecol = pos % nc
+                    diff = erow - r0
+                    if (diff & ~Int32(match_mask)) == Int32(0):
+                        sh = (ecol << Int32(3)).to(Uint32)
+                        clear_mask = ~(Uint32(0xFF) << sh)
+                        ins = val_u8.to(Uint32) << sh
+                        for nt in cutlass.range_constexpr(n_fragments):
+                            if diff == Int32(nt * row_stride):
+                                dst_words[nt] = (dst_words[nt] & clear_mask) | ins
 
     @cute.jit
     def decode_compact_1bit_words(
@@ -554,6 +780,7 @@ class CsfInlineReader:
         aligned_v4_codes: cutlass.Constexpr = False,
         aligned_v2_codes: cutlass.Constexpr = False,
         hoist_bounds: cutlass.Constexpr = True,
+        branchless: cutlass.Constexpr = None,
     ):
         """Reconstruct a lane's scale words directly in registers without SMEM scratch or sync."""
         assert (
@@ -735,6 +962,7 @@ class CsfInlineReader:
                 nc_always_even=nc_always_even,
                 row_stride=row_stride,
                 n_fragments=n_fragments,
+                branchless=branchless,
             )
 
     @cute.jit
@@ -750,6 +978,8 @@ class CsfInlineReader:
         half_offset,
         gate_words,
         up_words,
+        *,
+        branchless: cutlass.Constexpr = None,
     ):
         """Interleaved 1-bit decode for N64 Phase1 gate+up pair (2 rows each, stride 8)."""
         assert (
@@ -788,8 +1018,18 @@ class CsfInlineReader:
         )
 
         # Cold non-unrolled staged exception patcher; direct gf/uf branches avoid loop overhead.
+        use_branchless = (
+            self.branchless
+            if cutlass.const_expr(branchless is None)
+            else bool(branchless)
+        )
         if ((ge - gf) | (ue - uf)) != Uint32(0):
             r0 = half_offset + local_r0
+            shared_vo_lo = None
+            if cutlass.const_expr(use_branchless):
+                shared_vo_lo = ld_shared_u32(
+                    gate_bounds_smem + Int32(self.compact_1bit_vo_offset)
+                )
             if gf < ge:
                 self._patch_compact_1bit_exceptions(
                     storage,
@@ -804,6 +1044,8 @@ class CsfInlineReader:
                     nc_always_even=True,
                     row_stride=8,
                     n_fragments=2,
+                    branchless=use_branchless,
+                    preloaded_vo_lo=shared_vo_lo,
                 )
             if uf < ue:
                 self._patch_compact_1bit_exceptions(
@@ -819,6 +1061,8 @@ class CsfInlineReader:
                     nc_always_even=True,
                     row_stride=8,
                     n_fragments=2,
+                    branchless=use_branchless,
+                    preloaded_vo_lo=shared_vo_lo,
                 )
 
     @cute.jit

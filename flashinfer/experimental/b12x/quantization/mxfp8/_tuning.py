@@ -42,7 +42,12 @@ def _validate_query(query: Mxfp8Query, device) -> None:
         raise ValueError("MXFP8 CuTe quantizer requires BF16 or FP16 input")
     if query.value_order not in ("linear", "trellis_native_mma"):
         raise ValueError("unsupported MXFP8 value order")
-    if query.scale_rows_layout not in ("row_major", "grouped"):
+    if query.scale_rows_layout not in (
+        "row_major",
+        "grouped",
+        "row_major_skip",
+        "grouped_skip",
+    ):
         raise ValueError("unsupported MXFP8 row-scale layout")
     if query.scale_rows_storage not in ("uint8", "float8_e8m0fnu"):
         raise ValueError("unsupported MXFP8 row-scale storage")

@@ -254,12 +254,13 @@ def _owned_resident_layout(runtime, native) -> tuple[int, int, int]:
     return rank_data_nbytes, slab_nbytes, len(runtime._owned_buffers)
 
 
-def _plain_launcher_metadata(backend, native, inp):
-    graph = backend._plain_graph_plan(native, inp)
+def _plain_launcher_metadata(backend, native, inp, *, has_live_rows=False):
+    graph = backend._plain_graph_plan(native, inp, has_live_rows=has_live_rows)
     eager_transport, eager_threads, eager_blocks = backend._plain_launch_config(
         native,
         inp,
         graph_channel=False,
+        has_live_rows=has_live_rows,
     )
     return {
         "dtype": _dtype_name(inp.dtype),
@@ -495,7 +496,7 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
                 "dynamic live_rows trimming requires staged >=2D plain oneshot storage "
                 "with 16-byte row alignment"
             )
-        launcher = _plain_launcher_metadata(backend, native, inp)
+        launcher = _plain_launcher_metadata(backend, native, inp, has_live_rows=has_live_rows)
         if has_addend:
             launcher["has_addend"] = True
         if has_live_rows:

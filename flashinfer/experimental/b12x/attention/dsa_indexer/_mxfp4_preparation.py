@@ -897,6 +897,10 @@ def _compile_multiquery_dense(
         bool(obj.page_prefetch),
         *(("omma_reorder",) if obj.omma_reorder else ()),
         *(("pack4b",) if obj.pack4b else ()),
+        *(("cut_f32",) if obj.cut_f32 else ()),
+        *(("carry5b",) if obj.carry5b else ()),
+        *(("exact_2wave",) if obj.exact_2wave else ()),
+        *(("const_evict_false",) if obj.const_evict_false else ()),
     )
     merge_spec_key = (*base_key, bool(prefilter), int(obj.merge_splits_active))
     local = b12x_compile(
@@ -1127,6 +1131,10 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_hier_prefilter_enabled,
         dsa_indexer_min_keys_per_cta,
         dsa_indexer_page_prefetch_enabled,
+        dsa_mq_carry5b_enabled,
+        dsa_mq_const_evict_enabled,
+        dsa_mq_cut_f32_enabled,
+        dsa_mq_exact_2wave_enabled,
         dsa_mq_hoist_qs_enabled,
         dsa_mq_merge_split_enabled,
         dsa_mq_omma_reorder_enabled,
@@ -1136,7 +1144,8 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_straggler_balance_enabled,
     )
 
-    is_prefill_mq = int(dict(query_payload).get("max_q_rows", 0)) >= 16
+    max_q_rows = int(dict(query_payload).get("max_q_rows", 0))
+    is_prefill_mq = max_q_rows >= 16
     base = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
         dsa_indexer_min_keys_per_cta(),
@@ -1154,9 +1163,20 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_indexer_page_prefetch_enabled(),
     )
     if is_prefill_mq:
-        return base + (
+        extra = (
             ("w308_mq", dsa_mq_omma_reorder_enabled(), dsa_mq_pack4b_enabled()),
         )
+        if max_q_rows >= 128:
+            extra = extra + (
+                (
+                    "w309_mq",
+                    dsa_mq_cut_f32_enabled(),
+                    dsa_mq_carry5b_enabled(),
+                    dsa_mq_exact_2wave_enabled(),
+                    dsa_mq_const_evict_enabled(),
+                ),
+            )
+        return base + extra
     return base
 
 

@@ -58,6 +58,7 @@ from b12x._lib.dense_gemm.config import (
     _DENSE_LOAD_PATHS,
     _DenseGemmPolicy,
     _dense_gemm_policy_for,
+    _prefill_128x256_quantize_c_enabled,
     _use_direct_sfa_live16,
     logger,
 )
@@ -730,7 +731,7 @@ def dense_gemm(
             or load_path != "tma"
             or swap_ab
             or rhs_values_tiled is not None
-            or _quantized_c is not None
+            or (_quantized_c is not None and not _prefill_128x256_quantize_c_enabled())
             or sfb_k_replicated
             or residual is not None
             or rope_cos_sin is not None
@@ -739,7 +740,7 @@ def dense_gemm(
         ):
             raise ValueError(
                 "dense_gemm (128, 256) tile requires unswapped MXFP8 BK64 TMA "
-                "without split-K, tiled RHS, quantized C, residual, or RoPE"
+                "without split-K, tiled RHS, residual, or RoPE"
             )
     # k-reuse relies on SFB being the 128x128-block weight operand; with
     # swap_ab the smem B slot holds activations, so force it off there.
@@ -1084,6 +1085,9 @@ def dense_gemm(
             quant_c_values_gpu=quant_c_values,
             quant_c_scale_rows_gpu=quant_c_scale_rows,
             quant_c_scale_mma_gpu=quant_c_scale_mma,
+            streamk_workspace_gpu=(
+                _split_k_workspace if mma_tiler_mn == (128, 256) else None
+            ),
         )
     if residual is not None or rope_cos_sin is not None or rope_dim > 0:
         has_residual = residual is not None
@@ -1318,6 +1322,9 @@ def dense_gemm(
             c_tensor_gpu=c_tensor_gpu,
             alpha_tensor_gpu=alpha,
             stream_int=stream_int,
+            streamk_workspace_gpu=(
+                _split_k_workspace if mma_tiler_mn == (128, 256) else None
+            ),
         )
     else:
         torch.ops.b12x.dense_gemm_launch(

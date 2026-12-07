@@ -2,14 +2,93 @@
 
 from __future__ import annotations
 
+import os
+from typing import Tuple
+
 import cuda.bindings.driver as cuda
+import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import from_dlpack
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compiler import KernelCompileSpec, launch
+from b12x._lib.intrinsics.memory import get_ptr_as_int64
 from b12x._lib.utils.device import current_cuda_stream
+
+
+def fast_map_indexed_enabled() -> bool:
+    """Return True unless ``B12X_MLA_FAST_MAP_INDEXED=0`` disables PF30.9-1G pow2-shift + int4 vectorized mapper."""
+    return os.environ.get("B12X_MLA_FAST_MAP_INDEXED", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _pow2_shift(value: int) -> int:
+    v = int(value)
+    if v > 0 and (v & (v - 1)) == 0:
+        return v.bit_length() - 1
+    return -1
+
+
+@dsl_user_op
+def _ld_global_v4_i32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> Tuple[Int32, Int32, Int32, Int32]:
+    """Coherent 128-bit (4 x int32) global load."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.s32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Int32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_v4_i32(
+    base_ptr: Int64,
+    v0: Int32,
+    v1: Int32,
+    v2: Int32,
+    v3: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Coherent 128-bit (4 x int32) global store."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Int32(v0).ir_value(loc=loc, ip=ip),
+            Int32(v1).ir_value(loc=loc, ip=ip),
+            Int32(v2).ir_value(loc=loc, ip=ip),
+            Int32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v4.s32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @cute.kernel
@@ -87,6 +166,197 @@ def _map_indexed_pages_launch(
         block=(256, 1, 1),
         stream=stream,
     )
+
+
+class _FastMapIndexedPagesKernel:
+    """PF30.9-1G: 2D-grid (row, col_vec), power-of-2 page shift, and int4 (LDG.128/STG.128) mapper.
+
+    Eliminates all 3x 64-bit software divides (``linear // width``, ``logical // page_size``,
+    ``logical % page_size``) and amortizes ``lengths[row]`` and ``request_ids[row]`` across
+    4 consecutive columns per thread.
+    """
+
+    def __init__(self, page_shift: int = -1):
+        self.page_shift = int(page_shift)
+
+    @cute.jit
+    def _map_one(
+        self,
+        logical_i32: Int32,
+        column: Int64,
+        row_len: Int64,
+        row_ok: cutlass.Boolean,
+        row_table_base: Int64,
+        table_width: Int64,
+        page_table: cute.Tensor,
+        page_size: Int64,
+        num_pages: Int64,
+    ) -> Int32:
+        physical = Int32(-1)
+        logical = Int64(logical_i32)
+        if (column < row_len) & (logical >= Int64(0)) & row_ok:
+            if cutlass.const_expr(self.page_shift >= 0):
+                page = logical >> Int64(self.page_shift)
+                rem = logical & Int64((1 << self.page_shift) - 1)
+            else:
+                page = logical // page_size
+                rem = logical - page * page_size
+            if page < table_width:
+                pid = Int64(page_table[row_table_base + page])
+                if (pid >= Int64(0)) & (pid < num_pages):
+                    if cutlass.const_expr(self.page_shift >= 0):
+                        slot = (pid << Int64(self.page_shift)) | rem
+                    else:
+                        slot = pid * page_size + rem
+                    if slot <= Int64(2147483647):
+                        physical = Int32(slot)
+        return physical
+
+    @cute.kernel
+    def kernel(
+        self,
+        indices: cute.Tensor,
+        lengths: cute.Tensor,
+        page_table: cute.Tensor,
+        request_ids: cute.Tensor,
+        output: cute.Tensor,
+        rows: Int32,
+        width: Int32,
+        table_rows: Int32,
+        table_width: Int32,
+        table_stride: Int64,
+        page_size: Int64,
+        num_pages: Int64,
+        use_request_ids: Int32,
+    ):
+        bx, by, _ = cute.arch.block_idx()
+        tx, _, _ = cute.arch.thread_idx()
+        row = Int64(bx)
+        col0 = (Int64(by) * Int64(128) + Int64(tx)) << Int64(2)
+        width64 = Int64(width)
+        if (row < Int64(rows)) & (col0 < width64):
+            row_len = Int64(lengths[row])
+            table_row = row
+            if use_request_ids != Int32(0):
+                table_row = Int64(request_ids[row])
+            row_ok = (table_row >= Int64(0)) & (table_row < Int64(table_rows))
+            row_table_base = table_row * table_stride
+            table_width64 = Int64(table_width)
+            base_idx = row * width64 + col0
+            in_ptr = get_ptr_as_int64(indices, base_idx)
+            out_ptr = get_ptr_as_int64(output, base_idx)
+            can_vec4 = (
+                (col0 + Int64(3) < width64)
+                & ((in_ptr & Int64(15)) == Int64(0))
+                & ((out_ptr & Int64(15)) == Int64(0))
+            )
+            if can_vec4:
+                if (col0 >= row_len) | (not row_ok):
+                    _st_global_v4_i32(
+                        out_ptr, Int32(-1), Int32(-1), Int32(-1), Int32(-1)
+                    )
+                else:
+                    l0, l1, l2, l3 = _ld_global_v4_i32(in_ptr)
+                    p0 = self._map_one(
+                        l0,
+                        col0,
+                        row_len,
+                        row_ok,
+                        row_table_base,
+                        table_width64,
+                        page_table,
+                        page_size,
+                        num_pages,
+                    )
+                    p1 = self._map_one(
+                        l1,
+                        col0 + Int64(1),
+                        row_len,
+                        row_ok,
+                        row_table_base,
+                        table_width64,
+                        page_table,
+                        page_size,
+                        num_pages,
+                    )
+                    p2 = self._map_one(
+                        l2,
+                        col0 + Int64(2),
+                        row_len,
+                        row_ok,
+                        row_table_base,
+                        table_width64,
+                        page_table,
+                        page_size,
+                        num_pages,
+                    )
+                    p3 = self._map_one(
+                        l3,
+                        col0 + Int64(3),
+                        row_len,
+                        row_ok,
+                        row_table_base,
+                        table_width64,
+                        page_table,
+                        page_size,
+                        num_pages,
+                    )
+                    _st_global_v4_i32(out_ptr, p0, p1, p2, p3)
+            else:
+                for k in cutlass.range_constexpr(4):
+                    col = col0 + Int64(k)
+                    if col < width64:
+                        output[base_idx + Int64(k)] = self._map_one(
+                            indices[base_idx + Int64(k)],
+                            col,
+                            row_len,
+                            row_ok,
+                            row_table_base,
+                            table_width64,
+                            page_table,
+                            page_size,
+                            num_pages,
+                        )
+
+    @cute.jit
+    def __call__(
+        self,
+        indices: cute.Tensor,
+        lengths: cute.Tensor,
+        page_table: cute.Tensor,
+        request_ids: cute.Tensor,
+        output: cute.Tensor,
+        rows: Int32,
+        width: Int32,
+        table_rows: Int32,
+        table_width: Int32,
+        table_stride: Int64,
+        page_size: Int64,
+        num_pages: Int64,
+        use_request_ids: Int32,
+        stream: cuda.CUstream,
+    ):
+        width_vecs = (Int64(width) + Int64(3)) >> Int64(2)
+        grid_y = (width_vecs + Int64(127)) >> Int64(7)
+        self.kernel(
+            indices,
+            lengths,
+            page_table,
+            request_ids,
+            output,
+            rows,
+            width,
+            table_rows,
+            table_width,
+            table_stride,
+            page_size,
+            num_pages,
+            use_request_ids,
+        ).launch(
+            grid=(Int64(rows), grid_y, 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
 
 
 def _map_indexed_pages_args(
@@ -201,16 +471,30 @@ def map_indexed_pages(
     )
     if output.numel() == 0:
         return output
-    spec = KernelCompileSpec.from_key(
-        "attention.compressed_sparse_mla.map_indexed_pages", 2, ()
-    )
     if launcher is None:
-        launch(
-            _map_indexed_pages_launch,
-            compile_args=args,
-            runtime_args=args,
-            compile_spec=spec,
-        )
+        if fast_map_indexed_enabled():
+            page_shift = _pow2_shift(page_size)
+            spec = KernelCompileSpec.from_key(
+                "attention.compressed_sparse_mla.map_indexed_pages",
+                3,
+                (1, page_shift),
+            )
+            launch(
+                _FastMapIndexedPagesKernel(page_shift=page_shift),
+                compile_args=args,
+                runtime_args=args,
+                compile_spec=spec,
+            )
+        else:
+            spec = KernelCompileSpec.from_key(
+                "attention.compressed_sparse_mla.map_indexed_pages", 2, ()
+            )
+            launch(
+                _map_indexed_pages_launch,
+                compile_args=args,
+                runtime_args=args,
+                compile_spec=spec,
+            )
     else:
         from b12x._lib.compiler import run_compiled
 

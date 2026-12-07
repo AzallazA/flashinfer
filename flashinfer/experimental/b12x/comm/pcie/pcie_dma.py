@@ -322,11 +322,12 @@ def _env_rs_phase_lock() -> bool:
 def _env_a2a_zero_sm() -> bool:
     """Return True when all_to_all uses Copy-Engine 1D D2D ``dma_copy`` (0 SMs) instead of SM ``dma_sm_copy``.
 
-    Defaults to on (``B12X_PCIE_A2A_ZERO_SM=1``) so concurrent multi-wave compute
-    kernels (e.g. 376-CTA ``MoE_W4A8``) never starve A2A local/receive copies.
-    Set to ``0`` to revert to SM ``dma_sm_copy``.
+    Defaults to off (``B12X_PCIE_A2A_ZERO_SM=0``, PF30.9-1B) because Copy-Engine
+    D2D on ``ck=8`` collides with concurrent Engram Blk0/1 and ``q_b`` P2P
+    ``ck=10`` transfers on PCIe Gen5. Set to ``1`` to explicitly opt in to
+    Copy-Engine 1D D2D ``dma_copy``.
     """
-    raw = os.getenv("B12X_PCIE_A2A_ZERO_SM", "1").strip().lower()
+    raw = os.getenv("B12X_PCIE_A2A_ZERO_SM", "0").strip().lower()
     if raw in ("1", "true", "on", "yes"):
         return True
     if raw in ("0", "false", "off", "no"):

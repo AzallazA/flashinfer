@@ -85,6 +85,7 @@ def query_from_call(
     expected_m: int | None = None,
     min_amax: float = 0.0,
     release_dependents: bool = False,
+    write_scale_rows: bool = True,
 ) -> Mxfp8Query:
     """Normalize all immutable source/output layout semantics for a declaration."""
     if source.ndim != 2 or not source.is_contiguous():
@@ -103,18 +104,26 @@ def query_from_call(
         raise ValueError("values must use float8_e4m3fn storage")
     if not scale_rows.is_contiguous():
         raise ValueError("scale_rows must be contiguous MXFP8 storage")
+    if type(write_scale_rows) is not bool:
+        raise TypeError("MXFP8 write_scale_rows must be a boolean")
     _check_pointer_alignment("source", source)
     _check_pointer_alignment("values", values)
     _check_pointer_alignment("scale_rows", scale_rows)
     _check_pointer_alignment("scale_mma", scale_mma)
     scale_rows_storage = _scale_storage_name(scale_rows.dtype)
     scale_mma_storage = _scale_storage_name(scale_mma.dtype)
+    base_scale_rows_layout = _scale_rows_layout(scale_rows, rows, columns)
+    encoded_scale_rows_layout = (
+        base_scale_rows_layout
+        if write_scale_rows
+        else f"{base_scale_rows_layout}_skip"
+    )
     return Mxfp8Query(
         rows=planned_rows,
         columns=columns,
         dtype=_dtype_name(source.dtype),
         value_order=value_order,
-        scale_rows_layout=_scale_rows_layout(scale_rows, rows, columns),
+        scale_rows_layout=encoded_scale_rows_layout,
         scale_rows_storage=scale_rows_storage,
         scale_mma_layout=_scale_mma_layout(scale_mma, rows, columns),
         scale_mma_storage=scale_mma_storage,
@@ -139,6 +148,7 @@ def compile_mxfp8_rows(query_payload, ordinal, sm_count):
         query.value_order,
         query.min_amax,
         query.release_dependents,
+        write_scale_rows=not query.scale_rows_layout.endswith("_skip"),
         device_ordinal=ordinal,
         sm_count=sm_count,
     )
@@ -184,7 +194,7 @@ class _Mxfp8RowsExecutionState:
             raise ValueError("values must have the prepared contiguous [M,K] layout")
         expected_rows = (
             (rows, columns // 32)
-            if query.scale_rows_layout == "row_major"
+            if query.scale_rows_layout in ("row_major", "row_major_skip")
             else (1, rows, columns // 32)
         )
         if tuple(scale_rows.shape) != expected_rows or not scale_rows.is_contiguous():

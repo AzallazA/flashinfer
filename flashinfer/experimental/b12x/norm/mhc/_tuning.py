@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, replace
 
 from b12x.preparation import DeviceIdentity, FrozenMapping
@@ -401,11 +402,29 @@ def _fused_eligible(query):
     )
 
 
+def mhc_wave_align_enabled(query: MhcQuery | None = None) -> bool:
+    """Return True when prefill fused mHC races wave-aligned k_splits (PF30.9-4D(a)).
+
+    Guarded by ``B12X_MHC_WAVE_ALIGN`` (default ``"1"``). Only affects
+    ``max_tokens >= 512`` (decode ``M <= 96`` stays 100% locked at ``total_steps``).
+    """
+    raw = None if query is None else query.controls.get("B12X_MHC_WAVE_ALIGN")
+    if raw is None:
+        raw = os.getenv("B12X_MHC_WAVE_ALIGN", "1")
+    norm = str(raw).strip().lower()
+    if norm in ("", "1", "true", "on", "yes"):
+        return True
+    if norm in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"unrecognized B12X_MHC_WAVE_ALIGN value: {raw!r}")
+
+
 def _fused_k_splits_candidates(query):
     total_steps = query.hidden_size // 32
     if query.max_tokens < 512:
         return (total_steps,)
-    cands = tuple(ks for ks in (8, 10, 16, 20, 40, 80) if total_steps % ks == 0)
+    pool = (4, 8, 10, 16, 20, 40, 80) if mhc_wave_align_enabled(query) else (8, 10, 16, 20, 40, 80)
+    cands = tuple(ks for ks in pool if total_steps % ks == 0)
     if query.max_tokens < 1024:
         return (*cands, total_steps) if cands else (total_steps,)
     return cands if cands else (total_steps,)
@@ -413,13 +432,12 @@ def _fused_k_splits_candidates(query):
 
 def _fused_config(query, tile_m=16, k_splits=None):
     total_steps = query.hidden_size // 32
-    default_ks = (
-        10
-        if (query.max_tokens >= 1024 and total_steps % 10 == 0)
-        else 16
-        if query.max_tokens >= 1024
-        else total_steps
-    )
+    if query.max_tokens >= 1024 and total_steps % 10 == 0:
+        default_ks = 10
+    elif query.max_tokens >= 1024:
+        default_ks = 16
+    else:
+        default_ks = total_steps
     resolved_splits = default_ks if k_splits is None else int(k_splits)
     return MhcConfig(
         backend="tf32_fused",

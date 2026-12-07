@@ -34,6 +34,183 @@ MHC_GRAM_BLOCK_H = 1024
 MHC_SUPPORTED_HIDDEN_SIZES = (4096, 5120, 7168)
 MHC_SUPPORTED_RMS_EPS = (1.0e-20, 1.0e-6, 1.0e-5)
 _COLLAPSE_SUPPORTED_HIDDEN_SIZES = (4096, 5120, 7168)
+_INPLACE_POST_PRE_BACKENDS = frozenset(("tf32_fused", "tf32_tma", "tf32_gram_proj"))
+
+
+def supports_inplace_post_pre(state: "_MhcState") -> bool:
+    """Return True when ``state`` loads all 4 residual streams before writing any output stream.
+
+    ``tf32_fused`` (g4/g2/g1), ``tf32_tma``, and ``tf32_gram_proj`` are verified safe for
+    ``residual_out is residual``; ``native`` runs concurrent ``partial_group`` CTAs over the
+    same residual tiles and is NOT in-place safe.
+    """
+    return state.config.backend in _INPLACE_POST_PRE_BACKENDS
+
+
+def supports_fused_finalize_mxfp8(state: "_MhcState") -> bool:
+    """Return True when ``state`` can execute ``_fused_tf32.finalize_mxfp8`` directly."""
+    from . import _fused_tf32
+
+    if not _fused_tf32.mhc_finalize_mxfp8_enabled():
+        return False
+    q = state.query
+    return (
+        state.config.backend == "tf32_fused"
+        and bool(q.lagged_mix)
+        and bool(q.has_norm_weight)
+        and int(q.hidden_size) % 128 == 0
+        and q.operation in ("pre", "post_pre")
+    )
+
+
+def _mxfp8_scale_mma_nbytes(tokens: int, hidden_size: int) -> int:
+    return ((int(tokens) + 127) // 128) * ((int(hidden_size) + 127) // 128) * 512
+
+
+def _validate_mxfp8_outputs(
+    fp8_values: torch.Tensor | None,
+    fp8_scale_mma: torch.Tensor | None,
+    *,
+    tokens: int,
+    hidden_size: int,
+    device: torch.device,
+    min_amax: float,
+    forbidden_tensors: tuple[torch.Tensor | None, ...],
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    if (fp8_values is None) != (fp8_scale_mma is None):
+        raise ValueError("fp8_values and fp8_scale_mma must be supplied together")
+    if fp8_values is None:
+        return None, None
+    if float(min_amax) not in (0.0, 1e-4):
+        raise ValueError(f"mHC MXFP8 min_amax must be 0.0 or 1e-4, got {min_amax!r}")
+    if hidden_size % 128 != 0:
+        raise ValueError(
+            f"mHC MXFP8 output requires hidden_size divisible by 128, got {hidden_size}"
+        )
+    assert fp8_scale_mma is not None
+    if (
+        tuple(fp8_values.shape) != (tokens, hidden_size)
+        or fp8_values.dtype not in (torch.float8_e4m3fn, torch.uint8)
+        or fp8_values.device != device
+    ):
+        raise ValueError(
+            f"fp8_values must have shape {(tokens, hidden_size)}, dtype float8_e4m3fn/uint8, "
+            f"and device {device}; got shape={tuple(fp8_values.shape)}, "
+            f"dtype={fp8_values.dtype}, device={fp8_values.device}"
+        )
+    _require_contiguous(fp8_values, name="fp8_values")
+    if fp8_values.data_ptr() % 8 != 0:
+        raise ValueError("fp8_values must be 8-byte aligned")
+    expected_scale_bytes = _mxfp8_scale_mma_nbytes(tokens, hidden_size)
+    if (
+        fp8_scale_mma.dtype != torch.uint8
+        or fp8_scale_mma.device != device
+        or fp8_scale_mma.numel() != expected_scale_bytes
+    ):
+        raise ValueError(
+            f"fp8_scale_mma must be contiguous uint8 with {expected_scale_bytes} bytes on "
+            f"{device}; got shape={tuple(fp8_scale_mma.shape)}, "
+            f"dtype={fp8_scale_mma.dtype}, device={fp8_scale_mma.device}"
+        )
+    _require_contiguous(fp8_scale_mma, name="fp8_scale_mma")
+    if fp8_scale_mma.data_ptr() % 4 != 0:
+        raise ValueError("fp8_scale_mma must be 4-byte aligned")
+    if overlaps(fp8_values, fp8_scale_mma):
+        raise ValueError("fp8_values and fp8_scale_mma must not alias")
+    for tensor in forbidden_tensors:
+        if tensor is not None and (
+            overlaps(fp8_values, tensor) or overlaps(fp8_scale_mma, tensor)
+        ):
+            raise ValueError(
+                "mHC MXFP8 output buffers must not alias inputs, outputs, or scratch"
+            )
+    return fp8_values, fp8_scale_mma
+
+
+def _run_finalize_or_mxfp8(
+    _state: "_MhcState",
+    *,
+    residual: torch.Tensor,
+    partials: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor,
+    y: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    pre_mix: torch.Tensor | None = None,
+    pre_out: torch.Tensor | None = None,
+    fp8_values: torch.Tensor | None = None,
+    fp8_scale_mma: torch.Tensor | None = None,
+    write_bf16: bool = True,
+    min_amax: float = 0.0,
+) -> None:
+    if fp8_values is not None and supports_fused_finalize_mxfp8(_state):
+        from . import _fused_tf32
+
+        assert norm_weight is not None and fp8_scale_mma is not None
+        ordinal = int(residual.device.index or 0)
+        prepared_mxfp8 = _fused_tf32.lookup_prepared_finalize_mxfp8(
+            ordinal=ordinal,
+            hidden=int(_state.query.hidden_size),
+            norm_dtype=norm_weight.dtype,
+            rms_eps=float(_state.query.rms_eps),
+            hc_eps=float(_state.query.hc_eps),
+            norm_eps=float(_state.query.norm_eps),
+            sinkhorn_iters=int(_state.query.sinkhorn_iters),
+            k_splits=int(_state.config.projection_k_splits),
+            write_bf16=bool(write_bf16),
+            min_amax=float(min_amax),
+        )
+        _fused_tf32.finalize_mxfp8(
+            residual=residual,
+            partials=partials,
+            scale=scale,
+            bias=bias,
+            y=y,
+            post=post,
+            comb=comb,
+            norm_weight=norm_weight,
+            fp8_values=fp8_values,
+            fp8_scale_mma=fp8_scale_mma,
+            pre_out=pre_out,
+            rms_eps=float(_state.query.rms_eps),
+            hc_eps=float(_state.query.hc_eps),
+            norm_eps=float(_state.query.norm_eps),
+            sinkhorn_iters=int(_state.query.sinkhorn_iters),
+            k_splits=int(_state.config.projection_k_splits),
+            write_bf16=bool(write_bf16),
+            min_amax=float(min_amax),
+            _prepared=prepared_mxfp8,
+        )
+        return
+
+    finalize_kwargs = dict(
+        residual=residual,
+        partials=partials,
+        scale=scale,
+        bias=bias,
+        y=y,
+        post=post,
+        comb=comb,
+        norm_weight=norm_weight,
+    )
+    if pre_mix is not None or pre_out is not None:
+        finalize_kwargs["pre_mix"] = pre_mix
+        finalize_kwargs["pre_out"] = pre_out
+    _state.launchers["finalize"](**finalize_kwargs)
+    if fp8_values is not None:
+        from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
+
+        assert fp8_scale_mma is not None
+        quantize_mxfp8_rows_cute(
+            y,
+            fp8_values,
+            None,
+            fp8_scale_mma,
+            expected_m=int(_state.query.max_tokens),
+            min_amax=float(min_amax),
+        )
 
 
 def _run_collapse_impl(
@@ -799,6 +976,10 @@ def _b12x_mhc_pre_impl(
     binding: B12XMHCBinding | None = None,
     pre_mix: torch.Tensor | None = None,
     pre_out: torch.Tensor | None = None,
+    fp8_values: torch.Tensor | None = None,
+    fp8_scale_mma: torch.Tensor | None = None,
+    write_bf16: bool = True,
+    min_amax: float = 0.0,
     _state: _MhcState,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _state.require(
@@ -987,6 +1168,31 @@ def _b12x_mhc_pre_impl(
     _require_contiguous(y_out, name="y_out")
     _require_contiguous(post_out, name="post_out")
     _require_contiguous(comb_out, name="comb_out")
+    fp8_values, fp8_scale_mma = _validate_mxfp8_outputs(
+        fp8_values,
+        fp8_scale_mma,
+        tokens=tokens,
+        hidden_size=hidden_size,
+        device=residual.device,
+        min_amax=min_amax,
+        forbidden_tensors=(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            norm_weight,
+            pre_mix,
+            pre_out,
+            partials,
+            residual_out,
+            y_out,
+            post_out,
+            comb_out,
+        ),
+    )
+    fp8_scale_mma_flat = (
+        None if fp8_scale_mma is None else fp8_scale_mma.reshape(-1)
+    )
 
     if tokens == 0:
         return residual_out, post_out, comb_out, y_out
@@ -1013,7 +1219,10 @@ def _b12x_mhc_pre_impl(
             )
             else 0
         )
+        if fp8_values is not None and chunk_m > 0:
+            chunk_m = (chunk_m // 128) * 128
         if chunk_m > 0 and tokens > chunk_m:
+            k_tiles = hidden_size // 128
             for st in range(0, tokens, chunk_m):
                 en = min(st + chunk_m, tokens)
                 chunk_partials = partials[: en - st]
@@ -1028,7 +1237,8 @@ def _b12x_mhc_pre_impl(
                 if _state.config.backend in ("tf32_tma", "tf32_gram_proj"):
                     partial_kwargs["norm_weight"] = norm_weight
                 _state.launchers["partial"](**partial_kwargs)
-                _state.launchers["finalize"](
+                _run_finalize_or_mxfp8(
+                    _state,
                     residual=residual_out[st:en],
                     partials=chunk_partials,
                     scale=hc_scale,
@@ -1039,6 +1249,16 @@ def _b12x_mhc_pre_impl(
                     norm_weight=norm_weight,
                     pre_mix=pre_mix[st:en],
                     pre_out=pre_out[st:en],
+                    fp8_values=None if fp8_values is None else fp8_values[st:en],
+                    fp8_scale_mma=None
+                    if fp8_scale_mma_flat is None
+                    else fp8_scale_mma_flat[
+                        (st // 128) * k_tiles * 512 : ((en + 127) // 128)
+                        * k_tiles
+                        * 512
+                    ],
+                    write_bf16=write_bf16,
+                    min_amax=min_amax,
                 )
         else:
             partial_kwargs = dict(
@@ -1052,7 +1272,8 @@ def _b12x_mhc_pre_impl(
             if _state.config.backend in ("tf32_tma", "tf32_gram_proj"):
                 partial_kwargs["norm_weight"] = norm_weight
             _state.launchers["partial"](**partial_kwargs)
-            _state.launchers["finalize"](
+            _run_finalize_or_mxfp8(
+                _state,
                 residual=residual_out,
                 partials=partials,
                 scale=hc_scale,
@@ -1063,6 +1284,10 @@ def _b12x_mhc_pre_impl(
                 norm_weight=norm_weight,
                 pre_mix=pre_mix,
                 pre_out=pre_out,
+                fp8_values=fp8_values,
+                fp8_scale_mma=fp8_scale_mma_flat,
+                write_bf16=write_bf16,
+                min_amax=min_amax,
             )
         return residual_out, post_out, comb_out, y_out
     if (
@@ -1087,7 +1312,10 @@ def _b12x_mhc_pre_impl(
             )
             else tokens
         )
+        if fp8_values is not None and chunk_m < tokens:
+            chunk_m = max(128, (chunk_m // 128) * 128)
         if tokens > chunk_m:
+            k_tiles = hidden_size // 128
             for st in range(0, tokens, chunk_m):
                 en = min(st + chunk_m, tokens)
                 chunk_partials = partials[: en - st]
@@ -1097,7 +1325,8 @@ def _b12x_mhc_pre_impl(
                     partials=chunk_partials,
                     out=residual_out[st:en],
                 )
-                _state.launchers["finalize"](
+                _run_finalize_or_mxfp8(
+                    _state,
                     residual=residual_out[st:en],
                     partials=chunk_partials,
                     scale=hc_scale,
@@ -1106,6 +1335,16 @@ def _b12x_mhc_pre_impl(
                     post=post_out[st:en],
                     comb=comb_out[st:en],
                     norm_weight=norm_weight,
+                    fp8_values=None if fp8_values is None else fp8_values[st:en],
+                    fp8_scale_mma=None
+                    if fp8_scale_mma_flat is None
+                    else fp8_scale_mma_flat[
+                        (st // 128) * k_tiles * 512 : ((en + 127) // 128)
+                        * k_tiles
+                        * 512
+                    ],
+                    write_bf16=write_bf16,
+                    min_amax=min_amax,
                 )
         else:
             _state.launchers["partial"](
@@ -1114,7 +1353,8 @@ def _b12x_mhc_pre_impl(
                 partials=partials,
                 out=residual_out,
             )
-            _state.launchers["finalize"](
+            _run_finalize_or_mxfp8(
+                _state,
                 residual=residual_out,
                 partials=partials,
                 scale=hc_scale,
@@ -1123,6 +1363,10 @@ def _b12x_mhc_pre_impl(
                 post=post_out,
                 comb=comb_out,
                 norm_weight=norm_weight,
+                fp8_values=fp8_values,
+                fp8_scale_mma=fp8_scale_mma_flat,
+                write_bf16=write_bf16,
+                min_amax=min_amax,
             )
         return residual_out, post_out, comb_out, y_out
 
@@ -1162,6 +1406,10 @@ def _b12x_mhc_post_pre_impl(
     binding: B12XMHCBinding | None = None,
     pre_mix: torch.Tensor | None = None,
     pre_out: torch.Tensor | None = None,
+    fp8_values: torch.Tensor | None = None,
+    fp8_scale_mma: torch.Tensor | None = None,
+    write_bf16: bool = True,
+    min_amax: float = 0.0,
     _state: _MhcState,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _state.require(
@@ -1387,6 +1635,50 @@ def _b12x_mhc_post_pre_impl(
     _require_contiguous(y_out, name="y_out")
     _require_contiguous(post_out, name="post_out")
     _require_contiguous(comb_out, name="comb_out")
+    if overlaps(residual_out, residual):
+        same_row_inplace = (
+            residual_out.data_ptr() == residual.data_ptr()
+            and residual_out.shape == residual.shape
+            and residual_out.dtype == residual.dtype
+        )
+        if not same_row_inplace:
+            raise ValueError(
+                "post_pre residual_out may only alias residual with identical pointer, shape, and dtype"
+            )
+        if not supports_inplace_post_pre(_state):
+            raise ValueError(
+                "in-place post_pre residual aliasing requires backend in "
+                f"{sorted(_INPLACE_POST_PRE_BACKENDS)}, got {_state.config.backend!r}"
+            )
+    fp8_values, fp8_scale_mma = _validate_mxfp8_outputs(
+        fp8_values,
+        fp8_scale_mma,
+        tokens=tokens,
+        hidden_size=hidden_size,
+        device=residual.device,
+        min_amax=min_amax,
+        forbidden_tensors=(
+            x,
+            residual,
+            prev_post,
+            prev_comb,
+            fn,
+            fn_bf16,
+            hc_scale,
+            hc_base,
+            norm_weight,
+            pre_mix,
+            pre_out,
+            partials,
+            residual_out,
+            y_out,
+            post_out,
+            comb_out,
+        ),
+    )
+    fp8_scale_mma_flat = (
+        None if fp8_scale_mma is None else fp8_scale_mma.reshape(-1)
+    )
 
     if tokens == 0:
         return residual_out, post_out, comb_out, y_out
@@ -1424,7 +1716,10 @@ def _b12x_mhc_post_pre_impl(
             )
             else 0
         )
+        if fp8_values is not None and chunk_m > 0:
+            chunk_m = (chunk_m // 128) * 128
         if chunk_m > 0 and tokens > chunk_m:
+            k_tiles = hidden_size // 128
             for st in range(0, tokens, chunk_m):
                 en = min(st + chunk_m, tokens)
                 chunk_partials = partials[: en - st]
@@ -1444,7 +1739,8 @@ def _b12x_mhc_post_pre_impl(
                 if _state.config.backend == "tf32_tma":
                     partial_kwargs["norm_weight"] = norm_weight
                 _state.launchers["partial"](**partial_kwargs)
-                _state.launchers["finalize"](
+                _run_finalize_or_mxfp8(
+                    _state,
                     residual=residual_out[st:en],
                     partials=chunk_partials,
                     scale=hc_scale,
@@ -1455,6 +1751,16 @@ def _b12x_mhc_post_pre_impl(
                     norm_weight=norm_weight,
                     pre_mix=pre_mix[st:en],
                     pre_out=pre_out[st:en],
+                    fp8_values=None if fp8_values is None else fp8_values[st:en],
+                    fp8_scale_mma=None
+                    if fp8_scale_mma_flat is None
+                    else fp8_scale_mma_flat[
+                        (st // 128) * k_tiles * 512 : ((en + 127) // 128)
+                        * k_tiles
+                        * 512
+                    ],
+                    write_bf16=write_bf16,
+                    min_amax=min_amax,
                 )
         else:
             partial_kwargs = dict(
@@ -1473,7 +1779,8 @@ def _b12x_mhc_post_pre_impl(
             if _state.config.backend == "tf32_tma":
                 partial_kwargs["norm_weight"] = norm_weight
             _state.launchers["partial"](**partial_kwargs)
-            _state.launchers["finalize"](
+            _run_finalize_or_mxfp8(
+                _state,
                 residual=residual_out,
                 partials=partials,
                 scale=hc_scale,
@@ -1484,6 +1791,10 @@ def _b12x_mhc_post_pre_impl(
                 norm_weight=norm_weight,
                 pre_mix=pre_mix,
                 pre_out=pre_out,
+                fp8_values=fp8_values,
+                fp8_scale_mma=fp8_scale_mma_flat,
+                write_bf16=write_bf16,
+                min_amax=min_amax,
             )
         return residual_out, post_out, comb_out, y_out
     if (
@@ -1508,7 +1819,10 @@ def _b12x_mhc_post_pre_impl(
             )
             else tokens
         )
+        if fp8_values is not None and chunk_m < tokens:
+            chunk_m = max(128, (chunk_m // 128) * 128)
         if tokens > chunk_m:
+            k_tiles = hidden_size // 128
             for st in range(0, tokens, chunk_m):
                 en = min(st + chunk_m, tokens)
                 chunk_partials = partials[: en - st]
@@ -1522,7 +1836,8 @@ def _b12x_mhc_post_pre_impl(
                     partials=chunk_partials,
                     out=residual_out[st:en],
                 )
-                _state.launchers["finalize"](
+                _run_finalize_or_mxfp8(
+                    _state,
                     residual=residual_out[st:en],
                     partials=chunk_partials,
                     scale=hc_scale,
@@ -1531,6 +1846,16 @@ def _b12x_mhc_post_pre_impl(
                     post=post_out[st:en],
                     comb=comb_out[st:en],
                     norm_weight=norm_weight,
+                    fp8_values=None if fp8_values is None else fp8_values[st:en],
+                    fp8_scale_mma=None
+                    if fp8_scale_mma_flat is None
+                    else fp8_scale_mma_flat[
+                        (st // 128) * k_tiles * 512 : ((en + 127) // 128)
+                        * k_tiles
+                        * 512
+                    ],
+                    write_bf16=write_bf16,
+                    min_amax=min_amax,
                 )
         else:
             _state.launchers["partial"](
@@ -1543,7 +1868,8 @@ def _b12x_mhc_post_pre_impl(
                 partials=partials,
                 out=residual_out,
             )
-            _state.launchers["finalize"](
+            _run_finalize_or_mxfp8(
+                _state,
                 residual=residual_out,
                 partials=partials,
                 scale=hc_scale,
@@ -1552,6 +1878,10 @@ def _b12x_mhc_post_pre_impl(
                 post=post_out,
                 comb=comb_out,
                 norm_weight=norm_weight,
+                fp8_values=fp8_values,
+                fp8_scale_mma=fp8_scale_mma_flat,
+                write_bf16=write_bf16,
+                min_amax=min_amax,
             )
         return residual_out, post_out, comb_out, y_out
 
@@ -2189,4 +2519,10 @@ __all__ = [
     "b12x_mhc_pre",
     "b12x_mhc_post_pre",
     "run_collapse",
+    "supports_fused_finalize_mxfp8",
+    "supports_inplace_post_pre",
 ]
+
+# Register all mHC custom_ops in _ops at import time so Inductor compile workers
+# always observe every b12x::mhc_* schema without lazy import races.
+from . import _ops as _mhc_ops  # noqa: E402, F401

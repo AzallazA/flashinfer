@@ -1385,9 +1385,12 @@ def _fused_moe_pdl_key(
 ):
     del weight_payload, scale_counts
     from . import _impl
+    from b12x._lib.quant.csf_inline import csf_inline_branchless_enabled
+    from b12x.moe._shared.kernels._w4a8_mma import w4a8_ldsm_warp_fence_enabled
     from b12x.moe._shared.kernels.w4a8_phase1 import (
         w4a8_a_evict_last_enabled,
         w4a8_hoist_shifts_enabled,
+        w4a8_k128_bid_enabled,
         w4a8_l2_multitile_enabled,
         w4a8_mma_side_effects_enabled,
         w4a8_n256_tma_enabled,
@@ -1398,6 +1401,7 @@ def _fused_moe_pdl_key(
         w4a8_pdl_enabled,
         w4a8_preload_full_enabled,
         w4a8_tm64_ldmatrix_enabled,
+        w4a8_tma_intermediate_enabled,
         w4a8_warp_spec_enabled,
     )
     from b12x.moe._shared.kernels.w4a8_phase2 import (
@@ -1405,9 +1409,10 @@ def _fused_moe_pdl_key(
         w4a8_p2_l2_multitile_enabled,
     )
 
+    qdict = dict(query_payload)
     is_w4a8_dynamic = (
         dict(config_payload).get("backend") == "dynamic"
-        and dict(query_payload).get("quant_mode") == "w4a8_mx"
+        and qdict.get("quant_mode") == "w4a8_mx"
     )
     base = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
@@ -1426,7 +1431,7 @@ def _fused_moe_pdl_key(
         _impl.moe_asym_csf_phase2_enabled(),
     )
     if is_w4a8_dynamic:
-        return base + (
+        extra = (
             (
                 "w308_w4a8",
                 w4a8_mma_side_effects_enabled(),
@@ -1434,6 +1439,18 @@ def _fused_moe_pdl_key(
                 w4a8_p1_small_m_splitk_enabled(),
             ),
         )
+        if int(qdict.get("num_tokens", 0)) >= 128:
+            extra = extra + (
+                (
+                    "w309_w4a8",
+                    w4a8_ldsm_warp_fence_enabled(),
+                    w4a8_tma_intermediate_enabled(),
+                    w4a8_k128_bid_enabled(),
+                    csf_inline_branchless_enabled(),
+                    _impl.prequant_lpt_buckets_enabled(),
+                ),
+            )
+        return base + extra
     return base
 
 
@@ -1442,9 +1459,12 @@ def _fused_moe_split_phase_key(
 ):
     del weight_payload
     from . import _impl
+    from b12x._lib.quant.csf_inline import csf_inline_branchless_enabled
+    from b12x.moe._shared.kernels._w4a8_mma import w4a8_ldsm_warp_fence_enabled
     from b12x.moe._shared.kernels.w4a8_phase1 import (
         w4a8_a_evict_last_enabled,
         w4a8_hoist_shifts_enabled,
+        w4a8_k128_bid_enabled,
         w4a8_l2_multitile_enabled,
         w4a8_mma_side_effects_enabled,
         w4a8_n256_tma_enabled,
@@ -1455,6 +1475,7 @@ def _fused_moe_split_phase_key(
         w4a8_pdl_enabled,
         w4a8_preload_full_enabled,
         w4a8_tm64_ldmatrix_enabled,
+        w4a8_tma_intermediate_enabled,
         w4a8_warp_spec_enabled,
     )
     from b12x.moe._shared.kernels.w4a8_phase2 import (
@@ -1462,9 +1483,10 @@ def _fused_moe_split_phase_key(
         w4a8_p2_l2_multitile_enabled,
     )
 
+    qdict = dict(query_payload)
     is_w4a8_dynamic = (
         dict(config_payload).get("backend") == "dynamic"
-        and dict(query_payload).get("quant_mode") == "w4a8_mx"
+        and qdict.get("quant_mode") == "w4a8_mx"
     )
     base = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
@@ -1483,7 +1505,7 @@ def _fused_moe_split_phase_key(
         _impl.moe_asym_csf_phase2_enabled(),
     )
     if is_w4a8_dynamic:
-        return base + (
+        extra = (
             (
                 "w308_w4a8",
                 w4a8_mma_side_effects_enabled(),
@@ -1491,6 +1513,18 @@ def _fused_moe_split_phase_key(
                 w4a8_p1_small_m_splitk_enabled(),
             ),
         )
+        if int(qdict.get("num_tokens", 0)) >= 128:
+            extra = extra + (
+                (
+                    "w309_w4a8",
+                    w4a8_ldsm_warp_fence_enabled(),
+                    w4a8_tma_intermediate_enabled(),
+                    w4a8_k128_bid_enabled(),
+                    csf_inline_branchless_enabled(),
+                    _impl.prequant_lpt_buckets_enabled(),
+                ),
+            )
+        return base + extra
     return base
 
 
@@ -2517,7 +2551,19 @@ def compile_dynamic_route_plan(payload, ordinal):
         )
 
 
-@program_cache(scope="preparation")
+def _route_topk_context_key(query_payload, ordinal):
+    del ordinal
+    from b12x.moe._shared.routing import (
+        _CUTE_ROUTE_MIN_TOKENS,
+        cute_route_topk_enabled,
+    )
+
+    if int(dict(query_payload).get("num_tokens", 0)) >= _CUTE_ROUTE_MIN_TOKENS:
+        return ("w309_cute_route", cute_route_topk_enabled())
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_route_topk_context_key)
 def compile_route_topk(query_payload, ordinal):
     """Compile the exact Triton route program from immutable ABI metadata."""
     import triton

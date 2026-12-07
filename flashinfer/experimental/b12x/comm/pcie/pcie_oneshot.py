@@ -55,11 +55,33 @@ _ONESHOT_WIDE_EXEMPT_PACKS_ENV = "B12X_PCIE_ONESHOT_WIDE_EXEMPT_PACKS"
 _ONESHOT_WIDE_EXEMPT_DEFAULT_PACKS = 262_144  # 4 MiB: exempt wide-M prefill (>=4 MiB) from decode CTA cap
 _ONESHOT_TRIMMED_WIDE_GX_ENV = "B12X_PCIE_TRIMMED_WIDE_GX"
 _ONESHOT_TRIMMED_WIDE_BLOCKS_ENV = "B12X_PCIE_TRIMMED_WIDE_BLOCKS"
+_ONESHOT_WIDE_BX512_ENV = "B12X_PCIE_ONESHOT_WIDE_BX512"
 _TRIMMED_WIDE_MIN_PACKS = 65_536  # 1 MiB (> M=64 decode 40,960 packs; covers 128-row 1.25 MiB suffix)
 _TRIMMED_WIDE_MIN_BLOCKS = 24
 _TRIMMED_WIDE_DEFAULT_BLOCKS = 32
 _TRIMMED_WIDE_GRIDS = (24, 32, 36)
 _SINGLE_CHANNEL_ID = "__single__"
+
+
+def pcie_oneshot_wide_bx512_enabled() -> bool:
+    """Return True when wide oneshot payloads (>= 65,536 packs / 1 MiB) unify bx=512 (PF30.9-1H).
+
+    Strictly gated to ``size_packs >= _TRIMMED_WIDE_MIN_PACKS`` (65,536 packs = 1 MiB)
+    so decode ``M <= 64`` (<= 40,960 packs) is 100% untouched.
+    """
+    raw = os.getenv(_ONESHOT_WIDE_BX512_ENV, "1").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"unrecognized {_ONESHOT_WIDE_BX512_ENV} value: {raw!r}")
+
+
+def pcie_oneshot_wide_threads(size_packs: int, default_threads: int) -> int:
+    """Return 512 for wide payloads (>= 65,536 packs) when PF30.9-1H is enabled, else ``default_threads``."""
+    if int(size_packs) >= _TRIMMED_WIDE_MIN_PACKS and pcie_oneshot_wide_bx512_enabled():
+        return 512
+    return int(default_threads)
 
 
 def pcie_oneshot_trimmed_wide_gx_enabled() -> bool:
@@ -1755,7 +1777,15 @@ class _CuTeOneshotBackend:
     ) -> tuple[int, int]:
         # Longer payloads need enough outstanding peer loads to fill PCIe.
         bulk = size_packs >= 2048
-        threads = int(os.getenv("B12X_PCIE_ONESHOT_THREADS", "512" if bulk else "256"))
+        if (
+            size_packs >= _TRIMMED_WIDE_MIN_PACKS
+            and pcie_oneshot_wide_bx512_enabled()
+        ):
+            threads = 512
+        else:
+            threads = int(
+                os.getenv("B12X_PCIE_ONESHOT_THREADS", "512" if bulk else "256")
+            )
         threads = min(512, max(64, (threads // 32) * 32))
         if pcie_oneshot_is_trimmed_wide(size_packs, has_live_rows=has_live_rows):
             return threads, pcie_oneshot_trimmed_wide_blocks(
@@ -1817,6 +1847,7 @@ class _CuTeOneshotBackend:
         inp: torch.Tensor,
         *,
         graph_channel: bool = False,
+        has_live_rows: bool = False,
     ) -> tuple[str, int, int]:
         """Select a plain all-reduce transport and its launch geometry."""
 
@@ -1833,7 +1864,11 @@ class _CuTeOneshotBackend:
                 "simple": "tp2_remote_push_simple",
             }[mode]
             return transport, threads, blocks
-        threads, blocks = cls._launch_geometry(inp.numel() * inp.element_size() // 16)
+        size_packs = inp.numel() * inp.element_size() // 16
+        threads, blocks = cls._launch_geometry(
+            size_packs,
+            has_live_rows=has_live_rows,
+        )
         nbytes = inp.numel() * inp.element_size()
         if (
             graph_channel
@@ -1849,7 +1884,8 @@ class _CuTeOneshotBackend:
             transport = tp4_bf16_transport(
                 nbytes, payload_ready=True, twoshot_available=False
             )
-            return transport, 256, min(16, pcie_oneshot_block_limit())
+            tp4_threads = pcie_oneshot_wide_threads(size_packs, 256)
+            return transport, tp4_threads, min(16, pcie_oneshot_block_limit())
         return "pull", threads, blocks
 
     @classmethod
@@ -1857,6 +1893,8 @@ class _CuTeOneshotBackend:
         cls,
         state: _CuTeOneshotState,
         inp: torch.Tensor,
+        *,
+        has_live_rows: bool = False,
     ) -> _PlainGraphLaunchPlan:
         """Create the immutable launch contract admitted before graph capture."""
 
@@ -1864,6 +1902,7 @@ class _CuTeOneshotBackend:
             state,
             inp,
             graph_channel=True,
+            has_live_rows=has_live_rows,
         )
         slot_ptrs = (0, 0, 0, 0)
         if state.world_size == 2 and state.plain_remote_push_region_packs > 0:
@@ -3366,9 +3405,12 @@ class PCIeOneshotAllReduce:
         self_device = self.device
         state = self._ext._state(self._ptr)
         if query.surface.endswith(".all_reduce"):
+            has_live_rows = bool(query.call.get("has_live_rows", False))
             metadata = _MetadataInput(setup)
             state.plain_graph_plans[self._ext._plain_graph_plan_key(metadata)] = (
-                self._ext._plain_graph_plan(state, metadata)
+                self._ext._plain_graph_plan(
+                    state, metadata, has_live_rows=has_live_rows
+                )
             )
 
     def _prepare_prepared_surface(self, query, inp: torch.Tensor) -> None:
@@ -3399,8 +3441,9 @@ class PCIeOneshotAllReduce:
         ):
             raise ValueError("registered graph input is absent from the native runtime")
         if query.surface.endswith(".all_reduce"):
+            has_live_rows = bool(query.call.get("has_live_rows", False))
             state.plain_graph_plans[self._ext._plain_graph_plan_key(inp)] = (
-                self._ext._plain_graph_plan(state, inp)
+                self._ext._plain_graph_plan(state, inp, has_live_rows=has_live_rows)
             )
 
     def _prepared_launcher(self, launchers, inp: torch.Tensor):

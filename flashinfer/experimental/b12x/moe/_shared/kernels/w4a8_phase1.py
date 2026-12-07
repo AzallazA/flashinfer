@@ -59,8 +59,11 @@ from b12x._lib.intrinsics.mma import (
 )
 from b12x.moe._shared.kernels._w4a8_mma import (
     mxfp8_mma_m16n16k32_gate_up_e2m1,
+    w4a8_ldsm_warp_fence_enabled,
     w4a8_mma_side_effects_enabled,
+    w4a8_warp_sched_fence,
 )
+from b12x._lib.quant.csf_inline import csf_inline_branchless_enabled
 from b12x._lib.intrinsics.atomics import (
     atomic_add_global_i32,
     ld_shared_bf16_to_f32,
@@ -264,6 +267,36 @@ def w4a8_p1_small_m_splitk_enabled() -> bool:
     )
 
 
+def w4a8_tma_intermediate_enabled() -> bool:
+    """Write ``intermediate_u32`` K64-tile-major pre-swizzled for 1D TMA in P2 (PF30.9-2B).
+
+    Guarded by ``B12X_W4A8_TMA_INTERMEDIATE`` (default ``"1"``). Strictly active
+    only when ``source_tile_m == 128``, ``rows_capacity % 128 == 0``,
+    ``not deterministic_output``, and ``use_tma_b`` is enabled (0 B extra VRAM).
+    """
+    return os.getenv("B12X_W4A8_TMA_INTERMEDIATE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def w4a8_k128_bid_enabled() -> bool:
+    """Unroll K64 loop by 2 on ``compute_m == 128`` to use native ``bid_a/bid_b in {0..3}`` (PF30.9-2C).
+
+    Guarded by ``B12X_W4A8_K128_BID`` (default ``"1"``). Eliminates per-K64
+    scale-word right shifts and extra shifted scale registers while keeping
+    smaller ``compute_m < 128`` specializations compact for I-cache safety.
+    """
+    return os.getenv("B12X_W4A8_K128_BID", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 class W4A8MaterializedPhase1Kernel:
     """Compute one FC1 compute chunk of each published source tile per task."""
 
@@ -300,6 +333,10 @@ class W4A8MaterializedPhase1Kernel:
         warp_spec: bool | None = None,
         ldmatrix_fused_mma: bool | None = None,
         mma_side_effects: bool | None = None,
+        ldsm_warp_fence: bool | None = None,
+        tma_intermediate: bool | None = None,
+        k128_bid: bool | None = None,
+        csf_inline_branchless: bool | None = None,
         tm64_ldmatrix: bool | None = None,
         small_m_splitk: bool | None = None,
         use_pdl: bool = False,
@@ -382,6 +419,43 @@ class W4A8MaterializedPhase1Kernel:
         )
         self.ldmatrix_fused_mma = bool(
             eff_ldmatrix_fused_mma and self.fast_m128_src
+        )
+        eff_ldsm_warp_fence = (
+            w4a8_ldsm_warp_fence_enabled()
+            if ldsm_warp_fence is None
+            else bool(ldsm_warp_fence)
+        )
+        self.ldsm_warp_fence = bool(
+            eff_ldsm_warp_fence and self.ldmatrix_fused_mma
+        )
+        eff_tma_intermediate = (
+            w4a8_tma_intermediate_enabled()
+            if tma_intermediate is None
+            else bool(tma_intermediate)
+        )
+        self.tma_intermediate = bool(
+            eff_tma_intermediate
+            and source_tile_m == 128
+            and not deterministic_output
+            and trellis_bits is None
+            and self.use_tma_b
+        )
+        eff_k128_bid = (
+            w4a8_k128_bid_enabled() if k128_bid is None else bool(k128_bid)
+        )
+        self.k128_bid = bool(
+            eff_k128_bid
+            and source_tile_m == 128
+            and trellis_bits is None
+            and self.fast_m128_src
+        )
+        eff_csf_branchless = (
+            csf_inline_branchless_enabled()
+            if csf_inline_branchless is None
+            else bool(csf_inline_branchless)
+        )
+        self.csf_inline_branchless = bool(
+            eff_csf_branchless and source_tile_m == 128
         )
         if source_tile_m == 16:
             self.tile_m = 16
@@ -544,6 +618,10 @@ class W4A8MaterializedPhase1Kernel:
             self.warp_spec,
             self.ldmatrix_fused_mma,
             self.mma_side_effects,
+            self.ldsm_warp_fence,
+            self.tma_intermediate,
+            self.k128_bid,
+            self.csf_inline_branchless if self.csf_inline else False,
             self.tm64_ldmatrix,
             self.small_m_splitk,
             self.epi_row_stride,
@@ -652,6 +730,7 @@ class W4A8MaterializedPhase1Kernel:
         tid: Int32,
         mbar_u32=None,
         l2_policy=None,
+        assume_tid0: cutlass.Constexpr[bool] = False,
     ):
         # Prepared weights are [K32, N32-chunk, lane, n8-in-chunk].  Select
         # two K32 blocks and one tile_n part from the enclosing N256xK128 tile.
@@ -663,7 +742,27 @@ class W4A8MaterializedPhase1Kernel:
             assert self.tile_n in (64, 128)
             chunk_bytes = self.tile_n * 16
             half_words = self.tile_n * 4
-            if tid == Int32(0):
+            if cutlass.const_expr(assume_tid0):
+                src_word_k0 = (
+                    tile_word_base
+                    + Int64(k_half * Int32(2048))
+                    + Int64(packed_half * Int32(half_words))
+                )
+                cp_async_bulk_g2s_mbar_l2hint(
+                    dst_base,
+                    get_ptr_as_int64(weights, src_word_k0),
+                    Int32(chunk_bytes),
+                    mbar_u32,
+                    l2_policy,
+                )
+                cp_async_bulk_g2s_mbar_l2hint(
+                    dst_base + Int32(chunk_bytes),
+                    get_ptr_as_int64(weights, src_word_k0 + Int64(1024)),
+                    Int32(chunk_bytes),
+                    mbar_u32,
+                    l2_policy,
+                )
+            elif tid == Int32(0):
                 src_word_k0 = (
                     tile_word_base
                     + Int64(k_half * Int32(2048))
@@ -748,6 +847,7 @@ class W4A8MaterializedPhase1Kernel:
         tid: Int32,
         mbar_u32=None,
         l2_policy=None,
+        assume_tid0: cutlass.Constexpr[bool] = False,
     ):
         logical_n = intermediate_tiles * Int32(128)
         if cutlass.const_expr(self.n64_tail):
@@ -767,7 +867,32 @@ class W4A8MaterializedPhase1Kernel:
                 # contiguously in both global and shared memory (16B-aligned).
                 # Using 1D TMA bulk copy restores .L2::evict_first on SM120 without
                 # triggering the per-thread LDGSTS odd-UR descriptor ptxas bug.
-                if tid == Int32(0):
+                if cutlass.const_expr(assume_tid0):
+                    k32_stride = (n_rows // Int32(32)) * Int32(128)
+                    n64_source_word_k0 = (
+                        Int64(expert_idx) * Int64(expert_words)
+                        + Int64(projection) * Int64(projection_words)
+                        + Int64(tile_base)
+                        + Int64(k64_slice * Int32(2) * k32_stride)
+                        + Int64(packed_half * Int32(256))
+                    )
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst_base,
+                        get_ptr_as_int64(weights, n64_source_word_k0),
+                        Int32(1024),
+                        mbar_u32,
+                        l2_policy,
+                    )
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst_base + Int32(1024),
+                        get_ptr_as_int64(
+                            weights, n64_source_word_k0 + Int64(k32_stride)
+                        ),
+                        Int32(1024),
+                        mbar_u32,
+                        l2_policy,
+                    )
+                elif tid == Int32(0):
                     k32_stride = (n_rows // Int32(32)) * Int32(128)
                     n64_source_word_k0 = (
                         Int64(expert_idx) * Int64(expert_words)
@@ -822,7 +947,21 @@ class W4A8MaterializedPhase1Kernel:
                 # When N % 128 == 0 (not n64_tail), every N128 tile has 4 N32
                 # chunks so kb=0 and kb=1 span 2 * 4 * 32 * 16 B == 4096 B
                 # contiguously in both global and shared memory.
-                if tid == Int32(0):
+                if cutlass.const_expr(assume_tid0):
+                    source_word_k0 = (
+                        Int64(expert_idx) * Int64(expert_words)
+                        + Int64(projection) * Int64(projection_words)
+                        + Int64(tile_base)
+                        + Int64(k64_slice * Int32(1024))
+                    )
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        dst_base,
+                        get_ptr_as_int64(weights, source_word_k0),
+                        Int32(4096),
+                        mbar_u32,
+                        l2_policy,
+                    )
+                elif tid == Int32(0):
                     source_word_k0 = (
                         Int64(expert_idx) * Int64(expert_words)
                         + Int64(projection) * Int64(projection_words)
@@ -996,6 +1135,7 @@ class W4A8MaterializedPhase1Kernel:
         l2_policy=None,
         stage_a_sfb_only: cutlass.Constexpr[bool] = False,
         stage_b_only: cutlass.Constexpr[bool] = False,
+        k_half_const: cutlass.Constexpr = None,
     ):
         stage_rows = self.tile_m if cutlass.const_expr(stage_m == 0) else stage_m
         if cutlass.const_expr(stage_idx is not None):
@@ -1017,7 +1157,11 @@ class W4A8MaterializedPhase1Kernel:
         )
         words_per_token = a_row_stride_words
         k128_slice = k64_slice >> Int32(1)
-        k_half = k64_slice & Int32(1)
+        k_half = (
+            Int32(k_half_const)
+            if cutlass.const_expr(k_half_const is not None)
+            else (k64_slice & Int32(1))
+        )
 
         if cutlass.const_expr(not stage_b_only):
             # Gather the shared input representation through the published route
@@ -1066,32 +1210,33 @@ class W4A8MaterializedPhase1Kernel:
                     else:
                         cp_async4_shared_global(dst_a, src_a)
 
-            stage_sfa = cutlass.Boolean(True)
-            if cutlass.const_expr(self.fast_m128_src):
-                stage_sfa = k_half == Int32(0)
-            if stage_sfa and tid < Int32(stage_rows):
-                if cutlass.const_expr(self.use_tok_smem):
-                    tok = ld_shared_u32(tok_smem_base + (tid << Int32(2))).to(Int32)
-                else:
-                    tok = Int32(0)
-                    if tid < valid_rows:
-                        tok = token_map[physical_row_base + tid].to(Int32)
-                        if cutlass.const_expr(self.deterministic_output):
-                            tok = tok // Int32(self.num_topk)
-                sf_src = Int64(tok) * Int64(sfa_row_stride_bytes) + Int64(
-                    k128_slice
-                ) * Int64(4)
-                if cutlass.const_expr(self.tile_m == 16 and not self.w4a8_trellis):
-                    cp_async_u32_shared_global_zfill(
-                        sfa_base + (tid << Int32(2)),
-                        get_ptr_as_int64(scale_storage, sf_src),
-                        Int32(tid < valid_rows),
-                    )
-                else:
-                    cp_async_u32_shared_global(
-                        sfa_base + (tid << Int32(2)),
-                        get_ptr_as_int64(scale_storage, sf_src),
-                    )
+            if cutlass.const_expr(not (self.fast_m128_src and k_half_const == 1)):
+                stage_sfa = cutlass.Boolean(True)
+                if cutlass.const_expr(self.fast_m128_src and k_half_const is None):
+                    stage_sfa = k_half == Int32(0)
+                if stage_sfa and tid < Int32(stage_rows):
+                    if cutlass.const_expr(self.use_tok_smem):
+                        tok = ld_shared_u32(tok_smem_base + (tid << Int32(2))).to(Int32)
+                    else:
+                        tok = Int32(0)
+                        if tid < valid_rows:
+                            tok = token_map[physical_row_base + tid].to(Int32)
+                            if cutlass.const_expr(self.deterministic_output):
+                                tok = tok // Int32(self.num_topk)
+                    sf_src = Int64(tok) * Int64(sfa_row_stride_bytes) + Int64(
+                        k128_slice
+                    ) * Int64(4)
+                    if cutlass.const_expr(self.tile_m == 16 and not self.w4a8_trellis):
+                        cp_async_u32_shared_global_zfill(
+                            sfa_base + (tid << Int32(2)),
+                            get_ptr_as_int64(scale_storage, sf_src),
+                            Int32(tid < valid_rows),
+                        )
+                    else:
+                        cp_async_u32_shared_global(
+                            sfa_base + (tid << Int32(2)),
+                            get_ptr_as_int64(scale_storage, sf_src),
+                        )
 
         input_k128_count = input_k128_tiles
 
@@ -1148,41 +1293,89 @@ class W4A8MaterializedPhase1Kernel:
         elif cutlass.const_expr(self.n64_repacked):
             total_k32 = input_k128_tiles * Int32(4)
             if cutlass.const_expr(not stage_a_sfb_only):
-                mbar_u32 = None
-                if cutlass.const_expr(self.use_tma_b):
+                if cutlass.const_expr(
+                    self.use_tma_b and (self.tile_n == 64 or not self.n64_tail)
+                ):
                     mbar_u32 = smem_base + Int32(self.mbar_offset) + stage * Int32(8)
                     if tid == Int32(0):
                         cute.arch.mbarrier_arrive_and_expect_tx(
                             mbar_base + stage, Int32(2 * self.b_payload_bytes)
                         )
-                self._stage_n64_b_k64(
-                    w13_rp,
-                    gate_b_base,
-                    expert_idx,
-                    Int32(1),
-                    output_tile,
-                    k64_slice,
-                    intermediate_tiles,
-                    total_k32,
-                    tid,
-                    mbar_u32,
-                    l2_policy,
-                )
-                self._stage_n64_b_k64(
-                    w13_rp,
-                    up_b_base,
-                    expert_idx,
-                    Int32(0),
-                    output_tile,
-                    k64_slice,
-                    intermediate_tiles,
-                    total_k32,
-                    tid,
-                    mbar_u32,
-                    l2_policy,
-                )
-            if cutlass.const_expr(not stage_b_only):
-                if (not self.csf_inline and not self.fast_m128_src) or k_half == Int32(0):
+                        self._stage_n64_b_k64(
+                            w13_rp,
+                            gate_b_base,
+                            expert_idx,
+                            Int32(1),
+                            output_tile,
+                            k64_slice,
+                            intermediate_tiles,
+                            total_k32,
+                            tid,
+                            mbar_u32,
+                            l2_policy,
+                            assume_tid0=True,
+                        )
+                        self._stage_n64_b_k64(
+                            w13_rp,
+                            up_b_base,
+                            expert_idx,
+                            Int32(0),
+                            output_tile,
+                            k64_slice,
+                            intermediate_tiles,
+                            total_k32,
+                            tid,
+                            mbar_u32,
+                            l2_policy,
+                            assume_tid0=True,
+                        )
+                else:
+                    mbar_u32 = None
+                    if cutlass.const_expr(self.use_tma_b):
+                        mbar_u32 = (
+                            smem_base + Int32(self.mbar_offset) + stage * Int32(8)
+                        )
+                        if tid == Int32(0):
+                            cute.arch.mbarrier_arrive_and_expect_tx(
+                                mbar_base + stage, Int32(2 * self.b_payload_bytes)
+                            )
+                    self._stage_n64_b_k64(
+                        w13_rp,
+                        gate_b_base,
+                        expert_idx,
+                        Int32(1),
+                        output_tile,
+                        k64_slice,
+                        intermediate_tiles,
+                        total_k32,
+                        tid,
+                        mbar_u32,
+                        l2_policy,
+                    )
+                    self._stage_n64_b_k64(
+                        w13_rp,
+                        up_b_base,
+                        expert_idx,
+                        Int32(0),
+                        output_tile,
+                        k64_slice,
+                        intermediate_tiles,
+                        total_k32,
+                        tid,
+                        mbar_u32,
+                        l2_policy,
+                    )
+            if cutlass.const_expr(
+                not stage_b_only
+                and not ((self.csf_inline or self.fast_m128_src) and k_half_const == 1)
+            ):
+                if (
+                    cutlass.const_expr(
+                        (not self.csf_inline and not self.fast_m128_src)
+                        or k_half_const == 0
+                    )
+                    or k_half == Int32(0)
+                ):
                     if cutlass.const_expr(self.csf_inline):
                         # Warp 0 stages gate (section=1) and warp 1 stages up (section=0)
                         # in a single unified path so stage_compact_1bit is emitted once.
@@ -1205,7 +1398,8 @@ class W4A8MaterializedPhase1Kernel:
                                 tid & Int32(31),
                                 (Int32(1) - is_up, physical_tile, k128_slice),
                                 bounds_smem=gate_bounds_smem
-                                + is_up * Int32(self.csf_reader.compact_1bit_bounds_bytes),
+                                + is_up
+                                * Int32(self.csf_reader.compact_1bit_bounds_bytes),
                                 half_idx=half_arg,
                             )
                     else:
@@ -1233,36 +1427,62 @@ class W4A8MaterializedPhase1Kernel:
                         )
         else:
             if cutlass.const_expr(not stage_a_sfb_only):
-                mbar_u32 = None
                 if cutlass.const_expr(self.use_tma_b):
+                    # PF30.9-2B: merge expect_tx + gate/up TMA copies into 1 tid==0 block.
                     mbar_u32 = smem_base + Int32(self.mbar_offset) + stage * Int32(8)
                     if tid == Int32(0):
                         cute.arch.mbarrier_arrive_and_expect_tx(
                             mbar_base + stage, Int32(2 * self.b_payload_bytes)
                         )
-                self._stage_b_half_k64(
-                    w13_rp,
-                    gate_b_base,
-                    Int64(gate_tile_idx) * Int64(4096),
-                    gate_packed_half,
-                    k_half,
-                    tid,
-                    mbar_u32,
-                    l2_policy,
-                )
-                self._stage_b_half_k64(
-                    w13_rp,
-                    up_b_base,
-                    Int64(up_tile) * Int64(4096),
-                    up_packed_half,
-                    k_half,
-                    tid,
-                    mbar_u32,
-                    l2_policy,
-                )
-            if cutlass.const_expr(not stage_b_only):
+                        self._stage_b_half_k64(
+                            w13_rp,
+                            gate_b_base,
+                            Int64(gate_tile_idx) * Int64(4096),
+                            gate_packed_half,
+                            k_half,
+                            tid,
+                            mbar_u32,
+                            l2_policy,
+                            assume_tid0=True,
+                        )
+                        self._stage_b_half_k64(
+                            w13_rp,
+                            up_b_base,
+                            Int64(up_tile) * Int64(4096),
+                            up_packed_half,
+                            k_half,
+                            tid,
+                            mbar_u32,
+                            l2_policy,
+                            assume_tid0=True,
+                        )
+                else:
+                    self._stage_b_half_k64(
+                        w13_rp,
+                        gate_b_base,
+                        Int64(gate_tile_idx) * Int64(4096),
+                        gate_packed_half,
+                        k_half,
+                        tid,
+                        None,
+                        l2_policy,
+                    )
+                    self._stage_b_half_k64(
+                        w13_rp,
+                        up_b_base,
+                        Int64(up_tile) * Int64(4096),
+                        up_packed_half,
+                        k_half,
+                        tid,
+                        None,
+                        l2_policy,
+                    )
+            if cutlass.const_expr(
+                not stage_b_only
+                and not ((self.csf_inline or self.fast_m128_src) and k_half_const == 1)
+            ):
                 if cutlass.const_expr(self.csf_inline):
-                    if k_half == Int32(0):
+                    if cutlass.const_expr(k_half_const == 0) or k_half == Int32(0):
                         if tid < Int32(64):
                             is_up = tid >> Int32(5)
                             physical_tile = (
@@ -1282,10 +1502,14 @@ class W4A8MaterializedPhase1Kernel:
                                 tid & Int32(31),
                                 (Int32(1) - is_up, physical_tile, k128_slice),
                                 bounds_smem=gate_bounds_smem
-                                + is_up * Int32(self.csf_reader.compact_1bit_bounds_bytes),
+                                + is_up
+                                * Int32(self.csf_reader.compact_1bit_bounds_bytes),
                                 half_idx=half_arg,
                             )
-                elif not self.fast_m128_src or k_half == Int32(0):
+                elif (
+                    cutlass.const_expr(not self.fast_m128_src or k_half_const == 0)
+                    or k_half == Int32(0)
+                ):
                     self._stage_sfb_half(
                         w13_sfb_rp,
                         gate_sfb_base,
@@ -1712,6 +1936,7 @@ class W4A8MaterializedPhase1Kernel:
                     mbar_base=mbar_base,
                     l2_policy=l2_policy,
                     stage_a_sfb_only=self.warp_spec,
+                    k_half_const=preload_slice & 1,
                 )
             cute.arch.cp_async_commit_group()
             preload_stage += Int32(1)
@@ -1803,173 +2028,571 @@ class W4A8MaterializedPhase1Kernel:
             up_scale_words.fill(Uint32(0))
         asc = cute.make_rmem_tensor((m_blocks,), Uint32)
         asc.fill(Uint32(0))
-        k64_slice = Int32(0)
+        use_k128_bid = (
+            self.k128_bid
+            and compute_m == 128
+            and (is_m128_n64 or is_m128_n128)
+            and cache_k128_scales
+            and not transpose_grouped
+        )
+        mma_se = self.mma_side_effects or self.ldsm_warp_fence
         next_stage = preload_stage
-        while k64_slice < input_k64_tiles:
-            stage_base = smem_base + stage * Int32(self.stage_bytes)
-            a_base = stage_base + Int32(self.a_offset)
-            sfa_base = stage_base + Int32(self.sfa_offset)
-            gate_b_base = stage_base + Int32(self.gate_b_offset)
-            up_b_base = stage_base + Int32(self.up_b_offset)
-            gate_sfb_base = stage_base + Int32(self.gate_sfb_offset)
-            up_sfb_base = stage_base + Int32(self.up_sfb_offset)
+        if cutlass.const_expr(use_k128_bid):
+            # PF30.9-2C: Selective K128 unroll-by-2 on compute_m == 128 using
+            # native SM120 QMMA bid_a/bid_b in {0, 1} then {2, 3}. Eliminates
+            # 25 SHF.R.U32.HI/K64 and 12 shifted scale regs while leaving
+            # compute_m < 128 compact for I-cache protection.
+            k128_iter = Int32(0)
+            while k128_iter < input_k128_tiles:
+                for k_half in cutlass.range_constexpr(2):
+                    cur_k64 = (k128_iter << Int32(1)) + Int32(k_half)
+                    stage_base = smem_base + stage * Int32(self.stage_bytes)
+                    a_base = stage_base + Int32(self.a_offset)
+                    sfa_base = stage_base + Int32(self.sfa_offset)
+                    gate_b_base = stage_base + Int32(self.gate_b_offset)
+                    up_b_base = stage_base + Int32(self.up_b_offset)
+                    gate_sfb_base = stage_base + Int32(self.gate_sfb_offset)
+                    up_sfb_base = stage_base + Int32(self.up_sfb_offset)
 
-            next_slice = k64_slice + Int32(preload_slices)
-            if next_slice < input_k64_tiles:
-                self._stage_slice(
-                    packed_a_u32,
-                    scale_storage,
-                    w13_rp,
-                    w13_sfb_rp,
-                    token_map,
-                    smem_base,
-                    tid,
-                    source_m_tile,
-                    m_half,
-                    expert_idx,
-                    output_tile,
-                    valid_rows,
-                    next_slice,
-                    input_k128_tiles,
-                    intermediate_tiles,
-                    packed_w13_tiles,
-                    a_row_stride_words,
-                    sfa_row_stride_bytes,
-                    gate_bounds_smem,
-                    stage_m=compute_m,
-                    stage_idx=next_stage,
-                    mbar_base=mbar_base,
-                    l2_policy=l2_policy,
-                    stage_a_sfb_only=self.warp_spec,
-                )
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_wait_group(preload_slices)
-            if cutlass.const_expr(self.use_tma_b):
-                cute.arch.mbarrier_wait(mbar_base + stage, phase=stage_phase)
-                # Formal #200 TMA WAR fence: order generic-proxy LDS reads of the
-                # previous stage before barrier allows TMA to overwrite it.
-                cute.arch.fence_view_async_shared()
-            self._compute_sync()
+                    next_slice = cur_k64 + Int32(preload_slices)
+                    if next_slice < input_k64_tiles:
+                        self._stage_slice(
+                            packed_a_u32,
+                            scale_storage,
+                            w13_rp,
+                            w13_sfb_rp,
+                            token_map,
+                            smem_base,
+                            tid,
+                            source_m_tile,
+                            m_half,
+                            expert_idx,
+                            output_tile,
+                            valid_rows,
+                            next_slice,
+                            input_k128_tiles,
+                            intermediate_tiles,
+                            packed_w13_tiles,
+                            a_row_stride_words,
+                            sfa_row_stride_bytes,
+                            gate_bounds_smem,
+                            stage_m=compute_m,
+                            stage_idx=next_stage,
+                            mbar_base=mbar_base,
+                            l2_policy=l2_policy,
+                            stage_a_sfb_only=self.warp_spec,
+                            k_half_const=(k_half + preload_slices) & 1,
+                        )
+                    cute.arch.cp_async_commit_group()
+                    cute.arch.cp_async_wait_group(preload_slices)
+                    if cutlass.const_expr(self.use_tma_b):
+                        cute.arch.mbarrier_wait(mbar_base + stage, phase=stage_phase)
+                        # Formal #200 TMA WAR fence: order generic-proxy LDS reads of the
+                        # previous stage before barrier allows TMA to overwrite it.
+                        cute.arch.fence_view_async_shared()
+                    self._compute_sync()
 
-            scale_shift = Uint32(k64_slice & Int32(1)) * Uint32(16)
-            if not skip_tail_mma:
-                if cutlass.const_expr(cache_sfb):
-                    if k64_slice & Int32(1) == Int32(0):
-                        if cutlass.const_expr(self.csf_inline):
-                            k128_slice_cur = k64_slice >> Int32(1)
-                            if cutlass.const_expr(self.tile_n == 64):
-                                self.csf_reader.decode_compact_1bit_pair_words(
-                                    w13_sfb_rp.iterator,
-                                    gate_sfb_base,
-                                    up_sfb_base,
-                                    gate_bounds_smem,
-                                    k128_slice_cur,
-                                    csf_pair_bases,
-                                    (warp_n << Int32(4)) + q,
-                                    (output_tile & Int32(1)) << Int32(6),
-                                    gate_scale_words,
-                                    up_scale_words,
-                                )
-                            elif cutlass.const_expr(transpose_grouped):
-                                up_bounds_cur = gate_bounds_smem + Int32(
-                                    self.csf_reader.compact_1bit_bounds_bytes
-                                )
-                                r0_cur = (
-                                    warp_n * Int32(4) + (lane & Int32(1))
-                                ) * Int32(8) + q
-                                self.csf_reader.decode_compact_1bit_words(
-                                    w13_sfb_rp.iterator,
-                                    gate_sfb_base,
-                                    gate_bounds_smem,
-                                    k128_slice_cur,
-                                    csf_pair_bases,
-                                    r0_cur,
-                                    gate_scale_words,
-                                    row_stride=16,
-                                    n_fragments=2,
-                                    nr=csf_nr
-                                    if cutlass.const_expr(self.n64_tail)
-                                    else None,
-                                    base_byte_offset=0,
-                                    hoist_bounds=False,
-                                )
-                                self.csf_reader.decode_compact_1bit_words(
-                                    w13_sfb_rp.iterator,
-                                    up_sfb_base,
-                                    up_bounds_cur,
-                                    k128_slice_cur,
-                                    csf_pair_bases,
-                                    r0_cur,
-                                    up_scale_words,
-                                    row_stride=16,
-                                    n_fragments=2,
-                                    nr=csf_nr
-                                    if cutlass.const_expr(self.n64_tail)
-                                    else None,
-                                    base_byte_offset=2,
-                                    hoist_bounds=False,
-                                )
-                            else:
-                                up_bounds_cur = gate_bounds_smem + Int32(
-                                    self.csf_reader.compact_1bit_bounds_bytes
-                                )
-                                r0_cur = (warp_n << Int32(5)) + q
-                                self.csf_reader.decode_compact_1bit_words(
-                                    w13_sfb_rp.iterator,
-                                    gate_sfb_base,
-                                    gate_bounds_smem,
-                                    k128_slice_cur,
-                                    csf_gate_bases,
-                                    r0_cur,
-                                    gate_scale_words,
-                                    row_stride=8,
-                                    n_fragments=4,
-                                    nr=csf_nr
-                                    if cutlass.const_expr(self.n64_tail)
-                                    else None,
-                                    aligned_v4_codes=True,
-                                    hoist_bounds=self.tile_m != 16,
-                                )
-                                self.csf_reader.decode_compact_1bit_words(
-                                    w13_sfb_rp.iterator,
-                                    up_sfb_base,
-                                    up_bounds_cur,
-                                    k128_slice_cur,
-                                    csf_up_bases,
-                                    r0_cur,
-                                    up_scale_words,
-                                    row_stride=8,
-                                    n_fragments=4,
-                                    nr=csf_nr
-                                    if cutlass.const_expr(self.n64_tail)
-                                    else None,
-                                    aligned_v4_codes=True,
-                                    hoist_bounds=self.tile_m != 16,
-                                )
-                        else:
-                            # One native K128 word serves both K64 pipeline epochs.
-                            for nt in cutlass.range_constexpr(n_fragments):
-                                n8 = warp_n * Int32(n_fragments) + Int32(nt)
-                                if cutlass.const_expr(transpose_grouped):
-                                    n8 = (
-                                        warp_n * Int32(4)
-                                        + Int32(nt * 2)
-                                        + (lane & Int32(1))
+                    if not skip_tail_mma:
+                        if cutlass.const_expr(k_half == 0):
+                            if cutlass.const_expr(self.csf_inline):
+                                if cutlass.const_expr(self.tile_n == 64):
+                                    self.csf_reader.decode_compact_1bit_pair_words(
+                                        w13_sfb_rp.iterator,
+                                        gate_sfb_base,
+                                        up_sfb_base,
+                                        gate_bounds_smem,
+                                        k128_iter,
+                                        csf_pair_bases,
+                                        (warp_n << Int32(4)) + q,
+                                        (output_tile & Int32(1)) << Int32(6),
+                                        gate_scale_words,
+                                        up_scale_words,
+                                        branchless=self.csf_inline_branchless,
                                     )
-                                scale_offset = (n8 * Int32(8) + q) << Int32(2)
-                                gate_scale_words[nt] = ld_shared_u32(
-                                    gate_sfb_base + scale_offset
+                                else:
+                                    up_bounds_cur = gate_bounds_smem + Int32(
+                                        self.csf_reader.compact_1bit_bounds_bytes
+                                    )
+                                    r0_cur = (warp_n << Int32(5)) + q
+                                    self.csf_reader.decode_compact_1bit_words(
+                                        w13_sfb_rp.iterator,
+                                        gate_sfb_base,
+                                        gate_bounds_smem,
+                                        k128_iter,
+                                        csf_gate_bases,
+                                        r0_cur,
+                                        gate_scale_words,
+                                        row_stride=8,
+                                        n_fragments=4,
+                                        nr=csf_nr
+                                        if cutlass.const_expr(self.n64_tail)
+                                        else None,
+                                        aligned_v4_codes=True,
+                                        hoist_bounds=True,
+                                        branchless=self.csf_inline_branchless,
+                                    )
+                                    self.csf_reader.decode_compact_1bit_words(
+                                        w13_sfb_rp.iterator,
+                                        up_sfb_base,
+                                        up_bounds_cur,
+                                        k128_iter,
+                                        csf_up_bases,
+                                        r0_cur,
+                                        up_scale_words,
+                                        row_stride=8,
+                                        n_fragments=4,
+                                        nr=csf_nr
+                                        if cutlass.const_expr(self.n64_tail)
+                                        else None,
+                                        aligned_v4_codes=True,
+                                        hoist_bounds=True,
+                                        branchless=self.csf_inline_branchless,
+                                    )
+                            else:
+                                for nt in cutlass.range_constexpr(n_fragments):
+                                    n8 = warp_n * Int32(n_fragments) + Int32(nt)
+                                    scale_offset = (n8 * Int32(8) + q) << Int32(2)
+                                    gate_scale_words[nt] = ld_shared_u32(
+                                        gate_sfb_base + scale_offset
+                                    )
+                                    up_scale_words[nt] = ld_shared_u32(
+                                        up_sfb_base + scale_offset
+                                    )
+                            for blk in cutlass.range_constexpr(m_blocks):
+                                sf_row = (
+                                    warp_row_base
+                                    + Int32(blk * 16)
+                                    + q
+                                    + ((lane & Int32(1)) << Int32(3))
                                 )
-                                up_scale_words[nt] = ld_shared_u32(
-                                    up_sfb_base + scale_offset
+                                asc[blk] = ld_shared_u32(sfa_base + (sf_row << Int32(2)))
+
+                        for kb in cutlass.range_constexpr(2):
+                            bid_val = k_half * 2 + kb
+                            u_phys = (Int32(kb * 2) + (c >> Int32(1))) ^ (q >> Int32(1))
+                            b_words_per_warp = self.tile_n // 32
+                            gate_b0 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
+                            gate_b1 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
+                            up_b0 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
+                            up_b1 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
+                            if cutlass.const_expr(self.tile_n == 64):
+                                if cutlass.const_expr(self.ldmatrix_fused_mma):
+                                    b_off_lo = (
+                                        (
+                                            (Int32(kb * 2) + (warp_n >> Int32(1)))
+                                            * Int32(32)
+                                            + b_src_lane_lo
+                                        )
+                                        << Int32(4)
+                                    ) + ((warp_n & Int32(1)) << Int32(3))
+                                    gw0_lo, gw1_lo = ld_shared_v2_u32(
+                                        gate_b_base + b_off_lo
+                                    )
+                                    gw0_hi, gw1_hi = ld_shared_v2_u32(
+                                        gate_b_base + b_off_lo + Int32(32)
+                                    )
+                                    uw0_lo, uw1_lo = ld_shared_v2_u32(
+                                        up_b_base + b_off_lo
+                                    )
+                                    uw0_hi, uw1_hi = ld_shared_v2_u32(
+                                        up_b_base + b_off_lo + Int32(32)
+                                    )
+                                    gw0 = byte_perm(gw0_lo, gw0_hi, b_prmt_sel)
+                                    gw1 = byte_perm(gw1_lo, gw1_hi, b_prmt_sel)
+                                    uw0 = byte_perm(uw0_lo, uw0_hi, b_prmt_sel)
+                                    uw1 = byte_perm(uw1_lo, uw1_hi, b_prmt_sel)
+                                else:
+                                    b_off = (
+                                        (
+                                            (Int32(kb * 2) + (warp_n >> Int32(1)))
+                                            * Int32(32)
+                                            + lane
+                                        )
+                                        << Int32(4)
+                                    ) + ((warp_n & Int32(1)) << Int32(3))
+                                    gw0, gw1 = ld_shared_v2_u32(gate_b_base + b_off)
+                                    uw0, uw1 = ld_shared_v2_u32(up_b_base + b_off)
+                                gate_b0[0], gate_b1[0] = e2m1x8_to_qmma_e2m1x8(gw0)
+                                gate_b0[1], gate_b1[1] = e2m1x8_to_qmma_e2m1x8(gw1)
+                                up_b0[0], up_b1[0] = e2m1x8_to_qmma_e2m1x8(uw0)
+                                up_b0[1], up_b1[1] = e2m1x8_to_qmma_e2m1x8(uw1)
+                            else:
+                                if cutlass.const_expr(self.ldmatrix_fused_mma):
+                                    b_off_lo = (
+                                        (
+                                            (Int32(kb * 4) + warp_n) * Int32(32)
+                                            + b_src_lane_lo
+                                        )
+                                        << Int32(4)
+                                    )
+                                    gw0_lo, gw1_lo, gw2_lo, gw3_lo = ld_shared_v4_u32(
+                                        gate_b_base + b_off_lo
+                                    )
+                                    gw0_hi, gw1_hi, gw2_hi, gw3_hi = ld_shared_v4_u32(
+                                        gate_b_base + b_off_lo + Int32(32)
+                                    )
+                                    uw0_lo, uw1_lo, uw2_lo, uw3_lo = ld_shared_v4_u32(
+                                        up_b_base + b_off_lo
+                                    )
+                                    uw0_hi, uw1_hi, uw2_hi, uw3_hi = ld_shared_v4_u32(
+                                        up_b_base + b_off_lo + Int32(32)
+                                    )
+                                    gw0 = byte_perm(gw0_lo, gw0_hi, b_prmt_sel)
+                                    gw1 = byte_perm(gw1_lo, gw1_hi, b_prmt_sel)
+                                    gw2 = byte_perm(gw2_lo, gw2_hi, b_prmt_sel)
+                                    gw3 = byte_perm(gw3_lo, gw3_hi, b_prmt_sel)
+                                    uw0 = byte_perm(uw0_lo, uw0_hi, b_prmt_sel)
+                                    uw1 = byte_perm(uw1_lo, uw1_hi, b_prmt_sel)
+                                    uw2 = byte_perm(uw2_lo, uw2_hi, b_prmt_sel)
+                                    uw3 = byte_perm(uw3_lo, uw3_hi, b_prmt_sel)
+                                else:
+                                    gw0, gw1, gw2, gw3 = ld_shared_v4_u32(
+                                        gate_b_base
+                                        + (
+                                            ((Int32(kb * 4) + warp_n) * Int32(32) + lane)
+                                            << Int32(4)
+                                        )
+                                    )
+                                    uw0, uw1, uw2, uw3 = ld_shared_v4_u32(
+                                        up_b_base
+                                        + (
+                                            ((Int32(kb * 4) + warp_n) * Int32(32) + lane)
+                                            << Int32(4)
+                                        )
+                                    )
+                                gate_words = cute.make_rmem_tensor((4,), Uint32)
+                                up_words = cute.make_rmem_tensor((4,), Uint32)
+                                gate_words[0] = gw0
+                                gate_words[1] = gw1
+                                gate_words[2] = gw2
+                                gate_words[3] = gw3
+                                up_words[0] = uw0
+                                up_words[1] = uw1
+                                up_words[2] = uw2
+                                up_words[3] = uw3
+                                for nt in cutlass.range_constexpr(b_words_per_warp):
+                                    gate_b0[nt], gate_b1[nt] = e2m1x8_to_qmma_e2m1x8(
+                                        gate_words[nt]
+                                    )
+                                    up_b0[nt], up_b1[nt] = e2m1x8_to_qmma_e2m1x8(
+                                        up_words[nt]
+                                    )
+
+                            if cutlass.const_expr(self.ldmatrix_fused_mma):
+                                ldm_off = (
+                                    ldm_off_k0
+                                    if cutlass.const_expr(kb == 0)
+                                    else (ldm_off_k0 ^ Int32(32))
                                 )
-                    elif cutlass.const_expr(self.hoist_shifts):
-                        # Hoist k_half=1 shift out of kb x m_blocks inner MMA loop (opt-in via B12X_W4A8_HOIST_SHIFTS=1).
-                        for nt in cutlass.range_constexpr(n_fragments):
-                            gate_scale_words[nt] = gate_scale_words[nt] >> Uint32(16)
-                            up_scale_words[nt] = up_scale_words[nt] >> Uint32(16)
-                if cutlass.const_expr(cache_k128_scales):
-                    if k64_slice & Int32(1) == Int32(0):
+                                a_ldm_base = (
+                                    a_base + (warp_row_base << Int32(6)) + ldm_off
+                                    if cutlass.const_expr(is_m128_n128)
+                                    else (a_base + ldm_off)
+                                )
+                                for blk in cutlass.range_constexpr(m_blocks):
+                                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                                        a_ldm_base + Int32(blk * 1024)
+                                    )
+                                    for nt_pair in cutlass.range_constexpr(
+                                        n_fragments // 2
+                                    ):
+                                        nt0 = nt_pair * 2
+                                        nt1 = nt0 + 1
+                                        gf0 = gate_acc[blk][nt0]
+                                        uf0 = up_acc[blk][nt0]
+                                        gf1 = gate_acc[blk][nt1]
+                                        uf1 = up_acc[blk][nt1]
+                                        (
+                                            g00, g01, g02, g03,
+                                            u00, u01, u02, u03,
+                                            g10, g11, g12, g13,
+                                            u10, u11, u12, u13,
+                                        ) = mxfp8_mma_m16n16k32_gate_up_e2m1(
+                                            gf0[0], gf0[1], gf0[2], gf0[3],
+                                            uf0[0], uf0[1], uf0[2], uf0[3],
+                                            gf1[0], gf1[1], gf1[2], gf1[3],
+                                            uf1[0], uf1[1], uf1[2], uf1[3],
+                                            a0, a1, a2, a3,
+                                            gate_b0[nt0], gate_b1[nt0],
+                                            up_b0[nt0], up_b1[nt0],
+                                            gate_b0[nt1], gate_b1[nt1],
+                                            up_b0[nt1], up_b1[nt1],
+                                            asc[blk],
+                                            gate_scale_words[nt0], up_scale_words[nt0],
+                                            gate_scale_words[nt1], up_scale_words[nt1],
+                                            bid_a=bid_val,
+                                            bid_b=bid_val,
+                                            side_effects=mma_se,
+                                        )
+                                        gf0[0], gf0[1], gf0[2], gf0[3] = g00, g01, g02, g03
+                                        uf0[0], uf0[1], uf0[2], uf0[3] = u00, u01, u02, u03
+                                        gf1[0], gf1[1], gf1[2], gf1[3] = g10, g11, g12, g13
+                                        uf1[0], uf1[1], uf1[2], uf1[3] = u10, u11, u12, u13
+                                    if cutlass.const_expr(
+                                        self.ldsm_warp_fence
+                                        and m_blocks >= 4
+                                        and (blk & 1) == 1
+                                        and (blk + 1 < m_blocks or kb == 0)
+                                    ):
+                                        w4a8_warp_sched_fence()
+                            else:
+                                for blk in cutlass.range_constexpr(m_blocks):
+                                    a_lo = (
+                                        a_base
+                                        + (warp_row_base + Int32(blk * 16)) * Int32(64)
+                                        + (q << Int32(6))
+                                        + (u_phys << Int32(4))
+                                        + ((c & Int32(1)) << Int32(3))
+                                    )
+                                    a0, a2 = ld_shared_v2_u32(a_lo)
+                                    a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
+                                    for nt in cutlass.range_constexpr(n_fragments):
+                                        gate_fragment = gate_acc[blk][nt]
+                                        g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1(
+                                            gate_fragment[0],
+                                            gate_fragment[1],
+                                            gate_fragment[2],
+                                            gate_fragment[3],
+                                            a0,
+                                            a1,
+                                            a2,
+                                            a3,
+                                            gate_b0[nt],
+                                            gate_b1[nt],
+                                            asc[blk],
+                                            gate_scale_words[nt],
+                                            bid_a=bid_val,
+                                            bid_b=bid_val,
+                                        )
+                                        gate_fragment[0] = g0
+                                        gate_fragment[1] = g1
+                                        gate_fragment[2] = g2
+                                        gate_fragment[3] = g3
+                                        up_fragment = up_acc[blk][nt]
+                                        u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e2m1(
+                                            up_fragment[0],
+                                            up_fragment[1],
+                                            up_fragment[2],
+                                            up_fragment[3],
+                                            a0,
+                                            a1,
+                                            a2,
+                                            a3,
+                                            up_b0[nt],
+                                            up_b1[nt],
+                                            asc[blk],
+                                            up_scale_words[nt],
+                                            bid_a=bid_val,
+                                            bid_b=bid_val,
+                                        )
+                                        up_fragment[0] = u0
+                                        up_fragment[1] = u1
+                                        up_fragment[2] = u2
+                                        up_fragment[3] = u3
+
+                    if cutlass.const_expr(self.warp_spec):
+                        cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
+                        if lane == Int32(0):
+                            cute.arch.mbarrier_arrive(
+                                mbar_base + Int32(self.stages) + stage
+                            )
+                        if cutlass.const_expr(not no_tail_barrier):
+                            self._compute_sync()
+                    elif cutlass.const_expr(not no_tail_barrier):
+                        if cutlass.const_expr(self.use_tma_b):
+                            cute.arch.fence_view_async_shared()
+                        cute.arch.sync_threads()
+                    stage += Int32(1)
+                    if stage == Int32(self.stages):
+                        stage = Int32(0)
+                        stage_phase = stage_phase ^ Int32(1)
+                    next_stage += Int32(1)
+                    if next_stage == Int32(self.stages):
+                        next_stage = Int32(0)
+                k128_iter += Int32(1)
+        else:
+            k64_slice = Int32(0)
+            while k64_slice < input_k64_tiles:
+                stage_base = smem_base + stage * Int32(self.stage_bytes)
+                a_base = stage_base + Int32(self.a_offset)
+                sfa_base = stage_base + Int32(self.sfa_offset)
+                gate_b_base = stage_base + Int32(self.gate_b_offset)
+                up_b_base = stage_base + Int32(self.up_b_offset)
+                gate_sfb_base = stage_base + Int32(self.gate_sfb_offset)
+                up_sfb_base = stage_base + Int32(self.up_sfb_offset)
+
+                next_slice = k64_slice + Int32(preload_slices)
+                if next_slice < input_k64_tiles:
+                    self._stage_slice(
+                        packed_a_u32,
+                        scale_storage,
+                        w13_rp,
+                        w13_sfb_rp,
+                        token_map,
+                        smem_base,
+                        tid,
+                        source_m_tile,
+                        m_half,
+                        expert_idx,
+                        output_tile,
+                        valid_rows,
+                        next_slice,
+                        input_k128_tiles,
+                        intermediate_tiles,
+                        packed_w13_tiles,
+                        a_row_stride_words,
+                        sfa_row_stride_bytes,
+                        gate_bounds_smem,
+                        stage_m=compute_m,
+                        stage_idx=next_stage,
+                        mbar_base=mbar_base,
+                        l2_policy=l2_policy,
+                        stage_a_sfb_only=self.warp_spec,
+                    )
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(preload_slices)
+                if cutlass.const_expr(self.use_tma_b):
+                    cute.arch.mbarrier_wait(mbar_base + stage, phase=stage_phase)
+                    # Formal #200 TMA WAR fence: order generic-proxy LDS reads of the
+                    # previous stage before barrier allows TMA to overwrite it.
+                    cute.arch.fence_view_async_shared()
+                self._compute_sync()
+
+                scale_shift = Uint32(k64_slice & Int32(1)) * Uint32(16)
+                if not skip_tail_mma:
+                    if cutlass.const_expr(cache_sfb):
+                        if k64_slice & Int32(1) == Int32(0):
+                            if cutlass.const_expr(self.csf_inline):
+                                k128_slice_cur = k64_slice >> Int32(1)
+                                if cutlass.const_expr(self.tile_n == 64):
+                                    self.csf_reader.decode_compact_1bit_pair_words(
+                                        w13_sfb_rp.iterator,
+                                        gate_sfb_base,
+                                        up_sfb_base,
+                                        gate_bounds_smem,
+                                        k128_slice_cur,
+                                        csf_pair_bases,
+                                        (warp_n << Int32(4)) + q,
+                                        (output_tile & Int32(1)) << Int32(6),
+                                        gate_scale_words,
+                                        up_scale_words,
+                                        branchless=self.csf_inline_branchless,
+                                    )
+                                elif cutlass.const_expr(transpose_grouped):
+                                    up_bounds_cur = gate_bounds_smem + Int32(
+                                        self.csf_reader.compact_1bit_bounds_bytes
+                                    )
+                                    r0_cur = (
+                                        warp_n * Int32(4) + (lane & Int32(1))
+                                    ) * Int32(8) + q
+                                    self.csf_reader.decode_compact_1bit_words(
+                                        w13_sfb_rp.iterator,
+                                        gate_sfb_base,
+                                        gate_bounds_smem,
+                                        k128_slice_cur,
+                                        csf_pair_bases,
+                                        r0_cur,
+                                        gate_scale_words,
+                                        row_stride=16,
+                                        n_fragments=2,
+                                        nr=csf_nr
+                                        if cutlass.const_expr(self.n64_tail)
+                                        else None,
+                                        base_byte_offset=0,
+                                        hoist_bounds=False,
+                                    )
+                                    self.csf_reader.decode_compact_1bit_words(
+                                        w13_sfb_rp.iterator,
+                                        up_sfb_base,
+                                        up_bounds_cur,
+                                        k128_slice_cur,
+                                        csf_pair_bases,
+                                        r0_cur,
+                                        up_scale_words,
+                                        row_stride=16,
+                                        n_fragments=2,
+                                        nr=csf_nr
+                                        if cutlass.const_expr(self.n64_tail)
+                                        else None,
+                                        base_byte_offset=2,
+                                        hoist_bounds=False,
+                                    )
+                                else:
+                                    up_bounds_cur = gate_bounds_smem + Int32(
+                                        self.csf_reader.compact_1bit_bounds_bytes
+                                    )
+                                    r0_cur = (warp_n << Int32(5)) + q
+                                    self.csf_reader.decode_compact_1bit_words(
+                                        w13_sfb_rp.iterator,
+                                        gate_sfb_base,
+                                        gate_bounds_smem,
+                                        k128_slice_cur,
+                                        csf_gate_bases,
+                                        r0_cur,
+                                        gate_scale_words,
+                                        row_stride=8,
+                                        n_fragments=4,
+                                        nr=csf_nr
+                                        if cutlass.const_expr(self.n64_tail)
+                                        else None,
+                                        aligned_v4_codes=True,
+                                        hoist_bounds=self.tile_m != 16,
+                                        branchless=self.csf_inline_branchless,
+                                    )
+                                    self.csf_reader.decode_compact_1bit_words(
+                                        w13_sfb_rp.iterator,
+                                        up_sfb_base,
+                                        up_bounds_cur,
+                                        k128_slice_cur,
+                                        csf_up_bases,
+                                        r0_cur,
+                                        up_scale_words,
+                                        row_stride=8,
+                                        n_fragments=4,
+                                        nr=csf_nr
+                                        if cutlass.const_expr(self.n64_tail)
+                                        else None,
+                                        aligned_v4_codes=True,
+                                        hoist_bounds=self.tile_m != 16,
+                                        branchless=self.csf_inline_branchless,
+                                    )
+                            else:
+                                # One native K128 word serves both K64 pipeline epochs.
+                                for nt in cutlass.range_constexpr(n_fragments):
+                                    n8 = warp_n * Int32(n_fragments) + Int32(nt)
+                                    if cutlass.const_expr(transpose_grouped):
+                                        n8 = (
+                                            warp_n * Int32(4)
+                                            + Int32(nt * 2)
+                                            + (lane & Int32(1))
+                                        )
+                                    scale_offset = (n8 * Int32(8) + q) << Int32(2)
+                                    gate_scale_words[nt] = ld_shared_u32(
+                                        gate_sfb_base + scale_offset
+                                    )
+                                    up_scale_words[nt] = ld_shared_u32(
+                                        up_sfb_base + scale_offset
+                                    )
+                        elif cutlass.const_expr(self.hoist_shifts):
+                            # Hoist k_half=1 shift out of kb x m_blocks inner MMA loop (opt-in via B12X_W4A8_HOIST_SHIFTS=1).
+                            for nt in cutlass.range_constexpr(n_fragments):
+                                gate_scale_words[nt] = gate_scale_words[nt] >> Uint32(16)
+                                up_scale_words[nt] = up_scale_words[nt] >> Uint32(16)
+                    if cutlass.const_expr(cache_k128_scales):
+                        if k64_slice & Int32(1) == Int32(0):
+                            for blk in cutlass.range_constexpr(m_blocks):
+                                sf_row = (
+                                    warp_row_base
+                                    + Int32(blk * 16)
+                                    + q
+                                    + ((lane & Int32(1)) << Int32(3))
+                                )
+                                asc[blk] = ld_shared_u32(sfa_base + (sf_row << Int32(2)))
+                        elif cutlass.const_expr(self.hoist_shifts):
+                            for blk in cutlass.range_constexpr(m_blocks):
+                                asc[blk] = asc[blk] >> Uint32(16)
+                    else:
                         for blk in cutlass.range_constexpr(m_blocks):
                             sf_row = (
                                 warp_row_base
@@ -1977,256 +2600,352 @@ class W4A8MaterializedPhase1Kernel:
                                 + q
                                 + ((lane & Int32(1)) << Int32(3))
                             )
-                            asc[blk] = ld_shared_u32(sfa_base + (sf_row << Int32(2)))
-                    elif cutlass.const_expr(self.hoist_shifts):
-                        for blk in cutlass.range_constexpr(m_blocks):
-                            asc[blk] = asc[blk] >> Uint32(16)
-                else:
-                    for blk in cutlass.range_constexpr(m_blocks):
-                        sf_row = (
-                            warp_row_base
-                            + Int32(blk * 16)
-                            + q
-                            + ((lane & Int32(1)) << Int32(3))
-                        )
-                        if cutlass.const_expr(transpose_grouped):
-                            sf_row = q
-                        asc[blk] = (
-                            ld_shared_u32(sfa_base + (sf_row << Int32(2)))
-                            >> scale_shift
-                        )
+                            if cutlass.const_expr(transpose_grouped):
+                                sf_row = q
+                            asc[blk] = (
+                                ld_shared_u32(sfa_base + (sf_row << Int32(2)))
+                                >> scale_shift
+                            )
 
-                for kb in cutlass.range_constexpr(2):
-                    u_phys = (
-                        (Int32(kb * 2) + (c >> Int32(1))) ^ (q >> Int32(1))
-                        if cutlass.const_expr(self.a_row_stride == 64)
-                        else ((Int32(kb * 2) + (c >> Int32(1))) ^ q)
-                    )
-                    b_words_per_warp = self.tile_n // 32
-                    gate_b0 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
-                    gate_b1 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
-                    up_b0 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
-                    up_b1 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
-                    if cutlass.const_expr(self.w4a8_trellis):
-                        for th in cutlass.range_constexpr(2):
-                            tr_n16 = warp_n * Int32(2) + Int32(th)
-                            tr_b0 = (Int32(kb * 16) + tr_n16) * Int32(
-                                8 * self.trellis_bits
-                            )
-                            g_lo0, g_lo1, g_hi0, g_hi1 = _w4a8_trellis_pair_words_both(
-                                gate_b_base,
-                                lane,
-                                tr_b0,
-                                tr_b0 + Int32(64 * self.trellis_bits),
-                                tr_ia,
-                                tr_ib,
-                                tr_s2,
-                                self.trellis_bits,
-                                trellis_lut_addr,
-                                not self.trellis_direct_lut,
-                                self.trellis_direct_lut,
-                            )
-                            gate_b0[th * 2] = g_lo0
-                            gate_b1[th * 2] = g_lo1
-                            gate_b0[th * 2 + 1] = g_hi0
-                            gate_b1[th * 2 + 1] = g_hi1
-                            u_lo0, u_lo1, u_hi0, u_hi1 = _w4a8_trellis_pair_words_both(
-                                up_b_base,
-                                lane,
-                                tr_b0,
-                                tr_b0 + Int32(64 * self.trellis_bits),
-                                tr_ia,
-                                tr_ib,
-                                tr_s2,
-                                self.trellis_bits,
-                                trellis_lut_addr,
-                                not self.trellis_direct_lut,
-                                self.trellis_direct_lut,
-                            )
-                            up_b0[th * 2] = u_lo0
-                            up_b1[th * 2] = u_lo1
-                            up_b0[th * 2 + 1] = u_hi0
-                            up_b1[th * 2 + 1] = u_hi1
-                    elif cutlass.const_expr(self.tile_n == 64):
-                        if cutlass.const_expr(self.ldmatrix_fused_mma):
-                            b_off_lo = (
-                                (
-                                    (Int32(kb * 2) + (warp_n >> Int32(1))) * Int32(32)
-                                    + b_src_lane_lo
+                    for kb in cutlass.range_constexpr(2):
+                        u_phys = (
+                            (Int32(kb * 2) + (c >> Int32(1))) ^ (q >> Int32(1))
+                            if cutlass.const_expr(self.a_row_stride == 64)
+                            else ((Int32(kb * 2) + (c >> Int32(1))) ^ q)
+                        )
+                        b_words_per_warp = self.tile_n // 32
+                        gate_b0 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
+                        gate_b1 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
+                        up_b0 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
+                        up_b1 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
+                        if cutlass.const_expr(self.w4a8_trellis):
+                            for th in cutlass.range_constexpr(2):
+                                tr_n16 = warp_n * Int32(2) + Int32(th)
+                                tr_b0 = (Int32(kb * 16) + tr_n16) * Int32(
+                                    8 * self.trellis_bits
                                 )
-                                << Int32(4)
-                            ) + ((warp_n & Int32(1)) << Int32(3))
-                            gw0_lo, gw1_lo = ld_shared_v2_u32(gate_b_base + b_off_lo)
-                            gw0_hi, gw1_hi = ld_shared_v2_u32(
-                                gate_b_base + b_off_lo + Int32(32)
-                            )
-                            uw0_lo, uw1_lo = ld_shared_v2_u32(up_b_base + b_off_lo)
-                            uw0_hi, uw1_hi = ld_shared_v2_u32(
-                                up_b_base + b_off_lo + Int32(32)
-                            )
-                            gw0 = byte_perm(gw0_lo, gw0_hi, b_prmt_sel)
-                            gw1 = byte_perm(gw1_lo, gw1_hi, b_prmt_sel)
-                            uw0 = byte_perm(uw0_lo, uw0_hi, b_prmt_sel)
-                            uw1 = byte_perm(uw1_lo, uw1_hi, b_prmt_sel)
-                        else:
-                            b_off = (
-                                (
-                                    (Int32(kb * 2) + (warp_n >> Int32(1))) * Int32(32)
-                                    + lane
+                                g_lo0, g_lo1, g_hi0, g_hi1 = _w4a8_trellis_pair_words_both(
+                                    gate_b_base,
+                                    lane,
+                                    tr_b0,
+                                    tr_b0 + Int32(64 * self.trellis_bits),
+                                    tr_ia,
+                                    tr_ib,
+                                    tr_s2,
+                                    self.trellis_bits,
+                                    trellis_lut_addr,
+                                    not self.trellis_direct_lut,
+                                    self.trellis_direct_lut,
                                 )
-                                << Int32(4)
-                            ) + ((warp_n & Int32(1)) << Int32(3))
-                            gw0, gw1 = ld_shared_v2_u32(gate_b_base + b_off)
-                            uw0, uw1 = ld_shared_v2_u32(up_b_base + b_off)
-                        gate_b0[0], gate_b1[0] = e2m1x8_to_qmma_e2m1x8(gw0)
-                        gate_b0[1], gate_b1[1] = e2m1x8_to_qmma_e2m1x8(gw1)
-                        up_b0[0], up_b1[0] = e2m1x8_to_qmma_e2m1x8(uw0)
-                        up_b0[1], up_b1[1] = e2m1x8_to_qmma_e2m1x8(uw1)
-                    else:
-                        if cutlass.const_expr(self.ldmatrix_fused_mma):
-                            b_off_lo = (
-                                ((Int32(kb * 4) + warp_n) * Int32(32) + b_src_lane_lo)
-                                << Int32(4)
-                            )
-                            gw0_lo, gw1_lo, gw2_lo, gw3_lo = ld_shared_v4_u32(
-                                gate_b_base + b_off_lo
-                            )
-                            gw0_hi, gw1_hi, gw2_hi, gw3_hi = ld_shared_v4_u32(
-                                gate_b_base + b_off_lo + Int32(32)
-                            )
-                            uw0_lo, uw1_lo, uw2_lo, uw3_lo = ld_shared_v4_u32(
-                                up_b_base + b_off_lo
-                            )
-                            uw0_hi, uw1_hi, uw2_hi, uw3_hi = ld_shared_v4_u32(
-                                up_b_base + b_off_lo + Int32(32)
-                            )
-                            gw0 = byte_perm(gw0_lo, gw0_hi, b_prmt_sel)
-                            gw1 = byte_perm(gw1_lo, gw1_hi, b_prmt_sel)
-                            gw2 = byte_perm(gw2_lo, gw2_hi, b_prmt_sel)
-                            gw3 = byte_perm(gw3_lo, gw3_hi, b_prmt_sel)
-                            uw0 = byte_perm(uw0_lo, uw0_hi, b_prmt_sel)
-                            uw1 = byte_perm(uw1_lo, uw1_hi, b_prmt_sel)
-                            uw2 = byte_perm(uw2_lo, uw2_hi, b_prmt_sel)
-                            uw3 = byte_perm(uw3_lo, uw3_hi, b_prmt_sel)
-                        else:
-                            gw0, gw1, gw2, gw3 = ld_shared_v4_u32(
-                                gate_b_base
-                                + (
-                                    ((Int32(kb * 4) + warp_n) * Int32(32) + lane)
-                                    << Int32(4)
+                                gate_b0[th * 2] = g_lo0
+                                gate_b1[th * 2] = g_lo1
+                                gate_b0[th * 2 + 1] = g_hi0
+                                gate_b1[th * 2 + 1] = g_hi1
+                                u_lo0, u_lo1, u_hi0, u_hi1 = _w4a8_trellis_pair_words_both(
+                                    up_b_base,
+                                    lane,
+                                    tr_b0,
+                                    tr_b0 + Int32(64 * self.trellis_bits),
+                                    tr_ia,
+                                    tr_ib,
+                                    tr_s2,
+                                    self.trellis_bits,
+                                    trellis_lut_addr,
+                                    not self.trellis_direct_lut,
+                                    self.trellis_direct_lut,
                                 )
-                            )
-                            uw0, uw1, uw2, uw3 = ld_shared_v4_u32(
-                                up_b_base
-                                + (
-                                    ((Int32(kb * 4) + warp_n) * Int32(32) + lane)
-                                    << Int32(4)
-                                )
-                            )
-                        gate_words = cute.make_rmem_tensor((4,), Uint32)
-                        up_words = cute.make_rmem_tensor((4,), Uint32)
-                        gate_words[0] = gw0
-                        gate_words[1] = gw1
-                        gate_words[2] = gw2
-                        gate_words[3] = gw3
-                        up_words[0] = uw0
-                        up_words[1] = uw1
-                        up_words[2] = uw2
-                        up_words[3] = uw3
-                        for nt in cutlass.range_constexpr(b_words_per_warp):
-                            gate_b0[nt], gate_b1[nt] = e2m1x8_to_qmma_e2m1x8(
-                                gate_words[nt]
-                            )
-                            up_b0[nt], up_b1[nt] = e2m1x8_to_qmma_e2m1x8(up_words[nt])
-
-                    if cutlass.const_expr(is_m128_n64 or is_m128_n128):
-                        # Stream one M16 A-fragment at a time so only 4 A regs
-                        # stay live (instead of 16-32) and ld.shared/ldmatrix overlaps MMAs.
-                        if cutlass.const_expr(self.ldmatrix_fused_mma):
-                            ldm_off = (
-                                ldm_off_k0
-                                if cutlass.const_expr(kb == 0)
-                                else (ldm_off_k0 ^ Int32(32))
-                            )
-                            a_ldm_base = (
-                                a_base + (warp_row_base << Int32(6)) + ldm_off
-                                if cutlass.const_expr(is_m128_n128)
-                                else (a_base + ldm_off)
-                            )
-                            gsfb_kb = cute.make_rmem_tensor((n_fragments,), Uint32)
-                            usfb_kb = cute.make_rmem_tensor((n_fragments,), Uint32)
-                            for nt in cutlass.range_constexpr(n_fragments):
-                                gsfb_kb[nt] = (
-                                    gate_scale_words[nt]
-                                    if cutlass.const_expr(self.hoist_shifts)
-                                    else (gate_scale_words[nt] >> scale_shift)
-                                )
-                                usfb_kb[nt] = (
-                                    up_scale_words[nt]
-                                    if cutlass.const_expr(self.hoist_shifts)
-                                    else (up_scale_words[nt] >> scale_shift)
-                                )
-                            for blk in cutlass.range_constexpr(m_blocks):
-                                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
-                                    a_ldm_base + Int32(blk * 1024)
-                                )
-                                asc_val = (
-                                    asc[blk]
-                                    if cutlass.const_expr(self.hoist_shifts)
-                                    else (asc[blk] >> scale_shift)
-                                )
-                                for nt_pair in cutlass.range_constexpr(
-                                    n_fragments // 2
-                                ):
-                                    nt0 = nt_pair * 2
-                                    nt1 = nt0 + 1
-                                    gf0 = gate_acc[blk][nt0]
-                                    uf0 = up_acc[blk][nt0]
-                                    gf1 = gate_acc[blk][nt1]
-                                    uf1 = up_acc[blk][nt1]
+                                up_b0[th * 2] = u_lo0
+                                up_b1[th * 2] = u_lo1
+                                up_b0[th * 2 + 1] = u_hi0
+                                up_b1[th * 2 + 1] = u_hi1
+                        elif cutlass.const_expr(self.tile_n == 64):
+                            if cutlass.const_expr(self.ldmatrix_fused_mma):
+                                b_off_lo = (
                                     (
-                                        g00, g01, g02, g03,
-                                        u00, u01, u02, u03,
-                                        g10, g11, g12, g13,
-                                        u10, u11, u12, u13,
-                                    ) = mxfp8_mma_m16n16k32_gate_up_e2m1(
-                                        gf0[0], gf0[1], gf0[2], gf0[3],
-                                        uf0[0], uf0[1], uf0[2], uf0[3],
-                                        gf1[0], gf1[1], gf1[2], gf1[3],
-                                        uf1[0], uf1[1], uf1[2], uf1[3],
-                                        a0, a1, a2, a3,
-                                        gate_b0[nt0], gate_b1[nt0],
-                                        up_b0[nt0], up_b1[nt0],
-                                        gate_b0[nt1], gate_b1[nt1],
-                                        up_b0[nt1], up_b1[nt1],
-                                        asc_val,
-                                        gsfb_kb[nt0], usfb_kb[nt0],
-                                        gsfb_kb[nt1], usfb_kb[nt1],
-                                        bid_a=kb,
-                                        bid_b=kb,
-                                        side_effects=self.mma_side_effects,
+                                        (Int32(kb * 2) + (warp_n >> Int32(1))) * Int32(32)
+                                        + b_src_lane_lo
                                     )
-                                    gf0[0], gf0[1], gf0[2], gf0[3] = g00, g01, g02, g03
-                                    uf0[0], uf0[1], uf0[2], uf0[3] = u00, u01, u02, u03
-                                    gf1[0], gf1[1], gf1[2], gf1[3] = g10, g11, g12, g13
-                                    uf1[0], uf1[1], uf1[2], uf1[3] = u10, u11, u12, u13
+                                    << Int32(4)
+                                ) + ((warp_n & Int32(1)) << Int32(3))
+                                gw0_lo, gw1_lo = ld_shared_v2_u32(gate_b_base + b_off_lo)
+                                gw0_hi, gw1_hi = ld_shared_v2_u32(
+                                    gate_b_base + b_off_lo + Int32(32)
+                                )
+                                uw0_lo, uw1_lo = ld_shared_v2_u32(up_b_base + b_off_lo)
+                                uw0_hi, uw1_hi = ld_shared_v2_u32(
+                                    up_b_base + b_off_lo + Int32(32)
+                                )
+                                gw0 = byte_perm(gw0_lo, gw0_hi, b_prmt_sel)
+                                gw1 = byte_perm(gw1_lo, gw1_hi, b_prmt_sel)
+                                uw0 = byte_perm(uw0_lo, uw0_hi, b_prmt_sel)
+                                uw1 = byte_perm(uw1_lo, uw1_hi, b_prmt_sel)
+                            else:
+                                b_off = (
+                                    (
+                                        (Int32(kb * 2) + (warp_n >> Int32(1))) * Int32(32)
+                                        + lane
+                                    )
+                                    << Int32(4)
+                                ) + ((warp_n & Int32(1)) << Int32(3))
+                                gw0, gw1 = ld_shared_v2_u32(gate_b_base + b_off)
+                                uw0, uw1 = ld_shared_v2_u32(up_b_base + b_off)
+                            gate_b0[0], gate_b1[0] = e2m1x8_to_qmma_e2m1x8(gw0)
+                            gate_b0[1], gate_b1[1] = e2m1x8_to_qmma_e2m1x8(gw1)
+                            up_b0[0], up_b1[0] = e2m1x8_to_qmma_e2m1x8(uw0)
+                            up_b0[1], up_b1[1] = e2m1x8_to_qmma_e2m1x8(uw1)
                         else:
+                            if cutlass.const_expr(self.ldmatrix_fused_mma):
+                                b_off_lo = (
+                                    ((Int32(kb * 4) + warp_n) * Int32(32) + b_src_lane_lo)
+                                    << Int32(4)
+                                )
+                                gw0_lo, gw1_lo, gw2_lo, gw3_lo = ld_shared_v4_u32(
+                                    gate_b_base + b_off_lo
+                                )
+                                gw0_hi, gw1_hi, gw2_hi, gw3_hi = ld_shared_v4_u32(
+                                    gate_b_base + b_off_lo + Int32(32)
+                                )
+                                uw0_lo, uw1_lo, uw2_lo, uw3_lo = ld_shared_v4_u32(
+                                    up_b_base + b_off_lo
+                                )
+                                uw0_hi, uw1_hi, uw2_hi, uw3_hi = ld_shared_v4_u32(
+                                    up_b_base + b_off_lo + Int32(32)
+                                )
+                                gw0 = byte_perm(gw0_lo, gw0_hi, b_prmt_sel)
+                                gw1 = byte_perm(gw1_lo, gw1_hi, b_prmt_sel)
+                                gw2 = byte_perm(gw2_lo, gw2_hi, b_prmt_sel)
+                                gw3 = byte_perm(gw3_lo, gw3_hi, b_prmt_sel)
+                                uw0 = byte_perm(uw0_lo, uw0_hi, b_prmt_sel)
+                                uw1 = byte_perm(uw1_lo, uw1_hi, b_prmt_sel)
+                                uw2 = byte_perm(uw2_lo, uw2_hi, b_prmt_sel)
+                                uw3 = byte_perm(uw3_lo, uw3_hi, b_prmt_sel)
+                            else:
+                                gw0, gw1, gw2, gw3 = ld_shared_v4_u32(
+                                    gate_b_base
+                                    + (
+                                        ((Int32(kb * 4) + warp_n) * Int32(32) + lane)
+                                        << Int32(4)
+                                    )
+                                )
+                                uw0, uw1, uw2, uw3 = ld_shared_v4_u32(
+                                    up_b_base
+                                    + (
+                                        ((Int32(kb * 4) + warp_n) * Int32(32) + lane)
+                                        << Int32(4)
+                                    )
+                                )
+                            gate_words = cute.make_rmem_tensor((4,), Uint32)
+                            up_words = cute.make_rmem_tensor((4,), Uint32)
+                            gate_words[0] = gw0
+                            gate_words[1] = gw1
+                            gate_words[2] = gw2
+                            gate_words[3] = gw3
+                            up_words[0] = uw0
+                            up_words[1] = uw1
+                            up_words[2] = uw2
+                            up_words[3] = uw3
+                            for nt in cutlass.range_constexpr(b_words_per_warp):
+                                gate_b0[nt], gate_b1[nt] = e2m1x8_to_qmma_e2m1x8(
+                                    gate_words[nt]
+                                )
+                                up_b0[nt], up_b1[nt] = e2m1x8_to_qmma_e2m1x8(up_words[nt])
+
+                        if cutlass.const_expr(is_m128_n64 or is_m128_n128):
+                            # Stream one M16 A-fragment at a time so only 4 A regs
+                            # stay live (instead of 16-32) and ld.shared/ldmatrix overlaps MMAs.
+                            if cutlass.const_expr(self.ldmatrix_fused_mma):
+                                ldm_off = (
+                                    ldm_off_k0
+                                    if cutlass.const_expr(kb == 0)
+                                    else (ldm_off_k0 ^ Int32(32))
+                                )
+                                a_ldm_base = (
+                                    a_base + (warp_row_base << Int32(6)) + ldm_off
+                                    if cutlass.const_expr(is_m128_n128)
+                                    else (a_base + ldm_off)
+                                )
+                                gsfb_kb = cute.make_rmem_tensor((n_fragments,), Uint32)
+                                usfb_kb = cute.make_rmem_tensor((n_fragments,), Uint32)
+                                for nt in cutlass.range_constexpr(n_fragments):
+                                    gsfb_kb[nt] = (
+                                        gate_scale_words[nt]
+                                        if cutlass.const_expr(self.hoist_shifts)
+                                        else (gate_scale_words[nt] >> scale_shift)
+                                    )
+                                    usfb_kb[nt] = (
+                                        up_scale_words[nt]
+                                        if cutlass.const_expr(self.hoist_shifts)
+                                        else (up_scale_words[nt] >> scale_shift)
+                                    )
+                                for blk in cutlass.range_constexpr(m_blocks):
+                                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                                        a_ldm_base + Int32(blk * 1024)
+                                    )
+                                    asc_val = (
+                                        asc[blk]
+                                        if cutlass.const_expr(self.hoist_shifts)
+                                        else (asc[blk] >> scale_shift)
+                                    )
+                                    for nt_pair in cutlass.range_constexpr(
+                                        n_fragments // 2
+                                    ):
+                                        nt0 = nt_pair * 2
+                                        nt1 = nt0 + 1
+                                        gf0 = gate_acc[blk][nt0]
+                                        uf0 = up_acc[blk][nt0]
+                                        gf1 = gate_acc[blk][nt1]
+                                        uf1 = up_acc[blk][nt1]
+                                        (
+                                            g00, g01, g02, g03,
+                                            u00, u01, u02, u03,
+                                            g10, g11, g12, g13,
+                                            u10, u11, u12, u13,
+                                        ) = mxfp8_mma_m16n16k32_gate_up_e2m1(
+                                            gf0[0], gf0[1], gf0[2], gf0[3],
+                                            uf0[0], uf0[1], uf0[2], uf0[3],
+                                            gf1[0], gf1[1], gf1[2], gf1[3],
+                                            uf1[0], uf1[1], uf1[2], uf1[3],
+                                            a0, a1, a2, a3,
+                                            gate_b0[nt0], gate_b1[nt0],
+                                            up_b0[nt0], up_b1[nt0],
+                                            gate_b0[nt1], gate_b1[nt1],
+                                            up_b0[nt1], up_b1[nt1],
+                                            asc_val,
+                                            gsfb_kb[nt0], usfb_kb[nt0],
+                                            gsfb_kb[nt1], usfb_kb[nt1],
+                                            bid_a=kb,
+                                            bid_b=kb,
+                                            side_effects=mma_se,
+                                        )
+                                        gf0[0], gf0[1], gf0[2], gf0[3] = g00, g01, g02, g03
+                                        uf0[0], uf0[1], uf0[2], uf0[3] = u00, u01, u02, u03
+                                        gf1[0], gf1[1], gf1[2], gf1[3] = g10, g11, g12, g13
+                                        uf1[0], uf1[1], uf1[2], uf1[3] = u10, u11, u12, u13
+                                    if cutlass.const_expr(
+                                        self.ldsm_warp_fence
+                                        and m_blocks >= 4
+                                        and (blk & 1) == 1
+                                        and (blk + 1 < m_blocks or kb == 0)
+                                    ):
+                                        w4a8_warp_sched_fence()
+                            else:
+                                for blk in cutlass.range_constexpr(m_blocks):
+                                    a_lo = (
+                                        a_base
+                                        + (warp_row_base + Int32(blk * 16)) * Int32(64)
+                                        + (q << Int32(6))
+                                        + (u_phys << Int32(4))
+                                        + ((c & Int32(1)) << Int32(3))
+                                    )
+                                    a0, a2 = ld_shared_v2_u32(a_lo)
+                                    a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
+                                    asc_val = (
+                                        asc[blk]
+                                        if cutlass.const_expr(self.hoist_shifts)
+                                        else (asc[blk] >> scale_shift)
+                                    )
+                                    for nt in cutlass.range_constexpr(n_fragments):
+                                        gate_sfb = (
+                                            gate_scale_words[nt]
+                                            if cutlass.const_expr(self.hoist_shifts)
+                                            else (gate_scale_words[nt] >> scale_shift)
+                                        )
+                                        up_sfb = (
+                                            up_scale_words[nt]
+                                            if cutlass.const_expr(self.hoist_shifts)
+                                            else (up_scale_words[nt] >> scale_shift)
+                                        )
+                                        gate_fragment = gate_acc[blk][nt]
+                                        g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1(
+                                            gate_fragment[0],
+                                            gate_fragment[1],
+                                            gate_fragment[2],
+                                            gate_fragment[3],
+                                            a0,
+                                            a1,
+                                            a2,
+                                            a3,
+                                            gate_b0[nt],
+                                            gate_b1[nt],
+                                            asc_val,
+                                            gate_sfb,
+                                            bid_a=kb,
+                                            bid_b=kb,
+                                        )
+                                        gate_fragment[0] = g0
+                                        gate_fragment[1] = g1
+                                        gate_fragment[2] = g2
+                                        gate_fragment[3] = g3
+                                        up_fragment = up_acc[blk][nt]
+                                        u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e2m1(
+                                            up_fragment[0],
+                                            up_fragment[1],
+                                            up_fragment[2],
+                                            up_fragment[3],
+                                            a0,
+                                            a1,
+                                            a2,
+                                            a3,
+                                            up_b0[nt],
+                                            up_b1[nt],
+                                            asc_val,
+                                            up_sfb,
+                                            bid_a=kb,
+                                            bid_b=kb,
+                                        )
+                                        up_fragment[0] = u0
+                                        up_fragment[1] = u1
+                                        up_fragment[2] = u2
+                                        up_fragment[3] = u3
+                        else:
+                            a_frag = cute.make_rmem_tensor((m_blocks, 4), Uint32)
                             for blk in cutlass.range_constexpr(m_blocks):
                                 a_lo = (
                                     a_base
-                                    + (warp_row_base + Int32(blk * 16)) * Int32(64)
-                                    + (q << Int32(6))
+                                    + (warp_row_base + Int32(blk * 16))
+                                    * Int32(self.a_row_stride)
+                                    + (
+                                        (q << Int32(6))
+                                        if cutlass.const_expr(self.a_row_stride == 64)
+                                        else (q << Int32(7))
+                                    )
                                     + (u_phys << Int32(4))
                                     + ((c & Int32(1)) << Int32(3))
                                 )
                                 a0, a2 = ld_shared_v2_u32(a_lo)
-                                a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
-                                asc_val = (
-                                    asc[blk]
-                                    if cutlass.const_expr(self.hoist_shifts)
-                                    else (asc[blk] >> scale_shift)
-                                )
-                                for nt in cutlass.range_constexpr(n_fragments):
+                                if cutlass.const_expr(transpose_grouped):
+                                    a1, a3 = a0, a2
+                                else:
+                                    a1, a3 = ld_shared_v2_u32(
+                                        a_lo + Int32(8 * self.a_row_stride)
+                                    )
+                                a_frag[blk, 0] = a0
+                                a_frag[blk, 1] = a1
+                                a_frag[blk, 2] = a2
+                                a_frag[blk, 3] = a3
+                            for nt in cutlass.range_constexpr(n_fragments):
+                                n8 = warp_n * Int32(n_fragments) + Int32(nt)
+                                gb0 = gate_b0[nt]
+                                gb1 = gate_b1[nt]
+                                ub0 = up_b0[nt]
+                                ub1 = up_b1[nt]
+                                if cutlass.const_expr(transpose_grouped):
+                                    n8 = (
+                                        warp_n * Int32(4)
+                                        + Int32(nt * 2)
+                                        + (lane & Int32(1))
+                                    )
+                                    gb0 = gate_b0[nt * 2]
+                                    gb1 = gate_b0[nt * 2 + 1]
+                                    gb2 = gate_b1[nt * 2]
+                                    gb3 = gate_b1[nt * 2 + 1]
+                                    ub0 = up_b0[nt * 2]
+                                    ub1 = up_b0[nt * 2 + 1]
+                                    ub2 = up_b1[nt * 2]
+                                    ub3 = up_b1[nt * 2 + 1]
+                                gate_sfb = Uint32(0x7F7F7F7F)
+                                up_sfb = Uint32(0x7F7F7F7F)
+                                if cutlass.const_expr(cache_sfb):
                                     gate_sfb = (
                                         gate_scale_words[nt]
                                         if cutlass.const_expr(self.hoist_shifts)
@@ -2237,261 +2956,160 @@ class W4A8MaterializedPhase1Kernel:
                                         if cutlass.const_expr(self.hoist_shifts)
                                         else (up_scale_words[nt] >> scale_shift)
                                     )
-                                    gate_fragment = gate_acc[blk][nt]
-                                    g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1(
-                                        gate_fragment[0],
-                                        gate_fragment[1],
-                                        gate_fragment[2],
-                                        gate_fragment[3],
-                                        a0,
-                                        a1,
-                                        a2,
-                                        a3,
-                                        gate_b0[nt],
-                                        gate_b1[nt],
-                                        asc_val,
-                                        gate_sfb,
-                                        bid_a=kb,
-                                        bid_b=kb,
+                                elif cutlass.const_expr(not self.w4a8_trellis):
+                                    gate_sfb = (
+                                        ld_shared_u32(
+                                            gate_sfb_base
+                                            + ((n8 * Int32(8) + q) << Int32(2))
+                                        )
+                                        >> scale_shift
                                     )
+                                    up_sfb = (
+                                        ld_shared_u32(
+                                            up_sfb_base + ((n8 * Int32(8) + q) << Int32(2))
+                                        )
+                                        >> scale_shift
+                                    )
+                                for blk in cutlass.range_constexpr(m_blocks):
+                                    asc_val = (
+                                        asc[blk]
+                                        if cutlass.const_expr(
+                                            self.hoist_shifts or not cache_k128_scales
+                                        )
+                                        else (asc[blk] >> scale_shift)
+                                    )
+                                    gate_fragment = gate_acc[blk][nt]
+                                    if cutlass.const_expr(transpose_grouped):
+                                        g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
+                                            gate_fragment[0],
+                                            gate_fragment[1],
+                                            gate_fragment[2],
+                                            gate_fragment[3],
+                                            gb0,
+                                            gb1,
+                                            gb2,
+                                            gb3,
+                                            a_frag[blk, 0],
+                                            a_frag[blk, 2],
+                                            gate_sfb,
+                                            asc_val,
+                                            bid_a=kb,
+                                            bid_b=kb,
+                                        )
+                                    elif cutlass.const_expr(self.w4a8_trellis):
+                                        g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e4m3(
+                                            gate_fragment[0],
+                                            gate_fragment[1],
+                                            gate_fragment[2],
+                                            gate_fragment[3],
+                                            a_frag[blk, 0],
+                                            a_frag[blk, 1],
+                                            a_frag[blk, 2],
+                                            a_frag[blk, 3],
+                                            gb0,
+                                            gb1,
+                                            asc_val,
+                                            gate_sfb,
+                                            bid_a=kb,
+                                            bid_b=kb,
+                                        )
+                                    else:
+                                        g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1(
+                                            gate_fragment[0],
+                                            gate_fragment[1],
+                                            gate_fragment[2],
+                                            gate_fragment[3],
+                                            a_frag[blk, 0],
+                                            a_frag[blk, 1],
+                                            a_frag[blk, 2],
+                                            a_frag[blk, 3],
+                                            gb0,
+                                            gb1,
+                                            asc_val,
+                                            gate_sfb,
+                                            bid_a=kb,
+                                            bid_b=kb,
+                                        )
                                     gate_fragment[0] = g0
                                     gate_fragment[1] = g1
                                     gate_fragment[2] = g2
                                     gate_fragment[3] = g3
                                     up_fragment = up_acc[blk][nt]
-                                    u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e2m1(
-                                        up_fragment[0],
-                                        up_fragment[1],
-                                        up_fragment[2],
-                                        up_fragment[3],
-                                        a0,
-                                        a1,
-                                        a2,
-                                        a3,
-                                        up_b0[nt],
-                                        up_b1[nt],
-                                        asc_val,
-                                        up_sfb,
-                                        bid_a=kb,
-                                        bid_b=kb,
-                                    )
+                                    if cutlass.const_expr(transpose_grouped):
+                                        u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
+                                            up_fragment[0],
+                                            up_fragment[1],
+                                            up_fragment[2],
+                                            up_fragment[3],
+                                            ub0,
+                                            ub1,
+                                            ub2,
+                                            ub3,
+                                            a_frag[blk, 0],
+                                            a_frag[blk, 2],
+                                            up_sfb,
+                                            asc_val,
+                                            bid_a=kb,
+                                            bid_b=kb,
+                                        )
+                                    elif cutlass.const_expr(self.w4a8_trellis):
+                                        u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e4m3(
+                                            up_fragment[0],
+                                            up_fragment[1],
+                                            up_fragment[2],
+                                            up_fragment[3],
+                                            a_frag[blk, 0],
+                                            a_frag[blk, 1],
+                                            a_frag[blk, 2],
+                                            a_frag[blk, 3],
+                                            ub0,
+                                            ub1,
+                                            asc_val,
+                                            up_sfb,
+                                            bid_a=kb,
+                                            bid_b=kb,
+                                        )
+                                    else:
+                                        u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e2m1(
+                                            up_fragment[0],
+                                            up_fragment[1],
+                                            up_fragment[2],
+                                            up_fragment[3],
+                                            a_frag[blk, 0],
+                                            a_frag[blk, 1],
+                                            a_frag[blk, 2],
+                                            a_frag[blk, 3],
+                                            ub0,
+                                            ub1,
+                                            asc_val,
+                                            up_sfb,
+                                            bid_a=kb,
+                                            bid_b=kb,
+                                        )
                                     up_fragment[0] = u0
                                     up_fragment[1] = u1
                                     up_fragment[2] = u2
                                     up_fragment[3] = u3
-                    else:
-                        a_frag = cute.make_rmem_tensor((m_blocks, 4), Uint32)
-                        for blk in cutlass.range_constexpr(m_blocks):
-                            a_lo = (
-                                a_base
-                                + (warp_row_base + Int32(blk * 16))
-                                * Int32(self.a_row_stride)
-                                + (
-                                    (q << Int32(6))
-                                    if cutlass.const_expr(self.a_row_stride == 64)
-                                    else (q << Int32(7))
-                                )
-                                + (u_phys << Int32(4))
-                                + ((c & Int32(1)) << Int32(3))
-                            )
-                            a0, a2 = ld_shared_v2_u32(a_lo)
-                            if cutlass.const_expr(transpose_grouped):
-                                a1, a3 = a0, a2
-                            else:
-                                a1, a3 = ld_shared_v2_u32(
-                                    a_lo + Int32(8 * self.a_row_stride)
-                                )
-                            a_frag[blk, 0] = a0
-                            a_frag[blk, 1] = a1
-                            a_frag[blk, 2] = a2
-                            a_frag[blk, 3] = a3
-                        for nt in cutlass.range_constexpr(n_fragments):
-                            n8 = warp_n * Int32(n_fragments) + Int32(nt)
-                            gb0 = gate_b0[nt]
-                            gb1 = gate_b1[nt]
-                            ub0 = up_b0[nt]
-                            ub1 = up_b1[nt]
-                            if cutlass.const_expr(transpose_grouped):
-                                n8 = (
-                                    warp_n * Int32(4)
-                                    + Int32(nt * 2)
-                                    + (lane & Int32(1))
-                                )
-                                gb0 = gate_b0[nt * 2]
-                                gb1 = gate_b0[nt * 2 + 1]
-                                gb2 = gate_b1[nt * 2]
-                                gb3 = gate_b1[nt * 2 + 1]
-                                ub0 = up_b0[nt * 2]
-                                ub1 = up_b0[nt * 2 + 1]
-                                ub2 = up_b1[nt * 2]
-                                ub3 = up_b1[nt * 2 + 1]
-                            gate_sfb = Uint32(0x7F7F7F7F)
-                            up_sfb = Uint32(0x7F7F7F7F)
-                            if cutlass.const_expr(cache_sfb):
-                                gate_sfb = (
-                                    gate_scale_words[nt]
-                                    if cutlass.const_expr(self.hoist_shifts)
-                                    else (gate_scale_words[nt] >> scale_shift)
-                                )
-                                up_sfb = (
-                                    up_scale_words[nt]
-                                    if cutlass.const_expr(self.hoist_shifts)
-                                    else (up_scale_words[nt] >> scale_shift)
-                                )
-                            elif cutlass.const_expr(not self.w4a8_trellis):
-                                gate_sfb = (
-                                    ld_shared_u32(
-                                        gate_sfb_base
-                                        + ((n8 * Int32(8) + q) << Int32(2))
-                                    )
-                                    >> scale_shift
-                                )
-                                up_sfb = (
-                                    ld_shared_u32(
-                                        up_sfb_base + ((n8 * Int32(8) + q) << Int32(2))
-                                    )
-                                    >> scale_shift
-                                )
-                            for blk in cutlass.range_constexpr(m_blocks):
-                                asc_val = (
-                                    asc[blk]
-                                    if cutlass.const_expr(
-                                        self.hoist_shifts or not cache_k128_scales
-                                    )
-                                    else (asc[blk] >> scale_shift)
-                                )
-                                gate_fragment = gate_acc[blk][nt]
-                                if cutlass.const_expr(transpose_grouped):
-                                    g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
-                                        gate_fragment[0],
-                                        gate_fragment[1],
-                                        gate_fragment[2],
-                                        gate_fragment[3],
-                                        gb0,
-                                        gb1,
-                                        gb2,
-                                        gb3,
-                                        a_frag[blk, 0],
-                                        a_frag[blk, 2],
-                                        gate_sfb,
-                                        asc_val,
-                                        bid_a=kb,
-                                        bid_b=kb,
-                                    )
-                                elif cutlass.const_expr(self.w4a8_trellis):
-                                    g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                                        gate_fragment[0],
-                                        gate_fragment[1],
-                                        gate_fragment[2],
-                                        gate_fragment[3],
-                                        a_frag[blk, 0],
-                                        a_frag[blk, 1],
-                                        a_frag[blk, 2],
-                                        a_frag[blk, 3],
-                                        gb0,
-                                        gb1,
-                                        asc_val,
-                                        gate_sfb,
-                                        bid_a=kb,
-                                        bid_b=kb,
-                                    )
-                                else:
-                                    g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1(
-                                        gate_fragment[0],
-                                        gate_fragment[1],
-                                        gate_fragment[2],
-                                        gate_fragment[3],
-                                        a_frag[blk, 0],
-                                        a_frag[blk, 1],
-                                        a_frag[blk, 2],
-                                        a_frag[blk, 3],
-                                        gb0,
-                                        gb1,
-                                        asc_val,
-                                        gate_sfb,
-                                        bid_a=kb,
-                                        bid_b=kb,
-                                    )
-                                gate_fragment[0] = g0
-                                gate_fragment[1] = g1
-                                gate_fragment[2] = g2
-                                gate_fragment[3] = g3
-                                up_fragment = up_acc[blk][nt]
-                                if cutlass.const_expr(transpose_grouped):
-                                    u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
-                                        up_fragment[0],
-                                        up_fragment[1],
-                                        up_fragment[2],
-                                        up_fragment[3],
-                                        ub0,
-                                        ub1,
-                                        ub2,
-                                        ub3,
-                                        a_frag[blk, 0],
-                                        a_frag[blk, 2],
-                                        up_sfb,
-                                        asc_val,
-                                        bid_a=kb,
-                                        bid_b=kb,
-                                    )
-                                elif cutlass.const_expr(self.w4a8_trellis):
-                                    u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                                        up_fragment[0],
-                                        up_fragment[1],
-                                        up_fragment[2],
-                                        up_fragment[3],
-                                        a_frag[blk, 0],
-                                        a_frag[blk, 1],
-                                        a_frag[blk, 2],
-                                        a_frag[blk, 3],
-                                        ub0,
-                                        ub1,
-                                        asc_val,
-                                        up_sfb,
-                                        bid_a=kb,
-                                        bid_b=kb,
-                                    )
-                                else:
-                                    u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e2m1(
-                                        up_fragment[0],
-                                        up_fragment[1],
-                                        up_fragment[2],
-                                        up_fragment[3],
-                                        a_frag[blk, 0],
-                                        a_frag[blk, 1],
-                                        a_frag[blk, 2],
-                                        a_frag[blk, 3],
-                                        ub0,
-                                        ub1,
-                                        asc_val,
-                                        up_sfb,
-                                        bid_a=kb,
-                                        bid_b=kb,
-                                    )
-                                up_fragment[0] = u0
-                                up_fragment[1] = u1
-                                up_fragment[2] = u2
-                                up_fragment[3] = u3
 
-            if cutlass.const_expr(self.warp_spec):
-                cute.arch.fence_view_async_shared()
-                cute.arch.sync_warp()
-                if lane == Int32(0):
-                    cute.arch.mbarrier_arrive(mbar_base + Int32(self.stages) + stage)
-                if cutlass.const_expr(not no_tail_barrier):
-                    self._compute_sync()
-            elif cutlass.const_expr(not no_tail_barrier):
-                if cutlass.const_expr(self.use_tma_b):
+                if cutlass.const_expr(self.warp_spec):
                     cute.arch.fence_view_async_shared()
-                cute.arch.sync_threads()
-            k64_slice += Int32(1)
-            stage += Int32(1)
-            if stage == Int32(self.stages):
-                stage = Int32(0)
-                stage_phase = stage_phase ^ Int32(1)
-            next_stage += Int32(1)
-            if next_stage == Int32(self.stages):
-                next_stage = Int32(0)
+                    cute.arch.sync_warp()
+                    if lane == Int32(0):
+                        cute.arch.mbarrier_arrive(mbar_base + Int32(self.stages) + stage)
+                    if cutlass.const_expr(not no_tail_barrier):
+                        self._compute_sync()
+                elif cutlass.const_expr(not no_tail_barrier):
+                    if cutlass.const_expr(self.use_tma_b):
+                        cute.arch.fence_view_async_shared()
+                    cute.arch.sync_threads()
+                k64_slice += Int32(1)
+                stage += Int32(1)
+                if stage == Int32(self.stages):
+                    stage = Int32(0)
+                    stage_phase = stage_phase ^ Int32(1)
+                next_stage += Int32(1)
+                if next_stage == Int32(self.stages):
+                    next_stage = Int32(0)
 
         # The pipeline region aliases the activation staging tile below. The
         # final (possibly empty) committed group must be fully retired before
@@ -2857,6 +3475,22 @@ class W4A8MaterializedPhase1Kernel:
                             + Int64(block * 8)
                             + Int64(subgroup_lane * Int32(2))
                         )
+                        if cutlass.const_expr(self.tma_intermediate):
+                            if (rows_capacity & Int32(127)) == Int32(0):
+                                vec = Int32(block * 2) + (subgroup_lane >> Int32(1))
+                                physical_vec = vec ^ ((row >> Int32(1)) & Int32(3))
+                                swiz_word = (physical_vec << Int32(2)) + (
+                                    (subgroup_lane & Int32(1)) << Int32(1)
+                                )
+                                dst_word = (
+                                    (
+                                        Int64(source_m_tile)
+                                        * Int64(intermediate_tiles * Int32(2))
+                                        + Int64(output_tile)
+                                    )
+                                    * Int64(2048)
+                                    + Int64(row * Int32(16) + swiz_word)
+                                )
                         if row < valid_rows:
                             pw0 = cvt_f32x4_to_e4m3x4(
                                 values[0] * inv_scale,
@@ -2941,6 +3575,26 @@ class W4A8MaterializedPhase1Kernel:
                             + Int64(block * 8)
                             + Int64(subgroup_lane * Int32(2))
                         )
+                        if cutlass.const_expr(self.tma_intermediate):
+                            if (rows_capacity & Int32(127)) == Int32(0):
+                                k64_out = output_tile * Int32(2) + Int32(block >> 1)
+                                local_blk = block & 1
+                                vec = Int32(local_blk * 2) + (
+                                    subgroup_lane >> Int32(1)
+                                )
+                                physical_vec = vec ^ ((row >> Int32(1)) & Int32(3))
+                                swiz_word = (physical_vec << Int32(2)) + (
+                                    (subgroup_lane & Int32(1)) << Int32(1)
+                                )
+                                dst_word = (
+                                    (
+                                        Int64(source_m_tile)
+                                        * Int64(intermediate_tiles * Int32(2))
+                                        + Int64(k64_out)
+                                    )
+                                    * Int64(2048)
+                                    + Int64(row * Int32(16) + swiz_word)
+                                )
                         if row < valid_rows:
                             pw0 = cvt_f32x4_to_e4m3x4(
                                 values[0] * inv_scale,
@@ -3760,6 +4414,27 @@ class W4A8MaterializedPhase1Kernel:
                         + Int64(n32_tile * Int32(8))
                         + Int64(subgroup_lane * Int32(2))
                     )
+                    if cutlass.const_expr(self.tma_intermediate):
+                        if (rows_capacity & Int32(127)) == Int32(0):
+                            row_m128 = row_offset + row
+                            k64_out = n32_tile >> Int32(1)
+                            local_blk = n32_tile & Int32(1)
+                            vec = (local_blk << Int32(1)) + (
+                                subgroup_lane >> Int32(1)
+                            )
+                            physical_vec = vec ^ ((row_m128 >> Int32(1)) & Int32(3))
+                            swiz_word = (physical_vec << Int32(2)) + (
+                                (subgroup_lane & Int32(1)) << Int32(1)
+                            )
+                            dst_word = (
+                                (
+                                    Int64(source_m_tile)
+                                    * Int64(intermediate_tiles * Int32(2))
+                                    + Int64(k64_out)
+                                )
+                                * Int64(2048)
+                                + Int64(row_m128 * Int32(16) + swiz_word)
+                            )
                     pw0 = cvt_f32x4_to_e4m3x4(
                         values[0] * inv_scale,
                         values[1] * inv_scale,
@@ -3948,10 +4623,20 @@ class W4A8MaterializedPhase1Kernel:
                     expert_idx = task_expert[phase1_meta].to(Int32)
                     l2_policy = l2_policy_evict_first
                     if cutlass.const_expr(self.use_tma_b and self.l2_multitile):
-                        expert_tiles = (
-                            expert_tile_base[expert_idx + Int32(1)].to(Int32)
-                            - expert_tile_base[expert_idx].to(Int32)
+                        has_neighbor = (
+                            source_m_tile > Int32(0)
+                            and task_expert[
+                                phase1_meta - intermediate_tiles
+                            ].to(Int32)
+                            == expert_idx
+                        ) or (
+                            source_m_tile + Int32(1) < source_m_tiles
+                            and task_expert[
+                                phase1_meta + intermediate_tiles
+                            ].to(Int32)
+                            == expert_idx
                         )
+                        expert_tiles = Int32(2) if has_neighbor else Int32(1)
                         l2_policy = (
                             l2_policy_normal
                             if expert_tiles > Int32(1)
@@ -4134,10 +4819,20 @@ class W4A8MaterializedPhase1Kernel:
                 expert_idx = task_expert[phase1_meta].to(Int32)
                 l2_policy = l2_policy_evict_first
                 if cutlass.const_expr(self.use_tma_b and self.l2_multitile):
-                    expert_tiles = (
-                        expert_tile_base[expert_idx + Int32(1)].to(Int32)
-                        - expert_tile_base[expert_idx].to(Int32)
+                    has_neighbor = (
+                        source_m_tile > Int32(0)
+                        and task_expert[
+                            phase1_meta - intermediate_tiles
+                        ].to(Int32)
+                        == expert_idx
+                    ) or (
+                        source_m_tile + Int32(1) < source_m_tiles
+                        and task_expert[
+                            phase1_meta + intermediate_tiles
+                        ].to(Int32)
+                        == expert_idx
                     )
+                    expert_tiles = Int32(2) if has_neighbor else Int32(1)
                     l2_policy = (
                         l2_policy_normal
                         if expert_tiles > Int32(1)
@@ -4286,8 +4981,10 @@ class W4A8MaterializedPhase1Kernel:
 __all__ = [
     "W4A8MaterializedPhase1Kernel",
     "w4a8_hoist_shifts_enabled",
+    "w4a8_k128_bid_enabled",
     "w4a8_l2_multitile_enabled",
     "w4a8_ldmatrix_fused_mma_enabled",
+    "w4a8_ldsm_warp_fence_enabled",
     "w4a8_mma_side_effects_enabled",
     "w4a8_n256_tma_enabled",
     "w4a8_p1_group_n",
@@ -4295,4 +4992,5 @@ __all__ = [
     "w4a8_p1_small_m_splitk_enabled",
     "w4a8_pdl_enabled",
     "w4a8_tm64_ldmatrix_enabled",
+    "w4a8_tma_intermediate_enabled",
 ]

@@ -314,7 +314,16 @@ def _prefill_fuse_proj_enabled(query, native) -> bool:
     return raw not in ("0", "false", "no", "off", "auto", "race")
 
 
-@program_cache(scope="preparation")
+def _mhc_compile_context_key(query_payload, config_payload, native_payload, ordinal):
+    del config_payload, native_payload, ordinal
+    from . import _fused_tf32
+
+    if int(dict(query_payload).get("max_tokens", 0)) >= 128:
+        return ("w309_mhc_cs", _fused_tf32.mhc_res_cs_store_enabled())
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_mhc_compile_context_key)
 def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
     """Compile exactly the chosen branch using shape-faithful CUDA FakeTensors."""
     from . import _kernels as kernels

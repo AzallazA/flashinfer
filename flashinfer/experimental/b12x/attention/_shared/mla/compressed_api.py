@@ -82,6 +82,7 @@ def compressed_sparse_mla_decode_forward(
     out_mxfp8_scale_mma: torch.Tensor | None = None,
     inv_rope_angles: torch.Tensor | None = None,
     mxfp8_heads_per_group: int | None = None,
+    indexed_indices_already_mapped: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Run compressed sparse MLA decode directly from compressed KV pages.
 
@@ -237,9 +238,13 @@ def compressed_sparse_mla_decode_forward(
         )
         if indexed_topk_lengths.device != q3.device:
             raise ValueError("indexed_topk_lengths must be on the same device as q_all")
-        if indexed_page_table is not None and (
-            isinstance(prepared, tuple)
-            or scratch.execution_config.v41_compute_mode != "bf16"
+        if (
+            not indexed_indices_already_mapped
+            and indexed_page_table is not None
+            and (
+                isinstance(prepared, tuple)
+                or scratch.execution_config.v41_compute_mode != "bf16"
+            )
         ):
             if cache_format != "deepseek_v41":
                 raise ValueError(
@@ -266,7 +271,7 @@ def compressed_sparse_mla_decode_forward(
                 request_ids=indexed_request_ids,
                 launcher=mapper_launcher,
             )
-        elif indexed_request_ids is not None:
+        elif indexed_request_ids is not None and not indexed_indices_already_mapped:
             raise ValueError(
                 "indexed_request_ids requires mapped indexed_page_table execution"
             )
@@ -429,6 +434,7 @@ def _run_sm120_compressed_prefill(
     out_mxfp8_scale_mma: torch.Tensor | None = None,
     inv_rope_angles: torch.Tensor | None = None,
     mxfp8_heads_per_group: int | None = None,
+    indexed_indices_already_mapped: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Route a DSV4 prefill-like (extend/verify/draft_extend) compressed call to the
     active SM120 single-pass prefill.

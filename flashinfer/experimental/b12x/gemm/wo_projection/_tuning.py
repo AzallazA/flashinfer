@@ -259,11 +259,23 @@ def _dense_autotune_geometry(query, device):
                 swap_tiles.add(tile)
         return tuple(tiles), frozenset(swap_tiles)
 
+    from b12x._lib.dense_gemm.config import _prefill_128x256_quantize_c_enabled
+
+    a_allow_128x256 = (
+        m >= 512
+        and not _use_low_sm_dense_tactics(sm_count)
+        and mxfp8_128x256_enabled()
+        and _prefill_128x256_quantize_c_enabled()
+    )
     a_tiles, a_swap_tiles = _legal_tiles(
-        plan_a.mma_tiler_mn, query.rank, query.group_width, query.groups
+        plan_a.mma_tiler_mn,
+        query.rank,
+        query.group_width,
+        query.groups,
+        allow_128x256=a_allow_128x256,
     )
     b_allow_128x256 = (
-        m >= 1024
+        m >= 512
         and not _use_low_sm_dense_tactics(sm_count)
         and mxfp8_128x256_enabled()
     )
@@ -297,9 +309,9 @@ def _dense_autotune_geometry(query, device):
         "def_b_tk": def_b_tk,
         "def_a_unroll": bool(policy_a.large_m_unroll),
         "def_b_unroll": bool(policy_b.large_m_unroll),
-        "allow_preserve_raster": m >= 1024,
-        "def_a_preserve_raster": bool(policy_a.preserve_raster) if m >= 1024 else None,
-        "def_b_preserve_raster": bool(policy_b.preserve_raster) if m >= 1024 else None,
+        "allow_preserve_raster": m >= 512,
+        "def_a_preserve_raster": bool(policy_a.preserve_raster) if m >= 512 else None,
+        "def_b_preserve_raster": bool(policy_b.preserve_raster) if m >= 512 else None,
     }
 
 
@@ -515,7 +527,9 @@ def _validate(query, config, device):
         ):
             raise ValueError("invalid wo_b_swap_ab for WO dense configuration")
         a_allowed_tks = (
-            (64, 128)
+            (64,)
+            if eff_a_tile == (128, 256)
+            else (64, 128)
             if (eff_a_tile[0] == 128 and not config.wo_a_swap_ab)
             else (128,)
         )
@@ -526,6 +540,14 @@ def _validate(query, config, device):
             if (eff_b_tile[0] == 128 and not config.wo_b_swap_ab)
             else (128,)
         )
+        if eff_a_tile == (128, 256) and (
+            config.wo_a_swap_ab
+            or config.wo_a_evict_first
+            or config.programmatic_serialization
+        ):
+            raise ValueError(
+                "wo_a (128, 256) requires unswapped BK64 TMA without evict-first or PDL"
+            )
         if eff_b_tile == (128, 256) and (
             config.wo_b_swap_ab
             or config.wo_b_evict_first
@@ -567,15 +589,15 @@ def _validate(query, config, device):
             config.wo_a_preserve_raster is not None
             or config.wo_b_preserve_raster is not None
         ):
-            raise ValueError("WO preserve_raster overrides require max_tokens >= 1024")
+            raise ValueError("WO preserve_raster overrides require max_tokens >= 512")
         if config.wo_a_preserve_raster is True and (
-            eff_a_tile != (128, 128)
+            eff_a_tile not in ((128, 128), (128, 256))
             or eff_a_tk != 64
             or config.wo_a_swap_ab
             or config.wo_a_large_m_unroll is False
         ):
             raise ValueError(
-                "wo_a_preserve_raster=True requires unswapped (128, 128) BK64 without large_m_unroll=False"
+                "wo_a_preserve_raster=True requires unswapped (128, 128/256) BK64 without large_m_unroll=False"
             )
         if config.wo_b_preserve_raster is True and (
             eff_b_tile not in ((128, 128), (128, 256))
@@ -694,7 +716,15 @@ def _parameters(query, device):
                 or choice["wo_b_evict_first"]
             ):
                 return False
-            if a_tile[0] != 128 and choice["wo_a_tile_k"] != 128:
+            if a_tile == (128, 256):
+                if (
+                    choice["wo_a_tile_k"] != 64
+                    or choice["wo_a_swap_ab"]
+                    or choice["wo_a_evict_first"]
+                    or choice["programmatic_serialization"]
+                ):
+                    return False
+            elif a_tile[0] != 128 and choice["wo_a_tile_k"] != 128:
                 return False
             if b_tile == (128, 256):
                 if (
@@ -707,7 +737,7 @@ def _parameters(query, device):
             elif b_tile[0] != 128 and choice["wo_b_tile_k"] != 128:
                 return False
             if choice["wo_a_preserve_raster"] is True and (
-                a_tile != (128, 128)
+                a_tile not in ((128, 128), (128, 256))
                 or choice["wo_a_tile_k"] != 64
                 or choice["wo_a_swap_ab"]
                 or choice["wo_a_large_m_unroll"] is False
