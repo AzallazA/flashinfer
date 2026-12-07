@@ -6,12 +6,28 @@ collective backends or qualify a topology from a visible-device count.
 """
 
 from dataclasses import dataclass, replace
+import os
 
 from b12x.preparation import BackendConfig, FrozenMapping, make_fixed_contract
 
 
 PAIRWISE_THREADS = 128
 PAIRWISE_BLOCKS = 8
+
+
+def pcie_dcp_word_tp3_enabled() -> bool:
+    """Return True when zero-barrier WordExchange (``dcp_word``) is enabled for TP3 (default: 1)."""
+    return os.getenv("B12X_PCIE_DCP_WORD_TP3", "1").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _word_exchange_world_sizes() -> tuple[int, ...]:
+    return (2, 3, 4) if pcie_dcp_word_tp3_enabled() else (2, 4)
 
 
 def pairwise_device(device):
@@ -174,8 +190,9 @@ def _validate_query(query: PcieQuery, device) -> None:
             element_bytes = 1 if query.call["dtype"] == "torch.float8_e4m3fn" else 2
             nbytes = prod(query.call["shape"]) * element_bytes
             chunks = query.setup.get("exchange_chunks", 0)
+            allowed_worlds = _word_exchange_world_sizes()
             if (
-                query.world_size not in (2, 4)
+                query.world_size not in allowed_worlds
                 or not 1 <= chunks <= 64
                 or not 0 < nbytes <= chunks * 64 * 4
                 or nbytes % 4
@@ -191,7 +208,7 @@ def _validate_query(query: PcieQuery, device) -> None:
                 != 2 * query.setup["slot_bytes"]
             ):
                 raise ValueError(
-                    "word exchange requires disjoint aligned data and owned TP2/TP4 state"
+                    "word exchange requires disjoint aligned data and owned TP2/TP3/TP4 state"
                 )
     if query.surface.endswith(".all_gather_pair"):
         blocks = query.call.get("row_blocks", 1)
@@ -235,4 +252,10 @@ def _validate_query(query: PcieQuery, device) -> None:
 
 TUNING = replace(TUNING, query_schema_version=43, validate_query=_validate_query)
 
-__all__ = ["PcieQuery", "PcieConfig", "SURFACES", "TUNING"]
+__all__ = [
+    "PcieQuery",
+    "PcieConfig",
+    "SURFACES",
+    "TUNING",
+    "pcie_dcp_word_tp3_enabled",
+]

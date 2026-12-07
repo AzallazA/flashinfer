@@ -7,7 +7,14 @@ from dataclasses import replace
 from math import prod
 
 from b12x.preparation import FrozenMapping, Plan
-from ._tuning import PAIRWISE_THREADS, PAIRWISE_BLOCKS, PcieConfig, PcieQuery, TUNING
+from ._tuning import (
+    PAIRWISE_THREADS,
+    PAIRWISE_BLOCKS,
+    PcieConfig,
+    PcieQuery,
+    TUNING,
+    _word_exchange_world_sizes,
+)
 
 from ._collective_tuning import CollectiveConfig
 
@@ -277,7 +284,7 @@ def plan(
         if (
             query.surface.endswith(".all_gather_heads")
             and not query.call.get("rank_major_out", False)
-            and query.world_size in (2, 4)
+            and query.world_size in _word_exchange_world_sizes()
             and query.setup.get("exchange_chunks", 0) > 0
             and query.call.get("word_aligned", False)
             and query.call.get("disjoint_output", False)

@@ -13,7 +13,7 @@ from torch.distributed import ProcessGroup
 
 from b12x.preparation.types import Plan, require_prepared
 
-from ._tuning import PAIRWISE_BLOCKS
+from ._tuning import PAIRWISE_BLOCKS, pcie_dcp_word_tp3_enabled
 from ._cuda_ipc import CudaRTLibrary
 from .pcie_oneshot import (
     _ABANDONED_PCIE_RUNTIME_QUARANTINE,
@@ -252,11 +252,22 @@ def _staging_layout(
     # counters follow both slots; ordinary signal resets cannot touch them.
     exchange_offset = slot_bytes
     local_elements = total_heads // world_size * query_head_dim
-    exchange_words = (
-        min(4096, max_batch_size * local_elements // 2)
-        if world_size in (2, 4) and local_elements <= 16384
-        else 0
-    )
+    if pcie_dcp_word_tp3_enabled():
+        # Wave 30.10 S5.3: Unlock TP3 WordExchange and decouple the 16 KiB
+        # (4096-word) slab from local_elements <= 16384 so vocabulary DCP
+        # channels (e.g. local_elements=86272) reserve the 192 KiB bank pair
+        # and let export autotuning race dcp_word vs dcp on small payloads.
+        exchange_words = (
+            min(4096, max_batch_size * local_elements // 2)
+            if world_size in (2, 3, 4)
+            else 0
+        )
+    else:
+        exchange_words = (
+            min(4096, max_batch_size * local_elements // 2)
+            if world_size in (2, 4) and local_elements <= 16384
+            else 0
+        )
     exchange_chunks = (exchange_words + 63) // 64
     slot_bytes += exchange_chunks * world_size * 64 * 8
     counter_bytes = (

@@ -24,6 +24,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 from ._dcp_cute_common import _membar_sys
+from ._tuning import _word_exchange_world_sizes
 
 CHUNK_WORDS = 64
 MAX_CHUNKS = 64
@@ -128,14 +129,14 @@ def _publish_packet(address: Int64, value: Uint64, *, loc=None, ip=None):
 class WordExchange:
     def __init__(self, rank, world, row_words, threads, chunks, has_gate=False):
         if (
-            world not in (2, 4)
+            world not in _word_exchange_world_sizes()
             or not 0 <= rank < world
             or row_words <= 0
             or threads not in (32, 64, 128, 256)
             or not 1 <= chunks <= MAX_CHUNKS
         ):
             raise ValueError(
-                "word exchange requires TP2/TP4 and a bounded warp/chunk layout"
+                "word exchange requires TP2/TP3/TP4 and a bounded warp/chunk layout"
             )
         self.rank, self.world, self.row_words = rank, world, row_words
         self.warps, self.chunks = threads // 32, chunks

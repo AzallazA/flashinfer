@@ -176,6 +176,18 @@ def _device_sm_count(device) -> int | None:
 
 _BF16_GEMV_LARGE_M_OPT_ENV = "B12X_BF16_GEMV_LARGE_M_OPT"
 _BF16_PREFILL_ROUTER_RACE_ENV = "B12X_BF16_PREFILL_ROUTER_RACE"
+_BF16_GEMV_SMALLN_PREFER_TC_M4_ENV = "B12X_BF16_GEMV_SMALLN_PREFER_TC_M4"
+
+
+def bf16_gemv_smalln_prefer_tc_m4_enabled() -> bool:
+    """Exclude SIMT for M=4, K>=4096, N<=64 BF16 shapes (e.g. attention.index_weight) so 32-CTA tc wins (W30.10 S4.5)."""
+    return os.environ.get(_BF16_GEMV_SMALLN_PREFER_TC_M4_ENV, "1").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def bf16_gemv_large_m_opt_enabled() -> bool:
@@ -493,6 +505,14 @@ def _parameters(query, device):
 
     small_n_no_torch = _small_n_excludes_torch(query, weight_bytes)
     wide_lm_no_torch = _wide_lm_head_excludes_torch(query)
+    smalln_prefer_tc_m4 = (
+        bf16_gemv_smalln_prefer_tc_m4_enabled()
+        and _tc_eligible(query)
+        and query.max_rows == 4
+        and query.in_features >= 4096
+        and query.out_features <= 64
+        and any(sk > 1 for sk in tc_splits)
+    )
     from ._tensor_core import bf16_tc_gemv_max_rows
 
     small_n_mid_m_tc_fallback = (
@@ -556,6 +576,9 @@ def _parameters(query, device):
                     )
                     or (prefill_router and choice["prefill_tile"] is not None)
                     or (small_n_mid_m_tc_fallback and choice["prefill_tile"] is None)
+                )
+                and not (
+                    smalln_prefer_tc_m4 and choice["backend"] == "simt"
                 )
                 and not (
                     choice["backend"] == "torch"

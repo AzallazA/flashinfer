@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
 
@@ -22,6 +23,34 @@ from b12x.preparation.tuning import (
 from b12x.gemm._tuning import _codegen_snapshot
 
 MXFP8_PREFILL_MIN_ROWS = 2048
+_MXFP8_TC_GEMV_LARGE_K_MAX_M_ENV = "B12X_MXFP8_TC_GEMV_LARGE_K_MAX_M"
+_MXFP8_TC_GEMV_LARGE_K_DEFAULT_MAX_M = 20
+
+
+def mxfp8_tc_gemv_large_k_max_m() -> int | None:
+    """Return max decode M allowing MXFP8 tc_gemv for large K >= 10240 (default 20; W30.10 S4.5)."""
+    raw = os.environ.get(_MXFP8_TC_GEMV_LARGE_K_MAX_M_ENV)
+    if raw is None or not raw.strip():
+        return _MXFP8_TC_GEMV_LARGE_K_DEFAULT_MAX_M
+    text = raw.strip().lower()
+    if text in ("off", "none", "false", "no"):
+        return None
+    try:
+        value = int(text, 0)
+    except ValueError:
+        return _MXFP8_TC_GEMV_LARGE_K_DEFAULT_MAX_M
+    return None if value < 0 else value
+
+
+def _mxfp8_tc_gemv_large_k_excluded(query) -> bool:
+    """Exclude 320-CTA MXFP8 tc_gemv for large-K decode (K>=10240, M>20) so 160-CTA W8A16 DenseGemm wins."""
+    max_m = mxfp8_tc_gemv_large_k_max_m()
+    return (
+        max_m is not None
+        and query.source_contiguous
+        and query.padded_in_features >= 10240
+        and max_m < query.num_tokens <= 96
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -358,10 +387,14 @@ def _nvfp4_tc_gemv_default_config(query):
 def _default_config(query, device):
     if query.activation_mode == "quantized" or query.recipe == "mxfp4":
         return BlockscaledConfig(mode="quantized")
-    if mxfp8_a16_tc_gemv_eligible(query, device) and (
-        not query.source_contiguous
-        or query.num_tokens <= 28
-        or (query.num_tokens <= 48 and query.out_features <= 5120)
+    if (
+        mxfp8_a16_tc_gemv_eligible(query, device)
+        and not _mxfp8_tc_gemv_large_k_excluded(query)
+        and (
+            not query.source_contiguous
+            or query.num_tokens <= 28
+            or (query.num_tokens <= 48 and query.out_features <= 5120)
+        )
     ):
         return _tc_gemv_default_config(query, device)
     if _automatic_a16(query, device) or (
@@ -1005,8 +1038,18 @@ def _tuning_parameters(query, device):
         # DRAM without TMA wave tails or SplitKReduce. For MXFP8 at M <= 28 it
         # beats most dense GEMMs, while M in [6, 28] retains a compact subset of
         # TMA A16 and (for wide N >= 16384) quantized M64xN64 candidates. For
+        # large-K decode (K >= 10240, M > 20, e.g. context.main M=25, K=15360,
+        # N=5120), 160-CTA W8A16 DenseGemm beats 320-CTA MXFP8 tc_gemv in cold
+        # DRAM so tc_gemv is excluded from the default race (W30.10 S4.5). For
         # NVFP4 it prunes TMA A16 while keeping quantized A4 candidates raced.
         if mxfp8_tc_gemv:
+            large_k_no_tc_gemv = _mxfp8_tc_gemv_large_k_excluded(query)
+            if (
+                large_k_no_tc_gemv
+                and parameters["mode"] == "a16"
+                and parameters["a16_backend"] == "tc_gemv"
+            ):
+                return False
             if (
                 query.num_tokens > 28
                 or query.activation_mode == "quantized"

@@ -40,18 +40,26 @@ from .mxfp4 import (
     _assign_weighted_req_partition,
     _bf16_bits_to_ordered,
     _bitonic_sort_512_u16_to_out,
+    _f32_gt_exact,
     _flat,
     _fused_bf16_pack_weights,
     _fused_bf16_pair_accumulate,
     _fused_bf16_products_word,
+    _ld_global_cg_i32,
+    _ld_global_cg_u16,
+    _ld_shared_v2_u32_offset,
     _load_k_token_v4,
     _mxfp4_mma,
+    _ordered_cut_to_f32_bits,
+    _pack_bf16_pair,
     _packed_word,
     _radix_select_u16_to_slots,
     _resolve_request_row,
     _smem_ld_i32,
+    _smem_ld_u32,
     _smem_red_i32,
     _smem_st_i32,
+    _smem_st_u32,
     _smem_xadd_i32,
     _TensorCorePagedScore,
     _trim_smem_u16_512,
@@ -59,7 +67,9 @@ from .mxfp4 import (
     dsa_hier_prefilter_enabled,
     dsa_indexer_min_keys_per_cta,
     dsa_indexer_page_prefetch_enabled,
+    dsa_mq_cut_f32_enabled,
     dsa_mq_hoist_qs_enabled,
+    dsa_mq_omma_reorder_enabled,
     dsa_small_group_long_ctx_uncap_enabled,
 )
 
@@ -1209,17 +1219,50 @@ def dsa_hier_merge_p1_splits() -> int:
     """Return parallel Phase-1 sub-merger CTA count per row for C=1 hierarchical merge_expand.
 
     Guarded by ``B12X_DSA_HIER_MERGE_P1_SPLITS`` (default ``"4"``; valid values
-    ``1, 2, 4, 8``; ``1`` disables multi-CTA Phase-1 sub-merging).
+    ``1, 2, 4, 8, 16, 32``; ``1`` disables multi-CTA Phase-1 sub-merging).
     """
     raw = os.environ.get("B12X_DSA_HIER_MERGE_P1_SPLITS", "4").strip()
     if not raw:
         return 4
     val = int(raw)
-    if val not in (1, 2, 4, 8):
+    if val not in (1, 2, 4, 8, 16, 32):
         raise ValueError(
-            f"B12X_DSA_HIER_MERGE_P1_SPLITS must be in (1, 2, 4, 8), got {val}"
+            f"B12X_DSA_HIER_MERGE_P1_SPLITS must be in (1, 2, 4, 8, 16, 32), got {val}"
         )
     return val
+
+
+def dsa_hier_merge_p1_splits_m8() -> int:
+    """Return parallel Phase-1 sub-merger CTA count per row for ``M <= 8`` hierarchical merge_expand.
+
+    Guarded by ``B12X_DSA_HIER_MERGE_P1_SPLITS_M8`` (default ``"16"``, sweepable ``16`` / ``32``,
+    valid values ``1, 2, 4, 8, 16, 32``). Falls back to ``B12X_DSA_HIER_MERGE_P1_SPLITS`` if
+    explicitly set while ``B12X_DSA_HIER_MERGE_P1_SPLITS_M8`` is unset.
+    """
+    raw_m8 = os.environ.get("B12X_DSA_HIER_MERGE_P1_SPLITS_M8", "").strip()
+    if raw_m8:
+        val = int(raw_m8)
+        if val not in (1, 2, 4, 8, 16, 32):
+            raise ValueError(
+                f"B12X_DSA_HIER_MERGE_P1_SPLITS_M8 must be in (1, 2, 4, 8, 16, 32), got {val}"
+            )
+        return val
+    if os.environ.get("B12X_DSA_HIER_MERGE_P1_SPLITS", "").strip():
+        return dsa_hier_merge_p1_splits()
+    return 16
+
+
+def dsa_hier_port_w309_enabled() -> bool:
+    """Return True when MultiQueryHierarchicalMXFP4 ports W30.9 speedups to decode (q_tile <= 6).
+
+    Guarded by ``B12X_DSA_HIER_PORT_W309`` (default ``"1"``). Ports ``cut_f32``,
+    ``pf_vec_w``, ``omma_reorder``, uniform-``prow`` hoisted K-load, and 2-tile
+    ``BAR.SYNC`` skip into ``MultiQueryHierarchicalMXFP4.local_kernel`` strictly for
+    ``q_tile <= 6`` while keeping prefill ``q_tile >= 8`` 100% bit-for-bit untouched.
+    """
+    return os.environ.get(
+        "B12X_DSA_HIER_PORT_W309", "1"
+    ).strip().lower() not in ("0", "false", "off", "no")
 
 
 _MULTIQUERY_MAX_SMEM_BYTES = 101_376
@@ -1235,9 +1278,18 @@ def _multiquery_hierarchical_threads(q_tile: int, threads: int | None = None) ->
 
 
 def _multiquery_hierarchical_carry_cap(
-    heads: int, q_tile: int, threads: int | None = None
+    heads: int,
+    q_tile: int,
+    threads: int | None = None,
+    *,
+    hier_port_w309: bool = False,
 ) -> int:
     eff_threads = _multiquery_hierarchical_threads(q_tile, threads)
+    if hier_port_w309 and int(q_tile) <= 6:
+        # W30.10 S3.1: Decode q_tile <= 6 with 4-buffer blk_smem fits carry_cap=2048
+        # for heads<=32 (94,560 B <= 101,376 B) and 1792 for heads>32 (98,784 B <=
+        # 101,376 B), giving safe_2tile = 1024/768 > 512 for 2-tile BAR.SYNC skip.
+        return 2048 if int(heads) <= 32 else 1792
     if eff_threads == 512:
         if int(heads) <= 32:
             if int(q_tile) == 12:
@@ -1262,6 +1314,7 @@ def _multiquery_hierarchical_smem_bytes(
     threads: int | None = None,
     *,
     weighted_split: bool = False,
+    hier_port_w309: bool = False,
 ) -> int:
     def _align16(nbytes: int) -> int:
         return ((int(nbytes) + 15) // 16) * 16
@@ -1270,17 +1323,22 @@ def _multiquery_hierarchical_smem_bytes(
     tile_blocks = (eff_threads // 32) * 2
     num_ht = (int(heads) + 7) // 8
     weight_pairs_per_row = (int(heads) + 1) // 2
-    carry_cap = _multiquery_hierarchical_carry_cap(heads, q_tile, eff_threads)
+    use_w309 = bool(hier_port_w309 and int(q_tile) <= 6)
+    carry_cap = _multiquery_hierarchical_carry_cap(
+        heads, q_tile, eff_threads, hier_port_w309=use_w309
+    )
+    blk_bufs = 4 if use_w309 else 2
+    scalars_words = (11 + 2 * int(q_tile)) if use_w309 else (7 + 2 * int(q_tile))
     return (
         _align16(int(q_tile) * num_ht * 128 * 4)
         + _align16(int(q_tile) * num_ht * 8 * 4)
         + _align16(int(q_tile) * weight_pairs_per_row * 4)
         + _align16(int(q_tile) * carry_cap * 2)
         + _align16(int(q_tile) * carry_cap * 4)
-        + _align16(2 * int(q_tile) * tile_blocks * 2)
+        + _align16(blk_bufs * int(q_tile) * tile_blocks * 2)
         + _align16(1025 * 2)
         + _align16(512 * 2)
-        + _align16((7 + 2 * int(q_tile)) * 4)
+        + _align16(scalars_words * 4)
         + _align16(int(q_tile) * 4)
         + _align16(int(q_tile) * 4)
         + _align16(int(q_tile) * 4)
@@ -1315,6 +1373,9 @@ class MultiQueryHierarchicalMXFP4:
         specialize_pool_vec_aligned: bool = False,
         hoist_qs_scales: bool | None = None,
         page_prefetch: bool | None = None,
+        hier_port_w309: bool | None = None,
+        cut_f32: bool | None = None,
+        omma_reorder: bool | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -1326,9 +1387,9 @@ class MultiQueryHierarchicalMXFP4:
             raise ValueError(
                 f"multiquery q_tile must be in {_MULTIQUERY_VALID_Q_TILES}"
             )
-        if int(p1_splits) not in (1, 2, 4, 8):
+        if int(p1_splits) not in (1, 2, 4, 8, 16, 32):
             raise ValueError(
-                f"multiquery hierarchical p1_splits must be in (1, 2, 4, 8), got {p1_splits}"
+                f"multiquery hierarchical p1_splits must be in (1, 2, 4, 8, 16, 32), got {p1_splits}"
             )
         eff_min_keys = (
             dsa_indexer_min_keys_per_cta()
@@ -1344,8 +1405,20 @@ class MultiQueryHierarchicalMXFP4:
             else (int(ctas) if use_weighted else 0)
         )
         eff_threads = _multiquery_hierarchical_threads(q_tile, threads)
+        eff_hier_w309 = bool(
+            5 <= int(q_tile) <= 6
+            and (
+                dsa_hier_port_w309_enabled()
+                if hier_port_w309 is None
+                else bool(hier_port_w309)
+            )
+        )
         smem_bytes = _multiquery_hierarchical_smem_bytes(
-            heads, q_tile, eff_threads, weighted_split=use_weighted
+            heads,
+            q_tile,
+            eff_threads,
+            weighted_split=use_weighted,
+            hier_port_w309=eff_hier_w309,
         )
         if smem_bytes > _MULTIQUERY_MAX_SMEM_BYTES:
             raise ValueError(
@@ -1388,6 +1461,21 @@ class MultiQueryHierarchicalMXFP4:
             dsa_indexer_page_prefetch_enabled()
             if page_prefetch is None
             else bool(page_prefetch)
+        )
+        self.hier_port_w309 = eff_hier_w309
+        self.cut_f32 = bool(
+            (dsa_mq_cut_f32_enabled() and eff_hier_w309)
+            if cut_f32 is None
+            else (bool(cut_f32) and self.q_tile <= 6)
+        )
+        self.omma_reorder = bool(
+            (
+                dsa_mq_omma_reorder_enabled()
+                if omma_reorder is None
+                else bool(omma_reorder)
+            )
+            and eff_hier_w309
+            and self.heads >= 16
         )
         self.split2_active = bool(self.split2 and self.ctas > 1)
         self.weighted_split = use_weighted
@@ -1624,9 +1712,15 @@ class MultiQueryHierarchicalMXFP4:
         num_ht = (self.heads + 7) // 8
         weight_pairs_per_row = (self.heads + 1) // 2
         carry_cap = _multiquery_hierarchical_carry_cap(
-            self.heads, self.q_tile, self.threads
+            self.heads, self.q_tile, self.threads, hier_port_w309=self.hier_port_w309
         )
         trim_flag_off = Int32(4 + 2 * self.q_tile)
+        high_flag_off = Int32(7 + 2 * self.q_tile)
+        skip_sync_off = Int32(10 + 2 * self.q_tile)
+        scalars_words = (
+            (11 + 2 * self.q_tile) if self.hier_port_w309 else (7 + 2 * self.q_tile)
+        )
+        blk_bufs = 4 if self.hier_port_w309 else 2
         blk_buf_stride = self.q_tile * self.tile_blocks
         # Vectorized 128-bit Q layout: [q_tile, num_ht, 32_lanes, 4_kchunks].
         q_smem = smem.allocate_tensor(
@@ -1646,10 +1740,11 @@ class MultiQueryHierarchicalMXFP4:
         carry_idx = smem.allocate_tensor(
             Int32, cute.make_layout((self.q_tile * carry_cap,)), byte_alignment=16
         )
-        # Double-buffered block-max staging eliminates the trailing per-tile sync.
+        # Double-buffered (or 4-buffered for 2-tile BAR.SYNC skip) block-max staging
+        # eliminates the trailing per-tile sync without WAR races.
         blk_smem = smem.allocate_tensor(
             Uint16,
-            cute.make_layout((2 * blk_buf_stride,)),
+            cute.make_layout((blk_bufs * blk_buf_stride,)),
             byte_alignment=16,
         )
         hist = smem.allocate_tensor(
@@ -1659,7 +1754,7 @@ class MultiQueryHierarchicalMXFP4:
             Uint16, cute.make_layout((512,)), byte_alignment=16
         )
         scalars = smem.allocate_tensor(
-            Int32, cute.make_layout((7 + 2 * self.q_tile,)), byte_alignment=16
+            Int32, cute.make_layout((scalars_words,)), byte_alignment=16
         )
         q_extents = smem.allocate_tensor(
             Int32, cute.make_layout((self.q_tile,)), byte_alignment=16
@@ -1686,7 +1781,9 @@ class MultiQueryHierarchicalMXFP4:
         scalars_addr = shared_ptr_to_u32(scalars.iterator)
         q_smem_addr = shared_ptr_to_u32(q_smem.iterator)
         qs_smem_addr = shared_ptr_to_u32(qs_smem.iterator)
+        w_smem_addr = shared_ptr_to_u32(w_smem.iterator)
         blk_smem_addr = shared_ptr_to_u32(blk_smem.iterator)
+        pf_vec_w = self.hier_port_w309 and self.heads == 32 and num_ht == 4
 
         active_val = cutlass.max(Int32(active[0]), Int32(0))
         q_base_ptr = get_ptr_as_int64(q, Int64(0))
@@ -1781,6 +1878,7 @@ class MultiQueryHierarchicalMXFP4:
         lane_w_off = lane & Int32(3)
         q_smem_lane_addr = q_smem_addr + Uint32(lane << Int32(4))
         qs_smem_lane_addr = qs_smem_addr + Uint32(lane_row * Int32(num_ht * 4))
+        w_smem_lane_addr = w_smem_addr + Uint32(lane_w_off << Int32(4))
         tb_shift = 5 if self.tile_blocks == 32 else 6
         tb_mask = self.tile_blocks - 1
         vecs_per_row = self.tile_blocks // 8
@@ -1816,14 +1914,30 @@ class MultiQueryHierarchicalMXFP4:
                 q_newest[tx] = newest
                 q_page_rows[tx] = prow
                 _smem_st_i32(scalars_addr, Int32(4) + tx, Int32(0))
-                _smem_st_i32(scalars_addr, Int32(4 + self.q_tile) + tx, Int32(0x007F))
+                if cutlass.const_expr(self.cut_f32):
+                    _smem_st_u32(
+                        scalars_addr, Int32(4 + self.q_tile) + tx, Uint32(0xFF7F8000)
+                    )
+                else:
+                    _smem_st_i32(
+                        scalars_addr, Int32(4 + self.q_tile) + tx, Int32(0x007F)
+                    )
             if tx < Int32(3):
                 _smem_st_i32(scalars_addr, trim_flag_off + tx, Int32(0))
+                if cutlass.const_expr(self.hier_port_w309):
+                    _smem_st_i32(scalars_addr, high_flag_off + tx, Int32(0))
             cute.arch.sync_threads()
 
             max_extent = Int32(0)
+            prow0_chk = (
+                Int32(q_page_rows[Int32(0)]) if actual_q > Int32(0) else Int32(0)
+            )
+            uniform_prow = cutlass.Boolean(True)
             for ql in cutlass.range(actual_q, unroll=1):
                 max_extent = cutlass.max(max_extent, Int32(q_extents[ql]))
+                if cutlass.const_expr(self.hier_port_w309):
+                    if Int32(q_page_rows[ql]) != prow0_chk:
+                        uniform_prow = cutlass.Boolean(False)
             eff_ctas = Int32(1)
             if cutlass.const_expr(self.ctas > 1):
                 if cutlass.const_expr(self.weighted_split):
@@ -1950,7 +2064,14 @@ class MultiQueryHierarchicalMXFP4:
                             Int64(r) * Int64(self.heads)
                             + Int64(pair * Int32(2) + Int32(1))
                         ]
-                    w_smem[idx] = _fused_bf16_pack_weights(w0, w1)
+                    if cutlass.const_expr(pf_vec_w):
+                        ht_w = pair >> Int32(2)
+                        lw_w = pair & Int32(3)
+                        w_smem[
+                            ql * Int32(16) + lw_w * Int32(4) + ht_w
+                        ] = _fused_bf16_pack_weights(w0, w1)
+                    else:
+                        w_smem[idx] = _fused_bf16_pack_weights(w0, w1)
                     idx += Int32(self.threads)
 
                 cute.arch.sync_threads()
@@ -2030,6 +2151,25 @@ class MultiQueryHierarchicalMXFP4:
 
                 trim_slot = Int32(0)
                 blk_buf = Int32(0)
+                blk_pair = Int32(0)
+                pair_phase = Int32(0)
+                prev_high = cutlass.Boolean(False)
+                can_batch2_hier = self.hier_port_w309 and carry_cap >= 2 * self.tile_keys
+                safe_2tile = Int32(carry_cap - 2 * self.tile_keys)
+                trim_thresh = Int32(carry_cap - self.tile_keys)
+                fast_prow_valid = (request_mode != Int32(1)) | (
+                    (prow0_chk >= Int32(0)) & (prow0_chk < num_requests)
+                )
+                can_hoist_k = (
+                    shared_page_table | (uniform_prow & fast_prow_valid)
+                    if cutlass.const_expr(self.hier_port_w309)
+                    else shared_page_table
+                )
+                hoist_prow_base = (
+                    Int64(0)
+                    if shared_page_table
+                    else Int64(prow0_chk) * page_row_stride
+                )
                 tile_blk_vec_aligned = blk_vec_aligned & (
                     (begin & Int32(63)) == Int32(0)
                 )
@@ -2038,11 +2178,23 @@ class MultiQueryHierarchicalMXFP4:
                     next_trim_slot = (
                         trim_slot + Int32(1) if trim_slot < Int32(2) else Int32(0)
                     )
-                    if tx == Int32(0):
-                        _smem_st_i32(
-                            scalars_addr, trim_flag_off + next_trim_slot, Int32(0)
-                        )
-                    blk_buf_off = blk_buf * Int32(blk_buf_stride)
+                    if cutlass.const_expr(self.hier_port_w309):
+                        if (tx == Int32(0)) & (pair_phase == Int32(0)):
+                            _smem_st_i32(
+                                scalars_addr, trim_flag_off + next_trim_slot, Int32(0)
+                            )
+                            _smem_st_i32(
+                                scalars_addr, high_flag_off + next_trim_slot, Int32(0)
+                            )
+                        blk_buf_off = (
+                            (blk_pair << Int32(1)) + pair_phase
+                        ) * Int32(blk_buf_stride)
+                    else:
+                        if tx == Int32(0):
+                            _smem_st_i32(
+                                scalars_addr, trim_flag_off + next_trim_slot, Int32(0)
+                            )
+                        blk_buf_off = blk_buf * Int32(blk_buf_stride)
                     base_col = tile + (warp << Int32(4))
                     col0 = base_col + lane_row
                     col1 = col0 + Int32(8)
@@ -2072,7 +2224,7 @@ class MultiQueryHierarchicalMXFP4:
                     a3_1 = Uint32(0)
                     sfa = Uint32(0x7F7F7F7F)
 
-                    if shared_page_table:
+                    if can_hoist_k:
                         if base_col < end:
                             if cutlass.const_expr(
                                 self.page_prefetch and self.page_size % 16 == 0
@@ -2080,7 +2232,12 @@ class MultiQueryHierarchicalMXFP4:
                                 p0 = cur_p0
                             else:
                                 if pcol0 < page_width:
-                                    raw_p0 = Int32(pages[Int64(pcol0)])
+                                    p_off0 = (
+                                        hoist_prow_base + Int64(pcol0)
+                                        if cutlass.const_expr(self.hier_port_w309)
+                                        else Int64(pcol0)
+                                    )
+                                    raw_p0 = Int32(pages[p_off0])
                                     if (raw_p0 >= Int32(0)) & (
                                         Int64(raw_p0) < pool_pages
                                     ):
@@ -2122,7 +2279,12 @@ class MultiQueryHierarchicalMXFP4:
                                 if cutlass.const_expr(self.page_size == 8):
                                     p1 = Int32(-1)
                                     if pcol1 < page_width:
-                                        raw_p1 = Int32(pages[Int64(pcol1)])
+                                        p_off1 = (
+                                            hoist_prow_base + Int64(pcol1)
+                                            if cutlass.const_expr(self.hier_port_w309)
+                                            else Int64(pcol1)
+                                        )
+                                        raw_p1 = Int32(pages[p_off1])
                                         if (raw_p1 >= Int32(0)) & (
                                             Int64(raw_p1) < pool_pages
                                         ):
@@ -2130,7 +2292,12 @@ class MultiQueryHierarchicalMXFP4:
                                 elif pcol1 != pcol0:
                                     p1 = Int32(-1)
                                     if pcol1 < page_width:
-                                        raw_p1 = Int32(pages[Int64(pcol1)])
+                                        p_off1 = (
+                                            hoist_prow_base + Int64(pcol1)
+                                            if cutlass.const_expr(self.hier_port_w309)
+                                            else Int64(pcol1)
+                                        )
+                                        raw_p1 = Int32(pages[p_off1])
                                         if (raw_p1 >= Int32(0)) & (
                                             Int64(raw_p1) < pool_pages
                                         ):
@@ -2195,7 +2362,7 @@ class MultiQueryHierarchicalMXFP4:
                     for ql in cutlass.range(actual_q, unroll=1):
                         ext_q = Int32(q_extents[ql])
                         if (base_col < ext_q) & (base_col < end):
-                            if not shared_page_table:
+                            if not can_hoist_k:
                                 prow_idx = Int32(q_page_rows[ql])
                                 if cutlass.const_expr(
                                     self.page_prefetch and self.page_size % 16 == 0
@@ -2416,72 +2583,172 @@ class MultiQueryHierarchicalMXFP4:
                                         sfb6,
                                         sfb7,
                                     )
-                            for head_tile in cutlass.range_constexpr(num_ht):
-                                ht_idx = q_row_ht + Int32(head_tile)
-                                q_addr = q_smem_lane_addr + Uint32(ht_idx << Int32(9))
-                                b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
-                                if cutlass.const_expr(self.hoist_qs_scales):
-                                    sfb = sfb_vals[head_tile]
-                                else:
-                                    sfb = Uint32(
-                                        qs_smem[(ht_idx << Int32(3)) + lane_row]
+                            w_vals = None
+                            if cutlass.const_expr(pf_vec_w):
+                                w_row_addr = w_smem_lane_addr + Uint32(ql << Int32(6))
+                                w_v0, w_v1, w_v2, w_v3 = ld_shared_v4_u32(w_row_addr)
+                                w_vals = (w_v0, w_v1, w_v2, w_v3)
+                            if cutlass.const_expr(self.omma_reorder):
+                                q_row_addr = q_smem_lane_addr + Uint32(
+                                    q_row_ht << Int32(9)
+                                )
+                                for ht_base in cutlass.range_constexpr(0, num_ht, 4):
+                                    ht_chunk = min(4, num_ht - ht_base)
+                                    if cutlass.const_expr(self.hoist_qs_scales):
+                                        sfb_blk = tuple(
+                                            sfb_vals[ht_base + j]
+                                            for j in range(ht_chunk)
+                                        )
+                                    else:
+                                        sfb_blk = tuple(
+                                            Uint32(
+                                                qs_smem[
+                                                    (
+                                                        (q_row_ht + Int32(ht_base + j))
+                                                        << Int32(3)
+                                                    )
+                                                    + lane_row
+                                                ]
+                                            )
+                                            for j in range(ht_chunk)
+                                        )
+                                    d_acc = []
+                                    for j in cutlass.range_constexpr(ht_chunk):
+                                        b0_0, b1_0 = _ld_shared_v2_u32_offset(
+                                            q_row_addr, (ht_base + j) * 512
+                                        )
+                                        d_acc.append(
+                                            _mxfp4_mma(
+                                                Float32(0.0),
+                                                Float32(0.0),
+                                                Float32(0.0),
+                                                Float32(0.0),
+                                                a0_0,
+                                                a1_0,
+                                                a2_0,
+                                                a3_0,
+                                                b0_0,
+                                                b1_0,
+                                                sfa,
+                                                sfb_blk[j],
+                                                scale_byte_id=0,
+                                            )
+                                        )
+                                    for j in cutlass.range_constexpr(ht_chunk):
+                                        b0_1, b1_1 = _ld_shared_v2_u32_offset(
+                                            q_row_addr, (ht_base + j) * 512 + 8
+                                        )
+                                        d0, d1, d2, d3 = d_acc[j]
+                                        d_acc[j] = _mxfp4_mma(
+                                            d0,
+                                            d1,
+                                            d2,
+                                            d3,
+                                            a0_1,
+                                            a1_1,
+                                            a2_1,
+                                            a3_1,
+                                            b0_1,
+                                            b1_1,
+                                            sfa,
+                                            sfb_blk[j],
+                                            scale_byte_id=2,
+                                        )
+                                    for j in cutlass.range_constexpr(ht_chunk):
+                                        head_tile = ht_base + j
+                                        d0, d1, d2, d3 = d_acc[j]
+                                        if cutlass.const_expr(pf_vec_w):
+                                            w_word = w_vals[head_tile]
+                                        else:
+                                            w_idx = Int32(head_tile * 4) + lane_w_off
+                                            w_word = Uint32(
+                                                w_smem[
+                                                    ql * Int32(weight_pairs_per_row)
+                                                    + w_idx
+                                                ]
+                                            )
+                                        p_lo = _fused_bf16_products_word(
+                                            d0, d1, w_word, fused_relu=True
+                                        )
+                                        p_hi = _fused_bf16_products_word(
+                                            d2, d3, w_word, fused_relu=True
+                                        )
+                                        tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
+                                        tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
+                            else:
+                                for head_tile in cutlass.range_constexpr(num_ht):
+                                    ht_idx = q_row_ht + Int32(head_tile)
+                                    q_addr = q_smem_lane_addr + Uint32(
+                                        ht_idx << Int32(9)
                                     )
-                                d0, d1, d2, d3 = _mxfp4_mma(
-                                    Float32(0.0),
-                                    Float32(0.0),
-                                    Float32(0.0),
-                                    Float32(0.0),
-                                    a0_0,
-                                    a1_0,
-                                    a2_0,
-                                    a3_0,
-                                    b0_0,
-                                    b1_0,
-                                    sfa,
-                                    sfb,
-                                    scale_byte_id=0,
-                                )
-                                d0, d1, d2, d3 = _mxfp4_mma(
-                                    d0,
-                                    d1,
-                                    d2,
-                                    d3,
-                                    a0_1,
-                                    a1_1,
-                                    a2_1,
-                                    a3_1,
-                                    b0_1,
-                                    b1_1,
-                                    sfa,
-                                    sfb,
-                                    scale_byte_id=2,
-                                )
-                                w_idx = Int32(head_tile * 4) + lane_w_off
-                                w_word = Uint32(0)
-                                if cutlass.const_expr(self.heads >= 8):
-                                    w_word = Uint32(
-                                        w_smem[
-                                            ql * Int32(weight_pairs_per_row) + w_idx
-                                        ]
+                                    b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
+                                    if cutlass.const_expr(self.hoist_qs_scales):
+                                        sfb = sfb_vals[head_tile]
+                                    else:
+                                        sfb = Uint32(
+                                            qs_smem[(ht_idx << Int32(3)) + lane_row]
+                                        )
+                                    d0, d1, d2, d3 = _mxfp4_mma(
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        a0_0,
+                                        a1_0,
+                                        a2_0,
+                                        a3_0,
+                                        b0_0,
+                                        b1_0,
+                                        sfa,
+                                        sfb,
+                                        scale_byte_id=0,
                                     )
-                                elif w_idx < Int32(weight_pairs_per_row):
-                                    w_word = Uint32(
-                                        w_smem[
-                                            ql * Int32(weight_pairs_per_row) + w_idx
-                                        ]
+                                    d0, d1, d2, d3 = _mxfp4_mma(
+                                        d0,
+                                        d1,
+                                        d2,
+                                        d3,
+                                        a0_1,
+                                        a1_1,
+                                        a2_1,
+                                        a3_1,
+                                        b0_1,
+                                        b1_1,
+                                        sfa,
+                                        sfb,
+                                        scale_byte_id=2,
                                     )
-                                p_lo = _fused_bf16_products_word(
-                                    d0, d1, w_word, fused_relu=True
-                                )
-                                p_hi = _fused_bf16_products_word(
-                                    d2, d3, w_word, fused_relu=True
-                                )
-                                if cutlass.const_expr(self.heads == 1):
-                                    tot0 += u32_as_f32(p_lo << Uint32(16))
-                                    tot1 += u32_as_f32(p_hi << Uint32(16))
-                                else:
-                                    tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
-                                    tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
+                                    if cutlass.const_expr(pf_vec_w):
+                                        w_word = w_vals[head_tile]
+                                    else:
+                                        w_idx = Int32(head_tile * 4) + lane_w_off
+                                        w_word = Uint32(0)
+                                        if cutlass.const_expr(self.heads >= 8):
+                                            w_word = Uint32(
+                                                w_smem[
+                                                    ql * Int32(weight_pairs_per_row)
+                                                    + w_idx
+                                                ]
+                                            )
+                                        elif w_idx < Int32(weight_pairs_per_row):
+                                            w_word = Uint32(
+                                                w_smem[
+                                                    ql * Int32(weight_pairs_per_row)
+                                                    + w_idx
+                                                ]
+                                            )
+                                    p_lo = _fused_bf16_products_word(
+                                        d0, d1, w_word, fused_relu=True
+                                    )
+                                    p_hi = _fused_bf16_products_word(
+                                        d2, d3, w_word, fused_relu=True
+                                    )
+                                    if cutlass.const_expr(self.heads == 1):
+                                        tot0 += u32_as_f32(p_lo << Uint32(16))
+                                        tot1 += u32_as_f32(p_hi << Uint32(16))
+                                    else:
+                                        tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
+                                        tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
                             if cutlass.const_expr(min(4, weight_pairs_per_row) >= 2):
                                 tot0 += cute.arch.shuffle_sync_down(tot0, offset=1)
                                 tot1 += cute.arch.shuffle_sync_down(tot1, offset=1)
@@ -2491,199 +2758,455 @@ class MultiQueryHierarchicalMXFP4:
 
                             v0_ok = lane_is_out & p0_valid & (col0 < ext_q) & in_tile0
                             v1_ok = lane_is_out & p1_valid & (col1 < ext_q) & in_tile1
-                            f0 = (
-                                Float32(BFloat16(tot0))
-                                if v0_ok
-                                else Float32(-float("inf"))
-                            )
-                            f1 = (
-                                Float32(BFloat16(tot1))
-                                if v1_ok
-                                else Float32(-float("inf"))
-                            )
-                            u0 = f32_to_raw_bits(f0) >> Uint32(16)
-                            u1 = f32_to_raw_bits(f1) >> Uint32(16)
-                            k0 = _bf16_bits_to_ordered(u0)
-                            k1 = _bf16_bits_to_ordered(u1)
-                            cut_q = Uint32(
-                                _smem_ld_i32(scalars_addr, Int32(4 + self.q_tile) + ql)
-                            )
-                            acc0 = v0_ok & (k0 > cut_q)
-                            acc1 = v1_ok & (k1 > cut_q)
-                            m0 = cute.arch.vote_ballot_sync(acc0)
-                            m1 = cute.arch.vote_ballot_sync(acc1)
-                            n0 = Int32(cute.arch.popc(m0))
-                            n1 = Int32(cute.arch.popc(m1))
-                            wn = n0 + n1
-                            if wn > Int32(0):
-                                wbase = Int32(0)
+                            if cutlass.const_expr(self.cut_f32):
+                                cut_bits = _smem_ld_u32(
+                                    scalars_addr, Int32(4 + self.q_tile) + ql
+                                )
+                                cut_f32 = u32_as_f32(cut_bits)
+                                acc0 = v0_ok & _f32_gt_exact(tot0, cut_f32)
+                                acc1 = v1_ok & _f32_gt_exact(tot1, cut_f32)
+                                if cute.arch.vote_any_sync(acc0 | acc1):
+                                    u0, u1 = _pack_bf16_pair(tot0, tot1)
+                                    if cut_bits == Uint32(0x80000001):
+                                        acc0 = acc0 & (u0 != Uint32(0x8000))
+                                        acc1 = acc1 & (u1 != Uint32(0x8000))
+                                    m0 = cute.arch.vote_ballot_sync(acc0)
+                                    m1 = cute.arch.vote_ballot_sync(acc1)
+                                    n0 = Int32(cute.arch.popc(m0))
+                                    n1 = Int32(cute.arch.popc(m1))
+                                    wn = n0 + n1
+                                    if wn > Int32(0):
+                                        wbase = Int32(0)
+                                        if lane == Int32(0):
+                                            wbase = _smem_xadd_i32(
+                                                scalars_addr, Int32(4) + ql, wn
+                                            )
+                                            if wbase + wn > trim_thresh:
+                                                _smem_st_i32(
+                                                    scalars_addr,
+                                                    trim_flag_off + trim_slot,
+                                                    Int32(1),
+                                                )
+                                            if cutlass.const_expr(self.hier_port_w309):
+                                                if wbase + wn > safe_2tile:
+                                                    _smem_st_i32(
+                                                        scalars_addr,
+                                                        high_flag_off + trim_slot,
+                                                        Int32(1),
+                                                    )
+                                        wbase = cute.arch.shuffle_sync(wbase, Int32(0))
+                                        cbase = ql * Int32(carry_cap)
+                                        if acc0:
+                                            slot = wbase + Int32(
+                                                cute.arch.popc(m0 & lt_mask)
+                                            )
+                                            carry_val[cbase + slot] = Uint16(u0)
+                                            carry_idx[cbase + slot] = col0
+                                        if acc1:
+                                            slot = (
+                                                wbase
+                                                + n0
+                                                + Int32(cute.arch.popc(m1 & lt_mask))
+                                            )
+                                            carry_val[cbase + slot] = Uint16(u1)
+                                            carry_idx[cbase + slot] = col1
+                                # Monotonicity of RN-BF16 guarantees RN(max_i x_i) == max_i RN(x_i)
+                                # bit-for-bit (including signed zero and -inf) with 1 cvt/warp.
+                                bm0 = tot0 if v0_ok else Float32(-float("inf"))
+                                bm1 = tot1 if v1_ok else Float32(-float("inf"))
+                                bm0 = fmax_f32(
+                                    bm0, cute.arch.shuffle_sync_bfly(bm0, offset=4)
+                                )
+                                bm0 = fmax_f32(
+                                    bm0, cute.arch.shuffle_sync_bfly(bm0, offset=8)
+                                )
+                                bm0 = fmax_f32(
+                                    bm0, cute.arch.shuffle_sync_bfly(bm0, offset=16)
+                                )
+                                bm1 = fmax_f32(
+                                    bm1, cute.arch.shuffle_sync_bfly(bm1, offset=4)
+                                )
+                                bm1 = fmax_f32(
+                                    bm1, cute.arch.shuffle_sync_bfly(bm1, offset=8)
+                                )
+                                bm1 = fmax_f32(
+                                    bm1, cute.arch.shuffle_sync_bfly(bm1, offset=16)
+                                )
                                 if lane == Int32(0):
-                                    wbase = _smem_xadd_i32(
-                                        scalars_addr, Int32(4) + ql, wn
-                                    )
-                                    if wbase + wn > Int32(carry_cap - self.tile_keys):
-                                        _smem_st_i32(
-                                            scalars_addr,
-                                            trim_flag_off + trim_slot,
-                                            Int32(1),
-                                        )
-                                wbase = cute.arch.shuffle_sync(wbase, Int32(0))
-                                cbase = ql * Int32(carry_cap)
-                                if acc0:
-                                    slot = wbase + Int32(cute.arch.popc(m0 & lt_mask))
-                                    carry_val[cbase + slot] = Uint16(u0)
-                                    carry_idx[cbase + slot] = col0
-                                if acc1:
-                                    slot = (
-                                        wbase + n0 + Int32(cute.arch.popc(m1 & lt_mask))
-                                    )
-                                    carry_val[cbase + slot] = Uint16(u1)
-                                    carry_idx[cbase + slot] = col1
-
-                            # On-the-fly in-register 8-key block-max staged for coalesced write.
-                            bm0 = f0
-                            bm1 = f1
-                            bm0 = fmax_f32(
-                                bm0, cute.arch.shuffle_sync_bfly(bm0, offset=4)
-                            )
-                            bm0 = fmax_f32(
-                                bm0, cute.arch.shuffle_sync_bfly(bm0, offset=8)
-                            )
-                            bm0 = fmax_f32(
-                                bm0, cute.arch.shuffle_sync_bfly(bm0, offset=16)
-                            )
-                            bm1 = fmax_f32(
-                                bm1, cute.arch.shuffle_sync_bfly(bm1, offset=4)
-                            )
-                            bm1 = fmax_f32(
-                                bm1, cute.arch.shuffle_sync_bfly(bm1, offset=8)
-                            )
-                            bm1 = fmax_f32(
-                                bm1, cute.arch.shuffle_sync_bfly(bm1, offset=16)
-                            )
-                            if lane == Int32(0):
-                                blk0 = base_col >> Int32(3)
-                                newest_q = Int32(q_newest[ql])
-                                if blk0 == newest_q:
-                                    bm0 = Float32(float("inf"))
-                                blk_smem[
-                                    blk_buf_off
-                                    + (ql << Int32(tb_shift))
-                                    + (warp << Int32(1))
-                                ] = Uint16(f32_to_raw_bits(bm0) >> Uint32(16))
-                                if (base_col + Int32(8) < ext_q) & (
-                                    base_col + Int32(8) < end
-                                ):
+                                    blk0 = base_col >> Int32(3)
+                                    newest_q = Int32(q_newest[ql])
+                                    if blk0 == newest_q:
+                                        bm0 = Float32(float("inf"))
                                     if blk0 + Int32(1) == newest_q:
                                         bm1 = Float32(float("inf"))
+                                    bu0, bu1 = _pack_bf16_pair(bm0, bm1)
                                     blk_smem[
                                         blk_buf_off
                                         + (ql << Int32(tb_shift))
                                         + (warp << Int32(1))
-                                        + Int32(1)
-                                    ] = Uint16(f32_to_raw_bits(bm1) >> Uint32(16))
-
-                    cute.arch.sync_threads()
-                    # IX2: Vectorized 128-bit (8 x Uint16) block-max flush from
-                    # double-buffered blk_smem with safe scalar tail/unaligned fallback.
-                    if tile_blk_vec_aligned:
-                        if tx < actual_q * Int32(vecs_per_row):
-                            ql_b = tx >> Int32(tv_shift)
-                            v_off = tx & Int32(tv_mask)
-                            b_off = v_off << Int32(3)
-                            blk_id = (tile >> Int32(3)) + b_off
-                            ext_b = Int32(q_extents[ql_b])
-                            limit_b = cutlass.min(ext_b, end)
-                            r_b = row_base + ql_b
-                            if ((blk_id + Int32(7)) << Int32(3)) < limit_b:
-                                w0, w1, w2, w3 = ld_shared_v4_u32(
-                                    blk_smem_addr
-                                    + Uint32(
-                                        (
+                                    ] = Uint16(bu0)
+                                    if (base_col + Int32(8) < ext_q) & (
+                                        base_col + Int32(8) < end
+                                    ):
+                                        blk_smem[
                                             blk_buf_off
-                                            + (ql_b << Int32(tb_shift))
-                                            + b_off
+                                            + (ql << Int32(tb_shift))
+                                            + (warp << Int32(1))
+                                            + Int32(1)
+                                        ] = Uint16(bu1)
+                            else:
+                                f0 = (
+                                    Float32(BFloat16(tot0))
+                                    if v0_ok
+                                    else Float32(-float("inf"))
+                                )
+                                f1 = (
+                                    Float32(BFloat16(tot1))
+                                    if v1_ok
+                                    else Float32(-float("inf"))
+                                )
+                                u0 = f32_to_raw_bits(f0) >> Uint32(16)
+                                u1 = f32_to_raw_bits(f1) >> Uint32(16)
+                                k0 = _bf16_bits_to_ordered(u0)
+                                k1 = _bf16_bits_to_ordered(u1)
+                                cut_q = Uint32(
+                                    _smem_ld_i32(
+                                        scalars_addr, Int32(4 + self.q_tile) + ql
+                                    )
+                                )
+                                acc0 = v0_ok & (k0 > cut_q)
+                                acc1 = v1_ok & (k1 > cut_q)
+                                m0 = cute.arch.vote_ballot_sync(acc0)
+                                m1 = cute.arch.vote_ballot_sync(acc1)
+                                n0 = Int32(cute.arch.popc(m0))
+                                n1 = Int32(cute.arch.popc(m1))
+                                wn = n0 + n1
+                                if wn > Int32(0):
+                                    wbase = Int32(0)
+                                    if lane == Int32(0):
+                                        wbase = _smem_xadd_i32(
+                                            scalars_addr, Int32(4) + ql, wn
                                         )
-                                        << Int32(1)
-                                    )
+                                        if wbase + wn > trim_thresh:
+                                            _smem_st_i32(
+                                                scalars_addr,
+                                                trim_flag_off + trim_slot,
+                                                Int32(1),
+                                            )
+                                        if cutlass.const_expr(self.hier_port_w309):
+                                            if wbase + wn > safe_2tile:
+                                                _smem_st_i32(
+                                                    scalars_addr,
+                                                    high_flag_off + trim_slot,
+                                                    Int32(1),
+                                                )
+                                    wbase = cute.arch.shuffle_sync(wbase, Int32(0))
+                                    cbase = ql * Int32(carry_cap)
+                                    if acc0:
+                                        slot = wbase + Int32(
+                                            cute.arch.popc(m0 & lt_mask)
+                                        )
+                                        carry_val[cbase + slot] = Uint16(u0)
+                                        carry_idx[cbase + slot] = col0
+                                    if acc1:
+                                        slot = (
+                                            wbase
+                                            + n0
+                                            + Int32(cute.arch.popc(m1 & lt_mask))
+                                        )
+                                        carry_val[cbase + slot] = Uint16(u1)
+                                        carry_idx[cbase + slot] = col1
+
+                                # On-the-fly in-register 8-key block-max staged for coalesced write.
+                                bm0 = f0
+                                bm1 = f1
+                                bm0 = fmax_f32(
+                                    bm0, cute.arch.shuffle_sync_bfly(bm0, offset=4)
                                 )
-                                st_global_v4_u32(
-                                    blk_out_base
-                                    + (
-                                        Int64(r_b) * block_row_stride + Int64(blk_id)
-                                    )
-                                    * Int64(2),
-                                    w0,
-                                    w1,
-                                    w2,
-                                    w3,
+                                bm0 = fmax_f32(
+                                    bm0, cute.arch.shuffle_sync_bfly(bm0, offset=8)
                                 )
-                            elif (blk_id << Int32(3)) < limit_b:
-                                for k_b in cutlass.range_constexpr(8):
-                                    blk_k = blk_id + Int32(k_b)
-                                    if (blk_k << Int32(3)) < limit_b:
-                                        block_values_u16[
-                                            Int64(r_b) * block_row_stride
-                                            + Int64(blk_k)
-                                        ] = Uint16(
-                                            blk_smem[
+                                bm0 = fmax_f32(
+                                    bm0, cute.arch.shuffle_sync_bfly(bm0, offset=16)
+                                )
+                                bm1 = fmax_f32(
+                                    bm1, cute.arch.shuffle_sync_bfly(bm1, offset=4)
+                                )
+                                bm1 = fmax_f32(
+                                    bm1, cute.arch.shuffle_sync_bfly(bm1, offset=8)
+                                )
+                                bm1 = fmax_f32(
+                                    bm1, cute.arch.shuffle_sync_bfly(bm1, offset=16)
+                                )
+                                if lane == Int32(0):
+                                    blk0 = base_col >> Int32(3)
+                                    newest_q = Int32(q_newest[ql])
+                                    if blk0 == newest_q:
+                                        bm0 = Float32(float("inf"))
+                                    blk_smem[
+                                        blk_buf_off
+                                        + (ql << Int32(tb_shift))
+                                        + (warp << Int32(1))
+                                    ] = Uint16(f32_to_raw_bits(bm0) >> Uint32(16))
+                                    if (base_col + Int32(8) < ext_q) & (
+                                        base_col + Int32(8) < end
+                                    ):
+                                        if blk0 + Int32(1) == newest_q:
+                                            bm1 = Float32(float("inf"))
+                                        blk_smem[
+                                            blk_buf_off
+                                            + (ql << Int32(tb_shift))
+                                            + (warp << Int32(1))
+                                            + Int32(1)
+                                        ] = Uint16(f32_to_raw_bits(bm1) >> Uint32(16))
+
+                    if cutlass.const_expr(self.hier_port_w309):
+                        if cutlass.const_expr(can_batch2_hier):
+                            skip_sync = (
+                                (not prev_high)
+                                & (pair_phase == Int32(0))
+                                & (tile + Int32(2 * self.tile_keys) <= end)
+                            )
+                        else:
+                            skip_sync = cutlass.Boolean(False)
+                        if skip_sync:
+                            pair_phase = Int32(1)
+                        else:
+                            cute.arch.sync_threads()
+                            n_flush = Int32(2) if pair_phase != Int32(0) else Int32(1)
+                            for f_i in cutlass.range(n_flush, unroll=1):
+                                f_buf_off = (
+                                    (blk_pair << Int32(1)) + f_i
+                                ) * Int32(blk_buf_stride)
+                                f_tile = tile - (n_flush - Int32(1) - f_i) * Int32(
+                                    self.tile_keys
+                                )
+                                if tile_blk_vec_aligned:
+                                    if tx < actual_q * Int32(vecs_per_row):
+                                        ql_b = tx >> Int32(tv_shift)
+                                        v_off = tx & Int32(tv_mask)
+                                        b_off = v_off << Int32(3)
+                                        blk_id = (f_tile >> Int32(3)) + b_off
+                                        ext_b = Int32(q_extents[ql_b])
+                                        limit_b = cutlass.min(ext_b, end)
+                                        r_b = row_base + ql_b
+                                        if ((blk_id + Int32(7)) << Int32(3)) < limit_b:
+                                            w0, w1, w2, w3 = ld_shared_v4_u32(
+                                                blk_smem_addr
+                                                + Uint32(
+                                                    (
+                                                        f_buf_off
+                                                        + (ql_b << Int32(tb_shift))
+                                                        + b_off
+                                                    )
+                                                    << Int32(1)
+                                                )
+                                            )
+                                            st_global_v4_u32(
+                                                blk_out_base
+                                                + (
+                                                    Int64(r_b) * block_row_stride
+                                                    + Int64(blk_id)
+                                                )
+                                                * Int64(2),
+                                                w0,
+                                                w1,
+                                                w2,
+                                                w3,
+                                            )
+                                        elif (blk_id << Int32(3)) < limit_b:
+                                            for k_b in cutlass.range_constexpr(8):
+                                                blk_k = blk_id + Int32(k_b)
+                                                if (blk_k << Int32(3)) < limit_b:
+                                                    block_values_u16[
+                                                        Int64(r_b) * block_row_stride
+                                                        + Int64(blk_k)
+                                                    ] = Uint16(
+                                                        blk_smem[
+                                                            f_buf_off
+                                                            + (ql_b << Int32(tb_shift))
+                                                            + b_off
+                                                            + Int32(k_b)
+                                                        ]
+                                                    )
+                                else:
+                                    if tx < actual_q * Int32(self.tile_blocks):
+                                        ql_b = tx >> Int32(tb_shift)
+                                        b_off = tx & Int32(tb_mask)
+                                        blk_id = (f_tile >> Int32(3)) + b_off
+                                        ext_b = Int32(q_extents[ql_b])
+                                        if ((blk_id << Int32(3)) < ext_b) & (
+                                            (blk_id << Int32(3)) < end
+                                        ):
+                                            r_b = row_base + ql_b
+                                            block_values_u16[
+                                                Int64(r_b) * block_row_stride
+                                                + Int64(blk_id)
+                                            ] = Uint16(blk_smem[f_buf_off + tx])
+                            tf = _smem_ld_i32(scalars_addr, trim_flag_off + trim_slot)
+                            hf = _smem_ld_i32(scalars_addr, high_flag_off + trim_slot)
+                            if tf != Int32(0):
+                                for ql in cutlass.range(actual_q, unroll=1):
+                                    cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
+                                    if cnt > trim_thresh:
+                                        new_cnt, new_cut = _trim_smem_u16_512(
+                                            carry_val,
+                                            carry_idx,
+                                            ql * Int32(carry_cap),
+                                            cnt,
+                                            tx,
+                                            hist,
+                                            out_slots,
+                                            scalars,
+                                            threads=self.threads,
+                                            hist_u16=True,
+                                            slots_u16=True,
+                                        )
+                                        if tx == Int32(0):
+                                            _smem_st_i32(
+                                                scalars_addr, Int32(4) + ql, new_cnt
+                                            )
+                                            if cutlass.const_expr(self.cut_f32):
+                                                _smem_st_u32(
+                                                    scalars_addr,
+                                                    Int32(4 + self.q_tile) + ql,
+                                                    _ordered_cut_to_f32_bits(new_cut),
+                                                )
+                                            else:
+                                                _smem_st_i32(
+                                                    scalars_addr,
+                                                    Int32(4 + self.q_tile) + ql,
+                                                    Int32(new_cut),
+                                                )
+                                        cute.arch.sync_threads()
+                                if tx == Int32(0):
+                                    any_hi = Int32(0)
+                                    for ql_h in cutlass.range(actual_q, unroll=1):
+                                        if (
+                                            _smem_ld_i32(scalars_addr, Int32(4) + ql_h)
+                                            > safe_2tile
+                                        ):
+                                            any_hi = Int32(1)
+                                    _smem_st_i32(scalars_addr, skip_sync_off, any_hi)
+                                cute.arch.sync_threads()
+                                prev_high = _smem_ld_i32(
+                                    scalars_addr, skip_sync_off
+                                ) != Int32(0)
+                            else:
+                                prev_high = prev_high | (hf != Int32(0))
+                            trim_slot = next_trim_slot
+                            blk_pair = Int32(1) - blk_pair
+                            pair_phase = Int32(0)
+                        if cutlass.const_expr(
+                            self.page_prefetch and self.page_size % 16 == 0
+                        ):
+                            pref_p0 = next_pref_p0
+                        tile += Int32(self.tile_keys)
+                    else:
+                        cute.arch.sync_threads()
+                        # IX2: Vectorized 128-bit (8 x Uint16) block-max flush from
+                        # double-buffered blk_smem with safe scalar tail/unaligned fallback.
+                        if tile_blk_vec_aligned:
+                            if tx < actual_q * Int32(vecs_per_row):
+                                ql_b = tx >> Int32(tv_shift)
+                                v_off = tx & Int32(tv_mask)
+                                b_off = v_off << Int32(3)
+                                blk_id = (tile >> Int32(3)) + b_off
+                                ext_b = Int32(q_extents[ql_b])
+                                limit_b = cutlass.min(ext_b, end)
+                                r_b = row_base + ql_b
+                                if ((blk_id + Int32(7)) << Int32(3)) < limit_b:
+                                    w0, w1, w2, w3 = ld_shared_v4_u32(
+                                        blk_smem_addr
+                                        + Uint32(
+                                            (
                                                 blk_buf_off
                                                 + (ql_b << Int32(tb_shift))
                                                 + b_off
-                                                + Int32(k_b)
-                                            ]
+                                            )
+                                            << Int32(1)
                                         )
-                    else:
-                        if tx < actual_q * Int32(self.tile_blocks):
-                            ql_b = tx >> Int32(tb_shift)
-                            b_off = tx & Int32(tb_mask)
-                            blk_id = (tile >> Int32(3)) + b_off
-                            ext_b = Int32(q_extents[ql_b])
-                            if ((blk_id << Int32(3)) < ext_b) & (
-                                (blk_id << Int32(3)) < end
-                            ):
-                                r_b = row_base + ql_b
-                                block_values_u16[
-                                    Int64(r_b) * block_row_stride + Int64(blk_id)
-                                ] = Uint16(blk_smem[blk_buf_off + tx])
-                    # IX2: 3-slot trim_flag fast path skips per-query count scan and
-                    # trailing CTA barrier on non-trimming tiles (double-buffered
-                    # blk_smem prevents WAR races with the next tile).
-                    if _smem_ld_i32(scalars_addr, trim_flag_off + trim_slot) != Int32(
-                        0
-                    ):
-                        for ql in cutlass.range(actual_q, unroll=1):
-                            cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
-                            if cnt > Int32(carry_cap - self.tile_keys):
-                                new_cnt, new_cut = _trim_smem_u16_512(
-                                    carry_val,
-                                    carry_idx,
-                                    ql * Int32(carry_cap),
-                                    cnt,
-                                    tx,
-                                    hist,
-                                    out_slots,
-                                    scalars,
-                                    threads=self.threads,
-                                    hist_u16=True,
-                                    slots_u16=True,
-                                )
-                                if tx == Int32(0):
-                                    _smem_st_i32(scalars_addr, Int32(4) + ql, new_cnt)
-                                    _smem_st_i32(
-                                        scalars_addr,
-                                        Int32(4 + self.q_tile) + ql,
-                                        Int32(new_cut),
                                     )
-                                cute.arch.sync_threads()
-                        cute.arch.sync_threads()
-                    if cutlass.const_expr(
-                        self.page_prefetch and self.page_size % 16 == 0
-                    ):
-                        pref_p0 = next_pref_p0
-                    trim_slot = next_trim_slot
-                    blk_buf = Int32(1) - blk_buf
-                    tile += Int32(self.tile_keys)
+                                    st_global_v4_u32(
+                                        blk_out_base
+                                        + (
+                                            Int64(r_b) * block_row_stride
+                                            + Int64(blk_id)
+                                        )
+                                        * Int64(2),
+                                        w0,
+                                        w1,
+                                        w2,
+                                        w3,
+                                    )
+                                elif (blk_id << Int32(3)) < limit_b:
+                                    for k_b in cutlass.range_constexpr(8):
+                                        blk_k = blk_id + Int32(k_b)
+                                        if (blk_k << Int32(3)) < limit_b:
+                                            block_values_u16[
+                                                Int64(r_b) * block_row_stride
+                                                + Int64(blk_k)
+                                            ] = Uint16(
+                                                blk_smem[
+                                                    blk_buf_off
+                                                    + (ql_b << Int32(tb_shift))
+                                                    + b_off
+                                                    + Int32(k_b)
+                                                ]
+                                            )
+                        else:
+                            if tx < actual_q * Int32(self.tile_blocks):
+                                ql_b = tx >> Int32(tb_shift)
+                                b_off = tx & Int32(tb_mask)
+                                blk_id = (tile >> Int32(3)) + b_off
+                                ext_b = Int32(q_extents[ql_b])
+                                if ((blk_id << Int32(3)) < ext_b) & (
+                                    (blk_id << Int32(3)) < end
+                                ):
+                                    r_b = row_base + ql_b
+                                    block_values_u16[
+                                        Int64(r_b) * block_row_stride + Int64(blk_id)
+                                    ] = Uint16(blk_smem[blk_buf_off + tx])
+                        # IX2: 3-slot trim_flag fast path skips per-query count scan and
+                        # trailing CTA barrier on non-trimming tiles (double-buffered
+                        # blk_smem prevents WAR races with the next tile).
+                        if _smem_ld_i32(scalars_addr, trim_flag_off + trim_slot) != Int32(
+                            0
+                        ):
+                            for ql in cutlass.range(actual_q, unroll=1):
+                                cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
+                                if cnt > Int32(carry_cap - self.tile_keys):
+                                    new_cnt, new_cut = _trim_smem_u16_512(
+                                        carry_val,
+                                        carry_idx,
+                                        ql * Int32(carry_cap),
+                                        cnt,
+                                        tx,
+                                        hist,
+                                        out_slots,
+                                        scalars,
+                                        threads=self.threads,
+                                        hist_u16=True,
+                                        slots_u16=True,
+                                    )
+                                    if tx == Int32(0):
+                                        _smem_st_i32(
+                                            scalars_addr, Int32(4) + ql, new_cnt
+                                        )
+                                        _smem_st_i32(
+                                            scalars_addr,
+                                            Int32(4 + self.q_tile) + ql,
+                                            Int32(new_cut),
+                                        )
+                                    cute.arch.sync_threads()
+                            cute.arch.sync_threads()
+                        if cutlass.const_expr(
+                            self.page_prefetch and self.page_size % 16 == 0
+                        ):
+                            pref_p0 = next_pref_p0
+                        trim_slot = next_trim_slot
+                        blk_buf = Int32(1) - blk_buf
+                        tile += Int32(self.tile_keys)
 
                 for ql in cutlass.range(actual_q, unroll=1):
                     r = row_base + ql
@@ -2764,6 +3287,7 @@ class MultiQueryHierarchicalMXFP4:
         lt_mask: Uint32,
         *,
         mask_part0: cutlass.Constexpr[bool],
+        use_cg: cutlass.Constexpr[bool] = False,
     ) -> Int32:
         if tx == Int32(0):
             _smem_st_i32(scalars_addr, Int32(4), Int32(0))
@@ -2784,21 +3308,23 @@ class MultiQueryHierarchicalMXFP4:
             while pair < num_pairs:
                 part0 = p_start + pair * Int32(2)
                 part1 = part0 + Int32(1)
-                cnt0 = Int32(
-                    partial_counts[
-                        Int64(row) * Int64(self.count_stride) + Int64(part0)
-                    ]
-                )
+                c0_idx = Int64(row) * Int64(self.count_stride) + Int64(part0)
+                if cutlass.const_expr(use_cg):
+                    cnt0 = _ld_global_cg_i32(get_ptr_as_int64(partial_counts, c0_idx))
+                else:
+                    cnt0 = Int32(partial_counts[c0_idx])
                 if cutlass.const_expr(mask_part0):
                     if part0 == Int32(0):
                         cnt0 = cnt0 & Int32(0xFFFF)
                 cnt1 = Int32(0)
                 if part1 < p_end:
-                    cnt1 = Int32(
-                        partial_counts[
-                            Int64(row) * Int64(self.count_stride) + Int64(part1)
-                        ]
-                    )
+                    c1_idx = Int64(row) * Int64(self.count_stride) + Int64(part1)
+                    if cutlass.const_expr(use_cg):
+                        cnt1 = _ld_global_cg_i32(
+                            get_ptr_as_int64(partial_counts, c1_idx)
+                        )
+                    else:
+                        cnt1 = Int32(partial_counts[c1_idx])
                 if cnt0 + cnt1 > Int32(0):
                     if cutlass.const_expr(self.prefilter):
                         next_acc_slot = (
@@ -2813,8 +3339,19 @@ class MultiQueryHierarchicalMXFP4:
                             pbase = (
                                 Int64(row) * Int64(self.partial_stride) + Int64(my_part)
                             ) * Int64(512)
-                            u = Uint32(partial_values[pbase + Int64(t512)])
-                            idx_v = Int32(partial_indices[pbase + Int64(t512)])
+                            p_off = pbase + Int64(t512)
+                            if cutlass.const_expr(use_cg):
+                                u = Uint32(
+                                    _ld_global_cg_u16(
+                                        get_ptr_as_int64(partial_values, p_off)
+                                    )
+                                )
+                                idx_v = _ld_global_cg_i32(
+                                    get_ptr_as_int64(partial_indices, p_off)
+                                )
+                            else:
+                                u = Uint32(partial_values[p_off])
+                                idx_v = Int32(partial_indices[p_off])
                             acc = _bf16_bits_to_ordered(u) > cutoff
                         mask = cute.arch.vote_ballot_sync(acc)
                         wn = Int32(cute.arch.popc(mask))
@@ -2897,8 +3434,19 @@ class MultiQueryHierarchicalMXFP4:
                             pbase = (
                                 Int64(row) * Int64(self.partial_stride) + Int64(my_part)
                             ) * Int64(512)
-                            u = Uint32(partial_values[pbase + Int64(t512)])
-                            idx_v = Int32(partial_indices[pbase + Int64(t512)])
+                            p_off = pbase + Int64(t512)
+                            if cutlass.const_expr(use_cg):
+                                u = Uint32(
+                                    _ld_global_cg_u16(
+                                        get_ptr_as_int64(partial_values, p_off)
+                                    )
+                                )
+                                idx_v = _ld_global_cg_i32(
+                                    get_ptr_as_int64(partial_indices, p_off)
+                                )
+                            else:
+                                u = Uint32(partial_values[p_off])
+                                idx_v = Int32(partial_indices[p_off])
                             acc = _bf16_bits_to_ordered(u) > cutoff
                         mask = cute.arch.vote_ballot_sync(acc)
                         wn = Int32(cute.arch.popc(mask))
@@ -3074,6 +3622,7 @@ class MultiQueryHierarchicalMXFP4:
                 lane,
                 lt_mask,
                 mask_part0=False,
+                use_cg=True,
             )
             _bitonic_sort_512_u16_to_out(
                 out_indices,
