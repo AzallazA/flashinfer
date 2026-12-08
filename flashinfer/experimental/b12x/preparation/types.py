@@ -390,6 +390,7 @@ class TuningCacheRequirement:
     ranks: tuple[int, ...]
     identity: FrozenMapping
     records: FrozenMapping
+    digest: FrozenMapping | None = None
 
     def __post_init__(self):
         ranks = tuple(self.ranks)
@@ -400,6 +401,8 @@ class TuningCacheRequirement:
         object.__setattr__(self, "ranks", ranks)
         object.__setattr__(self, "identity", FrozenMapping(self.identity))
         object.__setattr__(self, "records", FrozenMapping(self.records))
+        if self.digest is not None:
+            object.__setattr__(self, "digest", FrozenMapping(self.digest))
 
 
 @dataclass(frozen=True)

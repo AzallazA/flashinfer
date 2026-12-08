@@ -50,6 +50,322 @@ def twoshot_pull_enabled() -> bool:
     raise ValueError("B12X_PCIE_TWOSHOT_PULL must be 0 or 1")
 
 
+def collective_full_grid_enabled() -> bool:
+    """Return True when FLARE_B12X_COLLECTIVE_FULL_GRID restores exhaustive search."""
+    mode = os.environ.get("FLARE_B12X_COLLECTIVE_FULL_GRID", "0").strip().lower()
+    if mode in ("", "0", "off", "false", "no"):
+        return False
+    if mode in ("1", "on", "true", "yes"):
+        return True
+    raise ValueError("FLARE_B12X_COLLECTIVE_FULL_GRID must be 0 or 1")
+
+
+_TP3_ACTIVE_BLOCK_ANCHORS = (3, 6, 12, 18, 24, 36)
+_TWO_STAGE_MIN_CANDIDATES = 24
+_DENSE_AXIS_MIN_LENGTH = 10
+
+
+def coarse_active_blocks(
+    blocks: int, *, default_active: int = 0, compact: bool = False
+) -> tuple[int, ...]:
+    """Return sorted coarse anchor block counts in ``1..blocks``."""
+    blocks = int(blocks)
+    if blocks <= 0:
+        return ()
+    anchors = {1, blocks}
+    if blocks >= 2:
+        anchors.add(2)
+        anchors.add(blocks - 1)
+    if blocks >= 4:
+        anchors.add(4)
+    for frac in (blocks // 4, blocks // 2, (3 * blocks) // 4):
+        if 1 <= frac <= blocks:
+            anchors.add(frac)
+    power = 1
+    while power <= blocks:
+        anchors.add(power)
+        power <<= 1
+    if not compact:
+        for value in _TP3_ACTIVE_BLOCK_ANCHORS:
+            if 1 <= value <= blocks:
+                anchors.add(value)
+    if 1 <= int(default_active) <= blocks:
+        anchors.add(int(default_active))
+    return tuple(sorted(anchors))
+
+
+def _stride3_indices(length: int) -> tuple[int, ...]:
+    """Select anchor indices so every position in ``0..length-1`` is within distance <= 1."""
+    if length <= 2:
+        return tuple(range(length))
+    if length == 3:
+        return (0, 2)
+    anchors = list(range(1, length, 3))
+    if length - 1 - anchors[-1] > 1:
+        anchors.append(length - 1)
+    return tuple(anchors)
+
+
+def _collective_candidate_coords(assignment, config):
+    if isinstance(config, CollectiveConfig):
+        return (
+            (config.implementation, config.submode),
+            int(config.threads),
+            int(config.blocks),
+            int(config.active_blocks),
+        )
+    if isinstance(assignment, FrozenMapping) or hasattr(assignment, "get"):
+        if "implementation" in assignment and "threads" in assignment:
+            return (
+                (assignment["implementation"], assignment.get("submode", "")),
+                int(assignment["threads"]),
+                int(assignment.get("blocks", 0)),
+                int(assignment.get("active_blocks", 0)),
+            )
+    return None
+
+
+def _build_collective_grid(candidates):
+    groups = {}
+    indexed = {}
+    for index, (assignment, config) in enumerate(candidates):
+        coords = _collective_candidate_coords(assignment, config)
+        if coords is None:
+            return None, None
+        group_key, threads, blocks, active_blocks = coords
+        entry = groups.setdefault(group_key, {})
+        entry[(threads, blocks, active_blocks)] = index
+        indexed[index] = (group_key, threads, blocks, active_blocks)
+    axes = {}
+    for group_key, coord_map in groups.items():
+        t_vals = tuple(sorted({coord[0] for coord in coord_map}))
+        b_vals = tuple(sorted({coord[1] for coord in coord_map}))
+        a_vals = tuple(sorted({coord[2] for coord in coord_map}))
+        axes[group_key] = (
+            coord_map,
+            t_vals,
+            b_vals,
+            a_vals,
+            {v: i for i, v in enumerate(t_vals)},
+            {v: i for i, v in enumerate(b_vals)},
+            {v: i for i, v in enumerate(a_vals)},
+        )
+    return axes, indexed
+
+
+def _coarse_axis_positions(values: tuple[int, ...], *, compact: bool = False) -> set[int]:
+    length = len(values)
+    if length <= _DENSE_AXIS_MIN_LENGTH:
+        return set(_stride3_indices(length))
+    anchors = set(coarse_active_blocks(values[-1], compact=compact))
+    positions = {i for i, v in enumerate(values) if v in anchors}
+    if not positions:
+        positions = set(_stride3_indices(length))
+    else:
+        positions.add(0)
+        positions.add(length - 1)
+    return positions
+
+
+def select_collective_coarse_indices(
+    candidates,
+    *,
+    default_config=None,
+    min_candidates: int = _TWO_STAGE_MIN_CANDIDATES,
+) -> tuple[int, ...] | None:
+    """Return Stage-1 coarse candidate indices for 2-stage collective tuning, or None for full grid."""
+    if collective_full_grid_enabled() or len(candidates) <= min_candidates:
+        return None
+    axes, _ = _build_collective_grid(candidates)
+    if axes is None:
+        return None
+    num_groups = len(axes)
+    coarse: set[int] = set()
+    for group_key, (coord_map, t_vals, b_vals, a_vals, *_) in axes.items():
+        t_pos = set(_stride3_indices(len(t_vals)))
+        compact = num_groups * max(1, len(t_pos)) > 4
+        b_pos = _coarse_axis_positions(b_vals, compact=compact)
+        a_pos = _coarse_axis_positions(a_vals, compact=compact)
+        selected_t = {t_vals[i] for i in t_pos}
+        selected_b = {b_vals[i] for i in b_pos}
+        selected_a = {a_vals[i] for i in a_pos}
+        group_hits = 0
+        for (threads, blocks, active_blocks), idx in coord_map.items():
+            if (
+                threads in selected_t
+                and blocks in selected_b
+                and active_blocks in selected_a
+            ):
+                coarse.add(idx)
+                group_hits += 1
+        if group_hits == 0:
+            # Irregular filtered grid: pick nearest available points to coarse anchors.
+            for ti in t_pos:
+                for bi in b_pos:
+                    for ai in a_pos:
+                        target = (t_vals[ti], b_vals[bi], a_vals[ai])
+                        nearest = min(
+                            coord_map,
+                            key=lambda c: (
+                                abs(c[0] - target[0]),
+                                abs(c[1] - target[1]),
+                                abs(c[2] - target[2]),
+                                coord_map[c],
+                            ),
+                        )
+                        coarse.add(coord_map[nearest])
+    if default_config is not None:
+        default_coords = _collective_candidate_coords(None, default_config)
+        if default_coords is not None:
+            group_key, threads, blocks, active_blocks = default_coords
+            group = axes.get(group_key)
+            if group is not None:
+                default_idx = group[0].get((threads, blocks, active_blocks))
+                if default_idx is not None:
+                    coarse.add(default_idx)
+    if not coarse or len(coarse) >= len(candidates):
+        return None
+    return tuple(sorted(coarse))
+
+
+def _axis_neighbor_positions(
+    pos: int, values: tuple[int, ...], coarse_positions: set[int]
+) -> set[int]:
+    length = len(values)
+    if length <= _DENSE_AXIS_MIN_LENGTH:
+        return {p for p in (pos - 1, pos, pos + 1) if 0 <= p < length}
+    neighbors = {p for p in (pos - 1, pos, pos + 1) if 0 <= p < length}
+    sorted_anchors = sorted(coarse_positions)
+    lower = max((a for a in sorted_anchors if a < pos), default=0)
+    upper = min((a for a in sorted_anchors if a > pos), default=length - 1)
+    for lo, hi in ((lower, pos), (pos, upper)):
+        span = hi - lo
+        if span <= 1:
+            continue
+        if span <= 3:
+            neighbors.update(range(lo + 1, hi))
+        elif span <= 8:
+            neighbors.add((lo + hi) // 2)
+        else:
+            neighbors.add((lo + hi) // 2)
+            neighbors.add(lo + span // 4)
+            neighbors.add(lo + (3 * span) // 4)
+    return {p for p in neighbors if 0 <= p < length}
+
+
+def select_collective_refinement_indices(
+    candidates,
+    measurements: dict[int, float],
+    *,
+    top_k: int = 2,
+    top_impls: int = 2,
+) -> tuple[int, ...]:
+    """Return Stage-2 local neighbor candidate indices around top coarse winners."""
+    if not measurements:
+        return ()
+    axes, indexed = _build_collective_grid(candidates)
+    if axes is None:
+        return ()
+    ranked = sorted(measurements, key=lambda idx: (measurements[idx], idx))
+    seeds: list[int] = list(ranked[:top_k])
+    seen_groups = set()
+    for idx in ranked:
+        group_key = indexed[idx][0]
+        if group_key in seen_groups:
+            continue
+        seen_groups.add(group_key)
+        if idx not in seeds:
+            seeds.append(idx)
+        if len(seen_groups) >= top_impls:
+            break
+    num_groups = len(axes)
+    refinements: set[int] = set()
+    refined_groups: set[object] = set()
+    for seed_idx in seeds:
+        group_key, threads, blocks, active_blocks = indexed[seed_idx]
+        coord_map, t_vals, b_vals, a_vals, t_idx_map, b_idx_map, a_idx_map = axes[
+            group_key
+        ]
+        t_pos = set(_stride3_indices(len(t_vals)))
+        compact = num_groups * max(1, len(t_pos)) > 4
+        b_coarse = _coarse_axis_positions(b_vals, compact=compact)
+        a_coarse = _coarse_axis_positions(a_vals, compact=compact)
+        ti = t_idx_map[threads]
+        bi = b_idx_map[blocks]
+        ai = a_idx_map[active_blocks]
+        t_nbrs = _axis_neighbor_positions(ti, t_vals, t_pos)
+        b_nbrs = _axis_neighbor_positions(bi, b_vals, b_coarse)
+        a_nbrs = _axis_neighbor_positions(ai, a_vals, a_coarse)
+        if group_key not in refined_groups:
+            refined_groups.add(group_key)
+            for nt in t_nbrs:
+                for nb in b_nbrs:
+                    for na in a_nbrs:
+                        cand_idx = coord_map.get((t_vals[nt], b_vals[nb], a_vals[na]))
+                        if cand_idx is not None and cand_idx not in measurements:
+                            refinements.add(cand_idx)
+        else:
+            # Secondary seed in the same group: probe axis cross without full Cartesian box.
+            for nt in t_nbrs:
+                cand_idx = coord_map.get((t_vals[nt], b_vals[bi], a_vals[ai]))
+                if cand_idx is not None and cand_idx not in measurements:
+                    refinements.add(cand_idx)
+            for nb in b_nbrs:
+                for na in a_nbrs:
+                    cand_idx = coord_map.get((t_vals[ti], b_vals[nb], a_vals[na]))
+                    if cand_idx is not None and cand_idx not in measurements:
+                        refinements.add(cand_idx)
+    return tuple(sorted(refinements))
+
+
+def select_collective_polish_indices(
+    candidates,
+    measurements: dict[int, float],
+    *,
+    stage1_indices,
+) -> tuple[int, ...]:
+    """Polish immediate +-1/+-2 neighbors when a Stage-2 dense-axis candidate beats Stage 1."""
+    if not measurements:
+        return ()
+    axes, indexed = _build_collective_grid(candidates)
+    if axes is None:
+        return ()
+    best_idx = min(measurements, key=lambda idx: (measurements[idx], idx))
+    if best_idx in stage1_indices:
+        return ()
+    group_key, threads, blocks, active_blocks = indexed[best_idx]
+    coord_map, t_vals, b_vals, a_vals, t_idx_map, b_idx_map, a_idx_map = axes[group_key]
+    if len(b_vals) <= _DENSE_AXIS_MIN_LENGTH and len(a_vals) <= _DENSE_AXIS_MIN_LENGTH:
+        return ()
+    ti = t_idx_map[threads]
+    bi = b_idx_map[blocks]
+    ai = a_idx_map[active_blocks]
+    t_nbrs = {p for p in (ti - 1, ti, ti + 1) if 0 <= p < len(t_vals)}
+    b_nbrs = (
+        {p for p in range(bi - 2, bi + 3) if 0 <= p < len(b_vals)}
+        if len(b_vals) > _DENSE_AXIS_MIN_LENGTH
+        else {bi}
+    )
+    a_nbrs = (
+        {p for p in range(ai - 2, ai + 3) if 0 <= p < len(a_vals)}
+        if len(a_vals) > _DENSE_AXIS_MIN_LENGTH
+        else {ai}
+    )
+    polish: set[int] = set()
+    for nb in b_nbrs:
+        for na in a_nbrs:
+            cand_idx = coord_map.get((t_vals[ti], b_vals[nb], a_vals[na]))
+            if cand_idx is not None and cand_idx not in measurements:
+                polish.add(cand_idx)
+    for nt in t_nbrs:
+        for nb in (p for p in (bi - 1, bi, bi + 1) if 0 <= p < len(b_vals)):
+            for na in (p for p in (ai - 1, ai, ai + 1) if 0 <= p < len(a_vals)):
+                cand_idx = coord_map.get((t_vals[nt], b_vals[nb], a_vals[na]))
+                if cand_idx is not None and cand_idx not in measurements:
+                    polish.add(cand_idx)
+    return tuple(sorted(polish))
+
+
 @dataclass(frozen=True, kw_only=True)
 class CollectiveConfig:
     implementation: str

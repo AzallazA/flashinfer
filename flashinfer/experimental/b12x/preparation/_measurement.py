@@ -23,9 +23,37 @@ SURVIVOR_ROUNDS = 3
 ELIMINATION_MARGIN = 1.10
 DEFAULT_SAMPLES = 2
 ROUND_BUDGET_US = 256.0
-# Two-sided 99% Student-t critical values, rounded upward, at five planned looks.
-COLLECTIVE_MAX_ROUNDS = 15
-_COLLECTIVE_T_CRITICAL = {3: 9.925, 6: 4.033, 9: 3.356, 12: 3.106, 15: 2.977}
+# Two-sided 99% Student-t critical values, rounded upward, at planned looks.
+# Default collective pair cap tightened from 15 to 8 (overridable via
+# FLARE_B12X_COLLECTIVE_MAX_ROUNDS); _DEFAULT_SESSION_ROUNDS stays 15 so
+# existing selection cache keys remain stable across upgrades.
+COLLECTIVE_MAX_ROUNDS = 8
+_DEFAULT_SESSION_ROUNDS = 15
+_COLLECTIVE_T_CRITICAL = {
+    3: 9.925,
+    5: 4.605,
+    6: 4.033,
+    8: 3.500,
+    9: 3.356,
+    12: 3.106,
+    15: 2.977,
+}
+
+
+def collective_max_rounds() -> int:
+    """Return the active adaptive collective pair round cap."""
+    raw = os.environ.get("FLARE_B12X_COLLECTIVE_MAX_ROUNDS")
+    if raw is None or not raw.strip():
+        return COLLECTIVE_MAX_ROUNDS
+    try:
+        value = int(raw.strip())
+    except ValueError as error:
+        raise ValueError(
+            "FLARE_B12X_COLLECTIVE_MAX_ROUNDS must be a positive integer"
+        ) from error
+    if value <= 0:
+        raise ValueError("FLARE_B12X_COLLECTIVE_MAX_ROUNDS must be a positive integer")
+    return value
 
 
 def _collective_pair_separated(values):
@@ -553,7 +581,7 @@ def measure_race_steps(
             raise ValueError(
                 "adaptive collective measurement requires a coordinated pair"
             )
-        rounds = min(rounds, COLLECTIVE_MAX_ROUNDS)
+        rounds = min(rounds, collective_max_rounds())
         eliminate = False
     elif eliminate:
         eliminate = rounds > SURVIVOR_ROUNDS

@@ -3,12 +3,39 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from filelock import FileLock
+
+_REQUIRED_TABLES = frozenset(
+    {"races_v1", "discoveries_v1", "ledger_v1", "warm_declarations_v1"}
+)
+_WAL_JOURNAL_SIZE_LIMIT_BYTES = 64 << 20
+_DEFAULT_LEDGER_MAX_PER_KEY = 4
+
+
+def _ledger_max_per_key() -> int:
+    raw = os.environ.get("FLARE_B12X_LEDGER_MAX_PER_KEY")
+    if raw is None or not raw.strip():
+        return _DEFAULT_LEDGER_MAX_PER_KEY
+    try:
+        value = int(raw.strip())
+    except ValueError as error:
+        raise ValueError(
+            "FLARE_B12X_LEDGER_MAX_PER_KEY must be a nonnegative integer"
+        ) from error
+    if value < 0:
+        raise ValueError("FLARE_B12X_LEDGER_MAX_PER_KEY must be a nonnegative integer")
+    return value
+
+
+def _ledger_disabled() -> bool:
+    raw = os.environ.get("FLARE_B12X_LEDGER_DISABLE", "0").strip().lower()
+    return raw in ("1", "on", "true", "yes")
 
 
 @dataclass
@@ -24,34 +51,61 @@ class RaceCache:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._wrote = False
+        existed = self.path.is_file() and self.path.stat().st_size > 0
         self.connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         try:
-            # Serialize WAL/schema initialization across simultaneous rank startups.
-            with FileLock(str(self.path) + ".lock", timeout=30):
-                self.connection.execute("PRAGMA journal_mode=WAL")
-                self.connection.execute("PRAGMA synchronous=FULL")
-                self.connection.execute(
-                    "CREATE TABLE IF NOT EXISTS races_v1 ("
-                    "key TEXT PRIMARY KEY, measured_count INTEGER NOT NULL, "
-                    "payload TEXT NOT NULL)"
-                )
-                self.connection.execute(
-                    "CREATE TABLE IF NOT EXISTS discoveries_v1 ("
-                    "key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
-                )
-                self.connection.execute(
-                    "CREATE TABLE IF NOT EXISTS ledger_v1 ("
-                    "id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, "
-                    "shard_index INTEGER NOT NULL, shard_count INTEGER NOT NULL, "
-                    "session TEXT NOT NULL, wall_time REAL NOT NULL, "
-                    "payload TEXT NOT NULL)"
-                )
-                self.connection.execute(
-                    "CREATE INDEX IF NOT EXISTS ledger_v1_key ON ledger_v1 (key)"
-                )
+            self.connection.execute("PRAGMA busy_timeout=30000")
+            self.connection.execute("PRAGMA synchronous=NORMAL")
+            self.connection.execute("PRAGMA wal_autocheckpoint=1000")
+            self.connection.execute(
+                f"PRAGMA journal_size_limit={_WAL_JOURNAL_SIZE_LIMIT_BYTES}"
+            )
+            self.connection.execute("PRAGMA temp_store=MEMORY")
+            self.connection.execute("PRAGMA cache_size=-16384")
+            if not (existed and self._schema_ready()):
+                # Serialize WAL/schema initialization across simultaneous rank startups.
+                with FileLock(str(self.path) + ".lock", timeout=30):
+                    self.connection.execute("PRAGMA journal_mode=WAL")
+                    self.connection.execute(
+                        "CREATE TABLE IF NOT EXISTS races_v1 ("
+                        "key TEXT PRIMARY KEY, measured_count INTEGER NOT NULL, "
+                        "payload TEXT NOT NULL)"
+                    )
+                    self.connection.execute(
+                        "CREATE TABLE IF NOT EXISTS discoveries_v1 ("
+                        "key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+                    )
+                    self.connection.execute(
+                        "CREATE TABLE IF NOT EXISTS warm_declarations_v1 ("
+                        "key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+                    )
+                    self.connection.execute(
+                        "CREATE TABLE IF NOT EXISTS ledger_v1 ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, "
+                        "shard_index INTEGER NOT NULL, shard_count INTEGER NOT NULL, "
+                        "session TEXT NOT NULL, wall_time REAL NOT NULL, "
+                        "payload TEXT NOT NULL)"
+                    )
+                    self.connection.execute(
+                        "CREATE INDEX IF NOT EXISTS ledger_v1_key ON ledger_v1 (key)"
+                    )
         except BaseException:
             self.connection.close()
             raise
+
+    def _schema_ready(self) -> bool:
+        try:
+            mode_row = self.connection.execute("PRAGMA journal_mode").fetchone()
+            if mode_row is None or str(mode_row[0]).lower() != "wal":
+                return False
+            rows = self.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('races_v1', 'discoveries_v1', 'ledger_v1', 'warm_declarations_v1')"
+            ).fetchall()
+            return {row[0] for row in rows} >= _REQUIRED_TABLES
+        except sqlite3.Error:
+            return False
 
     def load(self, key: str) -> RaceCheckpoint | None:
         row = self.connection.execute(
@@ -88,9 +142,11 @@ class RaceCache:
             "WHERE excluded.measured_count >= races_v1.measured_count",
             (key, len(checkpoint.measurements), payload),
         )
+        self._wrote = True
 
     def delete(self, key: str):
         self.connection.execute("DELETE FROM races_v1 WHERE key = ?", (key,))
+        self._wrote = True
 
     def discovery_lock(self, key: str):
         directory = self.path.with_suffix(".discovery-locks")
@@ -109,16 +165,45 @@ class RaceCache:
             "ON CONFLICT(key) DO UPDATE SET payload=excluded.payload",
             (key, json.dumps(record, separators=(",", ":"), allow_nan=False)),
         )
+        self._wrote = True
+
+    def load_warm_declaration(self, key: str):
+        row = self.connection.execute(
+            "SELECT payload FROM warm_declarations_v1 WHERE key = ?", (key,)
+        ).fetchone()
+        return None if row is None else json.loads(row[0])
+
+    def save_warm_declaration(self, key: str, record):
+        self.connection.execute(
+            "INSERT INTO warm_declarations_v1 (key, payload) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET payload=excluded.payload",
+            (key, json.dumps(record, separators=(",", ":"), allow_nan=False)),
+        )
+        self._wrote = True
 
     def append_ledger(self, key, *, shard_index, shard_count, session, record):
-        """Append one completed race record; records are never replaced."""
+        """Append one completed race record, keeping bounded history per (key, shard)."""
+        if _ledger_disabled():
+            return
         payload = json.dumps(record, separators=(",", ":"), allow_nan=False)
+        shard_index = int(shard_index)
         self.connection.execute(
             "INSERT INTO ledger_v1 "
             "(key, shard_index, shard_count, session, wall_time, payload) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (key, int(shard_index), int(shard_count), session, time.time(), payload),
+            (key, shard_index, int(shard_count), session, time.time(), payload),
         )
+        max_keep = _ledger_max_per_key()
+        if max_keep > 0:
+            self.connection.execute(
+                "DELETE FROM ledger_v1 WHERE key = ? AND shard_index = ? "
+                "AND id NOT IN ("
+                "SELECT id FROM ledger_v1 WHERE key = ? AND shard_index = ? "
+                "ORDER BY id DESC LIMIT ?"
+                ")",
+                (key, shard_index, key, shard_index, max_keep),
+            )
+        self._wrote = True
 
     def ledger_records(self, key=None):
         """Return appended race records in insertion order."""
@@ -144,5 +229,18 @@ class RaceCache:
             for row in rows
         ]
 
+    def checkpoint(self, mode: str = "PASSIVE"):
+        """Run a WAL checkpoint without blocking concurrent readers."""
+        if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            raise ValueError(f"unsupported WAL checkpoint mode: {mode!r}")
+        return self.connection.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+
     def close(self):
-        self.connection.close()
+        try:
+            if self._wrote:
+                try:
+                    self.connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except sqlite3.Error:
+                    pass
+        finally:
+            self.connection.close()

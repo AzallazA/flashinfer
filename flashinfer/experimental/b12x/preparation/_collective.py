@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import math
+import os
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -15,6 +16,7 @@ from ._ledger import RaceLedger
 from ._measurement import capture_benchmark_call, no_compilation
 from .tuning import CollectiveBucket
 from .types import (
+    CollectiveRequirement,
     CollectiveTuningRequirement,
     FinalistRecord,
     FrozenMapping,
@@ -255,6 +257,293 @@ def _validate_bucket_choices(bucket, choices, assignment, parent_choices):
         raise ValueError("cached collective choices differ from its grid parents")
 
 
+def _collective_batch_sync_enabled() -> bool:
+    raw = os.environ.get("FLARE_B12X_COLLECTIVE_BATCH_SYNC", "1").strip().lower()
+    if raw in ("", "1", "on", "true", "yes"):
+        return True
+    if raw in ("0", "off", "false", "no"):
+        return False
+    raise ValueError("FLARE_B12X_COLLECTIVE_BATCH_SYNC must be 0 or 1")
+
+
+def _build_collective_metadata(job, obligation, selections):
+    contract = obligation.request.plan.contract
+    bucket = tuning_bucket(obligation)
+    bucket_payload = None
+    grid = None
+    if bucket is not None:
+        grid = obligation.collective_calibration or _CollectiveCalibration("full")
+        bucket_payload = dict(
+            identity=bucket.identity.to_dict(),
+            size_bytes=bucket.size_bytes,
+            parameters=bucket.identity["parameters"],
+            limit=bucket.limit,
+            grid=dict(upper_bytes=bucket.grid.upper_bytes, band=bucket.grid.band),
+        )
+    grid_payload = (
+        None
+        if grid is None
+        else dict(
+            role=grid.role,
+            parents=tuple(parent.request.collective.key for parent in grid.parents),
+        )
+    )
+    candidates = tuple(
+        (assignment.to_dict(), contract.config_payload(config).to_dict())
+        for assignment, config in obligation.candidates
+    )
+    policy = obligation.request.finalist_policy
+    policy_payload = (
+        None
+        if policy is None
+        else (policy.family_fields, policy.per_family, policy.max_total)
+    )
+    signature = contract.collective_signature(obligation.request.plan.query)
+    local_key = job._choice_key(obligation, selections)
+    return (
+        bucket,
+        bucket_payload,
+        grid,
+        grid_payload,
+        candidates,
+        policy,
+        policy_payload,
+        signature,
+        local_key,
+    )
+
+
+def batch_select_cached(job, obligations, selections):
+    """Batch catalog+cache agreement for cached ``comm.pcie`` collectives.
+
+    Replaces O(N) individual per-obligation Gloo round-trips (e.g. 243 * 2) with
+    at most two compact batched exchanges per rank group. Any obligation that
+    misses or disagrees across ranks falls back cleanly to per-obligation
+    ``select()``.
+    """
+    if not _collective_batch_sync_enabled() or job._warmup_only:
+        return 0
+    groups: dict[tuple[int, ...], list[_Obligation]] = {}
+    for obligation in obligations:
+        request = obligation.request
+        if (
+            obligation.ready
+            or obligation.selection is not None
+            or request.collective is None
+            or request.finalist_policy is not None
+            or request.dependencies
+            or request.plan.contract.component_id != "comm.pcie"
+            or request.plan.contract.collective_signature is None
+        ):
+            continue
+        groups.setdefault(request.collective.ranks, []).append(obligation)
+    resolved_total = 0
+    for ranks, group in groups.items():
+        if len(group) < 2:
+            continue
+        metadata = []
+        for obligation in group:
+            yield from job._describe_candidates(obligation)
+            if job._warmup_only:
+                return resolved_total
+            item_meta = _build_collective_metadata(job, obligation, selections)
+            (
+                bucket,
+                bucket_payload,
+                grid,
+                grid_payload,
+                candidates,
+                policy,
+                policy_payload,
+                signature,
+                local_key,
+            ) = item_meta
+            catalog_digest = digest(
+                {
+                    "signature": signature,
+                    "candidates": candidates,
+                    "cache_only": job.session.cache_only,
+                    "rounds": job.session.rounds,
+                    "samples": job.session.samples,
+                    "finalist_policy": policy_payload,
+                    "bucket": bucket_payload,
+                    "grid": grid_payload,
+                }
+            )
+            metadata.append(
+                (bucket, bucket_payload, grid, catalog_digest, local_key)
+            )
+        from b12x.comm.pcie._collective_tuning import collective_full_grid_enabled
+
+        cache = job.session._selection_cache()
+        local_records = (
+            cache.records if cache._agreed_records is None else cache._agreed_records
+        )
+        batch_keys = tuple(ob.request.collective.key for ob in group)
+        batch_req = CollectiveRequirement(
+            f"comm.pcie:batch:{digest(batch_keys)[:16]}", ranks
+        )
+        job._phase = "selecting"
+        peers = yield from exchange(
+            batch_req,
+            "batch_catalog",
+            keys=batch_keys,
+            items=tuple((cat_digest, local_key) for _, _, _, cat_digest, local_key in metadata),
+            device=job.session.device.uuid,
+            cache_only=job.session.cache_only,
+            rounds=job.session.rounds,
+            samples=job.session.samples,
+            cancel=job.session._stop.is_set(),
+            full_grid=collective_full_grid_enabled(),
+            has_cache=bool(local_records),
+        )
+        for field in ("keys", "cache_only", "rounds", "samples", "full_grid"):
+            _same(peers, field)
+        for idx in range(len(group)):
+            expected_digest = peers[0]["items"][idx][0]
+            if any(peer["items"][idx][0] != expected_digest for peer in peers[1:]):
+                raise ValueError(
+                    f"collective tuning ranks disagree on catalog for {batch_keys[idx]}"
+                )
+        if any(peer["cancel"] for peer in peers):
+            for obligation in group:
+                obligation.selection = job._selection(
+                    obligation, obligation.configuration.default, "default"
+                )
+            continue
+        if not any(peer["has_cache"] for peer in peers):
+            continue
+
+        # Compute cache keys and validate local hits in calibration order (full -> refined -> reused).
+        tentative = {}
+        local_hits = []
+        for idx, (obligation, (bucket, bucket_payload, grid, _, _)) in enumerate(
+            zip(group, metadata, strict=True)
+        ):
+            grid_parents = ()
+            grid_choices = None
+            if grid is not None:
+                parent_entries = []
+                parents_ready = True
+                for parent in grid.parents:
+                    if parent.selection is not None and parent.selection.source == "default":
+                        parents_ready = False
+                        break
+                    if parent.selection is not None and parent.key is not None:
+                        parent_key = parent.key
+                        parent_choices = tuple(
+                            FrozenMapping(choice)
+                            for choice in parent.coverage["bucket_choices"]
+                        )
+                    elif id(parent) in tentative:
+                        parent_key = tentative[id(parent)][0]
+                        parent_choices = tuple(
+                            FrozenMapping(choice)
+                            for choice in tentative[id(parent)][2]["bucket_choices"]
+                        )
+                    else:
+                        parents_ready = False
+                        break
+                    parent_entries.append(
+                        (
+                            parent_key,
+                            tuple(choice.to_dict() for choice in parent_choices),
+                        )
+                    )
+                if not parents_ready:
+                    local_hits.append(None)
+                    continue
+                grid_parents = tuple(parent_entries)
+                if grid.role == "refined":
+                    grid_choices = {
+                        FrozenMapping(choice)
+                        for _, choices in grid_parents
+                        for choice in choices
+                    }
+                elif grid.role == "reused":
+                    grid_choices = (FrozenMapping(grid_parents[0][1][0]),)
+            cache_identity = {
+                "measurement": "collective_max_stream_gated_graph_v7_aligned_sample_token_scaled",
+                "repetitions": {"reduction_token_target": 100, "default": 1},
+                "rounds": job.session.rounds,
+                "samples": job.session.samples,
+                "members": tuple(
+                    (peer["device"], peer["items"][idx][1]) for peer in peers
+                ),
+            }
+            if bucket is not None:
+                cache_identity["collective_bucket"] = (2, bucket_payload)
+                cache_identity["bucket_calibration"] = None
+                cache_identity["collective_grid"] = (1, grid.role, grid_parents)
+            ob_key = digest(cache_identity)
+            record = cache.get(ob_key)
+            if record is None:
+                local_hits.append(None)
+                continue
+            try:
+                if bucket is not None:
+                    _validate_bucket_choices(
+                        bucket,
+                        record["coverage"].get("bucket_choices"),
+                        record["assignment"],
+                        grid_choices,
+                    )
+                contract = obligation.request.plan.contract
+                configuration = obligation.configuration
+                assignment = FrozenMapping(record["assignment"])
+                configuration.space.validate(assignment)
+                config = contract._lower(
+                    configuration.query, configuration.device, assignment
+                )
+                if contract.config_payload(config) != record["config"]:
+                    raise ValueError(
+                        "collective cached assignment differs from its configuration"
+                    )
+            except Exception:
+                # Let per-obligation select() surface the exact validation error.
+                local_hits.append(None)
+                continue
+            tentative[id(obligation)] = (
+                ob_key,
+                record,
+                dict(record["coverage"]),
+                bucket,
+                grid,
+            )
+            local_hits.append((digest(record), digest(grid_parents)))
+
+        cache_peers = yield from exchange(
+            batch_req,
+            "batch_cache",
+            hits=tuple(local_hits),
+        )
+        finalized_ids: set[int] = set()
+        for idx, obligation in enumerate(group):
+            entries = [peer["hits"][idx] for peer in cache_peers]
+            if entries[0] is None or any(entry != entries[0] for entry in entries[1:]):
+                continue
+            ob_key, record, _, bucket, grid = tentative[id(obligation)]
+            if grid is not None and any(
+                id(parent) in tentative and id(parent) not in finalized_ids
+                for parent in grid.parents
+            ):
+                continue
+            obligation.key = ob_key
+            obligation.selection = _load(job, obligation, record)
+            if grid is not None:
+                obligation.collective_record = _CollectiveCalibrationRecord(
+                    bucket,
+                    obligation.request.collective.ranks,
+                    obligation.key,
+                    FrozenMapping(obligation.coverage),
+                    grid.role,
+                    _parent_records(grid),
+                )
+            finalized_ids.add(id(obligation))
+            resolved_total += 1
+    return resolved_total
+
+
 def select(job, obligation, selections):
     requirement = obligation.request.collective
     contract = obligation.request.plan.contract
@@ -292,9 +581,7 @@ def select(job, obligation, selections):
         if policy is None
         else (policy.family_fields, policy.per_family, policy.max_total)
     )
-    peers = yield from exchange(
-        requirement,
-        "catalog",
+    catalog_kwargs = dict(
         finalist_policy=policy_payload,
         candidates=candidates,
         signature=contract.collective_signature(obligation.request.plan.query),
@@ -307,7 +594,7 @@ def select(job, obligation, selections):
         bucket=bucket_payload,
         grid=grid_payload,
     )
-    for field in (
+    check_fields = [
         "signature",
         "candidates",
         "cache_only",
@@ -316,7 +603,14 @@ def select(job, obligation, selections):
         "finalist_policy",
         "bucket",
         "grid",
-    ):
+    ]
+    if contract.component_id == "comm.pcie":
+        from b12x.comm.pcie._collective_tuning import collective_full_grid_enabled
+
+        catalog_kwargs["full_grid"] = collective_full_grid_enabled()
+        check_fields.append("full_grid")
+    peers = yield from exchange(requirement, "catalog", **catalog_kwargs)
+    for field in check_fields:
         _same(peers, field)
     if any(peer["cancel"] for peer in peers):
         return job._selection(obligation, obligation.configuration.default, "default")
@@ -633,97 +927,143 @@ def race(job, obligation, *, bucket=None):
         _same(peers, "indices")
 
     completed = False
+    job._capture_race_watermark()
     try:
-        if (
-            getattr(job.session, "compile_workers", 0) > 0
-            and not getattr(job.session, "cache_only", False)
-            and not job.session._stop.is_set()
-        ):
-            compile_started = time.perf_counter()
-            try:
-                for index, (_, config) in enumerate(obligation.candidates):
-                    if job.session._stop.is_set():
-                        break
-                    ledger.note_precompiled(
-                        index,
-                        obligation.programs.get(
-                            contract.config_payload(config),
-                            frozenset(),
-                        ),
-                    )
-                    yield from job._compile(obligation, config, required=False)
-            finally:
-                ledger.add_phase("compile", time.perf_counter() - compile_started)
-        for index, (assignment, config) in enumerate(obligation.candidates):
-            compile_before = getattr(ledger, "phase_seconds", {}).get("compile", 0.0)
-            trial_started = time.perf_counter()
-            trial = yield from _prepare_trial(
-                job, obligation, index, assignment, config, live, ledger=ledger
+        coarse_indices = None
+        if contract.component_id == "comm.pcie" and policy is None:
+            from b12x.comm.pcie._collective_tuning import (
+                select_collective_coarse_indices,
+                select_collective_polish_indices,
+                select_collective_refinement_indices,
             )
-            record_lazy_runtime(trial)
-            compile_delta = (
-                getattr(ledger, "phase_seconds", {}).get("compile", 0.0)
-                - compile_before
-            )
-            repetitions = trial.call.benchmark_repetitions
-            job._candidates_prepared += 1
-            job._batch_index += 1
-            ledger.prepared(
-                trial,
-                seconds=max(0.0, time.perf_counter() - trial_started - compile_delta),
-                batch=job._batch_index,
-            )
-            trials = ([] if champion is None else [champion]) + [trial]
-            if any(item.call.benchmark_repetitions != repetitions for item in trials):
-                raise ValueError(
-                    "collective candidates require the same repetition count"
-                )
-            job._batch_candidates = len(trials)
-            measure_started = time.perf_counter()
-            measurement = yield from job._measure(
-                trials,
-                champion=len(trials) == 2,
-                adaptive_collective_pair=len(trials) == 2,
-                repetitions=repetitions,
-                sample_exchange=sample_exchange,
-                launch_exchange=launch_exchange,
-                sample_observer=ledger.observer(trials),
-            )
-            best = min(
-                range(len(trials)),
-                key=lambda i: (measurement.latencies_us[i], trials[i].index),
-            )
-            measurements.update(
-                (item.index, latency)
-                for item, latency in zip(trials, measurement.latencies_us, strict=True)
-            )
-            ledger.batch(
-                job._batch_index,
-                trials,
-                measurement,
-                champion=champion,
-                winner=trials[best].index,
-                seconds=time.perf_counter() - measure_started,
-            )
-            for position, item in enumerate(trials):
-                if position != best:
-                    item.close()
-                    live.remove(item)
-            champion = trials[best]
-            champion.latency_us = measurement.latencies_us[best]
-            with job._timing.span("trial_reclamation"):
-                from b12x._lib.program_cache import evict_unretained
 
-                job._program_cache.clear()
-                evict_unretained(())
-            job._benchmarked += 1
-            job._timing.record(
-                "collective_batch_end",
-                request=obligation.request.name,
-                candidates=[item.index for item in trials],
-                latencies_us=measurement.latencies_us,
-                winner=champion.index,
+            coarse_indices = select_collective_coarse_indices(
+                obligation.candidates,
+                default_config=obligation.configuration.default,
             )
+
+        def _precompile_indices(indices):
+            if (
+                getattr(job.session, "compile_workers", 0) > 0
+                and not getattr(job.session, "cache_only", False)
+                and not job.session._stop.is_set()
+            ):
+                compile_started = time.perf_counter()
+                try:
+                    for idx in indices:
+                        if job.session._stop.is_set():
+                            break
+                        _, config = obligation.candidates[idx]
+                        ledger.note_precompiled(
+                            idx,
+                            obligation.programs.get(
+                                contract.config_payload(config),
+                                frozenset(),
+                            ),
+                        )
+                        yield from job._compile(obligation, config, required=False)
+                finally:
+                    ledger.add_phase("compile", time.perf_counter() - compile_started)
+
+        def _race_indices(indices):
+            nonlocal champion
+            yield from _precompile_indices(indices)
+            for idx in indices:
+                assignment, config = obligation.candidates[idx]
+                compile_before = getattr(ledger, "phase_seconds", {}).get(
+                    "compile", 0.0
+                )
+                trial_started = time.perf_counter()
+                trial = yield from _prepare_trial(
+                    job, obligation, idx, assignment, config, live, ledger=ledger
+                )
+                record_lazy_runtime(trial)
+                compile_delta = (
+                    getattr(ledger, "phase_seconds", {}).get("compile", 0.0)
+                    - compile_before
+                )
+                repetitions = trial.call.benchmark_repetitions
+                job._candidates_prepared += 1
+                job._batch_index += 1
+                ledger.prepared(
+                    trial,
+                    seconds=max(
+                        0.0, time.perf_counter() - trial_started - compile_delta
+                    ),
+                    batch=job._batch_index,
+                )
+                trials = ([] if champion is None else [champion]) + [trial]
+                if any(
+                    item.call.benchmark_repetitions != repetitions for item in trials
+                ):
+                    raise ValueError(
+                        "collective candidates require the same repetition count"
+                    )
+                job._batch_candidates = len(trials)
+                measure_started = time.perf_counter()
+                measurement = yield from job._measure(
+                    trials,
+                    champion=len(trials) == 2,
+                    adaptive_collective_pair=len(trials) == 2,
+                    repetitions=repetitions,
+                    sample_exchange=sample_exchange,
+                    launch_exchange=launch_exchange,
+                    sample_observer=ledger.observer(trials),
+                )
+                best = min(
+                    range(len(trials)),
+                    key=lambda i: (measurement.latencies_us[i], trials[i].index),
+                )
+                measurements.update(
+                    (item.index, latency)
+                    for item, latency in zip(
+                        trials, measurement.latencies_us, strict=True
+                    )
+                )
+                ledger.batch(
+                    job._batch_index,
+                    trials,
+                    measurement,
+                    champion=champion,
+                    winner=trials[best].index,
+                    seconds=time.perf_counter() - measure_started,
+                )
+                for position, item in enumerate(trials):
+                    if position != best:
+                        item.close()
+                        live.remove(item)
+                champion = trials[best]
+                champion.latency_us = measurement.latencies_us[best]
+                with job._timing.span("trial_reclamation"):
+                    from b12x._lib.program_cache import evict_unretained
+
+                    job._program_cache.clear()
+                    evict_unretained(())
+                job._benchmarked += 1
+                job._timing.record(
+                    "collective_batch_end",
+                    request=obligation.request.name,
+                    candidates=[item.index for item in trials],
+                    latencies_us=measurement.latencies_us,
+                    winner=champion.index,
+                )
+
+        if coarse_indices is None:
+            yield from _race_indices(range(len(obligation.candidates)))
+        else:
+            yield from _race_indices(coarse_indices)
+            refine_indices = select_collective_refinement_indices(
+                obligation.candidates, measurements
+            )
+            if refine_indices:
+                yield from _race_indices(refine_indices)
+            polish_indices = select_collective_polish_indices(
+                obligation.candidates,
+                measurements,
+                stage1_indices=frozenset(coarse_indices),
+            )
+            if polish_indices:
+                yield from _race_indices(polish_indices)
         if champion is None:
             raise ValueError("collective race has no eligible candidates")
         if policy is not None:

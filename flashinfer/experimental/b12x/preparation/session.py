@@ -31,12 +31,19 @@ from typing import TYPE_CHECKING
 from filelock import Timeout
 
 from b12x._lib.compile_plan import (
+    ProgramKey,
     _RESIDENT_PROGRAMS,
     compiled_program_available,
+    evict_planning_artifacts,
     observe_programs,
     retain_compiled_programs,
 )
-from b12x._lib.compile_pool import CompilePool, describe_compilation, compile_in_process
+from b12x._lib.compile_pool import (
+    CompilationPlan,
+    CompilePool,
+    describe_compilation,
+    compile_in_process,
+)
 from b12x._lib.compiler import discard_prefetched_cute_objects, prefetch_cute_objects
 from b12x._lib.program_cache import PreparationProgramCache, evict_unretained
 from b12x._lib.runtime_control import (
@@ -45,8 +52,14 @@ from b12x._lib.runtime_control import (
 )
 from ._cache import SelectionCache, _json, cache_identity, digest
 from ._efficiency import AutotuneEffort, capture_autotune_effort
-from ._discovery import discovery_key, discovery_record, restore_discovery
-from ._measurement import DEFAULT_SAMPLES, COLLECTIVE_MAX_ROUNDS
+from ._discovery import (
+    _compiler_context,
+    _factory_sources,
+    discovery_key,
+    discovery_record,
+    restore_discovery,
+)
+from ._measurement import DEFAULT_SAMPLES, _DEFAULT_SESSION_ROUNDS
 from ._ledger import RaceLedger
 from ._race_cache import RaceCache, RaceCheckpoint
 from ._timing import PreparationTiming
@@ -118,6 +131,8 @@ class _Obligation:
     discovery: _Discovery | None = None
     compiles_submitted: bool = False
     payloads: dict = field(default_factory=dict)
+    warm_shortcut: bool = False
+    scratch_envelope: tuple | None = None
 
     @cached_property
     def memory_requests(self):
@@ -414,8 +429,46 @@ _DISCRETE_BASE_COMPILE_WORKERS = 8
 _DISCRETE_MAX_COMPILE_WORKERS = 16
 _HOST_OS_HEADROOM_BYTES = 8 << 30
 _COMPILE_WORKER_RAM_BYTES = 2 << 30
+def _warm_fast_path_enabled() -> bool:
+    raw = os.environ.get("FLARE_B12X_WARM_FAST_PATH", "1").strip().lower()
+    if raw in ("", "1", "on", "true", "yes"):
+        return True
+    if raw in ("0", "off", "false", "no"):
+        return False
+    raise ValueError("FLARE_B12X_WARM_FAST_PATH must be 0 or 1")
+
+
+def _cache_digest_sync_enabled() -> bool:
+    raw = os.environ.get("FLARE_B12X_CACHE_DIGEST_SYNC", "1").strip().lower()
+    if raw in ("", "1", "on", "true", "yes"):
+        return True
+    if raw in ("0", "off", "false", "no"):
+        return False
+    raise ValueError("FLARE_B12X_CACHE_DIGEST_SYNC must be 0 or 1")
+
+
 _LOW_VRAM_RECLAIM_MAX_BYTES = 2 << 30
+_LOW_VRAM_RECLAIM_FLOOR_MAX_BYTES = 384 << 20
 _LOW_VRAM_RECLAIM_MIN_BYTES = 256 << 20
+_LOW_VRAM_RECLAIM_DROP_BYTES = 256 << 20
+
+
+def _reclaim_threshold_override_bytes() -> int | None:
+    """Return an explicit reclaim threshold in bytes from FLARE_B12X_RECLAIM_THRESHOLD_MIB."""
+    raw = os.environ.get("FLARE_B12X_RECLAIM_THRESHOLD_MIB")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        mib = int(raw.strip())
+    except ValueError as error:
+        raise ValueError(
+            "FLARE_B12X_RECLAIM_THRESHOLD_MIB must be a nonnegative integer"
+        ) from error
+    if mib < 0:
+        raise ValueError(
+            "FLARE_B12X_RECLAIM_THRESHOLD_MIB must be a nonnegative integer"
+        )
+    return mib << 20
 
 
 _MOUNTINFO_OCTAL_ESCAPE = re.compile(r"\\([0-7]{3})")
@@ -733,7 +786,7 @@ class PreparationSession:
         cache_dir=None,
         namespace=None,
         compile_workers=None,
-        rounds=COLLECTIVE_MAX_ROUNDS,
+        rounds=_DEFAULT_SESSION_ROUNDS,
         samples=DEFAULT_SAMPLES,
         cache_only=False,
         race_batch=32,
@@ -813,6 +866,7 @@ class PreparationSession:
         self._scratch_limit = None
         self._scratch_limit_locked = False
         self._scratch_preference = None
+        self._enumeration_cache = {}
         self._shared = {}
         self._guard = None
         self._tuning_rank = 0
@@ -900,31 +954,33 @@ class PreparationSession:
         except CandidateResourceIneligibleError:
             return math.inf
 
-    def _candidate_memory(self, requests, config):
+    def _raw_candidate_memory(self, requests, config):
         if (
             len(requests) == 1
             and type(requests[0].plan._memory_requirements) is FixedMemoryRequirements
         ):
-            requirement = requests[0].plan._memory_requirements.requirements
-        else:
-            requirements, shared = [], False
-            for request in requests:
-                plan = request.plan
-                if plan.shared and shared and self._scratch_limit is None:
-                    continue
-                memory = plan._memory_requirements
-                if type(memory) is FixedMemoryRequirements:
-                    requirement = memory.requirements
-                else:
-                    with _plan_scope(plan):
-                        requirement = memory(config, self.device)
-                requirements.append(
-                    replace(requirement, persistent=())
-                    if plan.shared and shared
-                    else requirement
-                )
-                shared |= plan.shared
-            requirement = MemoryRequirements.sequential(requirements)
+            return requests[0].plan._memory_requirements.requirements
+        requirements, shared = [], False
+        for request in requests:
+            plan = request.plan
+            if plan.shared and shared and self._scratch_limit is None:
+                continue
+            memory = plan._memory_requirements
+            if type(memory) is FixedMemoryRequirements:
+                requirement = memory.requirements
+            else:
+                with _plan_scope(plan):
+                    requirement = memory(config, self.device)
+            requirements.append(
+                replace(requirement, persistent=())
+                if plan.shared and shared
+                else requirement
+            )
+            shared |= plan.shared
+        return MemoryRequirements.sequential(requirements)
+
+    def _candidate_memory(self, requests, config):
+        requirement = self._raw_candidate_memory(requests, config)
         if (
             self._scratch_limit is not None
             and requirement.scratch_nbytes > self._scratch_limit
@@ -935,6 +991,133 @@ class PreparationSession:
                 f"scratch limit of {self._scratch_limit} bytes"
             )
         return requirement
+
+    def _enumerate_declaration(self, plan, configuration):
+        key = (_declaration_key(plan), self.device.identity, self._autotune_effort)
+        cached = self._enumeration_cache.get(key)
+        if cached is not None:
+            return cached
+        iterator = plan.contract.iterate(configuration)
+        candidates = tuple(iterator)
+        coverage = {
+            "cartesian_count": iterator.cartesian_count,
+            "legal_count": iterator.legal_count,
+            "effective_count": iterator.effective_count,
+            "measured_count": 0,
+        }
+        result = (candidates, coverage, dict(iterator.payloads))
+        self._enumeration_cache[key] = result
+        return result
+
+    def _warm_declaration_key(self, plan, encoded_query) -> str | None:
+        identity = self.device.identity
+        if identity is None or plan.override is not None:
+            return None
+        contract = plan.contract
+        return digest(
+            {
+                "schema": 1,
+                "component": contract.component_id,
+                "query_schema": contract.query_schema_version,
+                "config_schema": contract.config_schema_version,
+                "semantic_version": contract.semantic_version,
+                "candidate_contract_version": contract.candidate_contract_version,
+                "candidate_contract_fingerprint": contract.source_fingerprint,
+                "query": encoded_query.to_dict(),
+                "invocation": plan.invocation.to_dict(),
+                "effort": self._autotune_effort.value,
+                "target": (
+                    identity.vendor,
+                    identity.compute_capability,
+                    identity.sm_count,
+                    self.device.max_shared_memory_per_block,
+                    self.device.max_shared_memory_per_multiprocessor,
+                ),
+                "compiler": _compiler_context(identity.compute_capability),
+            }
+        )
+
+    def _warm_choice_key(self, plan, encoded_query, candidate_program_identity) -> str:
+        contract = plan.contract
+        identity = {
+            "component": contract.component_id,
+            "query_schema": contract.query_schema_version,
+            "config_schema": contract.config_schema_version,
+            "semantic_version": contract.semantic_version,
+            "candidate_contract_version": contract.candidate_contract_version,
+            "candidate_contract_fingerprint": contract.source_fingerprint,
+            "query": encoded_query.to_dict(),
+            "invocation": plan.invocation.to_dict(),
+            "pin": None,
+            "dependencies": [],
+            "candidate_programs": candidate_program_identity,
+            "measurement": {
+                "rounds": self.rounds,
+                "samples": self.samples,
+            },
+        }
+        preference = getattr(self, "_scratch_preference", None)
+        if preference is None:
+            return digest(identity)
+        identity["scratch_preference"] = dict(preference.identity)
+        identity["scratch_preference_version"] = 2
+        return digest(identity)
+
+    def _lookup_warm_declaration(self, plan, encoded_query):
+        if (
+            not _warm_fast_path_enabled()
+            or self.device.identity is None
+            or plan.override is not None
+            or self._autotune_effort is AutotuneEffort.OFF
+            or (not self.autotune and not self.cache_only)
+        ):
+            return None
+        if self._cache is None and self.device.ordinal is None:
+            return None
+        cache = self._selection_cache()
+        records = cache.records if cache._agreed_records is None else cache._agreed_records
+        if not records:
+            return None
+        warm_key = self._warm_declaration_key(plan, encoded_query)
+        if warm_key is None:
+            return None
+        warm = self._race_progress_cache().load_warm_declaration(warm_key)
+        if not isinstance(warm, dict):
+            return None
+        factories = warm.get("factories")
+        stored_sources = warm.get("factory_sources")
+        cand_identity = warm.get("candidate_program_identity")
+        if (
+            not isinstance(factories, list)
+            or not isinstance(stored_sources, str)
+            or not isinstance(cand_identity, str)
+        ):
+            return None
+        current_sources = _factory_sources(tuple(factories))
+        if current_sources is None or current_sources != stored_sources:
+            return None
+        choice_key = self._warm_choice_key(plan, encoded_query, cand_identity)
+        sel_record = cache.get(choice_key)
+        if sel_record is None:
+            return None
+        try:
+            assignment = FrozenMapping(sel_record["assignment"])
+            config = plan.contract._lower(plan.query, self.device.identity, assignment)
+            if plan.contract.config_payload(config) != sel_record["config"]:
+                return None
+        except Exception:
+            return None
+        return warm, choice_key, sel_record, assignment, config
+
+    @staticmethod
+    def _warm_scratch_interval_matches(warm: Mapping[str, object], limit: int | None) -> bool:
+        max_inc = warm.get("max_included_scratch")
+        min_exc = warm.get("min_excluded_scratch")
+        if type(max_inc) is not int:
+            return False
+        if min_exc is None:
+            return limit is None or max_inc <= limit
+        return limit is not None and max_inc <= limit < min_exc
 
     @property
     def cache_policy(self):
@@ -1121,25 +1304,107 @@ class PreparationSession:
             raise RuntimeError("cannot inspect memory while preparation is active")
         expanded, _ = _expand_requests(tuple(requests))
         requirements = []
-        for requests in _coalesce_requests(expanded):
-            requests = _memory_requests(requests)
-            plan = requests[0].plan
+        for group in _coalesce_requests(expanded):
+            mem_requests = _memory_requests(group)
+            plan = mem_requests[0].plan
+            if (
+                plan.override is None
+                and self._autotune_effort is not AutotuneEffort.OFF
+                and all(
+                    not item.dependencies
+                    and item.collective is None
+                    and item.finalist_policy is None
+                    for item in group
+                )
+            ):
+                plan.contract.validate_query(plan.query, self.device.identity)
+                encoded_query = FrozenMapping(plan.contract.encode_query(plan.query))
+                warm_hit = self._lookup_warm_declaration(plan, encoded_query)
+                if warm_hit is not None:
+                    warm, _, sel_record, _, winner_config = warm_hit
+                    if self._scratch_limit is not None:
+                        max_inc = warm.get("max_included_scratch")
+                        max_inc_assign = warm.get("max_included_assignment")
+                        if (
+                            self._warm_scratch_interval_matches(
+                                warm, self._scratch_limit
+                            )
+                            and warm.get("default_fits_included", True)
+                            and type(max_inc) is int
+                        ):
+                            try:
+                                winner_req = self._candidate_memory(
+                                    mem_requests, winner_config
+                                )
+                                if (
+                                    max_inc_assign is not None
+                                    and max_inc_assign != sel_record["assignment"]
+                                ):
+                                    max_inc_config = plan.contract._lower(
+                                        plan.query,
+                                        self.device.identity,
+                                        FrozenMapping(max_inc_assign),
+                                    )
+                                    max_inc_req = self._candidate_memory(
+                                        mem_requests, max_inc_config
+                                    )
+                                    combined = MemoryRequirements.sequential(
+                                        (winner_req, max_inc_req)
+                                    )
+                                else:
+                                    combined = winner_req
+                                if combined.scratch_nbytes >= max_inc:
+                                    requirements.append(combined)
+                                    continue
+                            except Exception:
+                                pass
+                    else:
+                        max_unfiltered = warm.get("max_unfiltered_scratch")
+                        max_assign = warm.get("max_scratch_assignment")
+                        if (
+                            warm.get("default_fits_envelope", True)
+                            and type(max_unfiltered) is int
+                            and max_assign is not None
+                        ):
+                            try:
+                                winner_req = self._candidate_memory(
+                                    mem_requests, winner_config
+                                )
+                                if max_assign != sel_record["assignment"]:
+                                    max_config = plan.contract._lower(
+                                        plan.query,
+                                        self.device.identity,
+                                        FrozenMapping(max_assign),
+                                    )
+                                    max_req = self._candidate_memory(
+                                        mem_requests, max_config
+                                    )
+                                    combined = MemoryRequirements.sequential(
+                                        (winner_req, max_req)
+                                    )
+                                else:
+                                    combined = winner_req
+                                if combined.scratch_nbytes >= max_unfiltered:
+                                    requirements.append(combined)
+                                    continue
+                            except Exception:
+                                pass
             configuration = plan.contract.configure(
                 plan.query,
                 device=self.device.identity,
                 override=plan.override,
                 search=self._autotune_effort is not AutotuneEffort.OFF,
             )
-            configs = (
-                (configuration.pinned,)
-                if configuration.pinned is not None
-                else (configuration.default,)
-                if self._autotune_effort is AutotuneEffort.OFF
-                else (
+            if configuration.pinned is not None:
+                configs = (configuration.pinned,)
+            elif self._autotune_effort is AutotuneEffort.OFF:
+                configs = (configuration.default,)
+            else:
+                candidates, _, _ = self._enumerate_declaration(plan, configuration)
+                configs = (
                     configuration.default,
-                    *(config for _, config in plan.contract.iterate(configuration)),
+                    *(config for _, config in candidates),
                 )
-            )
             seen = set()
             admitted = 0
             for config in configs:
@@ -1148,7 +1413,7 @@ class PreparationSession:
                     continue
                 seen.add(payload)
                 try:
-                    requirement = self._candidate_memory(requests, config)
+                    requirement = self._candidate_memory(mem_requests, config)
                 except CandidateResourceIneligibleError:
                     if (
                         self._scratch_limit is None
@@ -1495,6 +1760,7 @@ class PreparationSession:
         finally:
             self._plans.clear()
             self._shared.clear()
+            self._enumeration_cache.clear()
             _close_all((self._reclaim_programs,))
 
     def __enter__(self):
@@ -1535,6 +1801,7 @@ class PreparationJob:
         self._described_candidates = {}
         self._described_jobs = {}
         self._discovery_locks = {}
+        self._completed_checkpoints = set()
         self._available_programs = set()
         self._pipeline = ()
         self._selections = {}
@@ -1561,12 +1828,21 @@ class PreparationJob:
         self._race_eviction = None
         self._compilations = 0
         self._stack_limit = None
+        self._baseline_free_bytes = None
+        self._race_free_watermark = None
         self._direct_ready = False
         if session.device.ordinal is not None:
             from b12x._lib.program_cache import stack_limit_bytes
 
             with session._gpu_scope():
                 self._stack_limit = stack_limit_bytes()
+            try:
+                import torch
+
+                free_bytes, _ = torch.cuda.mem_get_info(session.device.ordinal)
+                self._baseline_free_bytes = int(free_bytes)
+            except Exception:
+                pass
 
     def _progress(
         self,
@@ -2220,11 +2496,35 @@ class PreparationJob:
                     or resolved.index != self.session.device.ordinal
                 ):
                     raise ValueError("declaration and session devices differ")
+            warm_hit = None
+            if (
+                not self._warmup_only
+                and not self._locally_stopped
+                and plan not in self._selected_configs
+                and plan.prepared is None
+                and plan.override is None
+                and not request.dependencies
+                and request.collective is None
+                and request.finalist_policy is None
+                and not (plan.shared and _declaration_key(plan) in self.session._shared)
+            ):
+                plan.contract.validate_query(plan.query, self.session.device.identity)
+                encoded_query = FrozenMapping(plan.contract.encode_query(plan.query))
+                candidate_hit = self.session._lookup_warm_declaration(
+                    plan, encoded_query
+                )
+                if (
+                    candidate_hit is not None
+                    and self.session._warm_scratch_interval_matches(
+                        candidate_hit[0], self.session._scratch_limit
+                    )
+                ):
+                    warm_hit = candidate_hit
             configuration = plan.contract.configure(
                 plan.query,
                 device=self.session.device.identity,
                 override=self._selected_configs.get(plan, plan.override),
-                search=not self._warmup_only,
+                search=(not self._warmup_only and warm_hit is None),
             )
             if request.finalist_policy is not None and not self._locally_stopped:
                 if (
@@ -2240,10 +2540,44 @@ class PreparationJob:
                     raise ValueError(
                         "finalist family field is outside the plan's tuning space"
                     )
-            obligation = _Obligation(request, configuration, requests=requests)
+            obligation = _Obligation(
+                request,
+                configuration,
+                requests=requests,
+                warm_shortcut=warm_hit is not None,
+            )
             obligations.append(obligation)
             prepared = plan.prepared
-            if plan in self._selected_configs:
+            if warm_hit is not None:
+                warm, choice_key, sel_record, assignment, config = warm_hit
+                obligation.selection = self._selection(
+                    obligation, config, "cached", assignment
+                )
+                obligation.coverage = dict(sel_record["coverage"])
+                obligation.key = choice_key
+                obligation.candidate_program_identity = warm[
+                    "candidate_program_identity"
+                ]
+                payload = plan.contract.config_payload(config)
+                obligation.payloads[id(config)] = payload
+                if (
+                    warm.get("winner_config") == sel_record["config"]
+                    and "winner_programs" in warm
+                ):
+                    winner_jobs = tuple(plan._compile_jobs(config, self.session.device))
+                    descriptions = warm["winner_programs"]
+                    if len(winner_jobs) == len(descriptions):
+                        compiled = tuple(
+                            CompilationPlan(job, tuple(ProgramKey(*p) for p in keys))
+                            for job, keys in zip(winner_jobs, descriptions, strict=True)
+                        )
+                        obligation.jobs[payload] = winner_jobs
+                        obligation.compiled[payload] = compiled
+                        obligation.programs[payload] = frozenset(
+                            p for item in compiled for p in item.programs
+                        )
+                self._cache_hits += 1
+            elif plan in self._selected_configs:
                 obligation.selection = self._selection(
                     obligation, configuration.pinned, "override"
                 )
@@ -2293,7 +2627,16 @@ class PreparationJob:
                     )
                 if obligation.selection is None:
                     declaration = _declaration_key(plan)
+                    session_enum_key = (
+                        declaration,
+                        self.session.device.identity,
+                        self.session._autotune_effort,
+                    )
                     enumerated = enumerations.get(declaration)
+                    if enumerated is None:
+                        enumerated = self.session._enumeration_cache.get(
+                            session_enum_key
+                        )
                     if enumerated is not None:
                         candidates, coverage, payloads = enumerated
                         obligation.candidates.extend(candidates)
@@ -2327,23 +2670,49 @@ class PreparationJob:
                         # interrupted enumeration describes the stop, not the space.
                         obligation.payloads.update(iterator.payloads)
                         if complete:
-                            enumerations[declaration] = (
+                            entry = (
                                 tuple(obligation.candidates),
                                 coverage,
-                                iterator.payloads,
+                                dict(iterator.payloads),
                             )
+                            enumerations[declaration] = entry
+                            self.session._enumeration_cache[session_enum_key] = entry
                     if self.session._scratch_limit is not None:
                         eligible = []
+                        max_included = 0
+                        max_inc_assign = None
+                        min_excluded = None
+                        max_unfiltered = -1
+                        max_assign = None
                         for candidate in obligation.candidates:
-                            try:
-                                self.session._candidate_memory(
-                                    obligation.memory_requests, candidate[1]
+                            req_mem = self.session._raw_candidate_memory(
+                                obligation.memory_requests, candidate[1]
+                            )
+                            nbytes = req_mem.scratch_nbytes
+                            if nbytes > max_unfiltered:
+                                max_unfiltered = nbytes
+                                max_assign = candidate[0].to_dict()
+                            if nbytes > self.session._scratch_limit:
+                                min_excluded = (
+                                    nbytes
+                                    if min_excluded is None
+                                    else min(min_excluded, nbytes)
                                 )
-                            except CandidateResourceIneligibleError:
                                 continue
+                            if max_inc_assign is None or nbytes > max_included:
+                                max_included = nbytes
+                                max_inc_assign = candidate[0].to_dict()
                             eligible.append(candidate)
                         excluded = len(obligation.candidates) - len(eligible)
                         obligation.candidates = eligible
+                        if complete and eligible:
+                            obligation.scratch_envelope = (
+                                max_included,
+                                min_excluded,
+                                max(0, max_unfiltered),
+                                max_assign,
+                                max_inc_assign,
+                            )
                         coverage = dict(coverage)
                         coverage["scratch_ineligible_count"] = excluded
                         obligation.coverage = dict(coverage)
@@ -2559,7 +2928,31 @@ class PreparationJob:
     def _discover_candidates(self, obligation, state, wait):
         """Describe programs through the pool; True once every candidate is known."""
         contract = obligation.request.plan.contract
-        if self.session.compile_workers and self.session.device.ordinal is not None:
+        use_pool = (
+            self.session.compile_workers > 0 and self.session.device.ordinal is not None
+        )
+        # Avoid spawning a multi-worker CompilePool solely to describe a small
+        # uncached external-factory obligation during a warm session.
+        in_process_external = False
+        if (
+            use_pool
+            and self.session._pool is None
+            and state.key is None
+            and self.session._cache is not None
+            and bool(
+                self.session._cache.records
+                if self.session._cache._agreed_records is None
+                else self.session._cache._agreed_records
+            )
+        ):
+            total_jobs = sum(
+                len(obligation.jobs.get(self._payload(obligation, cfg), ()))
+                for _, cfg in obligation.candidates
+            )
+            if total_jobs <= 16:
+                use_pool = False
+                in_process_external = True
+        if use_pool:
             pool = self.session._compiler()
             if not state.submitted:
                 batch_size = 32 * self.session.compile_workers
@@ -2611,6 +3004,8 @@ class PreparationJob:
             )
             if wait:
                 self._candidates_described = max(self._candidates_described, count)
+        if in_process_external:
+            evict_planning_artifacts()
         obligation.candidate_program_identity = checksum.hexdigest()
         return True
 
@@ -2851,12 +3246,28 @@ class PreparationJob:
             for program in plan.prepared.programs
         )
 
+    def _capture_race_watermark(self) -> None:
+        ordinal = self.session.device.ordinal
+        if ordinal is None:
+            return
+        try:
+            import torch
+
+            free_bytes, _ = torch.cuda.mem_get_info(ordinal)
+            free_bytes = int(free_bytes)
+        except Exception:
+            return
+        if self._baseline_free_bytes is None:
+            self._baseline_free_bytes = free_bytes
+        self._race_free_watermark = free_bytes
+
     def _reclaim_device_pressure(
         self,
         *,
         release_eviction: bool = True,
         extra_keep: frozenset = frozenset(),
         clear_cache: bool = True,
+        force_gc: bool = False,
     ) -> None:
         from b12x._lib.program_cache import reclaim_device_memory
 
@@ -2870,6 +3281,8 @@ class PreparationJob:
         if clear_cache:
             self._program_cache.clear()
         evict_unretained(keep)
+        if force_gc:
+            gc.collect()
         with self.session._gpu_scope():
             reclaim_device_memory(keep, stack_limit=self._stack_limit)
 
@@ -2883,11 +3296,31 @@ class PreparationJob:
             free_bytes, total_bytes = torch.cuda.mem_get_info(ordinal)
         except Exception:
             return False
-        threshold = min(
-            _LOW_VRAM_RECLAIM_MAX_BYTES,
-            max(_LOW_VRAM_RECLAIM_MIN_BYTES, int(total_bytes) // 20),
-        )
-        if int(free_bytes) >= threshold:
+        free_bytes = int(free_bytes)
+        total_bytes = int(total_bytes)
+        override = _reclaim_threshold_override_bytes()
+        if override is not None:
+            should_reclaim = free_bytes < override
+        else:
+            baseline = self._baseline_free_bytes
+            if baseline is None:
+                adaptive_floor = min(
+                    _LOW_VRAM_RECLAIM_FLOOR_MAX_BYTES,
+                    max(_LOW_VRAM_RECLAIM_MIN_BYTES, total_bytes // 20),
+                )
+            else:
+                adaptive_floor = min(_LOW_VRAM_RECLAIM_FLOOR_MAX_BYTES, baseline // 2)
+            critical = free_bytes < _LOW_VRAM_RECLAIM_MIN_BYTES
+            below_floor = free_bytes < adaptive_floor
+            watermark = self._race_free_watermark
+            tight_drop = (
+                watermark is not None
+                and free_bytes < _LOW_VRAM_RECLAIM_MAX_BYTES
+                and (watermark - free_bytes) > _LOW_VRAM_RECLAIM_DROP_BYTES
+            )
+            should_reclaim = critical or below_floor or tight_drop
+        self._race_free_watermark = None
+        if not should_reclaim:
             return False
         with self._timing.span("low_vram_reclamation"):
             self._reclaim_device_pressure(release_eviction=True)
@@ -3021,6 +3454,7 @@ class PreparationJob:
                         release_eviction=True,
                         extra_keep=frozenset(),
                         clear_cache=compile_directly,
+                        force_gc=True,
                     )
                 continue
             if compile_directly:
@@ -3121,11 +3555,30 @@ class PreparationJob:
             if self._race_eviction is None and self.session.device.ordinal is not None:
                 import torch
 
+                free_before = None
+                if self._race_free_watermark is not None:
+                    try:
+                        free_before = int(
+                            torch.cuda.mem_get_info(self.session.device.ordinal)[0]
+                        )
+                    except Exception:
+                        free_before = None
                 with self.session._gpu_scope():
                     self._race_eviction = _l2_flush_fn(
                         torch.device("cuda", self.session.device.ordinal),
                         enabled=self.session.cache_policy == "cold",
                     )
+                if free_before is not None and self._race_free_watermark is not None:
+                    try:
+                        free_after = int(
+                            torch.cuda.mem_get_info(self.session.device.ordinal)[0]
+                        )
+                        l2_cost = max(0, free_before - free_after)
+                        self._race_free_watermark = max(
+                            0, self._race_free_watermark - l2_cost
+                        )
+                    except Exception:
+                        pass
             steps = prepare_race_steps(
                 calls,
                 device_ordinal=self.session.device.ordinal,
@@ -3287,6 +3740,7 @@ class PreparationJob:
     def _race(self, obligation):
         request = obligation.request
         self._phase = "preparing candidates"
+        self._capture_race_watermark()
         rank_index = self.session._tuning_ranks.index(self.session._tuning_rank)
         rank_count = len(self.session._tuning_ranks)
         indexed_candidates = tuple(enumerate(obligation.candidates))
@@ -3823,6 +4277,89 @@ class PreparationJob:
         self._benchmark_calls[request.name] = call
         yield "gpu"
 
+    def _save_warm_declaration(self, obligation, selection) -> None:
+        request = obligation.request
+        plan = request.plan
+        if (
+            obligation.warm_shortcut
+            or self._warmup_only
+            or not _warm_fast_path_enabled()
+            or self.session.device.identity is None
+            or plan.override is not None
+            or request.dependencies
+            or request.collective is not None
+            or request.finalist_policy is not None
+            or selection.source not in ("tuned", "cached")
+            or obligation.candidate_program_identity is None
+            or not obligation.candidates
+            or (self.session._cache is None and self.session.device.ordinal is None)
+        ):
+            return
+        factories = tuple(
+            sorted({job.factory for jobs in obligation.jobs.values() for job in jobs})
+        )
+        factory_sources = _factory_sources(factories)
+        if factory_sources is None:
+            return
+        warm_key = self.session._warm_declaration_key(
+            plan, obligation.configuration.encoded_query
+        )
+        if warm_key is None:
+            return
+        if obligation.scratch_envelope is not None:
+            (
+                max_inc,
+                min_exc,
+                max_unfiltered,
+                max_assign,
+                max_inc_assign,
+            ) = obligation.scratch_envelope
+        else:
+            max_inc = 0
+            max_assign = None
+            for assignment, config in obligation.candidates:
+                nbytes = self.session._raw_candidate_memory(
+                    obligation.memory_requests, config
+                ).scratch_nbytes
+                if max_assign is None or nbytes > max_inc:
+                    max_inc = nbytes
+                    max_assign = assignment.to_dict()
+            min_exc = None
+            max_unfiltered = max_inc
+            max_inc_assign = max_assign
+        default_nbytes = self.session._raw_candidate_memory(
+            obligation.memory_requests, obligation.configuration.default
+        ).scratch_nbytes
+        winner_payload = self._payload(obligation, selection.config)
+        winner_compiled = obligation.compiled.get(winner_payload)
+        record = {
+            "schema": 1,
+            "factories": list(factories),
+            "factory_sources": factory_sources,
+            "candidate_program_identity": obligation.candidate_program_identity,
+            "max_included_scratch": int(max_inc),
+            "max_included_assignment": max_inc_assign,
+            "min_excluded_scratch": None if min_exc is None else int(min_exc),
+            "max_unfiltered_scratch": int(max_unfiltered),
+            "max_scratch_assignment": max_assign,
+            "default_fits_envelope": default_nbytes <= max_unfiltered,
+            "default_fits_included": default_nbytes <= max_inc,
+            "winner_config": winner_payload.to_dict(),
+        }
+        if winner_compiled is not None:
+            record["winner_programs"] = [
+                [(p.dialect, p.key, p.name) for p in item.programs]
+                for item in winner_compiled
+            ]
+        try:
+            self.session._race_progress_cache().save_warm_declaration(warm_key, record)
+        except Exception:
+            logger.debug(
+                "Could not save warm declaration record for %s",
+                request.name,
+                exc_info=True,
+            )
+
     def _install_obligation(self, obligation, selections):
         request, plan = obligation.request, obligation.request.plan
         selection = obligation.selection
@@ -3894,6 +4431,15 @@ class PreparationJob:
                             else None
                         ),
                     )
+                    if obligation.race_key is not None or obligation.key is not None:
+                        rank_index = self.session._tuning_ranks.index(
+                            self.session._tuning_rank
+                        )
+                        rank_count = len(self.session._tuning_ranks)
+                        self._completed_checkpoints.add(
+                            self._checkpoint_key(obligation, rank_index, rank_count)
+                        )
+            self._save_warm_declaration(obligation, selection)
         for item in obligation.requests:
             self._active_request = item
             item_plan = item.plan
@@ -4425,14 +4971,34 @@ class PreparationJob:
             and not self.session._tuning_cache_synchronized
         ):
             cache = self.session._selection_cache()
-            snapshots = yield TuningCacheRequirement(
-                self.session._tuning_ranks,
-                cache.identity,
-                cache.records,
-            )
-            if snapshots:
-                cache.reconcile(snapshots)
-                self.session._tuning_cache_synchronized = True
+            if _cache_digest_sync_enabled():
+                digest_snapshots = yield TuningCacheRequirement(
+                    self.session._tuning_ranks,
+                    cache.identity,
+                    {},
+                    digest=cache.snapshot_digest(),
+                )
+                if digest_snapshots:
+                    if cache.reconcile_if_matching_digests(digest_snapshots):
+                        self.session._tuning_cache_synchronized = True
+                    else:
+                        snapshots = yield TuningCacheRequirement(
+                            self.session._tuning_ranks,
+                            cache.identity,
+                            cache.records,
+                        )
+                        if snapshots:
+                            cache.reconcile(snapshots)
+                            self.session._tuning_cache_synchronized = True
+            else:
+                snapshots = yield TuningCacheRequirement(
+                    self.session._tuning_ranks,
+                    cache.identity,
+                    cache.records,
+                )
+                if snapshots:
+                    cache.reconcile(snapshots)
+                    self.session._tuning_cache_synchronized = True
         if self.session.state == "FROZEN":
             requests, composites = self._expand()
             groups = _coalesce_requests(requests)
@@ -4492,6 +5058,7 @@ class PreparationJob:
         yield from self._pump_pipeline(None)
         pending = []
         pending_names = set()
+        batch_collectives_done = False
         for obligation in obligations:
             request = obligation.request
             plan = request.plan
@@ -4500,6 +5067,11 @@ class PreparationJob:
             ):
                 yield from self._consolidate(pending, selections)
                 pending_names.clear()
+            if not batch_collectives_done and id(obligation) in terminal_ids:
+                batch_collectives_done = True
+                from ._collective import batch_select_cached
+
+                yield from batch_select_cached(self, terminal_collectives, selections)
             self._active_request = request
             self._phase = "selecting"
             self._batch_index = self._batch_candidates = 0
@@ -4579,6 +5151,10 @@ class PreparationJob:
         if self.session._cache is not None:
             with self._timing.span("cache_save"):
                 self.session._cache.flush()
+            if self._completed_checkpoints and self.session._race_cache is not None:
+                for checkpoint_key in self._completed_checkpoints:
+                    self.session._race_cache.delete(checkpoint_key)
+                self._completed_checkpoints.clear()
         for name, (request, children) in composites.items():
             plan = request.plan
             child_plans = {count: child.plan for count, child in children.items()}
