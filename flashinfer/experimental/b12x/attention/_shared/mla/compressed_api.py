@@ -78,6 +78,7 @@ def compressed_sparse_mla_decode_forward(
     out_mxfp8_scale_mma: torch.Tensor | None = None,
     inv_rope_angles: torch.Tensor | None = None,
     mxfp8_heads_per_group: int | None = None,
+    indexed_indices_already_mapped: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Run compressed sparse MLA decode directly from compressed KV pages.
 

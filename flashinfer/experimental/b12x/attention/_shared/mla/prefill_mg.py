@@ -8784,6 +8784,7 @@ def _run_glm_next_fp8_pipelined(
     n_hg: cutlass.Constexpr = 2,
     valid_hpb: cutlass.Constexpr = 16,
     skip_scale: cutlass.Constexpr = False,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Register-recycled, zero-spill GLM_NEXT FP8 prefill loop.
 
