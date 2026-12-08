@@ -878,6 +878,7 @@ def _compile_multiquery_dense(
     min_keys_per_cta = dsa_indexer_min_keys_per_cta()
     prefilter = dsa_hier_prefilter_enabled()
     long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
+    eff_sms = int(facts.get("effective_sms", 0) or 0)
     obj = MultiQueryFusedMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -893,6 +894,7 @@ def _compile_multiquery_dense(
         specialize_pool_vec_aligned=specialize_pool_vec_aligned,
         hoist_qs_scales=hoist_qs_scales,
         long_ctx_uncap=long_ctx_uncap,
+        **({"sm_count": eff_sms} if eff_sms > 0 else {}),
     )
     dtypes = (
         Uint8,
@@ -935,7 +937,7 @@ def _compile_multiquery_dense(
         *(("pack4b",) if obj.pack4b else ()),
         *(("cut_f32",) if obj.cut_f32 else ()),
         *(("carry5b",) if obj.carry5b else ()),
-        *(("exact_2wave",) if obj.exact_2wave else ()),
+        *(("exact_2wave", int(obj.sm_count)) if obj.exact_2wave else ()),
         *(("const_evict_false",) if obj.const_evict_false else ()),
         *(("nat_align",) if use_nat_align else ()),
         *(("fast_index",) if obj.fast_index else ()),
@@ -962,7 +964,7 @@ def _compile_multiquery_dense(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 20, local_spec_key
+            "attention.indexer.mxfp4_multiquery_local", 21, local_spec_key
         ),
     )
     merge = None

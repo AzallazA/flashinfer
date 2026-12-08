@@ -2159,6 +2159,9 @@ def run_sparse_mla_split_decode_merge(
         if not attn_sink.is_contiguous():
             raise ValueError("attn_sink must be contiguous for the fused merge path")
 
+    if int(output.shape[0]) == 0:
+        return
+
     return _sparse_mla_split_decode_merge_flat_launch(
         tmp_output,
         tmp_lse,
