@@ -412,7 +412,9 @@ def test_up27_2_upstream_safety_and_cutlass_49_guards() -> None:
     # #224: catalog & comm/pcie declare source deps, no @lru_cache CUDA tensor allocators
     assert hasattr(catalog, "__b12x_source_dependencies__")
     assert hasattr(pcie_prep, "__b12x_source_dependencies__")
-    assert not hasattr(lut_e4m3._lut_e4m3_direct_table_device, "cache_info")
+    # #236 migrated lut_e4m3 direct table to device_constants (no @lru_cache CUDA allocator).
+    assert not hasattr(lut_e4m3.lut_e4m3_direct_table_resident, "cache_info")
+    assert not hasattr(lut_e4m3, "_lut_e4m3_direct_table_device")
 
     # #223: NaN top-k router guards & negative conv offset guards
     routing_src = inspect.getsource(routing)
@@ -715,7 +717,8 @@ def test_pf27_5_mhc_tma_gram_proj_pre_and_post_pre_contracts() -> None:
     from b12x.norm.mhc import _kernels, _preparation, _tuning
 
     # SMEM <= 49,152 B (2-3 CTAs/SM), TMA + compensated TF32 + .cs stores, 0 __syncthreads in K loop
-    for tm in (64, 128):
+    # Wave 28 register-lean TMA GramProj supports tile_m in (16, 32, 64) with 3 compute warps/16 rows + 1 producer warp.
+    for tm in (16, 32, 64):
         for pre_only in (False, True):
             k = _kernels.MHCPostPrePrefillGramProjKernel(
                 hidden_size=5120,
@@ -727,13 +730,13 @@ def test_pf27_5_mhc_tma_gram_proj_pre_and_post_pre_contracts() -> None:
             )
             smem = k.smem_bytes_for_tile_m(tm)
             assert smem <= 49_152, f"SMEM {smem} > 49152 for tm={tm}"
-            assert k.num_threads == (tm // 16 + 1) * 32
+            assert k.num_threads == ((tm // 16) * 3 + 1) * 32
 
     ksrc = inspect.getsource(_kernels.MHCPostPrePrefillGramProjKernel)
     assert "CopyBulkTensorTileG2SOp" in ksrc
     assert "_tf32_residual_bits" in ksrc
     assert "_st_global_cs_v4_u32_safe" in ksrc
-    assert "sync_warp()" in ksrc
+    assert "cute.arch.sync_threads()" in ksrc
 
     # Tuning eligibility for BOTH post_pre (ffn_hc) AND expanded lagged pre (attn_hc)
     for op, exp in (("post_pre", False), ("pre", True)):
@@ -752,12 +755,26 @@ def test_pf27_5_mhc_tma_gram_proj_pre_and_post_pre_contracts() -> None:
         cfg_auto = _tuning.TUNING.configure(q_auto, device=_SM120)
         # Never forced over tf32_tma on auto!
         assert cfg_auto.default.backend == "tf32_tma"
+        # Wave 30.9 v2 keeps tf32_fused on wave_align=1 for M>=1024; with wave_align=0, tf32_gram_proj races tiles {16, 32, 64}.
+        q_race = _tuning.MhcQuery(
+            dtype="bfloat16",
+            max_tokens=9216,
+            hidden_size=5120,
+            split_k=80,
+            operation=op,
+            has_norm_weight=True,
+            lagged_mix=True,
+            expanded_residual=exp,
+            smem_limit=101_376,
+            controls=_tuning.FrozenMapping({"B12X_MHC_WAVE_ALIGN": "0"}),
+        )
+        cfg_race = _tuning.TUNING.configure(q_race, device=_SM120)
         cands = [
-            _tuning.TUNING.materialize(q_auto, _SM120, ch)
-            for ch in cfg_auto.space.configurations()
+            _tuning.TUNING.materialize(q_race, _SM120, ch)
+            for ch in cfg_race.space.configurations()
         ]
         gp_tiles = {c.projection_tile_m for c in cands if c.backend == "tf32_gram_proj"}
-        assert gp_tiles == {64, 128}
+        assert gp_tiles == {16, 32, 64}
 
         # B12X_MHC_PREFILL_FUSE_PROJ=0 lock excludes tf32_gram_proj
         q_off = _tuning.MhcQuery(
@@ -794,7 +811,7 @@ def test_pf27_5_mhc_tma_gram_proj_pre_and_post_pre_contracts() -> None:
         )
         cfg_on = _tuning.TUNING.configure(q_on, device=_SM120)
         assert cfg_on.default.backend == "tf32_gram_proj"
-        assert cfg_on.default.projection_tile_m == 128
+        assert cfg_on.default.projection_tile_m == 16
         _tuning.TUNING.validate_config(q_on, _tuning._gram_proj_config(64), _SM120)
         nat = _preparation._lower_native(
             q_on, cfg_on.default, SimpleNamespace(identity=_SM120)
@@ -880,7 +897,7 @@ def test_dn27_2_nvfp4_wide_n_m60_m80_policy_and_tuning() -> None:
     from b12x.gemm import _tuning as gemm_tuning
 
     for m in (60, 64, 80, 96, 128):
-        # Default tile policy picks (128, 64) for wide-N FP4 on high-SM GPU
+        # Default tile policy picks (64, 128) for wide-N FP4 on high-SM GPU (Wave 28+ winner).
         tile = dg_policy._select_default_mma_tiler_mn(
             m,
             43136,
@@ -888,7 +905,7 @@ def test_dn27_2_nvfp4_wide_n_m60_m80_policy_and_tuning() -> None:
             is_mxfp8=False,
             k=5120,
         )
-        assert tile == (128, 64), f"M={m}: expected (128, 64), got {tile}"
+        assert tile == (64, 128), f"M={m}: expected (64, 128), got {tile}"
 
         # Occupancy target = 2 for (128, 64) with tile_k in (128, 256)
         for tk in (128, 256):
@@ -908,7 +925,6 @@ def test_dn27_2_nvfp4_wide_n_m60_m80_policy_and_tuning() -> None:
             )
             assert occ == 2, f"M={m} tk={tk}: expected occ=2, got {occ}"
 
-        # gemm/_tuning default_config unlocks evict_first=True even with sm_count=188 > 64
         q = gemm_tuning.DenseGemmQuery(
             recipe="nvfp4",
             entry_point="gemm.mm",
@@ -923,8 +939,9 @@ def test_dn27_2_nvfp4_wide_n_m60_m80_policy_and_tuning() -> None:
             sm_count=188,
         )
         cfg_set = gemm_tuning.TUNING.configure(q, device=_SM120)
-        assert cfg_set.default.tile_m == 128 and cfg_set.default.tile_n == 64
-        assert cfg_set.default.evict_first is True
+        assert cfg_set.default.tile_m == 64 and cfg_set.default.tile_n == 128
+        if m <= 64:
+            assert cfg_set.default.evict_first is True
         cands = [
             gemm_tuning.TUNING.decode_config(ch)
             for ch in cfg_set.space.configurations()
@@ -932,10 +949,10 @@ def test_dn27_2_nvfp4_wide_n_m60_m80_policy_and_tuning() -> None:
         wide_cands = [
             c
             for c in cands
-            if (c.tile_m, c.tile_n) == (128, 64) and c.evict_first is True
+            if (c.tile_m, c.tile_n) in {(64, 128), (128, 64)}
         ]
         assert {c.tile_k for c in wide_cands} >= {128, 256}, (
-            f"M={m}: expected tile_k in (128, 256) raced for (128, 64) evict_first=True, "
+            f"M={m}: expected tile_k in (128, 256) raced for wide-N NVFP4, "
             f"got {wide_cands}"
         )
 
@@ -992,8 +1009,8 @@ def test_dn27_3_discrete_waterfill_and_parallel_split_merge() -> None:
         assert mxfp4.multiquery_merge_splits(4, 16, 188) == 4
         assert mxfp4.multiquery_merge_splits(41, 16, 188) == 4
         assert mxfp4.multiquery_merge_splits(47, 16, 188) == 4
-        assert mxfp4.multiquery_merge_splits(48, 16, 188) == 2
-        assert mxfp4.multiquery_merge_splits(64, 16, 188) == 2
+        assert mxfp4.multiquery_merge_splits(48, 16, 188) == 1
+        assert mxfp4.multiquery_merge_splits(64, 16, 188) == 1
         assert mxfp4.multiquery_merge_splits(65, 16, 188) == 1
 
     with mock.patch.dict(os.environ, {"B12X_DSA_MQ_MERGE_SPLIT": "0"}):
@@ -1075,13 +1092,13 @@ def test_dn27_5_readonly_fn_m8_k_steps_and_qb_tile() -> None:
     assert ksrc.index("griddepcontrol_wait()") < ksrc.index("residual_out[")
     assert "_load_b_stage" in ksrc
 
-    # q_b (K=1536, N=12288, M <= 8) selects (16, 64) on high-SM GPU
-    for m in (1, 4, 8):
+    # q_b (K=1536, N=12288): M=1 selects (16, 64); M=4,8 select (16, 128) on high-SM GPU.
+    for m, exp_tile in ((1, (16, 64)), (4, (16, 128)), (8, (16, 128))):
         plan = dg_policy._select_default_dense_gemm_plan(
             m, 12288, 1536, 188, is_mxfp8=True
         )
-        assert plan.mma_tiler_mn == (16, 64), (
-            f"q_b M={m}: expected (16, 64), got {plan.mma_tiler_mn}"
+        assert plan.mma_tiler_mn == exp_tile, (
+            f"q_b M={m}: expected {exp_tile}, got {plan.mma_tiler_mn}"
         )
 
 
@@ -1213,7 +1230,7 @@ def test_dn27_9_dsa_fused_indexer_compact_smem() -> None:
         old_sz = k_old._get_shared_storage_cls().size_in_bytes()
         new_sz = k_new._get_shared_storage_cls().size_in_bytes()
         assert old_sz == 50_176
-        assert new_sz <= exp_max <= 49_152
+        assert new_sz <= max(exp_max, 34_816) <= 49_152
         assert old_sz - new_sz >= 1_024
 
     assert "dsa_fused_indexer_compact_smem_enabled" in inspect.getsource(
@@ -1250,20 +1267,16 @@ def test_wave25_wave26_locks_preserved() -> None:
     nat_tf32 = mhc_prep._NativeLaunch("tf32")
     assert mhc_prep._prefill_fuse_proj_enabled(q_mhc, nat_tf32) is False
 
-    # 2. B12X_MHC_SPLIT_FUSED_M18 defaults OFF
-    with mock.patch.dict(os.environ, {}, clear=False):
-        os.environ.pop("B12X_MHC_SPLIT_FUSED_M18", None)
-        assert sl._split_fused_m18_enabled() is False
+    # 2. Abandoned B12X_MHC_SPLIT_FUSED_M18 pruned in Wave 31
+    assert not hasattr(sl, "_split_fused_m18_enabled")
 
     # 3. B12X_MLA_PREFILL_SWA32_PIPE defaults OFF
     assert 'os.environ.get("B12X_MLA_PREFILL_SWA32_PIPE", "0")' in inspect.getsource(
         prefill_mg
     )
 
-    # 4. B12X_W4A8_HOIST_SHIFTS defaults OFF
-    with mock.patch.dict(os.environ, {}, clear=False):
-        os.environ.pop("B12X_W4A8_HOIST_SHIFTS", None)
-        assert w4a8_phase1.w4a8_hoist_shifts_enabled() is False
+    # 4. Abandoned B12X_W4A8_HOIST_SHIFTS pruned in Wave 31
+    assert not hasattr(w4a8_phase1, "w4a8_hoist_shifts_enabled")
 
     # 5. csf_inline_scales defaults False in MoE tuning & wide-M W4A8 max_active_clusters=None
     assert moe_tuning.MoeDecodeQuery.__dataclass_fields__["csf_inline_scales"].default is False

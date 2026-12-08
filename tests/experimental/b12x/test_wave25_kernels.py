@@ -283,7 +283,7 @@ def test_dn25_2_dsa_prefilter_env_and_bit_exact_simulation(monkeypatch):
             and isinstance(node.args[1], ast.Constant)
         ):
             specs[node.args[0].value] = node.args[1].value
-    assert specs["attention.indexer.mxfp4_multiquery_merge"] == 10
+    assert specs["attention.indexer.mxfp4_multiquery_merge"] == 11
     assert specs["attention.indexer.mxfp4_mq_hier_merge_expand"] == 11
 
     # Instantiate both kernels with prefilter True/False on CPU (no CUDA launch).
@@ -347,13 +347,13 @@ def test_dn25_3_mhc_post_ynorm_cluster_cliff(monkeypatch):
 
     monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", raising=False)
     monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", raising=False)
-    assert sl.mhc_post_ynorm_cluster4_max_m() == 47
+    assert sl.mhc_post_ynorm_cluster4_max_m() == 41
     assert sl.mhc_post_ynorm_cluster2_max_m() == 64
 
-    # Default cliff (Wave 26 DN26-6): <=47 -> 4 (4*47=188 SMs), 48..64 -> 2, >64 -> 1.
-    for m in (1, 16, 24, 25, 36, 40, 41, 47):
+    # Default cliff (Wave 27 DN27-4 lock): <=41 -> 4, 42..64 -> 2, >64 -> 1.
+    for m in (1, 16, 24, 25, 36, 40, 41):
         assert sl.split_lagged_cluster_size(m) == 4
-    for m in (48, 64):
+    for m in (42, 47, 48, 64):
         assert sl.split_lagged_cluster_size(m) == 2
     for m in (65, 96, 128):
         assert sl.split_lagged_cluster_size(m) == 1
@@ -799,8 +799,9 @@ def test_dn25_12_bf16_gemv_large_m_opt(monkeypatch):
 
     monkeypatch.delenv("B12X_BF16_GEMV_LARGE_M_OPT", raising=False)
     assert bf16_tuning.bf16_gemv_large_m_opt_enabled() is False
+    # Wave 27 DN27-8 promoted M=36, 41 LM Head to "prefill" by default even without LARGE_M_OPT.
     for m in (36, 41):
-        assert bf16_tuning.default_config(_lm_head_q(m), dev).backend == "torch"
+        assert bf16_tuning.default_config(_lm_head_q(m), dev).backend == "prefill"
 
     monkeypatch.setenv("B12X_BF16_GEMV_LARGE_M_OPT", "1")
     assert bf16_tuning.bf16_gemv_large_m_opt_enabled() is True
@@ -815,6 +816,6 @@ def test_dn25_12_bf16_gemv_large_m_opt(monkeypatch):
     cfg52 = bf16_tuning.default_config(q52, dev)
     assert cfg52.backend == "prefill" and cfg52.prefill_tile == (64, 64, 128, 4, 2)
 
-    # 16-aligned M stays on torch (nvjet fast path).
+    # Wave 27 DN27-8 also promoted 16-aligned M=32, 48 LM Head to prefill.
     for m in (32, 48):
-        assert bf16_tuning.default_config(_lm_head_q(m), dev).backend == "torch"
+        assert bf16_tuning.default_config(_lm_head_q(m), dev).backend == "prefill"

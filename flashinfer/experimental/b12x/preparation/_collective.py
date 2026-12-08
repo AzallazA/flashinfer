@@ -635,8 +635,8 @@ def race(job, obligation, *, bucket=None):
     completed = False
     try:
         if (
-            job.session.compile_workers > 0
-            and not job.session.cache_only
+            getattr(job.session, "compile_workers", 0) > 0
+            and not getattr(job.session, "cache_only", False)
             and not job.session._stop.is_set()
         ):
             compile_started = time.perf_counter()
@@ -655,13 +655,16 @@ def race(job, obligation, *, bucket=None):
             finally:
                 ledger.add_phase("compile", time.perf_counter() - compile_started)
         for index, (assignment, config) in enumerate(obligation.candidates):
-            compile_before = ledger.phase_seconds.get("compile", 0.0)
+            compile_before = getattr(ledger, "phase_seconds", {}).get("compile", 0.0)
             trial_started = time.perf_counter()
             trial = yield from _prepare_trial(
                 job, obligation, index, assignment, config, live, ledger=ledger
             )
             record_lazy_runtime(trial)
-            compile_delta = ledger.phase_seconds.get("compile", 0.0) - compile_before
+            compile_delta = (
+                getattr(ledger, "phase_seconds", {}).get("compile", 0.0)
+                - compile_before
+            )
             repetitions = trial.call.benchmark_repetitions
             job._candidates_prepared += 1
             job._batch_index += 1

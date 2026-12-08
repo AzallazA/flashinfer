@@ -61,7 +61,7 @@ def test_split_policy_changes_plan_identity_without_changing_config_schema():
 
     declarations = [qsa.plan(_caps(attention_splits=s)) for s in (0, 1, 16, 64)]
     assert len({_declaration_key(plan) for plan in declarations}) == 4
-    assert TUNING.query_schema_version == 23
+    assert TUNING.query_schema_version == 24
     assert TUNING.config_schema_version == 22
     assert len({TUNING.default_config(plan.query, None) for plan in declarations}) == 1
 

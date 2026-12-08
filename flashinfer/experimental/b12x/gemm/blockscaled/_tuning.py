@@ -9,7 +9,11 @@ from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
 
 from dataclasses import asdict, dataclass, field, replace
 
-from b12x.preparation import FrozenMapping, make_fixed_contract
+from b12x.preparation import (
+    BackendConfig as BackendConfig,
+    FrozenMapping,
+    make_fixed_contract,
+)
 from b12x.preparation._efficiency import (
     AutotuneEffort,
     capture_autotune_effort,

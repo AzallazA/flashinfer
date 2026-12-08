@@ -141,6 +141,12 @@ def test_policy_separates_coalescing_and_persisted_selection_keys():
     ]
     assert _declaration_key(plans[0]) != _declaration_key(plans[1])
     job = object.__new__(PreparationJob)
+    job.session = SimpleNamespace(
+        rounds=1,
+        samples=1,
+        _scratch_limit=None,
+        _scratch_preference=None,
+    )
     keys = []
     for plan in plans:
         configuration = _tuning.TUNING.configure(plan.query, device=DEVICE)

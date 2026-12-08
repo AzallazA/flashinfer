@@ -12,7 +12,6 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from b12x.moe._shared.kernels.dynamic.kernel import MoEDynamicKernelBackend
 from b12x.moe._shared.kernels.w4a8_phase1 import (
     W4A8MaterializedPhase1Kernel,
-    w4a8_p1_n128_enabled,
     w4a8_pdl_enabled,
 )
 from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
@@ -67,28 +66,9 @@ def test_item_2c_w4a8_tile_m128_heuristic_threshold():
     assert cfg_72.dynamic_tile_m == 128
 
 
-def test_item_2a_w4a8_phase1_m128_n128_smem_and_geometry():
-    k_n128 = W4A8MaterializedPhase1Kernel(source_tile_m=128, p1_n128=True, use_pdl=True)
-    assert k_n128.tile_m == 128
-    assert k_n128.tile_n == 128
-    assert k_n128.num_warps == 8
-    assert k_n128.threads_per_cta == 256
-    assert k_n128.stages == 2
-    assert k_n128.launch_cta_budget == 1
-    assert k_n128.a_row_stride == 64
-    assert k_n128.a_payload_bytes == 8192
-    assert k_n128.a_scale_bytes == 512
-    assert k_n128.b_payload_bytes == 4096
-    assert k_n128.sfb_bytes == 512
-    assert k_n128.stage_bytes == 17920
-    assert k_n128.pipeline_bytes == 35840
-    assert k_n128.epilogue_bytes == 32768
-    assert k_n128.shared_words * 4 == 36384
-    assert k_n128.shared_words * 4 <= 100352
-    assert k_n128.use_pdl is True
-
-    # Fallback to M128xN64 when p1_n128=False or n64_tail=True (N % 128 == 64).
-    k_n64 = W4A8MaterializedPhase1Kernel(source_tile_m=128, p1_n128=False)
+def test_item_2a_w4a8_phase1_m128_n64_smem_and_geometry():
+    # Wave 31 pruned abandoned p1_n128; Phase 1 uses M128xN64 with PDL support.
+    k_n64 = W4A8MaterializedPhase1Kernel(source_tile_m=128, use_pdl=True)
     assert (k_n64.tile_m, k_n64.tile_n, k_n64.num_warps, k_n64.stages, k_n64.launch_cta_budget) == (
         128,
         64,
@@ -96,30 +76,15 @@ def test_item_2a_w4a8_phase1_m128_n128_smem_and_geometry():
         3,
         2,
     )
+    assert k_n64.use_pdl is True
+    assert k_n64.shared_words * 4 <= 100352
     k_tail = W4A8MaterializedPhase1Kernel(
-        source_tile_m=128, n64_repacked=True, n64_tail=True, p1_n128=True
+        source_tile_m=128, n64_repacked=True, n64_tail=True
     )
     assert (k_tail.tile_m, k_tail.tile_n, k_tail.num_warps, k_tail.stages) == (128, 64, 4, 3)
 
 
 def test_item_2a_2b_env_gating_and_dynamic_wiring():
-    with mock.patch.dict(os.environ, {"B12X_MOE_W4A8_P1_N128": "0"}):
-        assert w4a8_p1_n128_enabled() is False
-    with mock.patch.dict(os.environ, {"B12X_MOE_W4A8_P1_N128": "1"}):
-        assert w4a8_p1_n128_enabled() is True
-    with mock.patch(
-        "b12x.moe._shared.kernels.w4a8_phase1.get_sm_version", return_value=120
-    ):
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("B12X_MOE_W4A8_P1_N128", None)
-            assert w4a8_p1_n128_enabled() is False
-    with mock.patch(
-        "b12x.moe._shared.kernels.w4a8_phase1.get_sm_version", return_value=121
-    ):
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("B12X_MOE_W4A8_P1_N128", None)
-            assert w4a8_p1_n128_enabled() is False
-
     with mock.patch("b12x._lib.utils.pdl.get_sm_version", return_value=120):
         with mock.patch.dict(os.environ, {"B12X_MOE_W4A8_PDL": "0"}):
             assert w4a8_pdl_enabled() is False
@@ -136,15 +101,13 @@ def test_item_2a_2b_env_gating_and_dynamic_wiring():
         share_input_across_experts=True,
         prequantized_input=True,
         external_route_plan=True,
-        w4a8_p1_n128=True,
         w4a8_pdl=True,
         skip_zero_scatter=False,
         num_topk=6,
     )
-    assert dyn.w4a8_p1_n128 is True
     assert dyn.w4a8_pdl is True
     assert dyn.skip_zero_scatter is False
-    assert dyn.materialized_phase1_kernel.tile_n == 128
+    assert dyn.materialized_phase1_kernel.tile_n == 64
     assert dyn.materialized_phase1_kernel.use_pdl is True
     assert dyn.materialized_phase2_kernel.use_pdl is True
 
@@ -304,30 +267,29 @@ def test_item_1d_1a_custom_op_fake_tensor_tracing_with_strided_a():
         )
 
 
-def test_program_cache_keys_include_w4a8_pdl_and_p1_n128():
+def test_program_cache_keys_include_w4a8_pdl():
     with mock.patch("b12x.moe.fused_moe._preparation.sm120_consumer_pdl_enabled", return_value=True):
         with mock.patch.dict(
             os.environ,
             {
                 "B12X_W4A8_N256_TMA": "1",
                 "B12X_MOE_W4A8_PDL": "1",
-                "B12X_MOE_W4A8_P1_N128": "1",
             },
         ):
             with mock.patch("b12x._lib.utils.pdl.get_sm_version", return_value=120):
                 k1 = prep._fused_moe_pdl_key({}, {}, {}, (1, 1), 0)
-                s1 = prep._fused_moe_split_phase_key({}, {}, {}, 0)
         with mock.patch.dict(
             os.environ,
             {
                 "B12X_W4A8_N256_TMA": "1",
                 "B12X_MOE_W4A8_PDL": "0",
-                "B12X_MOE_W4A8_P1_N128": "0",
             },
         ):
             with mock.patch("b12x._lib.utils.pdl.get_sm_version", return_value=120):
                 k0 = prep._fused_moe_pdl_key({}, {}, {}, (1, 1), 0)
-                s0 = prep._fused_moe_split_phase_key({}, {}, {}, 0)
-    assert k1[:4] == (True, True, True, True)
-    assert k0[:4] == (True, True, False, False)
-    assert s1 == k1 and s0 == k0
+    assert k1[:3] == (True, True, True)
+    assert k0[:3] == (True, True, False)
+    with mock.patch("b12x.moe.fused_moe._preparation.sm120_consumer_pdl_enabled", return_value=True):
+        with mock.patch.dict(os.environ, {"B12X_W4A8_N256_TMA": "1", "B12X_MOE_W4A8_PDL": "0"}):
+            with mock.patch("b12x._lib.utils.pdl.get_sm_version", return_value=120):
+                assert prep._fused_moe_split_phase_key({}, {}, {}, 0) == k0

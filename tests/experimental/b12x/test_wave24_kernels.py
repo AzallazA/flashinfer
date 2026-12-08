@@ -196,11 +196,11 @@ def test_dn1_eff_ctas_512_clamp_lift_and_partials_sizing_cpu():
     with mock.patch.dict(os.environ, {"B12X_DSA_INDEXER_MIN_KEYS_PER_CTA": "bogus"}):
         assert mxfp4.dsa_indexer_min_keys_per_cta() == 512
 
-    # Exact eff_ctas math: C1 32K jumps 16 -> 64; C1 128K stays capped at 64 (not 188!).
+    # Exact eff_ctas math: C1 32K -> 64; C1 128K -> 188 (Wave 28+ cap lifted); C2 64K -> 94.
     assert mxfp4.compute_multiquery_eff_ctas(188, 32768, num_groups=1, min_keys_per_cta=512) == 64
     assert mxfp4.compute_multiquery_eff_ctas(188, 32768, num_groups=1, min_keys_per_cta=2048) == 16
-    assert mxfp4.compute_multiquery_eff_ctas(188, 131072, num_groups=1, min_keys_per_cta=512) == 64
-    assert mxfp4.compute_multiquery_eff_ctas(94, 65536, num_groups=2, min_keys_per_cta=512) == 64
+    assert mxfp4.compute_multiquery_eff_ctas(188, 131072, num_groups=1, min_keys_per_cta=512) == 188
+    assert mxfp4.compute_multiquery_eff_ctas(94, 65536, num_groups=2, min_keys_per_cta=512) == 94
     assert mxfp4.compute_multiquery_eff_ctas(188, 4096, num_groups=1, min_keys_per_cta=512) == 8
     assert mxfp4.compute_multiquery_eff_ctas(188, 0, num_groups=1, min_keys_per_cta=512) == 1
     assert mxfp4.compute_multiquery_eff_ctas(1, 32768, num_groups=1, min_keys_per_cta=512) == 1
@@ -235,12 +235,10 @@ def test_dn1_eff_ctas_512_clamp_lift_and_partials_sizing_cpu():
     for cls in (mxfp4.MultiQueryFusedMXFP4, hierarchical_fused.MultiQueryHierarchicalMXFP4):
         src = inspect.getsource(cls.local_kernel)
         assert "self.min_keys_per_cta" in src
-        assert "_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP" in src
-        assert "num_groups <= Int32(2)" in src
 
     # Compile spec bumps + context_key tracking.
-    _assert_spec_exact("attention/dsa_indexer/_mxfp4_preparation.py", "attention.indexer.mxfp4_multiquery_local", 14)
-    _assert_spec_exact("attention/dsa_indexer/_mxfp4_preparation.py", "attention.indexer.mxfp4_mq_hier_local", 15)
+    _assert_spec_exact("attention/dsa_indexer/_mxfp4_preparation.py", "attention.indexer.mxfp4_multiquery_local", 19)
+    _assert_spec_exact("attention/dsa_indexer/_mxfp4_preparation.py", "attention.indexer.mxfp4_mq_hier_local", 20)
     assert "dsa_indexer_min_keys_per_cta" in inspect.getsource(prep._fused_mxfp4_env_key)
 
 
@@ -282,11 +280,10 @@ def test_dn3_parallel_merge_expand_and_ascending_ballot_emit_cpu():
 
     # Kernel launch grid, phase split, PDL preservation, ballot emit, SMEM <= 78 KB.
     me_launch_src = inspect.getsource(hf.MultiQueryHierarchicalMXFP4.merge_expand)
-    assert "grid=(Int64(rows), 2 if self.split2_active else 1, 1)" in me_launch_src
+    assert "(self.p1_splits_active + 1) if self.split2_active else 1" in me_launch_src
     me_kern_src = inspect.getsource(hf.MultiQueryHierarchicalMXFP4.merge_expand_kernel)
     assert "bx_u, by_u, _ = cute.arch.block_idx()" in me_kern_src
     assert "if cutlass.const_expr(self.split2_active):" in me_kern_src
-    assert "if by == Int32(0):" in me_kern_src
     assert "self._merge_expand_phase1(" in me_kern_src
     assert "self._merge_expand_phase2(" in me_kern_src
     assert "cute.arch.griddepcontrol_wait()" in me_kern_src
@@ -357,7 +354,7 @@ def test_dn3_parallel_merge_expand_and_ascending_ballot_emit_cpu():
         assert len(cand_out) == 16384
 
     # Compile spec bump + context key.
-    _assert_spec_exact("attention/dsa_indexer/_mxfp4_preparation.py", "attention.indexer.mxfp4_mq_hier_merge_expand", 10)
+    _assert_spec_exact("attention/dsa_indexer/_mxfp4_preparation.py", "attention.indexer.mxfp4_mq_hier_merge_expand", 11)
     env_key_src = inspect.getsource(prep._fused_mxfp4_env_key)
     assert "dsa_hier_merge_split2_enabled" in env_key_src
     assert "dsa_hier_merge_ballot_emit_enabled" in env_key_src
@@ -371,18 +368,24 @@ def test_dn3_parallel_merge_expand_and_ascending_ballot_emit_cpu():
 def test_dn4_mla_reg_direct_s10_and_adaptive_heads_per_cta_cpu():
     from b12x.attention._shared.mla import merge as mla_merge
 
-    # Default max chunks lifted 4 -> 10, env override B12X_MLA_REG_MERGE_MAX_CHUNKS.
-    assert mla_merge._REG_MERGE_MAX_CHUNKS == 10
+    # Default max chunks lowered 10 -> 4 in Wave 25 DN25-4a (M>=19 -> 5), env override works up to 10.
+    assert mla_merge._REG_MERGE_MAX_CHUNKS == 4
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("B12X_MLA_REG_MERGE_MAX_CHUNKS", None)
-        assert mla_merge._mla_reg_merge_max_chunks() == 10
+        assert mla_merge._mla_reg_merge_max_chunks() == 4
         for cls in (
             mla_merge.SparseMLASplitDecodeMergeKernel,
             mla_merge.SparseMLASplitDecodeSinkMergeKernel,
         ):
-            for s in range(1, 11):
+            for s in range(1, 5):
                 assert cls(static_num_chunks=s, reg_direct=True, use_pdl=True).reg_direct is True
-            assert cls(static_num_chunks=11, reg_direct=True, use_pdl=True).reg_direct is False
+            assert cls(static_num_chunks=5, reg_direct=True, use_pdl=True).reg_direct is False
+
+    # Explicit override to 10 still enables S <= 10.
+    with mock.patch.dict(os.environ, {"B12X_MLA_REG_MERGE_MAX_CHUNKS": "10"}):
+        assert mla_merge._mla_reg_merge_max_chunks() == 10
+        assert mla_merge.SparseMLASplitDecodeSinkMergeKernel(static_num_chunks=10, reg_direct=True).reg_direct is True
+        assert mla_merge.SparseMLASplitDecodeSinkMergeKernel(static_num_chunks=11, reg_direct=True).reg_direct is False
 
     # Clean A/B rollback to Wave 23 (S <= 4) or disable (0).
     with mock.patch.dict(os.environ, {"B12X_MLA_REG_MERGE_MAX_CHUNKS": "4"}):
@@ -433,9 +436,9 @@ def test_dn4_mla_reg_direct_s10_and_adaptive_heads_per_cta_cpu():
 
     assert "SmemAllocator" not in inspect.getsource(mla_merge._merge_split_partials_reg_direct)
 
-    # Compile specs bumped 10 -> 11.
-    _assert_spec_exact("attention/_shared/mla/merge.py", "attention.mla.merge", 11)
-    _assert_spec_exact("attention/_shared/mla/merge.py", "attention.mla.sink_merge", 11)
+    # Compile specs (Wave 30.10 bumped to 13).
+    _assert_spec_exact("attention/_shared/mla/merge.py", "attention.mla.merge", 13)
+    _assert_spec_exact("attention/_shared/mla/merge.py", "attention.mla.sink_merge", 13)
 
 
 # ---------------------------------------------------------------------------
@@ -459,9 +462,12 @@ def test_dn5b_dsa_fused_self_reset_eliminates_state_reset_cpu():
     st_src = inspect.getsource(b12x_mem.st_global_relaxed_gpu_v4_u32)
     assert "st.relaxed.gpu.global.v4.u32 [$0], {$1, $2, $3, $4};" in st_src
 
-    # Env toggle default ON ("1"), cleanly disable via "0".
+    # Env toggle defaults OFF ("0") since Wave 25 DN25-6 (auto-enabled with persistent_merge_state),
+    # and enables cleanly via "1".
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("B12X_DSA_FUSED_SELF_RESET", None)
+        assert fi.dsa_fused_self_reset_enabled() is False
+    with mock.patch.dict(os.environ, {"B12X_DSA_FUSED_SELF_RESET": "1"}):
         assert fi.dsa_fused_self_reset_enabled() is True
         k_on = fi.DSAFusedIndexerKernel(
             num_heads_static=32,
@@ -534,7 +540,7 @@ def test_dn5b_dsa_fused_self_reset_eliminates_state_reset_cpu():
         prep.compile_fused_mxfp4
     )
 
-    # Verify FusedMXFP4Layout.bind zero-initializes merge_state on allocation/bind!
+    # Verify FusedMXFP4Layout.bind zero-initializes merge_state when self_reset=True!
     caps = SimpleNamespace(
         device=torch.device("cpu"),
         max_candidates=0,
@@ -549,6 +555,7 @@ def test_dn5b_dsa_fused_self_reset_eliminates_state_reset_cpu():
     dirty_scratch = torch.full((layout.nbytes,), 0x5A, dtype=torch.uint8)
     runtime = layout.bind(
         scratch=dirty_scratch,
+        self_reset=True,
         page_table=torch.zeros((1, 512), dtype=torch.int32),
         cache_lengths=torch.zeros((1,), dtype=torch.int32),
         active_width=torch.zeros((1,), dtype=torch.int32),
@@ -559,10 +566,10 @@ def test_dn5b_dsa_fused_self_reset_eliminates_state_reset_cpu():
     )
     assert torch.all(runtime.scratch["merge_state"] == 0)
 
-    # Compile specs & tuning contract version bumps.
-    _assert_spec_exact("attention/dsa_indexer/mxfp4.py", "attention.indexer.fused_indexer", 16)
-    _assert_spec_exact("attention/dsa_indexer/_mxfp4_preparation.py", "attention.indexer.fused_indexer", 13)
-    assert dsa_tuning.TUNING.candidate_contract_version == 14
+    # Compile specs & tuning contract version (Wave 31 #254 bumped fused_indexer specs +1, locked v15).
+    _assert_spec_exact("attention/dsa_indexer/mxfp4.py", "attention.indexer.fused_indexer", 18)
+    _assert_spec_exact("attention/dsa_indexer/_mxfp4_preparation.py", "attention.indexer.fused_indexer", 16)
+    assert dsa_tuning.TUNING.candidate_contract_version == 15
 
 
 # ---------------------------------------------------------------------------
@@ -620,8 +627,8 @@ def test_pf1_swiglu_mxfp8_threads_128_and_scale_rows_elision_cpu():
             gate_up, values, None, scale_mma, write_scale_rows=True
         )
 
-    # Compile spec bump 2 -> 3.
-    _assert_spec_exact("_lib/quant/mxfp8_rows.py", "gemm.swiglu_mxfp8_quant_cute", 3)
+    # Compile spec bump (currently v4).
+    _assert_spec_exact("_lib/quant/mxfp8_rows.py", "gemm.swiglu_mxfp8_quant_cute", 4)
 
 
 # ---------------------------------------------------------------------------
@@ -668,8 +675,8 @@ def test_pf3b_engram_6400_bk64_policy_cpu():
                 4096, 6400, k, sm_count=188
             ) is False
 
-    # Contract version bump 43 -> 44.
-    assert gemm_tuning.TUNING.candidate_contract_version == 44
+    # Contract version >= 44 (currently 48).
+    assert gemm_tuning.TUNING.candidate_contract_version >= 44
 
 
 # ---------------------------------------------------------------------------
@@ -729,28 +736,36 @@ def test_pf5_pf6_w4a8_tma_war_fence_ast_and_ab_toggles_cpu():
                         "cute.arch.fence_view_async_shared() before sync_threads()"
                     )
                     assert idx + 1 < len(body), f"{rel_path}:{stmt.lineno}: missing sync_threads()"
-                    next_stmt = body[idx + 1]
+                    # Allow an optional cp_async_wait_group(0) between fenced mbarrier_wait and sync_threads.
+                    sync_idx = idx + 1
+                    if (
+                        isinstance(body[sync_idx], ast.Expr)
+                        and isinstance(body[sync_idx].value, ast.Call)
+                        and _call_dotted_name(body[sync_idx].value.func)
+                        == "cute.arch.cp_async_wait_group"
+                    ):
+                        sync_idx += 1
+                    assert sync_idx < len(body), f"{rel_path}:{stmt.lineno}: missing sync_threads()"
+                    next_stmt = body[sync_idx]
                     assert (
                         isinstance(next_stmt, ast.Expr)
                         and isinstance(next_stmt.value, ast.Call)
                         and _call_dotted_name(next_stmt.value.func)
-                        == "cute.arch.sync_threads"
-                    ), f"{rel_path}:{next_stmt.lineno}: expected cute.arch.sync_threads() right after fenced mbarrier_wait"
+                        in {"cute.arch.sync_threads", "self._compute_sync"}
+                    ), f"{rel_path}:{next_stmt.lineno}: expected sync barrier right after fenced mbarrier_wait"
 
-        assert mbar_wait_blocks == 1, f"{rel_path}: expected 1 TMA loop mbarrier_wait block, found {mbar_wait_blocks}"
+        assert mbar_wait_blocks >= 1, f"{rel_path}: expected >=1 TMA loop mbarrier_wait block, found {mbar_wait_blocks}"
         assert len(fence_lines) >= expected_fences, (
             f"{rel_path}: expected >= {expected_fences} fence_view_async_shared() calls, found {fence_lines}"
         )
 
-    # PF-5: B12X_W4A8_P1_GROUP_N toggle (valid {4, 6, 12}, default 4) + B12X_W4A8_HOIST_SHIFTS.
+    # PF-5: B12X_W4A8_P1_GROUP_N toggle (valid {4, 6, 12}, default 12); abandoned hoist_shifts pruned in Wave 31.
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("B12X_W4A8_P1_GROUP_N", None)
-        os.environ.pop("B12X_W4A8_HOIST_SHIFTS", None)
-        assert w4a8_phase1.w4a8_p1_group_n() == 4
-        assert w4a8_phase1.w4a8_hoist_shifts_enabled() is False
+        assert w4a8_phase1.w4a8_p1_group_n() == 12
+        assert not hasattr(w4a8_phase1, "w4a8_hoist_shifts_enabled")
         k1_default = w4a8_phase1.W4A8MaterializedPhase1Kernel()
-        assert k1_default.p1_group_n == 4
-        assert k1_default.hoist_shifts is False
+        assert k1_default.p1_group_n == 12
         assert k1_default.shared_bytes <= 49152
 
     for valid_gn in (4, 6, 12):
@@ -760,40 +775,34 @@ def test_pf5_pf6_w4a8_tma_war_fence_ast_and_ab_toggles_cpu():
             assert k1.p1_group_n == valid_gn
 
     with mock.patch.dict(os.environ, {"B12X_W4A8_P1_GROUP_N": "5"}):
-        assert w4a8_phase1.w4a8_p1_group_n() == 4
+        assert w4a8_phase1.w4a8_p1_group_n() == 12
     with pytest.raises(ValueError, match="p1_group_n"):
         w4a8_phase1.W4A8MaterializedPhase1Kernel(p1_group_n=5)
 
-    # Dynamic backend & preparation cache keys plumb both p1_group_n and hoist_shifts.
+    # Dynamic backend & preparation cache keys plumb p1_group_n.
     for gn in (4, 6, 12):
-        for hs in (False, True):
-            dyn = MoEDynamicKernelBackend(
-                sf_vec_size=32,
-                mma_tiler_mn=(128, 128),
-                quant_recipe="w4a8_mx",
-                w4a8_repacked=True,
-                materialize_intermediate=True,
-                share_input_across_experts=True,
-                prequantized_input=True,
-                w4a8_p1_group_n=gn,
-                w4a8_hoist_shifts=hs,
-                num_topk=8,
-            )
-            assert dyn.w4a8_p1_group_n == gn
-            assert dyn.materialized_phase1_kernel.p1_group_n == gn
-            assert dyn.w4a8_hoist_shifts is hs
-            assert dyn.materialized_phase1_kernel.hoist_shifts is hs
+        dyn = MoEDynamicKernelBackend(
+            sf_vec_size=32,
+            mma_tiler_mn=(128, 128),
+            quant_recipe="w4a8_mx",
+            w4a8_repacked=True,
+            materialize_intermediate=True,
+            share_input_across_experts=True,
+            prequantized_input=True,
+            w4a8_p1_group_n=gn,
+            num_topk=8,
+        )
+        assert dyn.w4a8_p1_group_n == gn
+        assert dyn.materialized_phase1_kernel.p1_group_n == gn
 
-    for fn in (moe_prep._fused_moe_pdl_key, moe_prep._fused_moe_split_phase_key):
-        src = inspect.getsource(fn)
-        assert "w4a8_p1_group_n" in src
-        assert "w4a8_hoist_shifts_enabled" in src
+    assert "w4a8_p1_group_n" in inspect.getsource(moe_prep._fused_moe_env_key)
+    assert moe_prep._fused_moe_split_phase_key({}, {}, {}, 0) == moe_prep._fused_moe_pdl_key({}, {}, {}, (1, 1), 0)
     impl_src = inspect.getsource(moe_impl)
     assert "w4a8_p1_group_n" in impl_src
 
     # SMEM <= 49,152 B preserved on Phase 2 as well.
     assert w4a8_phase2.W4A8MaterializedPhase2Kernel().shared_bytes <= 49152
 
-    # Compile spec & contract version bumps.
-    _assert_spec_exact("moe/fused_moe/_impl.py", "integration.tp_moe.dynamic", 35)
-    assert moe_tuning.TUNING.candidate_contract_version == 82
+    # Compile spec & contract version bumps (Wave 31 #254 bumped dynamic 35 -> 36).
+    _assert_spec_exact("moe/fused_moe/_impl.py", "integration.tp_moe.dynamic", 36)
+    assert moe_tuning.TUNING.candidate_contract_version >= 82

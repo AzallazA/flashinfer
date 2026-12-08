@@ -375,8 +375,8 @@ def test_paired_gather_compiles_row_partition_geometries(row_blocks, load_batch)
         ),
         (
             "_twoshot_bf16_cute",
-            "get_twoshot_bf16_allreduce_launcher",
-            (4, 0, True, 0, 128, 4096, 0),
+            "_get_twoshot_bf16_allreduce_launcher_cached",
+            (4, 0, True, 0, 128, 4096, 0, False, -1, False),
         ),
     ],
 )
