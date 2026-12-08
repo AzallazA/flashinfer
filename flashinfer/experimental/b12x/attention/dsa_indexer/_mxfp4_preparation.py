@@ -485,6 +485,7 @@ def workspace_layout(
     sms: int | None = None,
     multiquery_dense: object = _UNSET,
     multiquery_hierarchical: object = _UNSET,
+    multiquery_merge_splits: object = _UNSET,
     kernel: object | None = None,
 ):
     """Lay out bounded carries and output temporaries in one aligned byte view."""
@@ -527,8 +528,13 @@ def workspace_layout(
             from .mxfp4 import multiquery_scratch_shapes
 
             q_tile, ctas = mq_dense
-            eff_ctas, _, _, merge_splits = _multiquery_dispatch_plan(
+            eff_ctas, _, _, resolved_merge_splits = _multiquery_dispatch_plan(
                 query, device, q_tile, ctas, hierarchical=False, sms=sms
+            )
+            merge_splits = (
+                resolved_merge_splits
+                if multiquery_merge_splits is _UNSET
+                else int(multiquery_merge_splits)
             )
             shapes = {
                 name: (shape, dtype)
@@ -1299,24 +1305,25 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     mq_spec_shared_pt = False
     mq_spec_pool_aligned = bool(mq_spec_enabled and _query_pool_vec_aligned(query))
     mq_hoist_qs = bool(dsa_mq_hoist_qs_enabled())
-    facts = FrozenMapping(
-        {
-            "constructor": FrozenMapping(kwargs),
-            "effective_sms": eff_sms,
-            "max_rows": query.max_q_rows,
-            "hierarchical": bool(query.candidate_topk_blocks),
-            "multiquery_dense": mq_dense,
-            "multiquery_hierarchical": mq_hier,
-            "multiquery_dispatch": mq_dispatch,
-            "multiquery_specialize": (
-                mq_spec_shared_pt,
-                mq_spec_pool_aligned,
-                mq_hoist_qs,
-            ),
-            "compact_smem_v2": dsa_fused_indexer_compact_smem_enabled(),
-            "use_pdl": use_pdl,
-        }
-    )
+    facts_payload = {
+        "constructor": FrozenMapping(kwargs),
+        "effective_sms": eff_sms,
+        "max_rows": query.max_q_rows,
+        "hierarchical": bool(query.candidate_topk_blocks),
+        "multiquery_dense": mq_dense,
+        "multiquery_hierarchical": mq_hier,
+        "multiquery_dispatch": mq_dispatch,
+        "multiquery_specialize": (
+            mq_spec_shared_pt,
+            mq_spec_pool_aligned,
+            mq_hoist_qs,
+        ),
+        "compact_smem_v2": dsa_fused_indexer_compact_smem_enabled(),
+        "use_pdl": use_pdl,
+    }
+    if (not query.candidate_topk_blocks) and mq_dense is not None:
+        facts_payload["multiquery_merge_splits"] = int(mq_dispatch[3])
+    facts = FrozenMapping(facts_payload)
     fused = reset = local = merge = sort = None
     with torch.cuda.device(ordinal), FakeTensorMode(), compile_only_launches():
         if query.candidate_topk_blocks:
@@ -1478,6 +1485,42 @@ class MXFP4PreparedState:
         self.multiquery_dense = programs.facts["multiquery_dense"]
         self.multiquery_hierarchical = programs.facts["multiquery_hierarchical"]
         self.multiquery_dispatch = programs.facts.get("multiquery_dispatch")
+        if not caps.candidate_topk_blocks and self.multiquery_dense is not None:
+            from .mxfp4 import multiquery_merge_splits
+
+            if self.multiquery_dispatch is not None:
+                eff_ctas = int(self.multiquery_dispatch[0])
+            elif hasattr(query, "max_page_table_width") and hasattr(
+                query, "page_size"
+            ):
+                self.multiquery_dispatch = _multiquery_dispatch_plan(
+                    query,
+                    device,
+                    self.multiquery_dense[0],
+                    self.multiquery_dense[1],
+                    hierarchical=False,
+                    sms=eff_sms,
+                )
+                eff_ctas = int(self.multiquery_dispatch[0])
+            else:
+                eff_ctas = int(self.multiquery_dense[1])
+            expected_merge_splits = multiquery_merge_splits(
+                query.max_q_rows, eff_ctas, eff_sms
+            )
+            if "multiquery_merge_splits" in programs.facts:
+                compiled_merge_splits = int(programs.facts["multiquery_merge_splits"])
+            elif self.multiquery_dispatch is not None:
+                compiled_merge_splits = int(self.multiquery_dispatch[3])
+            else:
+                compiled_merge_splits = expected_merge_splits
+            if compiled_merge_splits != expected_merge_splits:
+                raise ValueError(
+                    f"compiled MXFP4 MultiQuery merge_splits ({compiled_merge_splits}) "
+                    f"does not match live merge_splits ({expected_merge_splits})"
+                )
+        else:
+            compiled_merge_splits = 1
+        self.multiquery_merge_splits = compiled_merge_splits
         if self.multiquery_dispatch is None:
             if caps.candidate_topk_blocks and self.multiquery_hierarchical is not None:
                 self.multiquery_dispatch = _multiquery_dispatch_plan(
@@ -1486,15 +1529,6 @@ class MXFP4PreparedState:
                     self.multiquery_hierarchical[0],
                     self.multiquery_hierarchical[1],
                     hierarchical=True,
-                    sms=eff_sms,
-                )
-            elif (not caps.candidate_topk_blocks) and self.multiquery_dense is not None:
-                self.multiquery_dispatch = _multiquery_dispatch_plan(
-                    query,
-                    device,
-                    self.multiquery_dense[0],
-                    self.multiquery_dense[1],
-                    hierarchical=False,
                     sms=eff_sms,
                 )
         compiled_kwargs = programs.facts.get("constructor")
@@ -1515,6 +1549,7 @@ class MXFP4PreparedState:
             sms=eff_sms,
             multiquery_dense=self.multiquery_dense,
             multiquery_hierarchical=self.multiquery_hierarchical,
+            multiquery_merge_splits=compiled_merge_splits,
             kernel=compiled_kernel,
         )
         with torch.cuda.device(caps.device):

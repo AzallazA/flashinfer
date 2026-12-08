@@ -296,13 +296,15 @@ def run_unified_prefill(
     fuse_mxfp8_out = (
         out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
     )
-    if output is None:
-        if fuse_mxfp8_out:
-            output = q[:1, :1, :1]
-        else:
-            output = torch.empty(
-                (num_tokens, heads, d_v), dtype=torch.bfloat16, device=device
-            )
+    if fuse_mxfp8_out and output is not None:
+        raise ValueError(
+            "output and out_mxfp8_values/out_mxfp8_scale_mma are mutually exclusive; "
+            "pass output=None when using fused MLA->MXFP8 output"
+        )
+    if output is None and not fuse_mxfp8_out:
+        output = torch.empty(
+            (num_tokens, heads, d_v), dtype=torch.bfloat16, device=device
+        )
     if lse_out is None:
         lse_out = torch.empty((num_tokens, heads), dtype=torch.float32, device=device)
 

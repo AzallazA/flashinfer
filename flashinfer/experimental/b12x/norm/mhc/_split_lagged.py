@@ -354,6 +354,17 @@ def mhc_ro_k_steps(hidden: int, *, k_steps: int | None = None) -> int:
     return 1
 
 
+def _select_split_lagged_cluster_size(
+    tokens: int, *, cluster4_max_m: int, cluster2_max_m: int
+) -> int:
+    tokens = int(tokens)
+    if tokens <= cluster4_max_m:
+        return 4
+    if tokens <= cluster2_max_m:
+        return 2
+    return 1
+
+
 def split_lagged_cluster_size(tokens: int) -> int:
     """Return the SM120 CTA-per-row cluster size for ``ClusterMhcPostYNorm``.
 
@@ -364,12 +375,11 @@ def split_lagged_cluster_size(tokens: int) -> int:
       cluster (at ``M=47``, 94 CTAs <= 188 SMs, avoiding 4x47=188 cluster starvation).
     - ``tokens > 64``: 1 CTA per row.
     """
-    tokens = int(tokens)
-    if tokens <= mhc_post_ynorm_cluster4_max_m():
-        return 4
-    if tokens <= mhc_post_ynorm_cluster2_max_m():
-        return 2
-    return 1
+    return _select_split_lagged_cluster_size(
+        tokens,
+        cluster4_max_m=mhc_post_ynorm_cluster4_max_m(),
+        cluster2_max_m=mhc_post_ynorm_cluster2_max_m(),
+    )
 
 
 def supports_split_lagged(
@@ -1508,6 +1518,27 @@ class _SplitFinalize:
                 comb[Int64(row) * Int64(16) + Int64(lane)] = cvalue
 
 
+def _cluster_post_y_norm_context_key(
+    ordinal: int,
+    hidden: int,
+    pre_only: bool,
+    norm_eps: float,
+    norm_dtype: torch.dtype,
+    *,
+    cluster_size: int | None = None,
+    emit_mxfp8: bool = False,
+    emit_mxfp8_dense: bool = False,
+    min_amax: float = 0.0,
+    emit_scale_rows: bool | None = None,
+    use_pdl: bool = False,
+    early_pdl: bool = False,
+):
+    if cluster_size is not None:
+        return ()
+    return (mhc_post_ynorm_cluster4_max_m(), mhc_post_ynorm_cluster2_max_m())
+
+
+@program_cache(context_key=_cluster_post_y_norm_context_key)
 def _compile_cluster_post_y_norm(
     ordinal: int,
     hidden: int,
@@ -1537,6 +1568,8 @@ def _compile_cluster_post_y_norm(
     early_pdl = bool(early_pdl)
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
     cluster_sizes = (4, 2, 1) if cluster_size is None else (int(cluster_size),)
+    cluster4_max_m = mhc_post_ynorm_cluster4_max_m() if cluster_size is None else 0
+    cluster2_max_m = mhc_post_ynorm_cluster2_max_m() if cluster_size is None else 0
 
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -1619,7 +1652,13 @@ def _compile_cluster_post_y_norm(
         raw = (
             fixed_raw
             if fixed_raw is not None
-            else compiled_by_cluster[split_lagged_cluster_size(tokens)]
+            else compiled_by_cluster[
+                _select_split_lagged_cluster_size(
+                    tokens,
+                    cluster4_max_m=cluster4_max_m,
+                    cluster2_max_m=cluster2_max_m,
+                )
+            ]
         )
         x_t = residual if pre_only else x
         pp_t = incoming if pre_only else prev_post

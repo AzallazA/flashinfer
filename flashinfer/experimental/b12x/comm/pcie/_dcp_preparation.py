@@ -167,6 +167,10 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             metadata["has_gate"] = True
         if rank_major_out:
             metadata["rank_major_out"] = True
+        if gather_transport != "word_exchange":
+            from ._dcp_a2a_cute import _gather_pull_enabled
+
+            metadata["gather_pull"] = _gather_pull_enabled(int(runtime.world_size))
         if "submode" in call:
             metadata["submode"] = call["submode"]
         if "active_blocks" in call:
@@ -237,7 +241,27 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
     )
 
 
-@program_cache(scope="preparation")
+def _compile_dcp_surface_context_key(query_payload, ordinal):
+    payload = dict(query_payload)
+    surface = payload.get("surface", "")
+    if isinstance(surface, str) and surface.endswith("all_gather_heads"):
+        call = dict(payload.get("call", ()))
+        if call.get("gather_transport") != "word_exchange":
+            from . import _dcp_a2a_cute as cute
+
+            resolved_pull = (
+                bool(call["gather_pull"])
+                if "gather_pull" in call
+                else bool(cute._gather_pull_enabled(int(payload["world_size"])))
+            )
+            return (
+                resolved_pull,
+                int(cute._gather_pull_min_bytes() if resolved_pull else 0),
+            )
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_compile_dcp_surface_context_key)
 def compile_dcp_surface(query_payload, ordinal):
     """Compile every eager/graph native variant represented by a declaration."""
     from . import _dcp_a2a_cute as cute
@@ -294,6 +318,7 @@ def compile_dcp_surface(query_payload, ordinal):
                     slot,
                     has_gate=has_gate,
                     rank_major_out=rank_major_out,
+                    gather_pull=call.get("gather_pull"),
                 )
                 for slot in (False, True)
             }

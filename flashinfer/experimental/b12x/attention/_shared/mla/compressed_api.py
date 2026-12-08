@@ -467,7 +467,12 @@ def _run_sm120_compressed_prefill(
         out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
     )
     if fuse_mxfp8_out:
-        output = q3[:1, :1, :1]
+        if out is not None:
+            raise ValueError(
+                "out and out_mxfp8_values/out_mxfp8_scale_mma are mutually exclusive; "
+                "pass out=None when using fused MLA->MXFP8 output"
+            )
+        output = None
     elif out is not None:
         output = out
     else:

@@ -3224,17 +3224,20 @@ def _gather_launcher_key(
     device_slot_selection: bool,
     has_gate: bool = False,
     rank_major_out: bool = False,
+    gather_pull: bool | None = None,
 ) -> tuple[object, ...]:
     """Return the cache key for an all-gather-heads launcher."""
-    gather_pull = _gather_pull_enabled(world_size)
+    resolved_pull = (
+        _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
+    )
     return (
         int(world_size),
         int(rank),
         int(threads),
         bool(device_slot_selection),
         bool(has_gate),
-        bool(gather_pull),
-        int(_gather_pull_min_bytes() if gather_pull else 0),
+        bool(resolved_pull),
+        int(_gather_pull_min_bytes() if resolved_pull else 0),
         bool(rank_major_out),
     )
 
@@ -3246,6 +3249,7 @@ def is_all_gather_heads_prepared(
     device_slot_selection: bool,
     has_gate: bool = False,
     rank_major_out: bool = False,
+    gather_pull: bool | None = None,
 ) -> bool:
     return (
         _gather_launcher_key(
@@ -3255,12 +3259,31 @@ def is_all_gather_heads_prepared(
             device_slot_selection,
             has_gate=has_gate,
             rank_major_out=rank_major_out,
+            gather_pull=gather_pull,
         )
         in _PREPARED_GATHER_LAUNCHERS
     )
 
 
-@program_cache
+def _gather_pull_context_key(
+    world_size: int,
+    rank: int,
+    threads: int,
+    device_slot_selection: bool,
+    has_gate: bool = False,
+    rank_major_out: bool = False,
+    gather_pull: bool | None = None,
+) -> tuple[bool, int]:
+    resolved_pull = (
+        _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
+    )
+    return (
+        bool(resolved_pull),
+        int(_gather_pull_min_bytes() if resolved_pull else 0),
+    )
+
+
+@program_cache(context_key=_gather_pull_context_key)
 def _get_compiled_all_gather_heads(
     world_size: int,
     rank: int,
@@ -3268,6 +3291,7 @@ def _get_compiled_all_gather_heads(
     device_slot_selection: bool,
     has_gate: bool = False,
     rank_major_out: bool = False,
+    gather_pull: bool | None = None,
 ) -> Callable:
     """Compile and retain one all-gather-heads launcher specialization."""
     has_gate = bool(has_gate)
@@ -3280,9 +3304,11 @@ def _get_compiled_all_gather_heads(
         has_gate=has_gate,
         rank_major_out=rank_major_out,
     )
-    gather_pull = _gather_pull_enabled(world_size)
-    pull_min_bytes = _gather_pull_min_bytes() if gather_pull else 0
-    launch._gather_pull = gather_pull
+    resolved_pull = (
+        _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
+    )
+    pull_min_bytes = _gather_pull_min_bytes() if resolved_pull else 0
+    launch._gather_pull = resolved_pull
     launch._pull_min_packs = (pull_min_bytes + 15) // 16
     key = (
         int(world_size),
@@ -3290,7 +3316,7 @@ def _get_compiled_all_gather_heads(
         int(threads),
         bool(device_slot_selection),
         has_gate,
-        bool(gather_pull),
+        bool(resolved_pull),
         int(pull_min_bytes),
         rank_major_out,
     )

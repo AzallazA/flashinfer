@@ -307,8 +307,10 @@ def test_v41_heterogeneous_attention_replay_and_live_rows(
                 key_scales,
                 torch.cat((swa_valid, main_valid), dim=1),
                 _SM_SCALE,
-                qk_fp8=mode == "decode",
-                round_split_outputs=mode == "decode",
+                qk_fp8=mode == "decode" and not plan.selection.config.single_pass,
+                round_split_outputs=(
+                    mode == "decode" and not plan.selection.config.single_pass
+                ),
             )
         tolerance = 0.008 if fp8 else 0.035
         torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)

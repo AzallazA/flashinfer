@@ -494,13 +494,13 @@ def _lower_prefill_launch(
             mxfp8_vals = (
                 _fake(
                     (query.query_rows, group_width),
-                    dtype=torch.uint8,
+                    dtype=torch.float8_e4m3fn,
                     device=device,
                 )
                 if groups == 1
                 else _fake(
                     (groups, query.query_rows, group_width),
-                    dtype=torch.uint8,
+                    dtype=torch.float8_e4m3fn,
                     device=device,
                 )
             )

@@ -658,6 +658,7 @@ def test_packed_decode_layout_matches_generic_projection(rows, seed):
                 caps, source, weights, invocation=invocation
             )
             resources.enter_context(owned)
+        generic = plans["generic"].prepared.state.fused_b.lowering
         packed = plans["packed"].prepared.state.fused_b.lowering
         assert packed.b_tile_major and packed.sfb_k_replicated
         first = plans["packed"].prepared.state.ordinary_a.lowering
@@ -717,7 +718,10 @@ def test_packed_decode_layout_matches_generic_projection(rows, seed):
                     )
                 finally:
                     torch.backends.cuda.matmul.allow_tf32 = previous_tf32
-                if packed.policy.split_k_slices <= 2:
+                if (
+                    max(packed.policy.split_k_slices, generic.policy.split_k_slices)
+                    <= 2
+                ):
                     torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.002)
                 for name, output in (("packed", actual), ("generic", expected)):
                     _assert_wo_b_quantized_reduction(

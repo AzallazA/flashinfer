@@ -14139,7 +14139,7 @@ def _sparse_mla_prefill_mg_flat_launch(
     topk_indices: torch.Tensor,
     topk_length: torch.Tensor,
     attn_sink_t: torch.Tensor,
-    output: torch.Tensor,
+    output: torch.Tensor | None,
     lse_out: torch.Tensor,
     extra_kv_flat: torch.Tensor,
     extra_indices_t: torch.Tensor,
@@ -14315,10 +14315,42 @@ def _sparse_mla_prefill_mg_flat_launch(
     mxfp8_val_stride_t = 0
     mxfp8_val_stride_g = 0
     if fuse_mxfp8_out:
+        if output is not None:
+            raise ValueError(
+                "output and out_mxfp8_values/out_mxfp8_scale_mma are mutually exclusive; "
+                "pass output=None when using fused MLA->MXFP8 output"
+            )
         if out_mxfp8_values is None or out_mxfp8_scale_mma is None:
             raise ValueError(
                 "SM120 sparse MLA MG MXFP8 output requires out_mxfp8_values and out_mxfp8_scale_mma together"
             )
+        if (
+            out_mxfp8_values.device != q.device
+            or out_mxfp8_scale_mma.device != q.device
+        ):
+            raise ValueError(
+                f"out_mxfp8 buffers must reside on q.device ({q.device}), got "
+                f"values={out_mxfp8_values.device}, scale_mma={out_mxfp8_scale_mma.device}"
+            )
+        if out_mxfp8_values.dtype != torch.float8_e4m3fn:
+            raise ValueError(
+                f"out_mxfp8_values must have dtype torch.float8_e4m3fn, got {out_mxfp8_values.dtype}"
+            )
+        if out_mxfp8_scale_mma.dtype not in (torch.float8_e8m0fnu, torch.uint8):
+            raise ValueError(
+                "out_mxfp8_scale_mma must have dtype float8_e8m0fnu or uint8, "
+                f"got {out_mxfp8_scale_mma.dtype}"
+            )
+        for _buf_name, _buf in (
+            ("out_mxfp8_values", out_mxfp8_values),
+            ("out_mxfp8_scale_mma", out_mxfp8_scale_mma),
+        ):
+            if (
+                _buf.device.type != "meta"
+                and not hasattr(_buf, "fake_mode")
+                and int(_buf.data_ptr()) % 4 != 0
+            ):
+                raise ValueError(f"{_buf_name} base pointer must be 4-byte aligned")
         if not is_dsv41_bf16 or int(traits.d_v) != 512 or bool(traits.v_has_rope):
             raise ValueError(
                 "SM120 sparse MLA MG fused MXFP8 inv-RoPE epilogue requires DSV4.1 BF16 (d_v=512)"
@@ -14433,6 +14465,8 @@ def _sparse_mla_prefill_mg_flat_launch(
             raise ValueError(
                 f"out_mxfp8_scale_mma shape must be {expected_phys_shape} or {expected_perm_shape}, got {tuple(sc_u8.shape)}"
             )
+    elif output is None:
+        raise ValueError("output must not be None when out_mxfp8_values is None")
 
     use_pdl = (
         bool(use_pdl_override)
@@ -14450,7 +14484,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         num_heads=total_heads,
         q_stride=tuple(q.stride()),
         indices_stride0=int(topk_indices.stride(0)),
-        output_stride=tuple(output.stride()),
+        output_stride=(0, 0, 1) if fuse_mxfp8_out else tuple(output.stride()),
         out_lse_stride=tuple(lse_out.stride()),
         has_sink=bool(has_sink),
         topk=int(topk),
@@ -15055,17 +15089,17 @@ def run_unified_prefill_mg(
     fuse_mxfp8_out = (
         out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
     )
-    if output is None:
-        if fuse_mxfp8_out:
-            # Fused MXFP8 epilogue never touches `output`; avoid allocating a
-            # dead BF16 [T, H, 512] buffer (saves ~93 MiB pool0 at PREFILL=18432).
-            output = q[:1, :1, :1]
-        else:
-            output = torch.empty(
-                (num_tokens, heads, int(traits.d_v)),
-                dtype=torch.bfloat16,
-                device=device,
-            )
+    if fuse_mxfp8_out and output is not None:
+        raise ValueError(
+            "output and out_mxfp8_values/out_mxfp8_scale_mma are mutually exclusive; "
+            "pass output=None when using fused MLA->MXFP8 output"
+        )
+    if output is None and not fuse_mxfp8_out:
+        output = torch.empty(
+            (num_tokens, heads, int(traits.d_v)),
+            dtype=torch.bfloat16,
+            device=device,
+        )
     if lse_out is None:
         lse_out = torch.empty((num_tokens, heads), dtype=torch.float32, device=device)
 
