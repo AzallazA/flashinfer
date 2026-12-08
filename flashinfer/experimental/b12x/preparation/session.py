@@ -53,6 +53,7 @@ from b12x._lib.runtime_control import (
 from ._cache import SelectionCache, _json, cache_identity, digest
 from ._efficiency import AutotuneEffort, capture_autotune_effort
 from ._discovery import (
+    _active_b12x_codegen_env,
     _compiler_context,
     _factory_sources,
     discovery_key,
@@ -429,6 +430,37 @@ _DISCRETE_BASE_COMPILE_WORKERS = 8
 _DISCRETE_MAX_COMPILE_WORKERS = 16
 _HOST_OS_HEADROOM_BYTES = 8 << 30
 _COMPILE_WORKER_RAM_BYTES = 2 << 30
+def _canonical_job_arg(value):
+    kind = type(value)
+    if kind is dict:
+        items = tuple((k, _canonical_job_arg(v)) for k, v in value.items())
+        try:
+            return ("__dict__", tuple(sorted(items)))
+        except TypeError:
+            return ("__dict__", tuple(sorted(items, key=lambda item: repr(item[0]))))
+    if kind is tuple:
+        return tuple(_canonical_job_arg(item) for item in value)
+    if kind is list:
+        return ("__list__", tuple(_canonical_job_arg(item) for item in value))
+    return value
+
+
+def _winner_jobs_digest(jobs) -> str | None:
+    try:
+        checksum = hashlib.sha256(b"winner_jobs_v1\0")
+        for job in jobs:
+            canonical = (
+                job.factory,
+                _canonical_job_arg(job.args),
+                tuple((k, _canonical_job_arg(v)) for k, v in job.kwargs),
+            )
+            checksum.update(pickle.dumps(canonical, protocol=5))
+            checksum.update(b"\0")
+        return checksum.hexdigest()
+    except Exception:
+        return None
+
+
 def _warm_fast_path_enabled() -> bool:
     raw = os.environ.get("FLARE_B12X_WARM_FAST_PATH", "1").strip().lower()
     if raw in ("", "1", "on", "true", "yes"):
@@ -1016,7 +1048,7 @@ class PreparationSession:
         contract = plan.contract
         return digest(
             {
-                "schema": 1,
+                "schema": 2,
                 "component": contract.component_id,
                 "query_schema": contract.query_schema_version,
                 "config_schema": contract.config_schema_version,
@@ -1034,6 +1066,7 @@ class PreparationSession:
                     self.device.max_shared_memory_per_multiprocessor,
                 ),
                 "compiler": _compiler_context(identity.compute_capability),
+                "b12x_env": _active_b12x_codegen_env(),
             }
         )
 
@@ -1089,6 +1122,7 @@ class PreparationSession:
         cand_identity = warm.get("candidate_program_identity")
         if (
             not isinstance(factories, list)
+            or not all(isinstance(f, str) for f in factories)
             or not isinstance(stored_sources, str)
             or not isinstance(cand_identity, str)
         ):
@@ -1320,7 +1354,10 @@ class PreparationSession:
                 plan.contract.validate_query(plan.query, self.device.identity)
                 encoded_query = FrozenMapping(plan.contract.encode_query(plan.query))
                 warm_hit = self._lookup_warm_declaration(plan, encoded_query)
-                if warm_hit is not None:
+                if (
+                    warm_hit is not None
+                    and warm_hit[0].get("persistent_envelope_exact") is True
+                ):
                     warm, _, sel_record, _, winner_config = warm_hit
                     if self._scratch_limit is not None:
                         max_inc = warm.get("max_included_scratch")
@@ -1338,7 +1375,8 @@ class PreparationSession:
                                 )
                                 if (
                                     max_inc_assign is not None
-                                    and max_inc_assign != sel_record["assignment"]
+                                    and FrozenMapping(max_inc_assign)
+                                    != FrozenMapping(sel_record["assignment"])
                                 ):
                                     max_inc_config = plan.contract._lower(
                                         plan.query,
@@ -1370,7 +1408,9 @@ class PreparationSession:
                                 winner_req = self._candidate_memory(
                                     mem_requests, winner_config
                                 )
-                                if max_assign != sel_record["assignment"]:
+                                if FrozenMapping(max_assign) != FrozenMapping(
+                                    sel_record["assignment"]
+                                ):
                                     max_config = plan.contract._lower(
                                         plan.query,
                                         self.device.identity,
@@ -2500,6 +2540,7 @@ class PreparationJob:
             if (
                 not self._warmup_only
                 and not self._locally_stopped
+                and (self.autotune or self.session.cache_only)
                 and plan not in self._selected_configs
                 and plan.prepared is None
                 and plan.override is None
@@ -2560,13 +2601,20 @@ class PreparationJob:
                 ]
                 payload = plan.contract.config_payload(config)
                 obligation.payloads[id(config)] = payload
+                winner_cfg = warm.get("winner_config")
                 if (
-                    warm.get("winner_config") == sel_record["config"]
+                    isinstance(winner_cfg, Mapping)
+                    and FrozenMapping(winner_cfg) == payload
                     and "winner_programs" in warm
+                    and isinstance(warm.get("winner_jobs_digest"), str)
                 ):
                     winner_jobs = tuple(plan._compile_jobs(config, self.session.device))
                     descriptions = warm["winner_programs"]
-                    if len(winner_jobs) == len(descriptions):
+                    if (
+                        len(winner_jobs) == len(descriptions)
+                        and _winner_jobs_digest(winner_jobs)
+                        == warm["winner_jobs_digest"]
+                    ):
                         compiled = tuple(
                             CompilationPlan(job, tuple(ProgramKey(*p) for p in keys))
                             for job, keys in zip(winner_jobs, descriptions, strict=True)
@@ -2684,14 +2732,21 @@ class PreparationJob:
                         min_excluded = None
                         max_unfiltered = -1
                         max_assign = None
+                        unfiltered_persistent = []
+                        eligible_persistent = []
+                        max_assign_persistent = ()
+                        max_inc_assign_persistent = ()
                         for candidate in obligation.candidates:
                             req_mem = self.session._raw_candidate_memory(
                                 obligation.memory_requests, candidate[1]
                             )
                             nbytes = req_mem.scratch_nbytes
+                            if req_mem.persistent:
+                                unfiltered_persistent.extend(req_mem.persistent)
                             if nbytes > max_unfiltered:
                                 max_unfiltered = nbytes
                                 max_assign = candidate[0].to_dict()
+                                max_assign_persistent = req_mem.persistent
                             if nbytes > self.session._scratch_limit:
                                 min_excluded = (
                                     nbytes
@@ -2699,9 +2754,12 @@ class PreparationJob:
                                     else min(min_excluded, nbytes)
                                 )
                                 continue
+                            if req_mem.persistent:
+                                eligible_persistent.extend(req_mem.persistent)
                             if max_inc_assign is None or nbytes > max_included:
                                 max_included = nbytes
                                 max_inc_assign = candidate[0].to_dict()
+                                max_inc_assign_persistent = req_mem.persistent
                             eligible.append(candidate)
                         excluded = len(obligation.candidates) - len(eligible)
                         obligation.candidates = eligible
@@ -2712,6 +2770,10 @@ class PreparationJob:
                                 max(0, max_unfiltered),
                                 max_assign,
                                 max_inc_assign,
+                                tuple(unfiltered_persistent),
+                                tuple(eligible_persistent),
+                                max_assign_persistent,
+                                max_inc_assign_persistent,
                             )
                         coverage = dict(coverage)
                         coverage["scratch_ineligible_count"] = excluded
@@ -4296,8 +4358,17 @@ class PreparationJob:
         ):
             return
         factories = tuple(
-            sorted({job.factory for jobs in obligation.jobs.values() for job in jobs})
+            sorted(
+                {
+                    item.job.factory
+                    for plans in obligation.compiled.values()
+                    for item in plans
+                }
+                or {job.factory for jobs in obligation.jobs.values() for job in jobs}
+            )
         )
+        if not factories and any(obligation.programs.values()):
+            return
         factory_sources = _factory_sources(factories)
         if factory_sources is None:
             return
@@ -4306,6 +4377,13 @@ class PreparationJob:
         )
         if warm_key is None:
             return
+        default_req = self.session._raw_candidate_memory(
+            obligation.memory_requests, obligation.configuration.default
+        )
+        default_nbytes = default_req.scratch_nbytes
+        winner_req = self.session._raw_candidate_memory(
+            obligation.memory_requests, selection.config
+        )
         if obligation.scratch_envelope is not None:
             (
                 max_inc,
@@ -4313,27 +4391,74 @@ class PreparationJob:
                 max_unfiltered,
                 max_assign,
                 max_inc_assign,
+                unfiltered_persistent,
+                eligible_persistent,
+                max_assign_persistent,
+                max_inc_assign_persistent,
             ) = obligation.scratch_envelope
+            if (
+                not default_req.persistent
+                and not winner_req.persistent
+                and not unfiltered_persistent
+                and not eligible_persistent
+            ):
+                persistent_envelope_exact = True
+            else:
+                try:
+                    unfiltered_all_p = MemoryRequirements(
+                        persistent=(*default_req.persistent, *unfiltered_persistent)
+                    )._persistent_by_key()
+                    unfiltered_cover_p = MemoryRequirements(
+                        persistent=(*winner_req.persistent, *max_assign_persistent)
+                    )._persistent_by_key()
+                    included_all_p = MemoryRequirements(
+                        persistent=(*default_req.persistent, *eligible_persistent)
+                    )._persistent_by_key()
+                    included_cover_p = MemoryRequirements(
+                        persistent=(*winner_req.persistent, *max_inc_assign_persistent)
+                    )._persistent_by_key()
+                    persistent_envelope_exact = (
+                        unfiltered_all_p == unfiltered_cover_p
+                        and included_all_p == included_cover_p
+                    )
+                except Exception:
+                    persistent_envelope_exact = False
         else:
             max_inc = 0
             max_assign = None
+            max_assign_persistent = ()
+            all_persistent = list(default_req.persistent)
             for assignment, config in obligation.candidates:
-                nbytes = self.session._raw_candidate_memory(
+                req_mem = self.session._raw_candidate_memory(
                     obligation.memory_requests, config
-                ).scratch_nbytes
+                )
+                nbytes = req_mem.scratch_nbytes
+                if req_mem.persistent:
+                    all_persistent.extend(req_mem.persistent)
                 if max_assign is None or nbytes > max_inc:
                     max_inc = nbytes
                     max_assign = assignment.to_dict()
+                    max_assign_persistent = req_mem.persistent
             min_exc = None
             max_unfiltered = max_inc
             max_inc_assign = max_assign
-        default_nbytes = self.session._raw_candidate_memory(
-            obligation.memory_requests, obligation.configuration.default
-        ).scratch_nbytes
+            if not all_persistent and not winner_req.persistent:
+                persistent_envelope_exact = True
+            else:
+                try:
+                    full_p = MemoryRequirements(
+                        persistent=tuple(all_persistent)
+                    )._persistent_by_key()
+                    cover_p = MemoryRequirements(
+                        persistent=(*winner_req.persistent, *max_assign_persistent)
+                    )._persistent_by_key()
+                    persistent_envelope_exact = full_p == cover_p
+                except Exception:
+                    persistent_envelope_exact = False
         winner_payload = self._payload(obligation, selection.config)
         winner_compiled = obligation.compiled.get(winner_payload)
         record = {
-            "schema": 1,
+            "schema": 2,
             "factories": list(factories),
             "factory_sources": factory_sources,
             "candidate_program_identity": obligation.candidate_program_identity,
@@ -4344,13 +4469,19 @@ class PreparationJob:
             "max_scratch_assignment": max_assign,
             "default_fits_envelope": default_nbytes <= max_unfiltered,
             "default_fits_included": default_nbytes <= max_inc,
+            "persistent_envelope_exact": bool(persistent_envelope_exact),
             "winner_config": winner_payload.to_dict(),
         }
         if winner_compiled is not None:
-            record["winner_programs"] = [
-                [(p.dialect, p.key, p.name) for p in item.programs]
-                for item in winner_compiled
-            ]
+            winner_jobs_digest = _winner_jobs_digest(
+                tuple(item.job for item in winner_compiled)
+            )
+            if winner_jobs_digest is not None:
+                record["winner_jobs_digest"] = winner_jobs_digest
+                record["winner_programs"] = [
+                    [(p.dialect, p.key, p.name) for p in item.programs]
+                    for item in winner_compiled
+                ]
         try:
             self.session._race_progress_cache().save_warm_declaration(warm_key, record)
         except Exception:
@@ -5067,12 +5198,12 @@ class PreparationJob:
             ):
                 yield from self._consolidate(pending, selections)
                 pending_names.clear()
+            self._active_request = request
             if not batch_collectives_done and id(obligation) in terminal_ids:
                 batch_collectives_done = True
                 from ._collective import batch_select_cached
 
                 yield from batch_select_cached(self, terminal_collectives, selections)
-            self._active_request = request
             self._phase = "selecting"
             self._batch_index = self._batch_candidates = 0
             self._candidate_sharded = False

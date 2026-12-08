@@ -101,17 +101,6 @@ def _external_closure(
                     isinstance(v, str) for v in declared
                 ):
                     return None
-        if imports.dynamic and declared is None:
-            # Fail closed on dynamic imports inside external factories unless declared.
-            for node, lazy_export in imports.dynamic:
-                if lazy_export and source.name == "__init__.py":
-                    continue
-                if (
-                    not node.args
-                    or not isinstance(node.args[0], ast.Constant)
-                    or not isinstance(node.args[0].value, str)
-                ):
-                    return None
         ext_files[name] = hashlib.sha256(data).digest()
         root = package_roots[top_pkg]
         package = (
@@ -163,6 +152,39 @@ def _external_closure(
                 except ValueError:
                     return None
             if not _add_target(dep, required=True):
+                return None
+        for node, lazy_export in imports.dynamic:
+            if lazy_export and (source.name == "__init__.py" or name == top_pkg):
+                continue
+            if (
+                node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                dependency = node.args[0].value
+                if dependency.startswith("."):
+                    pkg_arg = (
+                        node.args[1]
+                        if len(node.args) >= 2
+                        else next(
+                            (kw.value for kw in node.keywords if kw.arg == "package"),
+                            None,
+                        )
+                    )
+                    if not isinstance(pkg_arg, ast.Constant) or not isinstance(
+                        pkg_arg.value, str
+                    ):
+                        if declared is None:
+                            return None
+                        continue
+                    try:
+                        dependency = importlib.util.resolve_name(
+                            dependency, pkg_arg.value
+                        )
+                    except ValueError:
+                        return None
+                _add_target(dependency)
+            elif declared is None:
                 return None
     return tuple(sorted(ext_files.items())), b12x_roots
 
@@ -245,7 +267,59 @@ def _active_triton_libdevice() -> tuple[str | None, str | None]:
     )
 
 
-@lru_cache(maxsize=None)
+_NON_CODEGEN_B12X_ENV_EXACT = frozenset(
+    {
+        "B12X_AUTOTUNE",
+        "B12X_AUTOTUNE_EFFORT",
+        "B12X_BENCH_SPONGE",
+        "B12X_CACHE_DIR",
+        "B12X_COLLECTIVE_BARRIER_TIMEOUT",
+        "B12X_COMPILE_CACHE_DIR",
+        "B12X_COMPILE_DISK_CACHE",
+        "B12X_COMPILE_MEMORY_CACHE",
+        "B12X_COMPILE_MEMORY_CACHE_SIZE",
+        "B12X_COMPILE_SPEC_MEMO",
+        "B12X_COMPILE_WORKERS",
+        "B12X_DYNAMIC_REUSE_COMPILED",
+        "B12X_ENGINE_STARTED",
+        "B12X_GDS_STATS",
+        "B12X_LEVEL10_REUSE_COMPILED",
+        "B12X_OFFLINE_COMPILE_DEVICE_ORDINAL",
+        "B12X_PREPARATION_TRACE_DIR",
+        "B12X_PRINT_COMPILE_PROGRESS",
+        "B12X_RACE_FUZZ_DELAY",
+        "B12X_ROCE_CACHE_DIR",
+        "B12X_RUN_COLLECTIVE_TUNING_TEST",
+        "B12X_TIMING",
+        "B12X_TIMING_THRESHOLD_MS",
+        "B12X_TUNING_CACHE_DIR",
+    }
+)
+_NON_CODEGEN_B12X_ENV_PREFIXES = (
+    "B12X_LOG",
+    "B12X_PRINT_",
+    "B12X_PROBE_",
+)
+_NON_CODEGEN_B12X_ENV_SUFFIXES = (
+    "_CACHE_DIR",
+    "_TRACE_DIR",
+)
+
+
+def _active_b12x_codegen_env() -> tuple[tuple[str, str], ...]:
+    """Canonical sorted snapshot of active B12X_* codegen/tuning env switches."""
+    return tuple(
+        sorted(
+            (key, value)
+            for key, value in os.environ.items()
+            if key.startswith("B12X_")
+            and key not in _NON_CODEGEN_B12X_ENV_EXACT
+            and not key.startswith(_NON_CODEGEN_B12X_ENV_PREFIXES)
+            and not key.endswith(_NON_CODEGEN_B12X_ENV_SUFFIXES)
+        )
+    )
+
+
 def _compiler_context(compute_capability):
     from triton import knobs
     from triton.compiler.compiler import get_cache_invalidating_env_vars
@@ -261,13 +335,14 @@ def _compiler_context(compute_capability):
 
 
 @lru_cache(maxsize=256)
-def _discovery_header(target, compiler, sources):
+def _discovery_header(target, compiler, sources, b12x_env=()):
     return digest(
         {
-            "schema": 3,
+            "schema": 4,
             "target": target,
             "compiler": compiler,
             "sources": sources,
+            "b12x_env": b12x_env,
         }
     )
 
@@ -295,7 +370,10 @@ def discovery_key(candidates, device):
         device.max_shared_memory_per_multiprocessor,
     )
     header = _discovery_header(
-        target, _compiler_context(identity.compute_capability), sources
+        target,
+        _compiler_context(identity.compute_capability),
+        sources,
+        _active_b12x_codegen_env(),
     )
     # Candidates are metadata trees; their pickles are deterministic for one
     # source and toolchain, which the header already identifies.

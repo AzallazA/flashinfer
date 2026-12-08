@@ -56,6 +56,7 @@ from b12x._lib.dense_gemm.config import (
     _DENSE_FUSED_QUANT,
     _DENSE_LOAD_PATHS,
     _DenseGemmPolicy,
+    _dense_gemm_env_context_key,
     _dense_gemm_policy_for,
     _prefill_128x256_quantize_c_enabled,
     _use_direct_m1_wo_a_inputs,
@@ -868,7 +869,7 @@ def _lower_dense_gemm(
     )
 
 
-@program_cache(scope="preparation")
+@program_cache(scope="preparation", context_key=_dense_gemm_env_context_key)
 def _compile_dense_lowering(payload, device_ordinal):
     """Compile exact production launchers from metadata, without tensor storage."""
     p = _DenseLowering.from_dict(payload)
@@ -1370,7 +1371,7 @@ def _lower_dense_gemm_fused_quant_a(
     )
 
 
-@program_cache(scope="preparation")
+@program_cache(scope="preparation", context_key=_dense_gemm_env_context_key)
 def _compile_dense_fused_quant_lowering(payload, device_ordinal):
     p = _DenseFusedQuantLowering.from_dict(payload)
     one_m = (p.expected_m if p.expected_m is not None else p.m) == 1

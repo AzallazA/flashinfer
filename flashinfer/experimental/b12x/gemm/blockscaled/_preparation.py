@@ -127,6 +127,7 @@ def _packed_pdl_key(
     from b12x._lib.dense_gemm.config import (
         _dense_gemm_exact_swizzle_enabled,
         _dense_gemm_oob_tile_skip_enabled,
+        _prefill_128x256_v1_qc_enabled,
     )
 
     return (
@@ -139,6 +140,7 @@ def _packed_pdl_key(
         _dense_gemm_oob_tile_skip_enabled(),
         os.environ.get("B12X_GEMM_MXFP8_128X256", "1").strip().lower(),
         os.environ.get("B12X_MXFP8_PREFILL128X256_QUANTIZE_C", "1").strip().lower(),
+        _prefill_128x256_v1_qc_enabled(),
     )
 
 

@@ -667,6 +667,12 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
                 _env_flag("B12X_MLA_PREFILL_DIRECT_S7", "1"),
                 _env_flag("B12X_MLA_PREFILL_BALANCED_S0", "1"),
             ),
+            (
+                "w312_mla",
+                _env_flag("B12X_MLA_PREFILL_PREDEQ_LOP3", "1"),
+                _env_flag("B12X_MLA_PREFILL_NVFP4_B2", "1"),
+                _env_flag("B12X_MLA_PREFILL_QK_PRMT", "1"),
+            ),
         )
     return base
 

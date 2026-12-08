@@ -1402,8 +1402,9 @@ def _fused_moe_env_key(query_payload, config_payload, ordinal):
     from b12x.moe._shared.kernels.w4a8_phase2 import w4a8_p2_group_n
 
     qdict = dict(query_payload)
+    cdict = dict(config_payload)
     is_w4a8_dynamic = (
-        dict(config_payload).get("backend") == "dynamic"
+        cdict.get("backend") == "dynamic"
         and qdict.get("quant_mode") == "w4a8_mx"
     )
     base = (
@@ -1424,7 +1425,10 @@ def _fused_moe_env_key(query_payload, config_payload, ordinal):
                 w4a8_mma_side_effects_enabled(),
             ),
         )
-        if int(qdict.get("num_tokens", 0)) >= 128:
+        if (
+            int(qdict.get("num_tokens", 0)) >= 128
+            or cdict.get("dynamic_tile_m") == 128
+        ):
             extra = extra + (
                 (
                     "w309_w4a8",

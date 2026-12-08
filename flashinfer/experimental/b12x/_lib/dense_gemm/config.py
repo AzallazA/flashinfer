@@ -155,6 +155,17 @@ def _prefill_128x256_v1_qc_enabled() -> bool:
     """Use 288-thread kernel_v1 fused quantize_c epilogue instead of 384-thread kernel_v2 (W31.2 B4a)."""
     return _env_flag_default_on("B12X_MXFP8_PREFILL128X256_V1_QC")
 
+
+def _dense_gemm_env_context_key(*_args, **_kwargs) -> tuple[object, ...]:
+    """Live dense GEMM env flags affecting compiled launcher selection/codegen."""
+    return (
+        _dense_gemm_exact_swizzle_enabled(),
+        _dense_gemm_oob_tile_skip_enabled(),
+        _prefill_128x256_quantize_c_enabled(),
+        _prefill_128x256_v1_qc_enabled(),
+        _dense_gemm_bk64_min_k(),
+    )
+
 # MX-FP6 decode uses at most three mainloop stages when two CTAs share an SM.
 _FP6_DECODE_TILE = (16, 64)
 

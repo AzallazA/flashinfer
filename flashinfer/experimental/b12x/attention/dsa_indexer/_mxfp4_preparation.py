@@ -878,7 +878,8 @@ def _compile_multiquery_dense(
     min_keys_per_cta = dsa_indexer_min_keys_per_cta()
     prefilter = dsa_hier_prefilter_enabled()
     long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
-    eff_sms = int(facts.get("effective_sms", 0) or 0)
+    sm_override = os.environ.get("B12X_DSA_MXFP4_SM_COUNT", "").strip()
+    eff_sms = 0 if sm_override else int(facts.get("effective_sms", 0) or 0)
     obj = MultiQueryFusedMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -1194,7 +1195,7 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
     from ._mxfp4_tuning import _env_prefill_q_tile, _race_wide_qtile_enabled
 
     max_q_rows = int(dict(query_payload).get("max_q_rows", 0))
-    is_prefill_mq = max_q_rows >= 16
+    is_prefill_mq = max_q_rows >= 8
     base = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
         dsa_indexer_min_keys_per_cta(),

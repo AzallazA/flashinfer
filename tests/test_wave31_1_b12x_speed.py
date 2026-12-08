@@ -1172,33 +1172,45 @@ def test_c5b_warm_fast_path_skips_enumeration_and_preserves_exact_scratch(
 
 
 def test_c5c_compiler_context_memoized_and_preserves_libdevice_source(monkeypatch):
-    """_compiler_context memoizes repeated calls and preserves _active_triton_libdevice source."""
+    """_static_compiler_context & _discovery_header memoize while _compiler_context tracks live env."""
     src = inspect.getsource(_discovery._compiler_context)
     assert "_active_triton_libdevice" in src or "libdevice" in src
+    assert not hasattr(_discovery._compiler_context, "cache_info")
 
-    _discovery._compiler_context.cache_clear()
     _discovery._static_compiler_context.cache_clear()
     _discovery._discovery_header.cache_clear()
 
     static_calls = []
-    orig_static = _discovery._static_compiler_context
+    orig_triton_backend = _discovery._static_triton_backend
 
-    def spy_static(cc):
+    def spy_triton_backend(cc):
         static_calls.append(cc)
-        return ("cute_ctx", "triton_key", "backend_hash", "opts_hash")
+        return (
+            "triton_key",
+            types.SimpleNamespace(parse_options=lambda opts: types.SimpleNamespace(hash=lambda: "opts_hash")),
+            "backend_hash",
+        )
 
-    monkeypatch.setattr(_discovery, "_static_compiler_context", spy_static)
+    monkeypatch.setattr(_discovery, "_static_triton_backend", spy_triton_backend)
     try:
         first = _discovery._compiler_context((12, 0))
         for _ in range(49):
             assert _discovery._compiler_context((12, 0)) == first
+            _discovery._discovery_header(("nvidia", (12, 0), 188, 1, 1), first, "src", ())
         assert static_calls == [(12, 0)]
-        info = _discovery._compiler_context.cache_info()
-        assert info.hits >= 49
-        assert info.misses == 1
+        static_info = _discovery._static_compiler_context.cache_info()
+        assert static_info.hits >= 49
+        assert static_info.misses == 1
+        header_info = _discovery._discovery_header.cache_info()
+        assert header_info.hits >= 48
+        assert header_info.misses == 1
+
+        # Changing TRITON_LIBDEVICE_PATH updates _compiler_context immediately.
+        monkeypatch.setenv("TRITON_LIBDEVICE_PATH", "/tmp/custom_libdevice.bc")
+        changed = _discovery._compiler_context((12, 0))
+        assert changed != first
     finally:
-        monkeypatch.setattr(_discovery, "_static_compiler_context", orig_static)
-        _discovery._compiler_context.cache_clear()
+        monkeypatch.setattr(_discovery, "_static_triton_backend", orig_triton_backend)
         _discovery._static_compiler_context.cache_clear()
         _discovery._discovery_header.cache_clear()
 

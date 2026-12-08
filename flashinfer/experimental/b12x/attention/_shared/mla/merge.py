@@ -1826,6 +1826,8 @@ def _sparse_mla_split_decode_merge_flat_launch(
     has_attn_sink: bool,
     _prepared: object | None = None,
 ) -> object:
+    if int(output.shape[0]) == 0:
+        return None
     static_num_chunks_or_none = (
         int(static_num_chunks) if int(static_num_chunks) > 0 else None
     )

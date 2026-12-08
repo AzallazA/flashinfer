@@ -1935,10 +1935,10 @@ class W4A8MaterializedPhase1Kernel:
         mma_se = self.mma_side_effects or self.ldsm_warp_fence
         next_stage = preload_stage
         if cutlass.const_expr(use_k128_bid):
-            # PF30.9-2C: Selective K128 unroll-by-2 on compute_m == 128 using
+            # PF30.9-2C: Selective K128 unroll-by-2 on compute_m >= k128_bid_min_m using
             # native SM120 QMMA bid_a/bid_b in {0, 1} then {2, 3}. Eliminates
             # 25 SHF.R.U32.HI/K64 and 12 shifted scale regs while leaving
-            # compute_m < 128 compact for I-cache protection.
+            # compute_m < k128_bid_min_m compact for I-cache protection.
             k128_iter = Int32(0)
             while k128_iter < input_k128_tiles:
                 for k_half in cutlass.range_constexpr(2):

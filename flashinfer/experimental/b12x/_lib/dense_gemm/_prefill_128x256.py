@@ -2910,8 +2910,3 @@ class Prefill128x256Mxfp8Kernel:
             mainloop_pipeline.producer_tail(mainloop_producer_state)
         return
 
-
-# ---------------------------------------------------------------------------
-# PF30.9-4C: Fused sh_up + SwiGLU + MXFP8Quant on Prefill128x256
-# ---------------------------------------------------------------------------
-

@@ -12460,6 +12460,7 @@ def _get_dynamic_kernel(
         w4a8_k128_bid_enabled,
         w4a8_k128_bid_min_m,
         w4a8_l2_multitile_enabled,
+        w4a8_ldmatrix_fused_mma_enabled,
         w4a8_ldsm_pingpong_enabled,
         w4a8_ldsm_warp_fence_enabled,
         w4a8_mma_side_effects_enabled,
@@ -12578,6 +12579,9 @@ def _get_dynamic_kernel(
         and int(mma_tiler_mn[0]) == 128
         and csf_inline_branchless_enabled()
     )
+    w4a8_ldmatrix_fused_mma_disabled = bool(
+        is_w4a8 and not w4a8_ldmatrix_fused_mma_enabled()
+    )
     w4a8_pdl = bool(
         is_w4a8
         and w4a8_repacked
@@ -12650,6 +12654,11 @@ def _get_dynamic_kernel(
         *(("w4a8_k128_bid",) if w4a8_k128_bid else ()),
         *(("w4a8_w312_m128", w4a8_w312_m128) if w4a8_w312_m128 is not None else ()),
         *(("w4a8_csf_branchless",) if w4a8_csf_branchless else ()),
+        *(
+            ("w4a8_ldmatrix_fused_mma", False)
+            if w4a8_ldmatrix_fused_mma_disabled
+            else ()
+        ),
         *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
     )
     reuse_compiled = _first_env(

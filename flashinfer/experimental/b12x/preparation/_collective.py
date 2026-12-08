@@ -321,7 +321,9 @@ def batch_select_cached(job, obligations, selections):
     misses or disagrees across ranks falls back cleanly to per-obligation
     ``select()``.
     """
-    if not _collective_batch_sync_enabled() or job._warmup_only:
+    if not _collective_batch_sync_enabled() or (
+        not job.session.cache_only and not job.autotune
+    ):
         return 0
     groups: dict[tuple[int, ...], list[_Obligation]] = {}
     for obligation in obligations:
@@ -338,209 +340,224 @@ def batch_select_cached(job, obligations, selections):
             continue
         groups.setdefault(request.collective.ranks, []).append(obligation)
     resolved_total = 0
-    for ranks, group in groups.items():
-        if len(group) < 2:
-            continue
-        metadata = []
-        for obligation in group:
-            yield from job._describe_candidates(obligation)
-            if job._warmup_only:
-                return resolved_total
-            item_meta = _build_collective_metadata(job, obligation, selections)
-            (
-                bucket,
-                bucket_payload,
-                grid,
-                grid_payload,
-                candidates,
-                policy,
-                policy_payload,
-                signature,
-                local_key,
-            ) = item_meta
-            catalog_digest = digest(
-                {
-                    "signature": signature,
-                    "candidates": candidates,
-                    "cache_only": job.session.cache_only,
+    previous_request = job._active_request
+    try:
+        for ranks, group in groups.items():
+            if len(group) < 2:
+                continue
+            metadata = []
+            for obligation in group:
+                job._active_request = obligation.request
+                yield from job._describe_candidates(obligation)
+                if job._warmup_only:
+                    return resolved_total
+                item_meta = _build_collective_metadata(job, obligation, selections)
+                (
+                    bucket,
+                    bucket_payload,
+                    grid,
+                    grid_payload,
+                    candidates,
+                    policy,
+                    policy_payload,
+                    signature,
+                    local_key,
+                ) = item_meta
+                catalog_digest = digest(
+                    {
+                        "signature": signature,
+                        "candidates": candidates,
+                        "cache_only": job.session.cache_only,
+                        "rounds": job.session.rounds,
+                        "samples": job.session.samples,
+                        "finalist_policy": policy_payload,
+                        "bucket": bucket_payload,
+                        "grid": grid_payload,
+                    }
+                )
+                metadata.append(
+                    (bucket, bucket_payload, grid, catalog_digest, local_key)
+                )
+            from b12x.comm.pcie._collective_tuning import collective_full_grid_enabled
+
+            cache = job.session._selection_cache()
+            local_records = (
+                cache.records if cache._agreed_records is None else cache._agreed_records
+            )
+            batch_keys = tuple(ob.request.collective.key for ob in group)
+            batch_req = CollectiveRequirement(
+                f"comm.pcie:batch:{digest(batch_keys)[:16]}", ranks
+            )
+            job._phase = "selecting"
+            peers = yield from exchange(
+                batch_req,
+                "batch_catalog",
+                keys=batch_keys,
+                items=tuple(
+                    (cat_digest, local_key)
+                    for _, _, _, cat_digest, local_key in metadata
+                ),
+                device=job.session.device.uuid,
+                cache_only=job.session.cache_only,
+                rounds=job.session.rounds,
+                samples=job.session.samples,
+                cancel=job.session._stop.is_set(),
+                full_grid=collective_full_grid_enabled(),
+                has_cache=bool(local_records),
+            )
+            for field in ("keys", "cache_only", "rounds", "samples", "full_grid"):
+                _same(peers, field)
+            for idx in range(len(group)):
+                expected_digest = peers[0]["items"][idx][0]
+                if any(peer["items"][idx][0] != expected_digest for peer in peers[1:]):
+                    raise ValueError(
+                        f"collective tuning ranks disagree on catalog for {batch_keys[idx]}"
+                    )
+            if any(peer["cancel"] for peer in peers):
+                for obligation in group:
+                    obligation.selection = job._selection(
+                        obligation, obligation.configuration.default, "default"
+                    )
+                continue
+            if not any(peer["has_cache"] for peer in peers):
+                continue
+
+            # Compute cache keys and validate local hits in calibration order (full -> refined -> reused).
+            tentative = {}
+            local_hits = []
+            for idx, (obligation, (bucket, bucket_payload, grid, _, _)) in enumerate(
+                zip(group, metadata, strict=True)
+            ):
+                grid_parents = ()
+                grid_choices = None
+                if grid is not None:
+                    parent_entries = []
+                    parents_ready = True
+                    for parent in grid.parents:
+                        if (
+                            parent.selection is not None
+                            and parent.selection.source == "default"
+                        ):
+                            parents_ready = False
+                            break
+                        if parent.selection is not None and parent.key is not None:
+                            parent_key = parent.key
+                            parent_choices = tuple(
+                                FrozenMapping(choice)
+                                for choice in parent.coverage["bucket_choices"]
+                            )
+                        elif id(parent) in tentative:
+                            parent_key = tentative[id(parent)][0]
+                            parent_choices = tuple(
+                                FrozenMapping(choice)
+                                for choice in tentative[id(parent)][2][
+                                    "bucket_choices"
+                                ]
+                            )
+                        else:
+                            parents_ready = False
+                            break
+                        parent_entries.append(
+                            (
+                                parent_key,
+                                tuple(choice.to_dict() for choice in parent_choices),
+                            )
+                        )
+                    if not parents_ready:
+                        local_hits.append(None)
+                        continue
+                    grid_parents = tuple(parent_entries)
+                    if grid.role == "refined":
+                        grid_choices = {
+                            FrozenMapping(choice)
+                            for _, choices in grid_parents
+                            for choice in choices
+                        }
+                    elif grid.role == "reused":
+                        grid_choices = (FrozenMapping(grid_parents[0][1][0]),)
+                cache_identity = {
+                    "measurement": "collective_max_stream_gated_graph_v7_aligned_sample_token_scaled",
+                    "repetitions": {"reduction_token_target": 100, "default": 1},
                     "rounds": job.session.rounds,
                     "samples": job.session.samples,
-                    "finalist_policy": policy_payload,
-                    "bucket": bucket_payload,
-                    "grid": grid_payload,
+                    "members": tuple(
+                        (peer["device"], peer["items"][idx][1]) for peer in peers
+                    ),
                 }
-            )
-            metadata.append(
-                (bucket, bucket_payload, grid, catalog_digest, local_key)
-            )
-        from b12x.comm.pcie._collective_tuning import collective_full_grid_enabled
-
-        cache = job.session._selection_cache()
-        local_records = (
-            cache.records if cache._agreed_records is None else cache._agreed_records
-        )
-        batch_keys = tuple(ob.request.collective.key for ob in group)
-        batch_req = CollectiveRequirement(
-            f"comm.pcie:batch:{digest(batch_keys)[:16]}", ranks
-        )
-        job._phase = "selecting"
-        peers = yield from exchange(
-            batch_req,
-            "batch_catalog",
-            keys=batch_keys,
-            items=tuple((cat_digest, local_key) for _, _, _, cat_digest, local_key in metadata),
-            device=job.session.device.uuid,
-            cache_only=job.session.cache_only,
-            rounds=job.session.rounds,
-            samples=job.session.samples,
-            cancel=job.session._stop.is_set(),
-            full_grid=collective_full_grid_enabled(),
-            has_cache=bool(local_records),
-        )
-        for field in ("keys", "cache_only", "rounds", "samples", "full_grid"):
-            _same(peers, field)
-        for idx in range(len(group)):
-            expected_digest = peers[0]["items"][idx][0]
-            if any(peer["items"][idx][0] != expected_digest for peer in peers[1:]):
-                raise ValueError(
-                    f"collective tuning ranks disagree on catalog for {batch_keys[idx]}"
-                )
-        if any(peer["cancel"] for peer in peers):
-            for obligation in group:
-                obligation.selection = job._selection(
-                    obligation, obligation.configuration.default, "default"
-                )
-            continue
-        if not any(peer["has_cache"] for peer in peers):
-            continue
-
-        # Compute cache keys and validate local hits in calibration order (full -> refined -> reused).
-        tentative = {}
-        local_hits = []
-        for idx, (obligation, (bucket, bucket_payload, grid, _, _)) in enumerate(
-            zip(group, metadata, strict=True)
-        ):
-            grid_parents = ()
-            grid_choices = None
-            if grid is not None:
-                parent_entries = []
-                parents_ready = True
-                for parent in grid.parents:
-                    if parent.selection is not None and parent.selection.source == "default":
-                        parents_ready = False
-                        break
-                    if parent.selection is not None and parent.key is not None:
-                        parent_key = parent.key
-                        parent_choices = tuple(
-                            FrozenMapping(choice)
-                            for choice in parent.coverage["bucket_choices"]
-                        )
-                    elif id(parent) in tentative:
-                        parent_key = tentative[id(parent)][0]
-                        parent_choices = tuple(
-                            FrozenMapping(choice)
-                            for choice in tentative[id(parent)][2]["bucket_choices"]
-                        )
-                    else:
-                        parents_ready = False
-                        break
-                    parent_entries.append(
-                        (
-                            parent_key,
-                            tuple(choice.to_dict() for choice in parent_choices),
-                        )
-                    )
-                if not parents_ready:
+                if bucket is not None:
+                    cache_identity["collective_bucket"] = (2, bucket_payload)
+                    cache_identity["bucket_calibration"] = None
+                    cache_identity["collective_grid"] = (1, grid.role, grid_parents)
+                ob_key = digest(cache_identity)
+                record = cache.get(ob_key)
+                if record is None:
                     local_hits.append(None)
                     continue
-                grid_parents = tuple(parent_entries)
-                if grid.role == "refined":
-                    grid_choices = {
-                        FrozenMapping(choice)
-                        for _, choices in grid_parents
-                        for choice in choices
-                    }
-                elif grid.role == "reused":
-                    grid_choices = (FrozenMapping(grid_parents[0][1][0]),)
-            cache_identity = {
-                "measurement": "collective_max_stream_gated_graph_v7_aligned_sample_token_scaled",
-                "repetitions": {"reduction_token_target": 100, "default": 1},
-                "rounds": job.session.rounds,
-                "samples": job.session.samples,
-                "members": tuple(
-                    (peer["device"], peer["items"][idx][1]) for peer in peers
-                ),
-            }
-            if bucket is not None:
-                cache_identity["collective_bucket"] = (2, bucket_payload)
-                cache_identity["bucket_calibration"] = None
-                cache_identity["collective_grid"] = (1, grid.role, grid_parents)
-            ob_key = digest(cache_identity)
-            record = cache.get(ob_key)
-            if record is None:
-                local_hits.append(None)
-                continue
-            try:
-                if bucket is not None:
-                    _validate_bucket_choices(
-                        bucket,
-                        record["coverage"].get("bucket_choices"),
-                        record["assignment"],
-                        grid_choices,
+                try:
+                    if bucket is not None:
+                        _validate_bucket_choices(
+                            bucket,
+                            record["coverage"].get("bucket_choices"),
+                            record["assignment"],
+                            grid_choices,
+                        )
+                    contract = obligation.request.plan.contract
+                    configuration = obligation.configuration
+                    assignment = FrozenMapping(record["assignment"])
+                    configuration.space.validate(assignment)
+                    config = contract._lower(
+                        configuration.query, configuration.device, assignment
                     )
-                contract = obligation.request.plan.contract
-                configuration = obligation.configuration
-                assignment = FrozenMapping(record["assignment"])
-                configuration.space.validate(assignment)
-                config = contract._lower(
-                    configuration.query, configuration.device, assignment
-                )
-                if contract.config_payload(config) != record["config"]:
-                    raise ValueError(
-                        "collective cached assignment differs from its configuration"
-                    )
-            except Exception:
-                # Let per-obligation select() surface the exact validation error.
-                local_hits.append(None)
-                continue
-            tentative[id(obligation)] = (
-                ob_key,
-                record,
-                dict(record["coverage"]),
-                bucket,
-                grid,
-            )
-            local_hits.append((digest(record), digest(grid_parents)))
-
-        cache_peers = yield from exchange(
-            batch_req,
-            "batch_cache",
-            hits=tuple(local_hits),
-        )
-        finalized_ids: set[int] = set()
-        for idx, obligation in enumerate(group):
-            entries = [peer["hits"][idx] for peer in cache_peers]
-            if entries[0] is None or any(entry != entries[0] for entry in entries[1:]):
-                continue
-            ob_key, record, _, bucket, grid = tentative[id(obligation)]
-            if grid is not None and any(
-                id(parent) in tentative and id(parent) not in finalized_ids
-                for parent in grid.parents
-            ):
-                continue
-            obligation.key = ob_key
-            obligation.selection = _load(job, obligation, record)
-            if grid is not None:
-                obligation.collective_record = _CollectiveCalibrationRecord(
+                    if contract.config_payload(config) != record["config"]:
+                        raise ValueError(
+                            "collective cached assignment differs from its configuration"
+                        )
+                except Exception:
+                    # Let per-obligation select() surface the exact validation error.
+                    local_hits.append(None)
+                    continue
+                tentative[id(obligation)] = (
+                    ob_key,
+                    record,
+                    dict(record["coverage"]),
                     bucket,
-                    obligation.request.collective.ranks,
-                    obligation.key,
-                    FrozenMapping(obligation.coverage),
-                    grid.role,
-                    _parent_records(grid),
+                    grid,
                 )
-            finalized_ids.add(id(obligation))
-            resolved_total += 1
+                local_hits.append((digest(record), digest(grid_parents)))
+
+            cache_peers = yield from exchange(
+                batch_req,
+                "batch_cache",
+                hits=tuple(local_hits),
+            )
+            finalized_ids: set[int] = set()
+            for idx, obligation in enumerate(group):
+                entries = [peer["hits"][idx] for peer in cache_peers]
+                if entries[0] is None or any(
+                    entry != entries[0] for entry in entries[1:]
+                ):
+                    continue
+                ob_key, record, _, bucket, grid = tentative[id(obligation)]
+                if grid is not None and any(
+                    id(parent) in tentative and id(parent) not in finalized_ids
+                    for parent in grid.parents
+                ):
+                    continue
+                obligation.key = ob_key
+                obligation.selection = _load(job, obligation, record)
+                if grid is not None:
+                    obligation.collective_record = _CollectiveCalibrationRecord(
+                        bucket,
+                        obligation.request.collective.ranks,
+                        obligation.key,
+                        FrozenMapping(obligation.coverage),
+                        grid.role,
+                        _parent_records(grid),
+                    )
+                finalized_ids.add(id(obligation))
+                resolved_total += 1
+    finally:
+        job._active_request = previous_request
     return resolved_total
 
 

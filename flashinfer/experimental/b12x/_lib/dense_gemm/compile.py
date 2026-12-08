@@ -57,6 +57,7 @@ from b12x._lib.dense_gemm.config import (
     _B12X_DENSE_ATOM_24,
     _DENSE_FUSED_QUANT,
     _DenseGemmPolicy,
+    _dense_gemm_env_context_key,
     _dense_gemm_exact_swizzle_enabled,
     _dense_gemm_oob_tile_skip_enabled,
     _dense_gemm_policy_for,
@@ -996,7 +997,7 @@ class _DenseGemmMxfp6Launch(_DenseGemmLaunch):
         )
 
 
-@program_cache
+@program_cache(context_key=_dense_gemm_env_context_key)
 def _get_compiled_dense_gemm_mxfp6(
     n: int,
     k: int,
@@ -1338,7 +1339,7 @@ class _DenseGemmFusedQuantALaunch(_DenseGemmLaunch):
         )
 
 
-@program_cache
+@program_cache(context_key=_dense_gemm_env_context_key)
 def _get_compiled_dense_gemm_fused_quant_a(
     n: int,
     k: int,
@@ -1634,7 +1635,7 @@ def _cutlass_cos_sin_dtype(dtype: torch.dtype) -> Type[cutlass.Numeric]:
     raise ValueError(f"fused inv-RoPE cos/sin cache must be bf16/fp32, got {dtype}")
 
 
-@program_cache
+@program_cache(context_key=_dense_gemm_env_context_key)
 def _get_compiled_dense_gemm_fused_quant_a_grouped(
     n: int,
     k: int,
@@ -2038,7 +2039,7 @@ def _dense_gemm_target_occupancy(
     return 1
 
 
-@program_cache
+@program_cache(context_key=_dense_gemm_env_context_key)
 def _get_compiled_dense_gemm(
     n: int,
     k: int,

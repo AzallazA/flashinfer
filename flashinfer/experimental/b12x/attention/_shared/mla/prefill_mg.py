@@ -2436,9 +2436,6 @@ def s1_qk_dsv41_source_mg2(
         if cutlass.const_expr(swa):
             sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(512))
             sc_words = (sw0, sw1, sw2, sw3)
-            swa_qk_sel = (tid << Int32(1)) | (
-                ((tid << Int32(1)) + Int32(1)) << Int32(4)
-            )
             tid_pair = (tid & Int32(2)) != Int32(0)
             tid_hi_shift = ((tid & Int32(1)) * Int32(16)).to(Uint32)
             w0, w1, w2, w3 = ld_shared_v4_u32(row_addr)
@@ -2454,17 +2451,13 @@ def s1_qk_dsv41_source_mg2(
                         w0_n, w1_n, w2_n, w3_n = ld_shared_v4_u32(
                             row_addr + Int32((gstep + 1) * 16)
                         )
-                    if cutlass.const_expr(qk_prmt):
-                        p0 = byte_perm(w0, w1, swa_qk_sel)
-                        p1 = byte_perm(w2, w3, swa_qk_sel)
-                    else:
-                        wp0 = w0
-                        wp1 = w2
-                        if tid_pair:
-                            wp0 = w1
-                            wp1 = w3
-                        p0 = wp0 >> tid_hi_shift
-                        p1 = wp1 >> tid_hi_shift
+                    wp0 = w0
+                    wp1 = w2
+                    if tid_pair:
+                        wp0 = w1
+                        wp1 = w3
+                    p0 = wp0 >> tid_hi_shift
+                    p1 = wp1 >> tid_hi_shift
                     b0, b1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
                         p0, p1, factors_list[step], swa=True
                     )
@@ -4145,8 +4138,6 @@ def s6_s1_pv_qk_interleaved_swa_mg2(
     n_hg: cutlass.Constexpr = 2,
     contig_pv: cutlass.Constexpr = False,
     predeq_pv: cutlass.Constexpr = False,
-    predeq_lop3: cutlass.Constexpr = False,
-    nvfp4_b2: cutlass.Constexpr = False,
 ):
     """Fused register-recycled PV(t) + QK(t+1) for DSV4.1 SWA MXFP8 tiles.
 
@@ -4199,8 +4190,6 @@ def s6_s1_pv_qk_interleaved_swa_mg2(
         ks_end=2,
         contig_pv=contig_pv,
         predeq_pv=predeq_pv,
-        predeq_lop3=predeq_lop3,
-        nvfp4_b2=nvfp4_b2,
     )
     for at in cutlass.range_constexpr(n_acc_tiles):
         acc0_frag[at * 4 + 0] = acc0_p1[at][0]
@@ -4574,8 +4563,6 @@ def s6_s1_pv_qk_interleaved_swa_mg2(
             ks_end=4,
             contig_pv=contig_pv,
             predeq_pv=predeq_pv,
-            predeq_lop3=predeq_lop3,
-            nvfp4_b2=nvfp4_b2,
         )
         qk0_fb = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
         qk1_fb = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
