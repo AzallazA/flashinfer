@@ -1066,6 +1066,7 @@ def s0_load_q_bf16_to_smem_mg(
                     and bool(fuse_nope_rope)
                     and int(vecs_nope) == 64
                     and int(num_threads) == 256
+                    and int(steps_nope) <= 8
                 )
                 if cutlass.const_expr(fuse_nope_rope):
                     if cutlass.const_expr(use_balanced_s0):
@@ -14056,8 +14057,28 @@ def _sparse_mla_prefill_mg_flat_launch(
             if int(out_mxfp8_values.stride(1)) != 1:
                 raise ValueError("out_mxfp8_values must be contiguous along group_width")
             mxfp8_val_stride_t = int(out_mxfp8_values.stride(0))
+            if mxfp8_val_stride_t < group_width:
+                raise ValueError(
+                    f"out_mxfp8_values row stride ({mxfp8_val_stride_t}) < group_width ({group_width})"
+                )
             mxfp8_val_stride_g = 0
-            mxfp8_val_flat = out_mxfp8_values.view(torch.uint8).reshape(-1)
+            u8_vals = out_mxfp8_values.view(torch.uint8)
+            if u8_vals.is_contiguous():
+                mxfp8_val_flat = u8_vals.view(-1)
+            else:
+                if mxfp8_val_stride_t % 16 != 0:
+                    raise ValueError(
+                        f"strided 2D out_mxfp8_values row stride ({mxfp8_val_stride_t}) must be 16-byte aligned"
+                    )
+                span = (
+                    (num_tok - 1) * mxfp8_val_stride_t + group_width
+                    if num_tok > 0
+                    else 0
+                )
+                # Build a zero-copy 1D byte view spanning the strided backing
+                # storage so the kernel writes directly into out_mxfp8_values
+                # without allocating a smaller contiguous temp copy.
+                mxfp8_val_flat = u8_vals.as_strided((span,), (1,))
         elif out_mxfp8_values.ndim == 3:
             # Accept either dense-GEMM MNL view [T, group_width, groups] with stride
             # (group_width, 1, T * group_width) or physical [groups, T, group_width].

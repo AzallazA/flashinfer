@@ -1040,6 +1040,7 @@ class DenseGemmKernel:
             and not self.a16,
             self.swizzle_cap,
             self.exact_swizzle,
+            self.swap_ab,
         )
 
         # Unused (never traced) when b_packed is off; pass the expanded layout
@@ -1962,7 +1963,9 @@ class DenseGemmKernel:
             directC_mnl.shape[1] + self.tile_shape_mnk[1] - 1
         ) // self.tile_shape_mnk[1]
         has_phantom_n_tiles = (
-            not self.single_work_tile_per_cta
+            not self.swap_ab
+            and isinstance(num_ctas_n, int)
+            and not self.single_work_tile_per_cta
             and not self.direct_one_m_tile_scheduler
             and tile_sched_params.swizzle_size > 1
             and num_ctas_n % tile_sched_params.swizzle_size != 0
@@ -4895,9 +4898,12 @@ class DenseGemmKernel:
                             # bound; unit scales keep the zero-filled tile inert.
                             if cutlass.const_expr(
                                 tile_sched_params.swizzle_size > 1
-                                and ((directB_nkl.shape[0] + 127) // 128)
-                                % tile_sched_params.swizzle_size
-                                != 0
+                                and (
+                                    not isinstance(directB_nkl.shape[0], int)
+                                    or ((directB_nkl.shape[0] + 127) // 128)
+                                    % tile_sched_params.swizzle_size
+                                    != 0
+                                )
                             ):
                                 sfb_pair = Uint32(0x7F7F)
                                 if sfb_tile < Int32(
@@ -5455,25 +5461,30 @@ class DenseGemmKernel:
         native_nvfp4: bool = False,
         swizzle_cap: int = 16,
         exact_swizzle: bool = True,
+        swap_ab: bool = False,
     ) -> tuple:
         c_shape = cute.slice_(tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
         num_ctas_mnl = gc[(0, (None, None, None))].shape
         cluster_shape_mnl = (1, 1, 1)
+        static_ctas_n = isinstance(num_ctas_mnl[1], int) and not swap_ab
         swizzle_size = (
             16
-            if tile_shape_mnk == (128, 128, 64)
+            if static_ctas_n
+            and tile_shape_mnk == (128, 128, 64)
             and (not large_m_unroll or (mxfp8 and preserve_raster))
             else 1
         )
-        if mxfp8 and swizzle_size == 16:
+        if static_ctas_n and mxfp8 and swizzle_size == 16:
             if exact_swizzle:
                 swizzle_size = _largest_pow2_divisor(num_ctas_mnl[1], swizzle_cap)
             elif num_ctas_mnl[1] % 16 == 8:
                 swizzle_size = 8
         if cutlass.const_expr(
-            native_nvfp4
+            static_ctas_n
+            and native_nvfp4
             and tile_shape_mnk in ((128, 128, 128), (128, 128, 256))
+            and isinstance(c.shape[1], int)
             and c.shape[1] % 1024 == 0
         ):
             swizzle_size = 8

@@ -1568,6 +1568,7 @@ class Prefill128x256Mxfp8Kernel:
             quant_subgroup = Int32(tidx // 4)
             lane_in_warp = Int32(tidx % 32)
             pair_partner_lane = (lane_in_warp & Int32(~7)) + Int32(4)
+            local_quant_chunks = Int32(directC_mnl.shape[1] // 32)
             total_quant_chunks = Int32(quantC_values.shape[1] // 32)
             quant_k_tiles = (total_quant_chunks + Int32(3)) // Int32(4)
             saved_sf_lo = cute.make_rmem_tensor((quant_iters,), Uint32)
@@ -1725,11 +1726,13 @@ class Prefill128x256Mxfp8Kernel:
                         quant_payload = (
                             Uint64(quant_payload_hi) << Uint64(32)
                         ) | Uint64(quant_payload_lo)
-                        quant_global_chunk = (
-                            tile_l * Int32(directC_mnl.shape[1] // 32)
-                            + tile_n * Int32(self.TILE_N // 32)
+                        quant_local_chunk = (
+                            tile_n * Int32(self.TILE_N // 32)
                             + Int32(epi_n * quant_chunks_per_epi)
                             + quant_chunk
+                        )
+                        quant_global_chunk = (
+                            tile_l * local_quant_chunks + quant_local_chunk
                         )
                         quant_global_col = (
                             quant_global_chunk * Int32(32) + quant_lane * Int32(8)
@@ -1754,6 +1757,7 @@ class Prefill128x256Mxfp8Kernel:
                             packed_sf32 = saved_sf_lo[quant_iter] | (
                                 sf_pair16 << Uint32(16)
                             )
+                            local_chunk_base4 = quant_local_chunk - Int32(2)
                             chunk_base4 = quant_global_chunk - Int32(2)
                             if (
                                 (quant_lane == Int32(0))
@@ -1767,8 +1771,10 @@ class Prefill128x256Mxfp8Kernel:
                                     if row_in_bounds
                                     else Uint32(0x7F7F7F7F)
                                 )
-                                if (chunk_base4 & Int32(3)) == Int32(0) and (
-                                    chunk_base4 + Int32(3) < total_quant_chunks
+                                if (
+                                    (local_chunk_base4 + Int32(3) < local_quant_chunks)
+                                    and (chunk_base4 & Int32(3)) == Int32(0)
+                                    and (chunk_base4 + Int32(3) < total_quant_chunks)
                                 ):
                                     if cutlass.const_expr(
                                         self.quantize_c_write_scale_rows
@@ -1816,10 +1822,17 @@ class Prefill128x256Mxfp8Kernel:
                                         mma_sf32,
                                     )
                                 else:
-                                    # Partial tail (< 4 chunks remaining) fallback byte stores.
+                                    # Partial tail (< 4 chunks remaining) or unaligned batch
+                                    # boundary fallback byte stores, strictly bounded to the
+                                    # current batch's local N-chunks so L > 1, N % 256 != 0
+                                    # never overwrites batch tile_l + 1.
                                     for bi in cutlass.range_constexpr(4):
+                                        local_c_idx = local_chunk_base4 + Int32(bi)
                                         c_idx = chunk_base4 + Int32(bi)
-                                        if c_idx < total_quant_chunks:
+                                        if (
+                                            local_c_idx < local_quant_chunks
+                                            and c_idx < total_quant_chunks
+                                        ):
                                             sb_i = Uint8(
                                                 (mma_sf32 >> Uint32(bi * 8))
                                                 & Uint32(0xFF)

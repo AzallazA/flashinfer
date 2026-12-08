@@ -627,10 +627,20 @@ class _CompressedSparseMlaPrograms:
 def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
     del config_payload
     from b12x.attention._shared.mla.merge import (
+        _mla_merge_c1_fast_enabled,
+        _mla_merge_split_d_enabled,
         _mla_reg_merge_large_m_max_chunks,
         _mla_reg_merge_large_m_min_m,
         _mla_reg_merge_max_chunks,
     )
+
+    def _env_flag(name: str, default: str) -> bool:
+        return os.environ.get(name, default).strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
 
     base = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
@@ -638,24 +648,24 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
         sm120_consumer_pdl_enabled(
             ordinal, env_var="B12X_MLA_PREFILL_PDL", default=True
         ),
-        os.environ.get("B12X_MLA_PREFILL_SWA32_PIPE", "0")
-        not in ("0", "false", "False", "off"),
+        _env_flag("B12X_MLA_PREFILL_SWA32_PIPE", "0"),
+        _env_flag("B12X_MLA_PREFILL_SWA_PIPE", "1"),
+        _env_flag("B12X_MLA_PREFILL_CONTIG_PV", "1"),
+        _env_flag("B12X_MLA_FAST_MAP_INDEXED", "1"),
         _mla_reg_merge_max_chunks(),
         _mla_reg_merge_large_m_min_m(),
         _mla_reg_merge_large_m_max_chunks(),
+        _mla_merge_split_d_enabled(),
+        _mla_merge_c1_fast_enabled(),
     )
-    if dict(query_payload).get("mode") == "prefill":
+    mode = dict(query_payload).get("mode")
+    if mode in ("prefill", "extend", "verify", "draft_extend"):
         return base + (
             (
                 "w309_mla",
-                os.environ.get("B12X_MLA_PREFILL_PREDEQ_PV", "1")
-                not in ("0", "false", "False", "off"),
-                os.environ.get("B12X_MLA_PREFILL_DIRECT_S7", "1")
-                not in ("0", "false", "False", "off"),
-                os.environ.get("B12X_MLA_PREFILL_BALANCED_S0", "1")
-                not in ("0", "false", "False", "off"),
-                os.environ.get("B12X_MLA_FAST_MAP_INDEXED", "1")
-                not in ("0", "false", "False", "off"),
+                _env_flag("B12X_MLA_PREFILL_PREDEQ_PV", "1"),
+                _env_flag("B12X_MLA_PREFILL_DIRECT_S7", "1"),
+                _env_flag("B12X_MLA_PREFILL_BALANCED_S0", "1"),
             ),
         )
     return base

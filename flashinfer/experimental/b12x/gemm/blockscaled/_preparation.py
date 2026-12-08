@@ -11,6 +11,7 @@ import b12x._lib.dense_gemm.preparation as _module__lib_dense_gemm_preparation
 from b12x._lib.quant.block_codec import BLOCK_CODECS, IQ2_CODECS, block_codec
 
 from dataclasses import dataclass, replace
+import os
 from types import MappingProxyType
 
 import torch
@@ -123,10 +124,21 @@ def _packed_pdl_key(
         sm_count,
         capability,
     )
+    from b12x._lib.dense_gemm.config import (
+        _dense_gemm_exact_swizzle_enabled,
+        _dense_gemm_oob_tile_skip_enabled,
+    )
+
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL"),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL"),
         sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
+        os.environ.get("B12X_NVFP4_TC_GEMV_N128", "1").strip().lower(),
+        os.environ.get("B12X_SWIGLU_MXFP8_THREADS", "").strip(),
+        _dense_gemm_exact_swizzle_enabled(),
+        _dense_gemm_oob_tile_skip_enabled(),
+        os.environ.get("B12X_GEMM_MXFP8_128X256", "1").strip().lower(),
+        os.environ.get("B12X_MXFP8_PREFILL128X256_QUANTIZE_C", "1").strip().lower(),
     )
 
 

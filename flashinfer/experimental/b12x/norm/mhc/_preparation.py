@@ -316,7 +316,19 @@ def _prefill_fuse_proj_enabled(query, native) -> bool:
 
 def _mhc_compile_context_key(query_payload, config_payload, native_payload, ordinal):
     del query_payload, config_payload, native_payload, ordinal
-    return ()
+    from . import _fused_tf32
+
+    return (
+        _fused_tf32.mhc_fused_fast_mma_enabled(),
+        _fused_tf32.mhc_finalize_mxfp8_enabled(),
+        os.environ.get("B12X_MHC_FUSED_PDL", "").strip().lower(),
+        os.environ.get("B12X_MHC_POSTY_EARLY_PDL", "").strip().lower(),
+        os.environ.get("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", "").strip(),
+        os.environ.get("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", "").strip(),
+        os.environ.get("B12X_MHC_RO_M8_K_STEPS", "").strip(),
+        os.environ.get("B12X_MHC_RO_K_STEPS", "").strip(),
+        os.environ.get("B12X_MHC_WAVE_ALIGN", "").strip().lower(),
+    )
 
 
 @program_cache(scope="preparation", context_key=_mhc_compile_context_key)
@@ -391,6 +403,46 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 lagged=query.lagged_mix,
                 **_fused_numerics(query),
             )
+            if (
+                _fused_tf32.mhc_finalize_mxfp8_enabled()
+                and query.lagged_mix
+                and query.has_norm_weight
+                and int(query.hidden_size) % 128 == 0
+                and query.operation in ("pre", "post_pre")
+                and int(config.projection_k_splits) < int(query.hidden_size) // 32
+            ):
+                m_fake = int(out.shape[0])
+                h_fake = int(query.hidden_size)
+                scale_mma_bytes = ((m_fake + 127) // 128) * (h_fake // 128) * 512
+                fp8_values = torch.empty(
+                    (m_fake, h_fake), dtype=torch.float8_e4m3fn, device=out.device
+                )
+                fp8_scale_mma = torch.empty(
+                    (scale_mma_bytes,), dtype=torch.uint8, device=out.device
+                )
+                for wb in (False, True):
+                    for ma in (0.0, 1e-4):
+                        prog_key = f"finalize_mxfp8_b{int(wb)}_m{int(ma > 0.0)}"
+                        programs[prog_key] = _fused_tf32.finalize_mxfp8(
+                            residual=out,
+                            partials=partials,
+                            scale=scale,
+                            bias=bias,
+                            y=y,
+                            post=prev_post,
+                            comb=prev_comb,
+                            norm_weight=norm,
+                            pre_out=mix,
+                            fp8_values=fp8_values,
+                            fp8_scale_mma=fp8_scale_mma,
+                            rms_eps=query.rms_eps,
+                            hc_eps=query.hc_eps,
+                            norm_eps=query.norm_eps,
+                            sinkhorn_iters=query.sinkhorn_iters,
+                            k_splits=config.projection_k_splits,
+                            write_bf16=wb,
+                            min_amax=ma,
+                        )
             return programs
 
         def post_pre_programs(pre_mix=None, y=None):
@@ -758,7 +810,7 @@ def _launchers(query, config, native, programs):
     if native.route == "tf32_fused":
         from . import _fused_tf32
 
-        return {
+        launchers = {
             "partial": attach_programs(
                 partial(
                     _fused_tf32.partial,
@@ -782,6 +834,10 @@ def _launchers(query, config, native, programs):
                 programs,
             ),
         }
+        for key, prog in programs.items():
+            if key.startswith("finalize_mxfp8_"):
+                launchers[key] = prog
+        return launchers
     if query.operation == "post":
         return {
             "post": attach_programs(

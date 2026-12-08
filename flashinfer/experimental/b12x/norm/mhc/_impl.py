@@ -59,6 +59,7 @@ def supports_fused_finalize_mxfp8(state: "_MhcState") -> bool:
         and bool(q.has_norm_weight)
         and int(q.hidden_size) % 128 == 0
         and q.operation in ("pre", "post_pre")
+        and int(state.config.projection_k_splits) < int(q.hidden_size) // 32
     )
 
 
@@ -149,18 +150,23 @@ def _run_finalize_or_mxfp8(
 
         assert norm_weight is not None and fp8_scale_mma is not None
         ordinal = int(residual.device.index or 0)
-        prepared_mxfp8 = _fused_tf32.lookup_prepared_finalize_mxfp8(
-            ordinal=ordinal,
-            hidden=int(_state.query.hidden_size),
-            norm_dtype=norm_weight.dtype,
-            rms_eps=float(_state.query.rms_eps),
-            hc_eps=float(_state.query.hc_eps),
-            norm_eps=float(_state.query.norm_eps),
-            sinkhorn_iters=int(_state.query.sinkhorn_iters),
-            k_splits=int(_state.config.projection_k_splits),
-            write_bf16=bool(write_bf16),
-            min_amax=float(min_amax),
+        mxfp8_key = (
+            f"finalize_mxfp8_b{int(bool(write_bf16))}_m{int(float(min_amax) > 0.0)}"
         )
+        prepared_mxfp8 = _state.launchers.get(mxfp8_key)
+        if prepared_mxfp8 is None:
+            prepared_mxfp8 = _fused_tf32.lookup_prepared_finalize_mxfp8(
+                ordinal=ordinal,
+                hidden=int(_state.query.hidden_size),
+                norm_dtype=norm_weight.dtype,
+                rms_eps=float(_state.query.rms_eps),
+                hc_eps=float(_state.query.hc_eps),
+                norm_eps=float(_state.query.norm_eps),
+                sinkhorn_iters=int(_state.query.sinkhorn_iters),
+                k_splits=int(_state.config.projection_k_splits),
+                write_bf16=bool(write_bf16),
+                min_amax=float(min_amax),
+            )
         _fused_tf32.finalize_mxfp8(
             residual=residual,
             partials=partials,
@@ -1735,8 +1741,6 @@ def _b12x_mhc_post_pre_impl(
                     y=y_out[st:en],
                     norm_weight=norm_weight,
                 )
-                if _state.config.backend == "tf32_tma":
-                    partial_kwargs["norm_weight"] = norm_weight
                 _state.launchers["partial"](**partial_kwargs)
                 _run_finalize_or_mxfp8(
                     _state,
@@ -1775,8 +1779,6 @@ def _b12x_mhc_post_pre_impl(
                 y=y_out,
                 norm_weight=norm_weight,
             )
-            if _state.config.backend == "tf32_tma":
-                partial_kwargs["norm_weight"] = norm_weight
             _state.launchers["partial"](**partial_kwargs)
             _run_finalize_or_mxfp8(
                 _state,

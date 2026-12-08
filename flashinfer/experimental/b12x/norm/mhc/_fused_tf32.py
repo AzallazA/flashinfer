@@ -22,6 +22,7 @@ from b12x._lib.compile_plan import (
     load_programs,
 )
 from b12x._lib.compiler import DimKey, KernelCompileSpec, run_compiled, tensor_key
+from b12x._lib.program_cache import register_program_cache
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.conversion import (
     cvt_f32x4_to_e4m3x4,
@@ -3918,6 +3919,7 @@ def finalize(
 
 
 _PREPARED_FINALIZE_MXFP8: dict = {}
+register_program_cache(_PREPARED_FINALIZE_MXFP8)
 
 
 def _finalize_mxfp8_registry_key(

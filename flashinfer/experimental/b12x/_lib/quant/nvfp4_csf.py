@@ -1255,13 +1255,12 @@ class Nvfp4CsfDecoder:
             else self.programs
         )
         resolved_cta_cap = cta_cap
-        if resolved_cta_cap is not None:
-            env_cap = os.getenv("B12X_NVFP4_CSF_CTA_CAP", "").strip()
-            if env_cap:
-                try:
-                    resolved_cta_cap = max(0, int(env_cap))
-                except ValueError:
-                    pass
+        env_cap = os.getenv("B12X_NVFP4_CSF_CTA_CAP", "").strip()
+        if env_cap:
+            try:
+                resolved_cta_cap = max(0, int(env_cap))
+            except ValueError:
+                pass
         ids = self.active if active is None else active
         decode_nvfp4_csf_pair(
             self.first,

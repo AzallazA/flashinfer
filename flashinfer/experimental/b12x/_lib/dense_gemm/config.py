@@ -110,7 +110,7 @@ def _dense_gemm_oob_tile_skip_enabled() -> bool:
 
 def _largest_pow2_divisor(n: int, cap: int) -> int:
     """Largest power-of-2 divisor of ``n`` not exceeding ``cap`` (minimum 1)."""
-    if n <= 0 or cap <= 1:
+    if not isinstance(n, int) or n <= 0 or cap <= 1:
         return 1
     swiz = cap
     while swiz > 1 and n % swiz != 0:

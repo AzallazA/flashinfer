@@ -225,7 +225,7 @@ def _env_q14_enabled() -> bool:
 def _race_wide_qtile_enabled() -> bool:
     """Return True when wide prefill (rows >= 3072) autotuning races q_tile=12..14 (512t).
 
-    Guarded by ``B12X_DSA_INDEXER_RACE_WIDE_QTILE`` (default ``"1"``).
+    Guarded by ``B12X_DSA_INDEXER_RACE_WIDE_QTILE`` (default ``"0"``).
     """
     return os.environ.get(
         "B12X_DSA_INDEXER_RACE_WIDE_QTILE", "0"

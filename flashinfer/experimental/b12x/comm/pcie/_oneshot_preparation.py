@@ -342,7 +342,9 @@ def query_from_metadata(
                     "dynamic live_rows trimming requires staged >=2D plain oneshot storage "
                     "with 16-byte row alignment"
                 )
-        launcher = _plain_launcher_metadata(backend, native, tensor)
+        launcher = _plain_launcher_metadata(
+            backend, native, tensor, has_live_rows=has_live_rows
+        )
         if has_addend:
             launcher["has_addend"] = True
         if has_live_rows:
@@ -588,7 +590,19 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
     )
 
 
-@program_cache(scope="preparation")
+def _oneshot_compile_context_key(query_payload, ordinal):
+    del query_payload, ordinal
+    return (
+        os.environ.get("B12X_PCIE_ONESHOT_WAIT_NANOSLEEP_NS", "").strip(),
+        os.environ.get("B12X_PCIE_ONESHOT_PDL", "").strip().lower(),
+        os.environ.get("B12X_PCIE_ONESHOT_X8_RANK", "").strip().lower(),
+        os.environ.get("B12X_PCIE_TRIMMED_WIDE_GX", "").strip(),
+        os.environ.get("B12X_PCIE_ONESHOT_BLOCK_LIMIT", "").strip(),
+        os.environ.get("B12X_PCIE_ONESHOT_WIDE_EXEMPT_PACKS", "").strip(),
+    )
+
+
+@program_cache(scope="preparation", context_key=_oneshot_compile_context_key)
 def compile_oneshot_surface(query_payload, ordinal):
     """Compile all fixed slot variants represented by metadata only."""
     payload = dict(query_payload)

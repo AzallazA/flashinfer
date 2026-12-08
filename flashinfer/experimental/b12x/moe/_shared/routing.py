@@ -1007,13 +1007,14 @@ def _can_use_cute_route_topk(
     correction_bias: torch.Tensor | None,
     image_correction_bias: torch.Tensor | None,
     image_mask: torch.Tensor | None,
+    check_min_tokens: bool = True,
 ) -> bool:
     if not isinstance(router_logits, torch.Tensor):
         return False
     if (
         num_experts != _CUTE_ROUTE_EXPERTS
         or top_k != _CUTE_ROUTE_TOP_K
-        or num_tokens < _CUTE_ROUTE_MIN_TOKENS
+        or (check_min_tokens and num_tokens < _CUTE_ROUTE_MIN_TOKENS)
     ):
         return False
     if router_logits.dtype not in (torch.bfloat16, torch.float32):
@@ -1400,6 +1401,7 @@ def route_topk(
             correction_bias=correction_bias,
             image_correction_bias=image_correction_bias,
             image_mask=image_mask,
+            check_min_tokens=False,
         ):
             ordinal = router_logits.device.index
             if ordinal is None:

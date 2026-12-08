@@ -911,7 +911,7 @@ class NVFP4MultiRowTCGemvKernel:
             and ((self.n * self.k // 2) >= (16 << 20))
         )
         self.pipeline_x = (
-            (use_s41 and self.n_warp_mode and 3 <= self.max_m_tiles <= 12)
+            False
             if pipeline_x is None
             else bool(pipeline_x)
         )

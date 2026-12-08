@@ -1142,6 +1142,8 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_straggler_balance_enabled,
     )
 
+    from ._mxfp4_tuning import _env_prefill_q_tile, _race_wide_qtile_enabled
+
     max_q_rows = int(dict(query_payload).get("max_q_rows", 0))
     is_prefill_mq = max_q_rows >= 16
     base = (
@@ -1158,35 +1160,34 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_mq_hoist_qs_enabled(),
         dsa_fused_indexer_compact_smem_enabled(),
         dsa_small_group_long_ctx_uncap_enabled(),
-    )
-    w3010_decode = (
-        (
-            (
-                "w3010_decode",
-                dsa_decode_port_w309_enabled(),
-                dsa_mq_cut_f32_enabled(),
-                dsa_mq_carry5b_enabled(),
-                dsa_hier_port_w309_enabled(),
-                dsa_hier_merge_p1_splits_m8(),
-            ),
-        )
-        if max_q_rows < 128
-        else ()
+        _env_prefill_q_tile(),
+        _race_wide_qtile_enabled(),
+        os.environ.get("B12X_DSA_INDEXER_Q14", "0").strip().lower(),
+        os.environ.get("B12X_DSA_INDEXER_Q12", "0").strip().lower(),
+        os.environ.get("B12X_DSA_MXFP4_SM_COUNT", "").strip(),
+        dsa_decode_port_w309_enabled(),
+        dsa_hier_port_w309_enabled(),
+        dsa_hier_merge_p1_splits_m8(),
     )
     if is_prefill_mq:
-        extra = (("w308_mq", dsa_mq_pack4b_enabled()),)
-        if max_q_rows >= 128:
-            extra = extra + (
-                (
-                    "w309_mq",
-                    dsa_mq_cut_f32_enabled(),
-                    dsa_mq_carry5b_enabled(),
-                    dsa_mq_exact_2wave_enabled(),
-                    dsa_mq_const_evict_enabled(),
-                ),
-            )
-        return base + extra + w3010_decode
-    return base + w3010_decode
+        extra = (
+            ("w308_mq", dsa_mq_pack4b_enabled()),
+            (
+                "w309_mq",
+                dsa_mq_cut_f32_enabled(),
+                dsa_mq_carry5b_enabled(),
+                dsa_mq_exact_2wave_enabled(),
+                dsa_mq_const_evict_enabled(),
+            ),
+        )
+        return base + extra
+    return base + (
+        (
+            "w3010_decode",
+            dsa_mq_cut_f32_enabled(),
+            dsa_mq_carry5b_enabled(),
+        ),
+    )
 
 
 @program_cache(scope="preparation", context_key=_fused_mxfp4_env_key)

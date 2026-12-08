@@ -1387,6 +1387,7 @@ def _fused_moe_env_key(query_payload, config_payload, ordinal):
     from b12x.moe._shared.kernels.w4a8_phase1 import (
         w4a8_k128_bid_enabled,
         w4a8_l2_multitile_enabled,
+        w4a8_ldmatrix_fused_mma_enabled,
         w4a8_mma_side_effects_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_group_n,
@@ -1405,6 +1406,8 @@ def _fused_moe_env_key(query_payload, config_payload, ordinal):
         w4a8_n256_tma_enabled(),
         w4a8_pdl_enabled(ordinal),
         w4a8_l2_multitile_enabled(),
+        w4a8_ldmatrix_fused_mma_enabled(),
+        w4a8_ldsm_warp_fence_enabled(),
         w4a8_p1_group_n(),
         w4a8_p2_group_n(),
         _impl.moe_asym_csf_phase2_enabled(),
@@ -1420,7 +1423,6 @@ def _fused_moe_env_key(query_payload, config_payload, ordinal):
             extra = extra + (
                 (
                     "w309_w4a8",
-                    w4a8_ldsm_warp_fence_enabled(),
                     w4a8_tma_intermediate_enabled(),
                     w4a8_k128_bid_enabled(),
                     csf_inline_branchless_enabled(),

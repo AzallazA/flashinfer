@@ -4059,6 +4059,8 @@ class PreparationJob:
             return None
 
         playoff_stopped = False
+        playoff_error = None
+        root_exception = None
         winners_payload = {}
         if is_root:
             saved_active_request = self._active_request
@@ -4119,16 +4121,30 @@ class PreparationJob:
                     self._active_request = obligation.request
                     self._phase = "shard playoff"
                     trials = []
+                    compiled_finalists = []
                     try:
                         for cand_idx, _ in finalists:
                             if self.session._stop.is_set():
                                 playoff_stopped = True
                                 break
                             _, config = obligation.candidates[cand_idx]
-                            yield from self._compile(obligation, config, required=True)
+                            try:
+                                yield from self._compile(
+                                    obligation, config, required=False
+                                )
+                            except Exception as error:
+                                logger.warning(
+                                    "Shard playoff skipped %s candidate %d compile on rank %d: %s",
+                                    obligation.request.name,
+                                    cand_idx,
+                                    root_rank,
+                                    error,
+                                )
+                                continue
+                            compiled_finalists.append(cand_idx)
                         if playoff_stopped:
                             break
-                        for cand_idx, _ in finalists:
+                        for cand_idx in compiled_finalists:
                             if self.session._stop.is_set():
                                 playoff_stopped = True
                                 break
@@ -4137,7 +4153,7 @@ class PreparationJob:
                                 trial = yield from self._trial(
                                     obligation, cand_idx, assignment, config
                                 )
-                            except _CandidateLaunchRejected as error:
+                            except (_CandidateLaunchRejected, RuntimeError, LookupError) as error:
                                 logger.warning(
                                     "Shard playoff skipped %s candidate %d on rank %d: %s",
                                     obligation.request.name,
@@ -4214,12 +4230,20 @@ class PreparationJob:
                         _close_all(closers)
                         self._program_cache.clear()
                         evict_unretained(())
+            except Exception as error:
+                root_exception = error
+                playoff_error = f"{type(error).__name__}: {error}"
             finally:
                 self._active_request = saved_active_request
                 self._candidates_prepared = saved_candidates_prepared
 
         result_payload = (
-            {"root": True, "stopped": playoff_stopped, "winners": winners_payload}
+            {
+                "root": True,
+                "stopped": playoff_stopped,
+                "error": playoff_error,
+                "winners": winners_payload,
+            }
             if is_root
             else {}
         )
@@ -4227,12 +4251,18 @@ class PreparationJob:
         broadcast = yield CollectiveTuningRequirement(
             batch_key, ranks, "playoff_result", result_payload
         )
+        if root_exception is not None:
+            raise root_exception
         root_result = next(
             (peer.payload for peer in broadcast if peer.payload.get("root")),
             None,
         )
         if root_result is None:
             raise ValueError("shard playoff broadcast missing root result payload")
+        if root_result.get("error"):
+            raise RuntimeError(
+                f"shard playoff failed on rank {root_rank}: {root_result['error']}"
+            )
         if root_result.get("stopped"):
             return None
         winners = root_result["winners"]

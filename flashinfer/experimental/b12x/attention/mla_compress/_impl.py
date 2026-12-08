@@ -17,138 +17,18 @@ def _mla_compress_skip_commit_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
-class _CompiledCompressPair:
-    """Carries both full (kernel+commit) and kernel-only (no-commit) compiled programs."""
-
-    def __init__(self, full, no_commit):
-        from b12x._lib.compile_plan import program_keys
-
-        self.full = full
-        self.no_commit = no_commit
-        self.__b12x_dependencies__ = (full, no_commit)
-        self.__b12x_programs__ = program_keys(self.__b12x_dependencies__)
-
-    def resolve(self) -> None:
-        from b12x._lib.compile_plan import DeferredCuTeKernel, load_programs
-
-        load_programs(self)
-        if isinstance(self.full, DeferredCuTeKernel):
-            self.full = self.full._load()
-        if isinstance(self.no_commit, DeferredCuTeKernel):
-            self.no_commit = self.no_commit._load()
-        self.__b12x_dependencies__ = (self.full, self.no_commit)
-
-    def __call__(self, *args, **kwargs):
-        from b12x._lib.compiler import run_compiled
-
-        return run_compiled(self.full, args)
-
-
 try:
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-    from b12x._lib.program_cache import program_cache as _program_cache
-    from . import _cute as _mla_compress_cute
+    from ._cute import (
+        _CompiledCompressPair,
+        _compile_compress_no_commit,
+    )
 except ImportError:  # pragma: no cover - CPU-only environments without cutlass DSL
     _HAS_CUTE_NO_COMMIT = False
+
+    class _CompiledCompressPair:  # type: ignore[no-redef]
+        pass
 else:
     _HAS_CUTE_NO_COMMIT = True
-
-    class _CompressNoCommit(_mla_compress_cute._Compress):
-        """Ratio-2 CSA compressor launcher executing Compress::kernel without Compress::commit."""
-
-        @cute.jit
-        def __call__(
-            self,
-            values: cute.Pointer,
-            gates: cute.Pointer,
-            weight: cute.Pointer,
-            starts: cute.Pointer,
-            positions: cute.Pointer,
-            state_ids: cute.Pointer,
-            slots: cute.Pointer,
-            counts: cute.Pointer,
-            pending_values: cute.Pointer,
-            pending_gates: cute.Pointer,
-            pending_position: cute.Pointer,
-            out: cute.Pointer,
-            emitted: cute.Pointer,
-            emitted_slots: cute.Pointer,
-            stream: cuda.CUstream,
-        ):
-            self.kernel(
-                values,
-                gates,
-                weight,
-                starts,
-                positions,
-                state_ids,
-                slots,
-                counts,
-                pending_values,
-                pending_gates,
-                pending_position,
-                out,
-                emitted,
-                emitted_slots,
-            ).launch(grid=(self.max_tokens, 1, 1), block=(128, 1, 1), stream=stream)
-
-    @_program_cache
-    def _compile_compress_no_commit(
-        ratio, max_tokens, max_requests, max_states, device_index
-    ):
-        from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute
-        from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-        from b12x._lib.utils.device import current_cuda_stream
-        from b12x._lib.utils.pointers import make_ptr
-
-        key = (ratio, max_tokens, max_requests, max_states)
-        entry = _CompressNoCommit(ratio, max_tokens, max_requests, max_states)
-        raise_if_kernel_resolution_frozen(
-            "cute.compile", target=entry, cache_key=("no_commit", *key)
-        )
-        types = list(_mla_compress_cute._DTYPES)
-        if ratio == 1:
-            types[0] = cutlass.BFloat16
-        fake = tuple(
-            make_ptr(
-                dtype, 16, cute.AddressSpace.gmem, assumed_align=max(1, dtype.width // 8)
-            )
-            for dtype in types
-        )
-        with torch.cuda.device(device_index):
-            return compile_cute(
-                entry,
-                *fake,
-                current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key(
-                    "attention.mla_compress.cute_no_commit", 1, key
-                ),
-            )
-
-    def _install_no_commit_compile_hook() -> None:
-        current = _mla_compress_cute.compile_compress
-        if getattr(current, "_b12x_wraps_no_commit", False):
-            return
-        original = current
-
-        def _compile_compress_with_no_commit(
-            ratio, max_tokens, max_requests, max_states, device_index
-        ):
-            full = original(ratio, max_tokens, max_requests, max_states, device_index)
-            if ratio != 2:
-                return full
-            no_commit = _compile_compress_no_commit(
-                ratio, max_tokens, max_requests, max_states, device_index
-            )
-            return _CompiledCompressPair(full, no_commit)
-
-        _compile_compress_with_no_commit._b12x_wraps_no_commit = True
-        _compile_compress_with_no_commit._b12x_original = original
-        _mla_compress_cute.compile_compress = _compile_compress_with_no_commit
-
-    _install_no_commit_compile_hook()
 
 
 def _device(device):
@@ -207,6 +87,10 @@ class _State:
         """Private launch hook used by mandatory preparation callbacks."""
         if binding._state is not self:
             raise ValueError("MLA compression binding belongs to another state")
+        if skip_commit and self.caps.ratio != 2:
+            raise ValueError(
+                f"MLA compression skip_commit requires ratio=2, got ratio={self.caps.ratio}"
+            )
         use_skip_commit = (
             bool(skip_commit)
             and self.caps.ratio == 2

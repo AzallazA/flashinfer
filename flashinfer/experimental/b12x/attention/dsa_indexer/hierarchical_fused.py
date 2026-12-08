@@ -3010,11 +3010,18 @@ class MultiQueryHierarchicalMXFP4:
                                         _smem_st_i32(
                                             scalars_addr, Int32(4) + ql, new_cnt
                                         )
-                                        _smem_st_i32(
-                                            scalars_addr,
-                                            Int32(4 + self.q_tile) + ql,
-                                            Int32(new_cut),
-                                        )
+                                        if cutlass.const_expr(self.cut_f32):
+                                            _smem_st_u32(
+                                                scalars_addr,
+                                                Int32(4 + self.q_tile) + ql,
+                                                _ordered_cut_to_f32_bits(new_cut),
+                                            )
+                                        else:
+                                            _smem_st_i32(
+                                                scalars_addr,
+                                                Int32(4 + self.q_tile) + ql,
+                                                Int32(new_cut),
+                                            )
                                     cute.arch.sync_threads()
                             cute.arch.sync_threads()
                         trim_slot = next_trim_slot
