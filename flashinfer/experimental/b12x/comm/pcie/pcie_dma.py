@@ -66,7 +66,6 @@ PCIE_DMA_SUPPORTS_PHASE_LOCK = True
 PCIE_DMA_SUPPORTS_RS_AG_SLOTS = True
 PCIE_DMA_A2A_SUPPORTS_MEMOP = True
 PCIE_DMA_A2A_SUPPORTS_SM_LOCAL_COPY = True
-PCIE_DMA_A2A_SUPPORTS_ZERO_SM = True
 _AG_SINGLE_PIECE_MAX_BYTES = 3 << 20
 
 
@@ -307,32 +306,6 @@ def _env_ag_phase_lock() -> bool:
     if raw in ("0", "false", "off", "no"):
         return False
     raise ValueError(f"unrecognized B12X_PCIE_DMA_AG_PHASE_LOCK value: {raw!r}")
-
-
-def _env_rs_phase_lock() -> bool:
-    """Return True when TP3 1-hop reduce_scatter phase-locks sub-rounds (opt-in; Gate 2 showed +32 us)."""
-    raw = os.getenv("B12X_PCIE_DMA_RS_PHASE_LOCK", "0").strip().lower()
-    if raw in ("1", "true", "on", "yes"):
-        return True
-    if raw in ("0", "false", "off", "no"):
-        return False
-    raise ValueError(f"unrecognized B12X_PCIE_DMA_RS_PHASE_LOCK value: {raw!r}")
-
-
-def _env_a2a_zero_sm() -> bool:
-    """Return True when all_to_all uses Copy-Engine 1D D2D ``dma_copy`` (0 SMs) instead of SM ``dma_sm_copy``.
-
-    Defaults to off (``B12X_PCIE_A2A_ZERO_SM=0``, PF30.9-1B) because Copy-Engine
-    D2D on ``ck=8`` collides with concurrent Engram Blk0/1 and ``q_b`` P2P
-    ``ck=10`` transfers on PCIe Gen5. Set to ``1`` to explicitly opt in to
-    Copy-Engine 1D D2D ``dma_copy``.
-    """
-    raw = os.getenv("B12X_PCIE_A2A_ZERO_SM", "0").strip().lower()
-    if raw in ("1", "true", "on", "yes"):
-        return True
-    if raw in ("0", "false", "off", "no"):
-        return False
-    raise ValueError(f"unrecognized B12X_PCIE_A2A_ZERO_SM value: {raw!r}")
 
 
 def _normalize_piece_slice(
@@ -666,9 +639,7 @@ class PCIeDmaAllReduce:
         ) and self._fp8 not in ("a2a", "i8_a2a", "mx_a2a")
         self._use_ag_1hop = _env_ag_1hop()
         self._use_rs_1hop = _env_rs_1hop()
-        self._use_a2a_zero_sm = _env_a2a_zero_sm()
         self._use_ag_phase_lock: Optional[bool] = None
-        self._use_rs_phase_lock: Optional[bool] = None
         self._pieces_override = int(os.getenv("B12X_PCIE_DMA_PIECES", "0"))
         self._a2a_chunks_override = int(os.getenv("B12X_PCIE_DMA_A2A_CHUNKS", "0"))
         self.min_bytes = 0
@@ -2471,76 +2442,32 @@ class PCIeDmaAllReduce:
             # Push each peer's shard directly in 1 hop (k=0: +1, k=1: +2) using
             # disjoint permutations per step, reading inp directly with zero
             # store-and-forward wait or intermediate accum_scratch writes.
-            # When TP3 phase-lock is enabled (default ON), each sub-round gates
-            # on destination RX completion so a faster rank cannot race ahead
-            # into 2-to-1 PCIe RX domino incast while dma_add3 on piece p still
-            # overlaps piece p + 1's DMA transfers.
-            use_phase_lock = (
-                _env_rs_phase_lock()
-                if getattr(self, "_use_rs_phase_lock", None) is None
-                else bool(self._use_rs_phase_lock)
-            )
             for p in range(p_start, p_end):
-                if use_phase_lock:
-                    for k in range(steps):
-                        dst_peer = (rank + 1 + k) % world
-                        fslot = slot_1hop(k, p)
-                        ev = copied[k * pieces + p]
-                        with torch.cuda.stream(copy_stream):
+                for k in range(steps):
+                    dst_peer = (rank + 1 + k) % world
+                    fslot = slot_1hop(k, p)
+                    ev = copied[k * pieces + p]
+                    with torch.cuda.stream(copy_stream):
+                        kernels.dma_copy(
+                            recv_scratch_piece(dst_peer, k, p),
+                            in_piece_ptr(dst_peer, p),
+                            piece_bytes,
+                        )
+                        if use_memop:
                             kernels.dma_copy(
-                                recv_scratch_piece(dst_peer, k, p),
-                                in_piece_ptr(dst_peer, p),
-                                piece_bytes,
+                                self._flag_ptr(dst_peer, fslot), const_one, 4
                             )
-                            if use_memop:
-                                kernels.dma_copy(
-                                    self._flag_ptr(dst_peer, fslot), const_one, 4
-                                )
-                            else:
-                                ev.record(copy_stream)
-                        if not use_memop:
-                            with torch.cuda.stream(flag_stream):
-                                flag_stream.wait_event(ev)
-                                kernels.dma_set_flag(
-                                    self._flag_ptr(dst_peer, fslot),
-                                    self._counter_ptr(self._send_counters, fslot),
-                                )
-                        self._wait_flags((fslot,), use_memop)
-                        if (k + 1 < steps) or (p + 1 < p_end):
-                            self._tp3_phase_lock_step(
-                                main=main,
-                                copy_stream=copy_stream,
-                                k=k,
-                                p=p,
-                                use_memop=use_memop,
-                                const_one=const_one,
+                        else:
+                            ev.record(copy_stream)
+                    if not use_memop:
+                        with torch.cuda.stream(flag_stream):
+                            flag_stream.wait_event(ev)
+                            kernels.dma_set_flag(
+                                self._flag_ptr(dst_peer, fslot),
+                                self._counter_ptr(self._send_counters, fslot),
                             )
-                else:
-                    for k in range(steps):
-                        dst_peer = (rank + 1 + k) % world
-                        fslot = slot_1hop(k, p)
-                        ev = copied[k * pieces + p]
-                        with torch.cuda.stream(copy_stream):
-                            kernels.dma_copy(
-                                recv_scratch_piece(dst_peer, k, p),
-                                in_piece_ptr(dst_peer, p),
-                                piece_bytes,
-                            )
-                            if use_memop:
-                                kernels.dma_copy(
-                                    self._flag_ptr(dst_peer, fslot), const_one, 4
-                                )
-                            else:
-                                ev.record(copy_stream)
-                        if not use_memop:
-                            with torch.cuda.stream(flag_stream):
-                                flag_stream.wait_event(ev)
-                                kernels.dma_set_flag(
-                                    self._flag_ptr(dst_peer, fslot),
-                                    self._counter_ptr(self._send_counters, fslot),
-                                )
 
-                    self._wait_flags((slot_1hop(0, p), slot_1hop(1, p)), use_memop)
+                self._wait_flags((slot_1hop(0, p), slot_1hop(1, p)), use_memop)
                 # Reduce in canonical rank order (rank 0, rank 1, rank 2) in FP32
                 # with one final rounding: slot 0 holds (rank - 1) % 3 and slot 1
                 # holds (rank - 2) % 3.
@@ -2724,11 +2651,9 @@ class PCIeDmaAllReduce:
 
         # Entry handshake across every peer prevents overwriting peer scratch
         # slots still being read by a preceding ring collective or replay.
-        # In zero-SM mode (PF30.8-2A, default ON), local/receive placement uses
-        # Copy-Engine 1D D2D dma_copy (0 SMs) so concurrent saturated compute
-        # kernels (e.g. 376-CTA MoE_W4A8) cannot starve AllToAll copies.
-        use_a2a_zero_sm = getattr(self, "_use_a2a_zero_sm", _env_a2a_zero_sm())
-        a2a_local_copy = kernels.dma_copy if use_a2a_zero_sm else kernels.dma_sm_copy
+        # Local/receive placement uses SM dma_sm_copy so Copy-Engine D2D does
+        # not collide with concurrent Engram / q_b PCIe P2P transfers.
+        a2a_local_copy = kernels.dma_sm_copy
         if use_memop:
             kernels.dma_memop_barrier_sys()
             for step in range(steps):

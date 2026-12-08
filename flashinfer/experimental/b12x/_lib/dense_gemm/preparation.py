@@ -1114,9 +1114,6 @@ class _DenseExecutionState:
                 quant_c_values_gpu=values,
                 quant_c_scale_rows_gpu=rows if p.quantize_c_write_scale_rows else None,
                 quant_c_scale_mma_gpu=mma,
-                streamk_workspace_gpu=(
-                    split_k_workspace if p.mma_tiler_mn == (128, 256) else None
-                ),
             )
         split = p.policy.split_k_slices > 1
         atomic = split and p.policy.split_k_atomic_bf16
@@ -1135,9 +1132,6 @@ class _DenseExecutionState:
             c_tensor_gpu=out if temporary is None else temporary.permute(1, 2, 0),
             alpha_tensor_gpu=alpha_value,
             stream_int=stream_int,
-            streamk_workspace_gpu=(
-                split_k_workspace if p.mma_tiler_mn == (128, 256) else None
-            ),
         )
         if temporary is not None:
             self.reduction[(triton.cdiv(m * p.n, 1024), 1, 1)](

@@ -1085,9 +1085,6 @@ def dense_gemm(
             quant_c_values_gpu=quant_c_values,
             quant_c_scale_rows_gpu=quant_c_scale_rows,
             quant_c_scale_mma_gpu=quant_c_scale_mma,
-            streamk_workspace_gpu=(
-                _split_k_workspace if mma_tiler_mn == (128, 256) else None
-            ),
         )
     if residual is not None or rope_cos_sin is not None or rope_dim > 0:
         has_residual = residual is not None
@@ -1322,9 +1319,6 @@ def dense_gemm(
             c_tensor_gpu=c_tensor_gpu,
             alpha_tensor_gpu=alpha,
             stream_int=stream_int,
-            streamk_workspace_gpu=(
-                _split_k_workspace if mma_tiler_mn == (128, 256) else None
-            ),
         )
     else:
         torch.ops.b12x.dense_gemm_launch(

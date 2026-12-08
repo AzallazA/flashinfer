@@ -13,14 +13,10 @@ from .api import (
     _use_sm120_sparse_mla,
     _validate_tensor_storage_bounds,
 )
-from .compressed_config import (
-    compressed_sparse_mla_split_chunks_for_contract,
-)
 from .compressed_reference import (
     COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN,
     COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE,
     COMPRESSED_SPARSE_MLA_HEAD_DIM,
-    compressed_sparse_mla_page_nbytes,
 )
 
 

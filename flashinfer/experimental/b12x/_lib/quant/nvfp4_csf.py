@@ -31,7 +31,6 @@ from b12x._lib.program_cache import program_cache, register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
-from b12x._lib.quant.csf_blocks import csf_allow_shared_exceptions
 from b12x._lib.quant.csf_routing import mapped_expert_id
 
 _LAUNCH_PROGRAMS = {}

@@ -47,7 +47,6 @@ from b12x._lib.intrinsics.mma import tf32_mma_m16n8k8_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits, f32_to_tf32_bits
 from b12x._lib.utils.device import current_cuda_stream
 from ._kernels import (
-    _MHC_PDL,
     _compile_mhc_entry,
     _contract_four,
     _load_mhc_pack as _ld_global_v4_u32_safe,
@@ -80,23 +79,6 @@ def mhc_fused_fast_mma_enabled() -> bool:
         "false",
         "no",
         "off",
-    )
-
-
-def mhc_res_cs_store_enabled() -> bool:
-    """Return True when prefill lagged _FusedPartial uses streaming ``st.global.cs`` for ``res_out`` (PF30.9-4D(a)).
-
-    Guarded by ``B12X_MHC_RES_CS_STORE`` (default ``"0"``). Wave 30.9 v2 SM120
-    cold-L2 profiling with in-place ``res_out == res_in`` showed ``st.global.cs``
-    prematurely evicts dirty in-place residual lines (``+5.1 us`` at ``M=3072``,
-    ``+3.1 us`` at ``M=1408``) and biases hot-L2 autotune toward ``k_splits=40``.
-    Never activates for decode (``steps_per_split == 1``).
-    """
-    return os.getenv("B12X_MHC_RES_CS_STORE", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
     )
 
 
@@ -504,7 +486,6 @@ class _FusedPartial:
         lagged=True,
         g_steps=None,
         fast_mma=None,
-        res_cs_store=None,
     ):
         self.hidden = int(hidden)
         self.pre_only = bool(pre_only)
@@ -529,11 +510,8 @@ class _FusedPartial:
         self.fast_mma = bool(
             eff_fast_mma and self.steps_per_split > 1 and self.tile_m >= 64
         )
-        eff_res_cs = (
-            mhc_res_cs_store_enabled() if res_cs_store is None else bool(res_cs_store)
-        )
-        # Decode (steps_per_split == 1) keeps legacy streaming store unmodified.
-        self.res_cs_store = bool(eff_res_cs) if self.steps_per_split > 1 else True
+        # Decode (steps_per_split == 1) keeps streaming store; prefill keeps normal L2 store.
+        self.res_cs_store = self.steps_per_split == 1
         if g_steps is not None:
             self.g_steps = int(g_steps)
             if self.g_steps not in (1, 2, 4):
@@ -3683,7 +3661,6 @@ def _partial(
     lagged,
     g_steps=None,
     fast_mma=None,
-    res_cs_store=None,
 ):
     return _FusedPartial(
         hidden,
@@ -3694,7 +3671,6 @@ def _partial(
         lagged=lagged,
         g_steps=g_steps,
         fast_mma=fast_mma,
-        res_cs_store=res_cs_store,
     )
 
 
@@ -3818,15 +3794,11 @@ def partial(
     norm_weight=None,
     g_steps=None,
     fast_mma=None,
-    res_cs_store=None,
     _prepared=None,
 ):
     resolved_splits = residual.shape[-1] // 32 if k_splits is None else int(k_splits)
     eff_fast_mma = (
         mhc_fused_fast_mma_enabled() if fast_mma is None else bool(fast_mma)
-    )
-    eff_res_cs_store = (
-        mhc_res_cs_store_enabled() if res_cs_store is None else bool(res_cs_store)
     )
     # Unused tensors in pre_only or non-lagged modes are bound to valid
     # same-dtype placeholders and guarded by const_expr so they are never read.
@@ -3861,7 +3833,6 @@ def partial(
         lagged,
         g_steps=g_steps,
         fast_mma=eff_fast_mma,
-        res_cs_store=eff_res_cs_store,
     )
     legacy_g_steps = (
         4 if (tile_m == 64 and (residual.shape[-1] // 32 // resolved_splits) % 4 == 0) else 1
@@ -3870,8 +3841,6 @@ def partial(
         constants = constants + (("g_steps", int(kernel.g_steps)),)
     if kernel.fast_mma:
         constants = constants + (("fast_mma", 1),)
-    if kernel.steps_per_split > 1 and kernel.res_cs_store:
-        constants = constants + (("res_cs_store_v2", 1),)
     return _launch(
         kernel,
         "norm.mhc.fused_tf32_partial",

@@ -109,12 +109,6 @@ def _configured_lowering(query, config, device):
 def _split_k_elements(p):
     if p.policy.split_k_slices > 1 and not p.policy.split_k_atomic_bf16:
         return p.policy.split_k_slices * p.m * p.n
-    if p.mma_tiler_mn == (128, 256):
-        from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
-        from b12x._lib.dense_gemm.config import _prefill_128x256_streamk_enabled
-
-        if _prefill_128x256_streamk_enabled():
-            return streamk_required_bytes(p.m, p.n, p.l, p.k, p.sm_count) // 4
     return 0
 
 

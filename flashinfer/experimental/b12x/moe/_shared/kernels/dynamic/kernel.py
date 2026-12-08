@@ -19,20 +19,13 @@ from cutlass.cutlass_dsl import Uint64
 from cutlass.cutlass_dsl import Uint8
 from b12x.moe._shared.kernels.w4a8_phase1 import (
     W4A8MaterializedPhase1Kernel,
-    w4a8_a_evict_last_enabled,
-    w4a8_hoist_shifts_enabled,
     w4a8_l2_multitile_enabled,
     w4a8_n256_tma_enabled,
     w4a8_p1_group_n as _w4a8_p1_group_n_default,
-    w4a8_p1_n128_4stage_enabled,
-    w4a8_p1_n128_enabled,
-    w4a8_preload_full_enabled,
-    w4a8_warp_spec_enabled,
 )
 from b12x.moe._shared.kernels.w4a8_phase2 import (
     W4A8MaterializedPhase2Kernel,
     w4a8_p2_group_n as _w4a8_p2_group_n_default,
-    w4a8_p2_l2_multitile_enabled as _w4a8_p2_l2_multitile_default,
 )
 from b12x._lib.dense_gemm.config import _expand_packed_b_stage_smem
 from b12x._lib.dense_gemm.config import _reshape_acc_to_mn
@@ -202,14 +195,8 @@ class MoEDynamicKernelBackend:
         w4a8_n64_tail: bool = False,
         w4a8_n256_tma: bool | None = None,
         w4a8_l2_multitile: bool | None = None,
-        w4a8_hoist_shifts: bool | None = None,
-        w4a8_preload_full: bool | None = None,
-        w4a8_a_evict_last: bool | None = None,
         w4a8_p1_group_n: int | None = None,
         w4a8_p2_group_n: int | None = None,
-        w4a8_p1_n128: bool | None = None,
-        w4a8_p1_n128_4stage: bool | None = None,
-        w4a8_warp_spec: bool | None = None,
         w4a8_pdl: bool = False,
         skip_zero_scatter: bool = False,
         materialized_fc1_cta_budget: int = 2,
@@ -455,31 +442,6 @@ class MoEDynamicKernelBackend:
             if w4a8_l2_multitile is None
             else bool(w4a8_l2_multitile)
         )
-        self.w4a8_hoist_shifts = (
-            w4a8_hoist_shifts_enabled()
-            if w4a8_hoist_shifts is None
-            else bool(w4a8_hoist_shifts)
-        )
-        self.w4a8_preload_full = (
-            w4a8_preload_full_enabled()
-            if w4a8_preload_full is None
-            else bool(w4a8_preload_full)
-        )
-        self.w4a8_a_evict_last = (
-            w4a8_a_evict_last_enabled()
-            if w4a8_a_evict_last is None
-            else bool(w4a8_a_evict_last)
-        )
-        self.w4a8_p1_n128_4stage = (
-            w4a8_p1_n128_4stage_enabled()
-            if w4a8_p1_n128_4stage is None
-            else bool(w4a8_p1_n128_4stage)
-        )
-        self.w4a8_warp_spec = (
-            w4a8_warp_spec_enabled()
-            if w4a8_warp_spec is None
-            else bool(w4a8_warp_spec)
-        )
         self.w4a8_p1_group_n = (
             _w4a8_p1_group_n_default()
             if w4a8_p1_group_n is None
@@ -574,13 +536,6 @@ class MoEDynamicKernelBackend:
             raise ValueError(f"num_topk must be positive, got {num_topk}")
         self.num_topk = int(num_topk)
         self.skip_zero_scatter = bool(skip_zero_scatter)
-        self.w4a8_p1_n128 = bool(
-            (w4a8_p1_n128_enabled() if w4a8_p1_n128 is None else w4a8_p1_n128)
-            and self.w4a8_split_materialized
-            and mma_tiler_mn[0] == 128
-            and not self.w4a8_n64_tail
-            and not self.w4a8_trellis
-        )
         self.w4a8_pdl = bool(
             w4a8_pdl
             and self.w4a8_split_materialized
@@ -630,13 +585,7 @@ class MoEDynamicKernelBackend:
                 n64_tail=self.w4a8_n64_tail,
                 n256_tma_b=self.w4a8_n256_tma,
                 l2_multitile=self.w4a8_l2_multitile,
-                hoist_shifts=self.w4a8_hoist_shifts,
-                preload_full=self.w4a8_preload_full,
-                a_evict_last=self.w4a8_a_evict_last,
                 p1_group_n=self.w4a8_p1_group_n,
-                p1_n128=self.w4a8_p1_n128,
-                p1_n128_4stage=self.w4a8_p1_n128_4stage,
-                warp_spec=self.w4a8_warp_spec,
                 use_pdl=self.w4a8_pdl,
                 trellis_bits=(
                     trellis_bits
@@ -664,8 +613,6 @@ class MoEDynamicKernelBackend:
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
                 n256_tma_b=self.w4a8_n256_tma,
-                l2_multitile=(self.w4a8_l2_multitile and _w4a8_p2_l2_multitile_default()),
-                preload_full=self.w4a8_preload_full,
                 p2_group_n=self.w4a8_p2_group_n,
                 use_pdl=self.w4a8_pdl,
                 trellis_bits=(

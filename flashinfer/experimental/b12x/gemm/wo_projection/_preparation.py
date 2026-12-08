@@ -424,20 +424,12 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 ),
             )
             return MemoryRequirements(scratch=scratch, persistent=())
-        a_lowering, b_lowering = ordinary_states(config, device)
-        base_scratch_state = _materialize_wo_projection_scratch(
+        a_lowering, _b_lowering = ordinary_states(config, device)
+        scratch_state = _materialize_wo_projection_scratch(
             caps,
             config=config,
             quantize_c=a_lowering.quantize_c,
             include_scale_rows=False,
-        )
-        sk_nbytes = _wo_streamk_bytes(
-            a_lowering, b_lowering, dynamic_tokens=query.dynamic_tokens
-        )
-        scratch_state = (
-            _WOScratchWithStreamK(base_scratch_state, sk_nbytes=sk_nbytes)
-            if sk_nbytes > 0
-            else base_scratch_state
         )
         scratch = scratch_state.scratch_specs()
         # Fused dense retains alpha-one; only its state may allocate that scalar.
@@ -550,19 +542,11 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         from .._shared.wo_mxfp8 import compile_wo_quantizers
 
         a_lowering, b_lowering = ordinary_states(config, device)
-        base_scratch_state = _materialize_wo_projection_scratch(
+        scratch_state = _materialize_wo_projection_scratch(
             caps,
             config=config,
             quantize_c=a_lowering.quantize_c,
             include_scale_rows=False,
-        )
-        sk_nbytes = _wo_streamk_bytes(
-            a_lowering, b_lowering, dynamic_tokens=query.dynamic_tokens
-        )
-        scratch_state = (
-            _WOScratchWithStreamK(base_scratch_state, sk_nbytes=sk_nbytes)
-            if sk_nbytes > 0
-            else base_scratch_state
         )
         return _PreparedWO(
             scratch_state,
@@ -591,97 +575,6 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         _device=caps.device,
         shared=True,
     )
-
-
-def _wo_streamk_bytes(
-    a_lowering,
-    b_lowering,
-    *,
-    dynamic_tokens: bool = False,
-) -> int:
-    """Return transient FP32 Stream-K scratch bytes needed across WO-A and WO-B."""
-    from b12x._lib.dense_gemm._prefill_128x256 import (
-        STREAMK_MIN_K_TILES,
-        STREAMK_SLOT_BYTES,
-        STREAMK_TAIL_MAX_TILES,
-        streamk_required_bytes,
-    )
-    from b12x._lib.dense_gemm.config import _prefill_128x256_streamk_enabled
-
-    if not _prefill_128x256_streamk_enabled():
-        return 0
-    needed = 0
-    for p in (a_lowering, b_lowering):
-        if p is None or p.mma_tiler_mn != (128, 256):
-            continue
-        if dynamic_tokens:
-            if p.k // 64 < STREAMK_MIN_K_TILES:
-                continue
-            max_tiles = ((p.m + 127) // 128) * ((p.n + 255) // 256) * p.l
-            max_tail = min(STREAMK_TAIL_MAX_TILES - 1, max(p.sm_count - 1, 0), max_tiles)
-            needed = max(needed, max_tail * STREAMK_SLOT_BYTES)
-        else:
-            needed = max(needed, streamk_required_bytes(p.m, p.n, p.l, p.k, p.sm_count))
-    return needed
-
-
-class _WOScratchWithStreamK:
-    """Extends ``_WOProjectionState``'s single scratch spec with a transient Stream-K tail."""
-
-    def __init__(self, base_state, *, sk_nbytes: int):
-        from b12x._lib.scratch import scratch_buffer_spec
-
-        self._base = base_state
-        base_spec = base_state.scratch_specs()[0]
-        self.base_aligned = (int(base_spec.nbytes) + 255) & ~255
-        self.sk_nbytes = int(sk_nbytes)
-        self._specs = (
-            scratch_buffer_spec(
-                base_spec.name,
-                nbytes=self.base_aligned + self.sk_nbytes,
-                device=base_spec.device,
-            ),
-        )
-
-    def scratch_specs(self):
-        return self._specs
-
-    def shapes_and_dtypes(self):
-        return tuple((spec.shape, spec.dtype) for spec in self._specs)
-
-    def bind(self, **kwargs):
-        return self._base.bind(**kwargs)
-
-    def bind_inv_rope(self, **kwargs):
-        return self._base.bind_inv_rope(**kwargs)
-
-    def _views_from_scratch(self, **kwargs):
-        return self._base._views_from_scratch(**kwargs)
-
-    def streamk_workspace(self, scratch) -> torch.Tensor | None:
-        if self.sk_nbytes <= 0:
-            return None
-        from b12x._lib.scratch import scratch_tensor
-
-        storage = scratch_tensor(scratch, self._specs, owner="WO projection")
-        return storage[self.base_aligned : self.base_aligned + self.sk_nbytes].view(
-            torch.float32
-        )
-
-    def streamk_workspace_from_binding(self, binding) -> torch.Tensor | None:
-        if self.sk_nbytes <= 0:
-            return None
-        anchor = binding.x_q.values
-        storage = anchor.untyped_storage()
-        base_off = int(anchor.storage_offset()) - int(
-            self._base.layout.x_q_values_offset_bytes
-        )
-        sk_off = base_off + self.base_aligned
-        if base_off < 0 or sk_off + self.sk_nbytes > int(storage.size()):
-            return None
-        buf = torch.empty(0, dtype=torch.uint8, device=anchor.device)
-        buf.set_(storage, sk_off, (self.sk_nbytes,), (1,))
-        return buf.view(torch.float32)
 
 
 class _A16WOScratchState:
@@ -1042,14 +935,6 @@ class _PreparedWO:
         self._get_quantizers(tmp_trg.device).quantize_b(tmp_trg, out)
         return out
 
-    def _streamk_workspace(self, scratch) -> torch.Tensor | None:
-        fn = getattr(self._scratch_state, "streamk_workspace", None)
-        return None if fn is None else fn(scratch)
-
-    def _streamk_workspace_from_binding(self, binding) -> torch.Tensor | None:
-        fn = getattr(self._scratch_state, "streamk_workspace_from_binding", None)
-        return None if fn is None else fn(binding)
-
     def run(self, binding, *, stream=None):
         if self.a16_wo_a is not None:
             from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
@@ -1101,7 +986,6 @@ class _PreparedWO:
             if self.ordinary_a.lowering.quantize_c
             else None
         )
-        sk_ws = self._streamk_workspace_from_binding(binding)
         self.ordinary_a.run(
             (
                 binding.x_q.values.view(
@@ -1113,9 +997,6 @@ class _PreparedWO:
             out=None if self.ordinary_a.lowering.quantize_c else binding.tmp,
             alpha=None,
             stream=stream,
-            split_k_workspace=(
-                sk_ws if self.ordinary_a.lowering.mma_tiler_mn == (128, 256) else None
-            ),
             rhs_values_tiled=(
                 binding.weights.wo_a.values_tiled
                 if self.ordinary_a.lowering.b_tile_major
@@ -1156,11 +1037,6 @@ class _PreparedWO:
                 out=binding.output,
                 alpha=None,
                 stream=stream,
-                split_k_workspace=(
-                    sk_ws
-                    if self.ordinary_b.lowering.mma_tiler_mn == (128, 256)
-                    else None
-                ),
             )
         return binding.output if binding.return_3d else binding.output[:, :, 0]
 
@@ -1221,7 +1097,6 @@ class _PreparedWO:
             if self.ordinary_a.lowering.quantize_c
             else None
         )
-        sk_ws = self._streamk_workspace_from_binding(binding)
         self.ordinary_a.run(
             (
                 binding.x_q.values.view(
@@ -1233,9 +1108,6 @@ class _PreparedWO:
             out=None if self.ordinary_a.lowering.quantize_c else binding.tmp,
             alpha=None,
             stream=stream,
-            split_k_workspace=(
-                sk_ws if self.ordinary_a.lowering.mma_tiler_mn == (128, 256) else None
-            ),
             rhs_values_tiled=(
                 binding.weights.wo_a.values_tiled
                 if self.ordinary_a.lowering.b_tile_major
@@ -1277,11 +1149,6 @@ class _PreparedWO:
                 out=binding.output,
                 alpha=None,
                 stream=stream,
-                split_k_workspace=(
-                    sk_ws
-                    if self.ordinary_b.lowering.mma_tiler_mn == (128, 256)
-                    else None
-                ),
             )
         return binding.output if binding.return_3d else binding.output[:, :, 0]
 
@@ -1316,7 +1183,6 @@ class _PreparedWO:
         views,
         tokens: int,
         stream=None,
-        streamk_workspace=None,
     ) -> None:
         x_q_val_3d = x_q_values.view(tokens, self.query.group_width, self.query.groups)
         x_q_sc_mma = (
@@ -1352,11 +1218,6 @@ class _PreparedWO:
             out=None if self.ordinary_a.lowering.quantize_c else views.tmp,
             alpha=None,
             stream=stream,
-            split_k_workspace=(
-                streamk_workspace
-                if self.ordinary_a.lowering.mma_tiler_mn == (128, 256)
-                else None
-            ),
             rhs_values_tiled=(
                 wo_a.values_tiled if self.ordinary_a.lowering.b_tile_major else None
             ),
@@ -1377,7 +1238,6 @@ class _PreparedWO:
         tokens: int,
         return_3d: bool = False,
         stream=None,
-        streamk_workspace=None,
     ) -> torch.Tensor:
         if self.fused_b is not None:
             source = (
@@ -1403,11 +1263,6 @@ class _PreparedWO:
                 out=views.output,
                 alpha=None,
                 stream=stream,
-                split_k_workspace=(
-                    streamk_workspace
-                    if self.ordinary_b.lowering.mma_tiler_mn == (128, 256)
-                    else None
-                ),
             )
         return views.output if return_3d else views.output[:, :, 0]
 
@@ -1442,7 +1297,6 @@ class _PreparedWO:
             views=views,
             tokens=live_tokens,
             stream=stream,
-            streamk_workspace=self._streamk_workspace(scratch),
         )
 
     def run_prequantized_wo_b(
@@ -1471,7 +1325,6 @@ class _PreparedWO:
             tokens=tokens,
             return_3d=return_3d,
             stream=stream,
-            streamk_workspace=self._streamk_workspace(scratch),
         )
 
     def run_wo_a(
@@ -1527,7 +1380,6 @@ class _PreparedWO:
             views=views,
             tokens=tokens,
             stream=stream,
-            streamk_workspace=self._streamk_workspace(scratch),
         )
 
     def run_inv_rope_wo_a(
@@ -1605,7 +1457,6 @@ class _PreparedWO:
             views=views,
             tokens=tokens,
             stream=stream,
-            streamk_workspace=self._streamk_workspace(scratch),
         )
 
     def run_wo_b(
@@ -1647,7 +1498,6 @@ class _PreparedWO:
             tokens=tokens,
             return_3d=return_3d,
             stream=stream,
-            streamk_workspace=self._streamk_workspace(scratch),
         )
 
     def run_prequantized(
@@ -1672,7 +1522,6 @@ class _PreparedWO:
         views = self._scratch_state._views_from_scratch(
             scratch=scratch, tokens=tokens, out=out
         )
-        sk_ws = self._streamk_workspace(scratch)
         self._run_ordinary_wo_a(
             x_q_values=x_q_values,
             x_q_scale_mma=x_q_scale_mma,
@@ -1680,7 +1529,6 @@ class _PreparedWO:
             views=views,
             tokens=tokens,
             stream=stream,
-            streamk_workspace=sk_ws,
         )
         return self._run_ordinary_wo_b(
             wo_b=weights.wo_b,
@@ -1688,7 +1536,6 @@ class _PreparedWO:
             tokens=tokens,
             return_3d=return_3d,
             stream=stream,
-            streamk_workspace=sk_ws,
         )
 
 

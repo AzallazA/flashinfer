@@ -37,8 +37,6 @@ from b12x._lib.intrinsics.packed import (
     pack_f32x2_to_bfloat2,
 )
 from b12x._lib.intrinsics.memory import (
-    cp_async4_shared_global,
-    cp_async_u32_shared_global,
     get_ptr_as_int64,
     ld_global_nc_u32,
     ld_global_v4_u32,

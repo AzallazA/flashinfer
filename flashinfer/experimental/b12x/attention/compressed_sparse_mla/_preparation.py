@@ -640,8 +640,6 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
         ),
         os.environ.get("B12X_MLA_PREFILL_SWA32_PIPE", "0")
         not in ("0", "false", "False", "off"),
-        os.environ.get("B12X_MLA_PREFILL_DSV41_BLK320", "0")
-        not in ("0", "false", "False", "off"),
         _mla_reg_merge_max_chunks(),
         _mla_reg_merge_large_m_min_m(),
         _mla_reg_merge_large_m_max_chunks(),

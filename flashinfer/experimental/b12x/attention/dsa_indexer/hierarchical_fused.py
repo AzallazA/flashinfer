@@ -47,7 +47,6 @@ from .mxfp4 import (
     _fused_bf16_products_word,
     _ld_global_cg_i32,
     _ld_global_cg_u16,
-    _ld_shared_v2_u32_offset,
     _load_k_token_v4,
     _mxfp4_mma,
     _ordered_cut_to_f32_bits,
@@ -66,10 +65,8 @@ from .mxfp4 import (
     _warp_suffix_pivot_256,
     dsa_hier_prefilter_enabled,
     dsa_indexer_min_keys_per_cta,
-    dsa_indexer_page_prefetch_enabled,
     dsa_mq_cut_f32_enabled,
     dsa_mq_hoist_qs_enabled,
-    dsa_mq_omma_reorder_enabled,
     dsa_small_group_long_ctx_uncap_enabled,
 )
 
@@ -1256,7 +1253,7 @@ def dsa_hier_port_w309_enabled() -> bool:
     """Return True when MultiQueryHierarchicalMXFP4 ports W30.9 speedups to decode (q_tile <= 6).
 
     Guarded by ``B12X_DSA_HIER_PORT_W309`` (default ``"1"``). Ports ``cut_f32``,
-    ``pf_vec_w``, ``omma_reorder``, uniform-``prow`` hoisted K-load, and 2-tile
+    ``pf_vec_w``, uniform-``prow`` hoisted K-load, and 2-tile
     ``BAR.SYNC`` skip into ``MultiQueryHierarchicalMXFP4.local_kernel`` strictly for
     ``q_tile <= 6`` while keeping prefill ``q_tile >= 8`` 100% bit-for-bit untouched.
     """
@@ -1372,10 +1369,8 @@ class MultiQueryHierarchicalMXFP4:
         long_ctx_uncap: bool | None = None,
         specialize_pool_vec_aligned: bool = False,
         hoist_qs_scales: bool | None = None,
-        page_prefetch: bool | None = None,
         hier_port_w309: bool | None = None,
         cut_f32: bool | None = None,
-        omma_reorder: bool | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -1457,25 +1452,11 @@ class MultiQueryHierarchicalMXFP4:
             if hoist_qs_scales is None
             else bool(hoist_qs_scales)
         )
-        self.page_prefetch = (
-            dsa_indexer_page_prefetch_enabled()
-            if page_prefetch is None
-            else bool(page_prefetch)
-        )
         self.hier_port_w309 = eff_hier_w309
         self.cut_f32 = bool(
             (dsa_mq_cut_f32_enabled() and eff_hier_w309)
             if cut_f32 is None
             else (bool(cut_f32) and self.q_tile <= 6)
-        )
-        self.omma_reorder = bool(
-            (
-                dsa_mq_omma_reorder_enabled()
-                if omma_reorder is None
-                else bool(omma_reorder)
-            )
-            and eff_hier_w309
-            and self.heads >= 16
         )
         self.split2_active = bool(self.split2 and self.ctas > 1)
         self.weighted_split = use_weighted
@@ -2127,28 +2108,6 @@ class MultiQueryHierarchicalMXFP4:
                         )
                     )
 
-                prow0_idx = Int32(0)
-                prow0_valid = cutlass.Boolean(True)
-                prow0 = Int64(0)
-                pref_p0 = Int32(-1)
-                if cutlass.const_expr(self.page_prefetch and self.page_size % 16 == 0):
-                    if not shared_page_table:
-                        prow0_idx = Int32(q_page_rows[Int32(0)])
-                        prow0_valid = (request_mode != Int32(1)) | (
-                            (prow0_idx >= Int32(0)) & (prow0_idx < num_requests)
-                        )
-                        prow0 = Int64(prow0_idx) * page_row_stride
-                    first_base_col = begin + (warp << Int32(4))
-                    first_pcol0 = first_base_col // Int32(self.page_size)
-                    if (
-                        (first_base_col < end)
-                        & prow0_valid
-                        & (first_pcol0 < page_width)
-                    ):
-                        raw_pref = Int32(pages[prow0 + Int64(first_pcol0)])
-                        if (raw_pref >= Int32(0)) & (Int64(raw_pref) < pool_pages):
-                            pref_p0 = raw_pref
-
                 trim_slot = Int32(0)
                 blk_buf = Int32(0)
                 blk_pair = Int32(0)
@@ -2204,8 +2163,6 @@ class MultiQueryHierarchicalMXFP4:
                     tok0 = col0 % Int32(self.page_size)
                     pcol1 = (base_col + Int32(8)) // Int32(self.page_size)
                     tok1 = col1 % Int32(self.page_size)
-                    cur_p0 = pref_p0
-                    next_pref_p0 = Int32(-1)
 
                     loaded_p0 = Int32(-2)
                     loaded_p1 = Int32(-2)
@@ -2226,22 +2183,17 @@ class MultiQueryHierarchicalMXFP4:
 
                     if can_hoist_k:
                         if base_col < end:
-                            if cutlass.const_expr(
-                                self.page_prefetch and self.page_size % 16 == 0
-                            ):
-                                p0 = cur_p0
-                            else:
-                                if pcol0 < page_width:
-                                    p_off0 = (
-                                        hoist_prow_base + Int64(pcol0)
-                                        if cutlass.const_expr(self.hier_port_w309)
-                                        else Int64(pcol0)
-                                    )
-                                    raw_p0 = Int32(pages[p_off0])
-                                    if (raw_p0 >= Int32(0)) & (
-                                        Int64(raw_p0) < pool_pages
-                                    ):
-                                        p0 = raw_p0
+                            if pcol0 < page_width:
+                                p_off0 = (
+                                    hoist_prow_base + Int64(pcol0)
+                                    if cutlass.const_expr(self.hier_port_w309)
+                                    else Int64(pcol0)
+                                )
+                                raw_p0 = Int32(pages[p_off0])
+                                if (raw_p0 >= Int32(0)) & (
+                                    Int64(raw_p0) < pool_pages
+                                ):
+                                    p0 = raw_p0
                             if cutlass.const_expr(self.page_size % 16 == 0):
                                 p0_valid = p0 >= Int32(0)
                                 p1_valid = p0_valid
@@ -2343,96 +2295,53 @@ class MultiQueryHierarchicalMXFP4:
                                             + Int64(tok1) * Int64(4),
                                         )
 
-                    if cutlass.const_expr(
-                        self.page_prefetch and self.page_size % 16 == 0
-                    ):
-                        next_base_col = base_col + Int32(self.tile_keys)
-                        next_pcol0 = next_base_col // Int32(self.page_size)
-                        if (
-                            (next_base_col < end)
-                            & prow0_valid
-                            & (next_pcol0 < page_width)
-                        ):
-                            raw_next = Int32(pages[prow0 + Int64(next_pcol0)])
-                            if (raw_next >= Int32(0)) & (
-                                Int64(raw_next) < pool_pages
-                            ):
-                                next_pref_p0 = raw_next
-
                     for ql in cutlass.range(actual_q, unroll=1):
                         ext_q = Int32(q_extents[ql])
                         if (base_col < ext_q) & (base_col < end):
                             if not can_hoist_k:
                                 prow_idx = Int32(q_page_rows[ql])
-                                if cutlass.const_expr(
-                                    self.page_prefetch and self.page_size % 16 == 0
+                                if (last_prow < Int32(0)) | (
+                                    (prow_idx != last_prow)
+                                    & (
+                                        (page_row_stride != Int64(0))
+                                        | (request_mode == Int32(1))
+                                    )
                                 ):
-                                    if (last_prow < Int32(0)) & (prow_idx == prow0_idx):
-                                        p0 = cur_p0
-                                        last_prow = prow0_idx
-                                    elif (last_prow < Int32(0)) | (
-                                        (prow_idx != last_prow)
-                                        & (
-                                            (page_row_stride != Int64(0))
-                                            | (request_mode == Int32(1))
-                                        )
-                                    ):
-                                        prow_valid = (request_mode != Int32(1)) | (
-                                            (prow_idx >= Int32(0))
-                                            & (prow_idx < num_requests)
-                                        )
-                                        prow = Int64(prow_idx) * page_row_stride
-                                        p0 = Int32(-1)
-                                        if prow_valid & (pcol0 < page_width):
-                                            raw_p0 = Int32(pages[prow + Int64(pcol0)])
-                                            if (raw_p0 >= Int32(0)) & (
-                                                Int64(raw_p0) < pool_pages
-                                            ):
-                                                p0 = raw_p0
-                                        last_prow = prow_idx
-                                else:
-                                    if (last_prow < Int32(0)) | (
-                                        (prow_idx != last_prow)
-                                        & (
-                                            (page_row_stride != Int64(0))
-                                            | (request_mode == Int32(1))
-                                        )
-                                    ):
-                                        prow_valid = (request_mode != Int32(1)) | (
-                                            (prow_idx >= Int32(0))
-                                            & (prow_idx < num_requests)
-                                        )
-                                        prow = Int64(prow_idx) * page_row_stride
-                                        p0 = Int32(-1)
-                                        if prow_valid & (pcol0 < page_width):
-                                            raw_p0 = Int32(pages[prow + Int64(pcol0)])
-                                            if (raw_p0 >= Int32(0)) & (
-                                                Int64(raw_p0) < pool_pages
-                                            ):
-                                                p0 = raw_p0
-                                        if cutlass.const_expr(self.page_size % 16 != 0):
-                                            p1 = p0
-                                            if cutlass.const_expr(self.page_size == 8):
-                                                p1 = Int32(-1)
-                                                if prow_valid & (pcol1 < page_width):
-                                                    raw_p1 = Int32(
-                                                        pages[prow + Int64(pcol1)]
-                                                    )
-                                                    if (raw_p1 >= Int32(0)) & (
-                                                        Int64(raw_p1) < pool_pages
-                                                    ):
-                                                        p1 = raw_p1
-                                            elif pcol1 != pcol0:
-                                                p1 = Int32(-1)
-                                                if prow_valid & (pcol1 < page_width):
-                                                    raw_p1 = Int32(
-                                                        pages[prow + Int64(pcol1)]
-                                                    )
-                                                    if (raw_p1 >= Int32(0)) & (
-                                                        Int64(raw_p1) < pool_pages
-                                                    ):
-                                                        p1 = raw_p1
-                                        last_prow = prow_idx
+                                    prow_valid = (request_mode != Int32(1)) | (
+                                        (prow_idx >= Int32(0))
+                                        & (prow_idx < num_requests)
+                                    )
+                                    prow = Int64(prow_idx) * page_row_stride
+                                    p0 = Int32(-1)
+                                    if prow_valid & (pcol0 < page_width):
+                                        raw_p0 = Int32(pages[prow + Int64(pcol0)])
+                                        if (raw_p0 >= Int32(0)) & (
+                                            Int64(raw_p0) < pool_pages
+                                        ):
+                                            p0 = raw_p0
+                                    if cutlass.const_expr(self.page_size % 16 != 0):
+                                        p1 = p0
+                                        if cutlass.const_expr(self.page_size == 8):
+                                            p1 = Int32(-1)
+                                            if prow_valid & (pcol1 < page_width):
+                                                raw_p1 = Int32(
+                                                    pages[prow + Int64(pcol1)]
+                                                )
+                                                if (raw_p1 >= Int32(0)) & (
+                                                    Int64(raw_p1) < pool_pages
+                                                ):
+                                                    p1 = raw_p1
+                                        elif pcol1 != pcol0:
+                                            p1 = Int32(-1)
+                                            if prow_valid & (pcol1 < page_width):
+                                                raw_p1 = Int32(
+                                                    pages[prow + Int64(pcol1)]
+                                                )
+                                                if (raw_p1 >= Int32(0)) & (
+                                                    Int64(raw_p1) < pool_pages
+                                                ):
+                                                    p1 = raw_p1
+                                    last_prow = prow_idx
 
                                 if cutlass.const_expr(self.page_size % 16 == 0):
                                     p0_valid = p0 >= Int32(0)
@@ -2588,167 +2497,79 @@ class MultiQueryHierarchicalMXFP4:
                                 w_row_addr = w_smem_lane_addr + Uint32(ql << Int32(6))
                                 w_v0, w_v1, w_v2, w_v3 = ld_shared_v4_u32(w_row_addr)
                                 w_vals = (w_v0, w_v1, w_v2, w_v3)
-                            if cutlass.const_expr(self.omma_reorder):
-                                q_row_addr = q_smem_lane_addr + Uint32(
-                                    q_row_ht << Int32(9)
+                            for head_tile in cutlass.range_constexpr(num_ht):
+                                ht_idx = q_row_ht + Int32(head_tile)
+                                q_addr = q_smem_lane_addr + Uint32(
+                                    ht_idx << Int32(9)
                                 )
-                                for ht_base in cutlass.range_constexpr(0, num_ht, 4):
-                                    ht_chunk = min(4, num_ht - ht_base)
-                                    if cutlass.const_expr(self.hoist_qs_scales):
-                                        sfb_blk = tuple(
-                                            sfb_vals[ht_base + j]
-                                            for j in range(ht_chunk)
-                                        )
-                                    else:
-                                        sfb_blk = tuple(
-                                            Uint32(
-                                                qs_smem[
-                                                    (
-                                                        (q_row_ht + Int32(ht_base + j))
-                                                        << Int32(3)
-                                                    )
-                                                    + lane_row
-                                                ]
-                                            )
-                                            for j in range(ht_chunk)
-                                        )
-                                    d_acc = []
-                                    for j in cutlass.range_constexpr(ht_chunk):
-                                        b0_0, b1_0 = _ld_shared_v2_u32_offset(
-                                            q_row_addr, (ht_base + j) * 512
-                                        )
-                                        d_acc.append(
-                                            _mxfp4_mma(
-                                                Float32(0.0),
-                                                Float32(0.0),
-                                                Float32(0.0),
-                                                Float32(0.0),
-                                                a0_0,
-                                                a1_0,
-                                                a2_0,
-                                                a3_0,
-                                                b0_0,
-                                                b1_0,
-                                                sfa,
-                                                sfb_blk[j],
-                                                scale_byte_id=0,
-                                            )
-                                        )
-                                    for j in cutlass.range_constexpr(ht_chunk):
-                                        b0_1, b1_1 = _ld_shared_v2_u32_offset(
-                                            q_row_addr, (ht_base + j) * 512 + 8
-                                        )
-                                        d0, d1, d2, d3 = d_acc[j]
-                                        d_acc[j] = _mxfp4_mma(
-                                            d0,
-                                            d1,
-                                            d2,
-                                            d3,
-                                            a0_1,
-                                            a1_1,
-                                            a2_1,
-                                            a3_1,
-                                            b0_1,
-                                            b1_1,
-                                            sfa,
-                                            sfb_blk[j],
-                                            scale_byte_id=2,
-                                        )
-                                    for j in cutlass.range_constexpr(ht_chunk):
-                                        head_tile = ht_base + j
-                                        d0, d1, d2, d3 = d_acc[j]
-                                        if cutlass.const_expr(pf_vec_w):
-                                            w_word = w_vals[head_tile]
-                                        else:
-                                            w_idx = Int32(head_tile * 4) + lane_w_off
-                                            w_word = Uint32(
-                                                w_smem[
-                                                    ql * Int32(weight_pairs_per_row)
-                                                    + w_idx
-                                                ]
-                                            )
-                                        p_lo = _fused_bf16_products_word(
-                                            d0, d1, w_word, fused_relu=True
-                                        )
-                                        p_hi = _fused_bf16_products_word(
-                                            d2, d3, w_word, fused_relu=True
-                                        )
-                                        tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
-                                        tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
-                            else:
-                                for head_tile in cutlass.range_constexpr(num_ht):
-                                    ht_idx = q_row_ht + Int32(head_tile)
-                                    q_addr = q_smem_lane_addr + Uint32(
-                                        ht_idx << Int32(9)
+                                b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
+                                if cutlass.const_expr(self.hoist_qs_scales):
+                                    sfb = sfb_vals[head_tile]
+                                else:
+                                    sfb = Uint32(
+                                        qs_smem[(ht_idx << Int32(3)) + lane_row]
                                     )
-                                    b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
-                                    if cutlass.const_expr(self.hoist_qs_scales):
-                                        sfb = sfb_vals[head_tile]
-                                    else:
-                                        sfb = Uint32(
-                                            qs_smem[(ht_idx << Int32(3)) + lane_row]
+                                d0, d1, d2, d3 = _mxfp4_mma(
+                                    Float32(0.0),
+                                    Float32(0.0),
+                                    Float32(0.0),
+                                    Float32(0.0),
+                                    a0_0,
+                                    a1_0,
+                                    a2_0,
+                                    a3_0,
+                                    b0_0,
+                                    b1_0,
+                                    sfa,
+                                    sfb,
+                                    scale_byte_id=0,
+                                )
+                                d0, d1, d2, d3 = _mxfp4_mma(
+                                    d0,
+                                    d1,
+                                    d2,
+                                    d3,
+                                    a0_1,
+                                    a1_1,
+                                    a2_1,
+                                    a3_1,
+                                    b0_1,
+                                    b1_1,
+                                    sfa,
+                                    sfb,
+                                    scale_byte_id=2,
+                                )
+                                if cutlass.const_expr(pf_vec_w):
+                                    w_word = w_vals[head_tile]
+                                else:
+                                    w_idx = Int32(head_tile * 4) + lane_w_off
+                                    w_word = Uint32(0)
+                                    if cutlass.const_expr(self.heads >= 8):
+                                        w_word = Uint32(
+                                            w_smem[
+                                                ql * Int32(weight_pairs_per_row)
+                                                + w_idx
+                                            ]
                                         )
-                                    d0, d1, d2, d3 = _mxfp4_mma(
-                                        Float32(0.0),
-                                        Float32(0.0),
-                                        Float32(0.0),
-                                        Float32(0.0),
-                                        a0_0,
-                                        a1_0,
-                                        a2_0,
-                                        a3_0,
-                                        b0_0,
-                                        b1_0,
-                                        sfa,
-                                        sfb,
-                                        scale_byte_id=0,
-                                    )
-                                    d0, d1, d2, d3 = _mxfp4_mma(
-                                        d0,
-                                        d1,
-                                        d2,
-                                        d3,
-                                        a0_1,
-                                        a1_1,
-                                        a2_1,
-                                        a3_1,
-                                        b0_1,
-                                        b1_1,
-                                        sfa,
-                                        sfb,
-                                        scale_byte_id=2,
-                                    )
-                                    if cutlass.const_expr(pf_vec_w):
-                                        w_word = w_vals[head_tile]
-                                    else:
-                                        w_idx = Int32(head_tile * 4) + lane_w_off
-                                        w_word = Uint32(0)
-                                        if cutlass.const_expr(self.heads >= 8):
-                                            w_word = Uint32(
-                                                w_smem[
-                                                    ql * Int32(weight_pairs_per_row)
-                                                    + w_idx
-                                                ]
-                                            )
-                                        elif w_idx < Int32(weight_pairs_per_row):
-                                            w_word = Uint32(
-                                                w_smem[
-                                                    ql * Int32(weight_pairs_per_row)
-                                                    + w_idx
-                                                ]
-                                            )
-                                    p_lo = _fused_bf16_products_word(
-                                        d0, d1, w_word, fused_relu=True
-                                    )
-                                    p_hi = _fused_bf16_products_word(
-                                        d2, d3, w_word, fused_relu=True
-                                    )
-                                    if cutlass.const_expr(self.heads == 1):
-                                        tot0 += u32_as_f32(p_lo << Uint32(16))
-                                        tot1 += u32_as_f32(p_hi << Uint32(16))
-                                    else:
-                                        tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
-                                        tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
+                                    elif w_idx < Int32(weight_pairs_per_row):
+                                        w_word = Uint32(
+                                            w_smem[
+                                                ql * Int32(weight_pairs_per_row)
+                                                + w_idx
+                                            ]
+                                        )
+                                p_lo = _fused_bf16_products_word(
+                                    d0, d1, w_word, fused_relu=True
+                                )
+                                p_hi = _fused_bf16_products_word(
+                                    d2, d3, w_word, fused_relu=True
+                                )
+                                if cutlass.const_expr(self.heads == 1):
+                                    tot0 += u32_as_f32(p_lo << Uint32(16))
+                                    tot1 += u32_as_f32(p_hi << Uint32(16))
+                                else:
+                                    tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
+                                    tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
                             if cutlass.const_expr(min(4, weight_pairs_per_row) >= 2):
                                 tot0 += cute.arch.shuffle_sync_down(tot0, offset=1)
                                 tot1 += cute.arch.shuffle_sync_down(tot1, offset=1)
@@ -3097,10 +2918,6 @@ class MultiQueryHierarchicalMXFP4:
                             trim_slot = next_trim_slot
                             blk_pair = Int32(1) - blk_pair
                             pair_phase = Int32(0)
-                        if cutlass.const_expr(
-                            self.page_prefetch and self.page_size % 16 == 0
-                        ):
-                            pref_p0 = next_pref_p0
                         tile += Int32(self.tile_keys)
                     else:
                         cute.arch.sync_threads()
@@ -3200,10 +3017,6 @@ class MultiQueryHierarchicalMXFP4:
                                         )
                                     cute.arch.sync_threads()
                             cute.arch.sync_threads()
-                        if cutlass.const_expr(
-                            self.page_prefetch and self.page_size % 16 == 0
-                        ):
-                            pref_p0 = next_pref_p0
                         trim_slot = next_trim_slot
                         blk_buf = Int32(1) - blk_buf
                         tile += Int32(self.tile_keys)

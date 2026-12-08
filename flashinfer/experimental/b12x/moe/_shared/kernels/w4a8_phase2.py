@@ -18,11 +18,8 @@ import cutlass.cute as cute
 from b12x.moe._shared.kernels.routing_ids import local_expert_id
 from b12x.moe._shared.kernels.w4a8_phase1 import (
     w4a8_k128_bid_enabled,
-    w4a8_l2_multitile_enabled,
     w4a8_ldmatrix_fused_mma_enabled,
     w4a8_n256_tma_enabled,
-    w4a8_preload_full_enabled,
-    w4a8_tm64_ldmatrix_enabled,
     w4a8_tma_intermediate_enabled,
 )
 
@@ -36,7 +33,6 @@ from b12x._lib.intrinsics.memory import (
     cp_async_u32_shared_global,
     cp_async_u32_shared_global_zfill,
     create_l2_evict_first_policy,
-    create_l2_evict_normal_policy,
     get_ptr_as_int64,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
@@ -98,22 +94,6 @@ def w4a8_p2_group_n() -> int:
     return 8
 
 
-def w4a8_p2_l2_multitile_enabled() -> bool:
-    """Return True when W4A8 Phase 2 uses L2 evict-normal hints on multi-tile experts.
-
-    Guarded by ``B12X_W4A8_P2_L2_MULTITILE`` (default ``"0"``: Phase 1 benefits from
-    ``B12X_W4A8_L2_MULTITILE=1`` (-12.1 us/launch), whereas Phase 2 N=5120 thrashes L2
-    and regresses +21.1 us/launch when evict-normal is enabled).
-    """
-    return os.getenv("B12X_W4A8_P2_L2_MULTITILE", "0").strip().lower() not in (
-        "",
-        "0",
-        "false",
-        "no",
-        "off",
-    )
-
-
 class W4A8MaterializedPhase2Kernel:
     """Consume materialized source tiles through compact FC2 CTAs."""
 
@@ -150,8 +130,6 @@ class W4A8MaterializedPhase2Kernel:
         n64_repacked: bool = False,
         n64_tail: bool = False,
         n256_tma_b: bool | None = None,
-        l2_multitile: bool | None = None,
-        preload_full: bool | None = None,
         p2_group_n: int | None = None,
         ldmatrix_fused_mma: bool | None = None,
         mma_side_effects: bool | None = None,
@@ -159,7 +137,6 @@ class W4A8MaterializedPhase2Kernel:
         tma_intermediate: bool | None = None,
         k128_bid: bool | None = None,
         csf_inline_branchless: bool | None = None,
-        tm64_ldmatrix: bool | None = None,
         direct_routes: bool = False,
         fused_topk: int = 0,
         use_pdl: bool = False,
@@ -173,11 +150,6 @@ class W4A8MaterializedPhase2Kernel:
             w4a8_mma_side_effects_enabled()
             if mma_side_effects is None
             else bool(mma_side_effects)
-        )
-        self.tm64_ldmatrix = (
-            w4a8_tm64_ldmatrix_enabled()
-            if tm64_ldmatrix is None
-            else bool(tm64_ldmatrix)
         )
         self.fused_groups = 2 if self.fused_topk else 1
         self._route_buffer_slots = self.fused_groups
@@ -196,14 +168,8 @@ class W4A8MaterializedPhase2Kernel:
                 "materialized phase 2 source_tile_m must be 16, 64, or 128, "
                 f"got {source_tile_m}"
             )
-        self.fast_m64_src = bool(
-            source_tile_m == 64
-            and trellis_bits is None
-            and not self.direct_routes
-            and self.tm64_ldmatrix
-        )
         self.fast_k64_path = bool(
-            (source_tile_m == 128 or self.fast_m64_src)
+            source_tile_m == 128
             and trellis_bits is None
             and not self.direct_routes
         )
@@ -214,13 +180,13 @@ class W4A8MaterializedPhase2Kernel:
             self.stages = 2
             self.launch_cta_budget = 2
         elif self.fast_k64_path:
-            self.tile_m = 128 if source_tile_m == 128 else 64
+            self.tile_m = 128
             self.tile_k = 64
             self.num_warps = 4
             self.stages = 3
             self.launch_cta_budget = 2
             assert self.fused_groups == 1, (
-                "M64/M128 fast K64 phase 2 work stealing requires single-group CTAs"
+                "M128 fast K64 phase 2 work stealing requires single-group CTAs"
             )
         else:
             self.tile_m = type(self).tile_m
@@ -248,16 +214,6 @@ class W4A8MaterializedPhase2Kernel:
             and (self.n64_repacked or self.n256_tma_b)
             and trellis_bits is None
             and not self.direct_routes
-        )
-        self.l2_multitile = (
-            w4a8_p2_l2_multitile_enabled()
-            if l2_multitile is None
-            else bool(l2_multitile)
-        )
-        self.preload_full = (
-            w4a8_preload_full_enabled()
-            if preload_full is None
-            else bool(preload_full)
         )
         eff_ldmatrix_fused_mma = (
             w4a8_ldmatrix_fused_mma_enabled()
@@ -358,8 +314,6 @@ class W4A8MaterializedPhase2Kernel:
             self.n64_repacked,
             self.n64_tail,
             self.use_tma_b,
-            self.l2_multitile,
-            self.preload_full,
             self.p2_group_n,
             self.ldmatrix_fused_mma,
             self.mma_side_effects,
@@ -367,7 +321,6 @@ class W4A8MaterializedPhase2Kernel:
             self.tma_intermediate,
             self.k128_bid,
             self.csf_inline_branchless if self.csf_inline else False,
-            self.tm64_ldmatrix,
             self.direct_routes,
             self.fused_topk,
             self.use_pdl,
@@ -1891,9 +1844,7 @@ class W4A8MaterializedPhase2Kernel:
                 sync_warp_after=True,
             )
 
-        # PF30-2(a): True preload_slices = stages - 1 hides full 2-stage HBM latency
-        # (with safe tail barrier before next_stage wraps to stage).
-        no_tail_barrier = self.stages >= 3 and not self.preload_full
+        no_tail_barrier = self.stages >= 3
         preload_slices = self.stages - 2 if no_tail_barrier else self.stages - 1
         stage = mbar_stage
         stage_phase = mbar_phase
@@ -2782,7 +2733,6 @@ class W4A8MaterializedPhase2Kernel:
             )
         mbar_base = None
         l2_policy_evict_first = None
-        l2_policy_normal = None
         if cutlass.const_expr(self.use_tma_b):
             mbar_base = cute.make_ptr(
                 cutlass.Int64,
@@ -2791,8 +2741,6 @@ class W4A8MaterializedPhase2Kernel:
                 assumed_align=8,
             )
             l2_policy_evict_first = create_l2_evict_first_policy()
-            if cutlass.const_expr(self.l2_multitile):
-                l2_policy_normal = create_l2_evict_normal_policy()
             if tid == Int32(0):
                 for s in cutlass.range_constexpr(self.stages):
                     cute.arch.mbarrier_init(mbar_base + Int32(s), Int32(1))
@@ -2868,22 +2816,6 @@ class W4A8MaterializedPhase2Kernel:
             phase1_meta = source_m_tile * intermediate_tiles
             expert_idx = task_expert[phase1_meta].to(Int32)
             l2_policy = l2_policy_evict_first
-            if cutlass.const_expr(self.use_tma_b and self.l2_multitile):
-                has_neighbor = (
-                    source_m_tile > Int32(0)
-                    and task_expert[phase1_meta - intermediate_tiles].to(Int32)
-                    == expert_idx
-                ) or (
-                    source_m_tile + Int32(1) < source_m_tiles
-                    and task_expert[phase1_meta + intermediate_tiles].to(Int32)
-                    == expert_idx
-                )
-                expert_tiles = Int32(2) if has_neighbor else Int32(1)
-                l2_policy = (
-                    l2_policy_normal
-                    if expert_tiles > Int32(1)
-                    else l2_policy_evict_first
-                )
             valid_rows = task_valid_rows[phase1_meta].to(Int32) - m_half * Int32(
                 self.tile_m
             )
@@ -2952,29 +2884,6 @@ class W4A8MaterializedPhase2Kernel:
                     else:
                         mbar_stage, mbar_phase = self._run_task_m128(
                             *task_args, 128, **task_kw
-                        )
-                elif cutlass.const_expr(self.fast_k64_path and self.tile_m == 64):
-                    task_kw = dict(
-                        mbar_base=mbar_base,
-                        l2_policy=l2_policy,
-                        mbar_stage=mbar_stage,
-                        mbar_phase=mbar_phase,
-                    )
-                    if valid_rows <= Int32(16):
-                        mbar_stage, mbar_phase = self._run_task_m128(
-                            *task_args, 16, **task_kw
-                        )
-                    elif valid_rows <= Int32(32):
-                        mbar_stage, mbar_phase = self._run_task_m128(
-                            *task_args, 32, **task_kw
-                        )
-                    elif valid_rows <= Int32(48):
-                        mbar_stage, mbar_phase = self._run_task_m128(
-                            *task_args, 48, **task_kw
-                        )
-                    else:
-                        mbar_stage, mbar_phase = self._run_task_m128(
-                            *task_args, 64, **task_kw
                         )
                 else:
                     self._run_task(*task_args)

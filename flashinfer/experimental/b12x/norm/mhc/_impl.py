@@ -10,7 +10,6 @@ import torch
 
 from b12x._lib.scratch import (
     ScratchBufferSpec,
-    scratch_buffer_spec,
     scratch_tensor,
 )
 from b12x._lib.scratch_layout import (

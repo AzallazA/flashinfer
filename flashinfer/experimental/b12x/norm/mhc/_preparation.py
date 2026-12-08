@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
 from functools import partial
 from types import MappingProxyType
 
@@ -315,11 +315,7 @@ def _prefill_fuse_proj_enabled(query, native) -> bool:
 
 
 def _mhc_compile_context_key(query_payload, config_payload, native_payload, ordinal):
-    del config_payload, native_payload, ordinal
-    from . import _fused_tf32
-
-    if int(dict(query_payload).get("max_tokens", 0)) >= 128:
-        return ("w309_mhc_cs", _fused_tf32.mhc_res_cs_store_enabled())
+    del query_payload, config_payload, native_payload, ordinal
     return ()
 
 

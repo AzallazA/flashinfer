@@ -90,13 +90,8 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         w4a8_n64_tail: bool = False,
         w4a8_n256_tma: bool | None = None,
         w4a8_l2_multitile: bool | None = None,
-        w4a8_hoist_shifts: bool | None = None,
-        w4a8_preload_full: bool | None = None,
-        w4a8_a_evict_last: bool | None = None,
         w4a8_p1_group_n: int | None = None,
         w4a8_p2_group_n: int | None = None,
-        w4a8_p1_n128_4stage: bool | None = None,
-        w4a8_warp_spec: bool | None = None,
         trellis_bits: int | None = None,
         trellis_intermediate_hadamard: bool = False,
         direct_routing: bool = False,
@@ -115,7 +110,6 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         split_phase_launch: int = 0,
         skip_zero_scatter: bool = False,
         w4a8_pdl: bool = False,
-        w4a8_p1_n128: bool | None = None,
     ):
         super().__init__(
             sf_vec_size,
@@ -138,13 +132,8 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             w4a8_n64_tail=w4a8_n64_tail,
             w4a8_n256_tma=w4a8_n256_tma,
             w4a8_l2_multitile=w4a8_l2_multitile,
-            w4a8_hoist_shifts=w4a8_hoist_shifts,
-            w4a8_preload_full=w4a8_preload_full,
-            w4a8_a_evict_last=w4a8_a_evict_last,
             w4a8_p1_group_n=w4a8_p1_group_n,
             w4a8_p2_group_n=w4a8_p2_group_n,
-            w4a8_p1_n128_4stage=w4a8_p1_n128_4stage,
-            w4a8_warp_spec=w4a8_warp_spec,
             trellis_bits=trellis_bits,
             trellis_intermediate_hadamard=trellis_intermediate_hadamard,
             direct_routing=direct_routing,
@@ -163,7 +152,6 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             split_phase_launch=split_phase_launch,
             skip_zero_scatter=skip_zero_scatter,
             w4a8_pdl=w4a8_pdl,
-            w4a8_p1_n128=w4a8_p1_n128,
         )
 
 

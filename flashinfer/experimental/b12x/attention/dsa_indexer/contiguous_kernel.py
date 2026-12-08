@@ -27,7 +27,6 @@ from b12x._lib.compiler import (
     launch as b12x_launch,
 )
 from b12x._lib.compile_plan import compile_only_launches_enabled
-from b12x._lib.intrinsics.packed import frag_layout_swizzle_16b_to_8b
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_shared_v4_u32,

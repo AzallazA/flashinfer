@@ -146,28 +146,9 @@ def _env_flag_default_on(name: str) -> bool:
     return os.getenv(name, "1").strip().lower() not in ("0", "false", "off", "no")
 
 
-def _env_flag_default_off(name: str) -> bool:
-    return os.getenv(name, "0").strip().lower() not in ("", "0", "false", "off", "no")
-
-
-def _prefill_128x256_v2_enabled() -> bool:
-    """Enable Prefill128x256 v2 microarch (default OFF: v1 288-thread beat v2 384-thread on 8/8 SM120 shapes)."""
-    return _env_flag_default_off("B12X_MXFP8_PREFILL128X256_V2")
-
-
-def _prefill_128x256_streamk_enabled() -> bool:
-    """Enable Hybrid DP + Tail-Wave Stream-K on Prefill128x256 (default OFF: pruned by SM120 microbench)."""
-    return _env_flag_default_off("B12X_MXFP8_PREFILL128X256_STREAMK")
-
-
 def _prefill_128x256_quantize_c_enabled() -> bool:
     """Enable fused quantize_c epilogue on Prefill128x256 (default ON: 0-bit diff, 1.06x win on wo_a M=1408)."""
     return _env_flag_default_on("B12X_MXFP8_PREFILL128X256_QUANTIZE_C")
-
-
-def _prefill_128x256_swiglu_enabled() -> bool:
-    """Enable prefill-only fused sh_up + SwiGLU + MXFP8Quant on Prefill128x256 (default OFF: v1+SwiGLUQuant u32 faster)."""
-    return _env_flag_default_off("B12X_MXFP8_PREFILL128X256_SWIGLU")
 
 # MX-FP6 decode uses at most three mainloop stages when two CTAs share an SM.
 _FP6_DECODE_TILE = (16, 64)

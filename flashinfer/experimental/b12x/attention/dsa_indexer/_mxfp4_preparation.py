@@ -144,7 +144,6 @@ def resolve_fused_mxfp4_kwargs(query, config, device):
     """Map the typed configuration to concrete kernel constructor choices."""
     from .fused_indexer import (
         KV_LAYOUT_PAGED,
-        dsa_cand_block8_opt_enabled,
         dsa_fused_self_reset_enabled,
     )
 
@@ -202,12 +201,6 @@ def resolve_fused_mxfp4_kwargs(query, config, device):
         mxfp4_compact_shared=fused.mxfp4_compact_shared,
         mxfp4_pool_vec_aligned=_query_pool_vec_aligned(query),
     )
-    if (
-        bool(query.max_candidates)
-        and int(query.max_q_rows) <= 96
-        and dsa_cand_block8_opt_enabled()
-    ):
-        kwargs["mxfp4_cand_block8_opt"] = True
     return kwargs
 
 
@@ -401,15 +394,6 @@ def _multiquery_hierarchical_spec(query, config, device):
     return (q_tile, ctas, max_blocks)
 
 
-def _multiquery_dense_inline_merge(q_tile: int, eff_ctas: int) -> bool:
-    """Return True when decode MultiQueryFusedMXFP4 uses last-CTA-wins in-kernel merge."""
-    from .mxfp4 import dsa_mq_inline_merge_enabled
-
-    return bool(
-        int(q_tile) <= 6 and int(eff_ctas) > 1 and dsa_mq_inline_merge_enabled()
-    )
-
-
 def _multiquery_dispatch_plan(
     query,
     device,
@@ -450,12 +434,9 @@ def _multiquery_dispatch_plan(
             base_ctas,
         )
     if not hierarchical:
-        if _multiquery_dense_inline_merge(q_tile, eff_ctas):
-            merge_splits = 1
-        else:
-            merge_splits = multiquery_merge_splits(
-                query.max_q_rows, eff_ctas, device.identity.sm_count
-            )
+        merge_splits = multiquery_merge_splits(
+            query.max_q_rows, eff_ctas, device.identity.sm_count
+        )
         return eff_ctas, weighted_split, launch_ctas, merge_splits
     p1_splits = 1
     if hierarchical:
@@ -528,14 +509,12 @@ def workspace_layout(caps, query, config, device):
             eff_ctas, _, _, merge_splits = _multiquery_dispatch_plan(
                 query, device, q_tile, ctas, hierarchical=False
             )
-            use_inline = _multiquery_dense_inline_merge(q_tile, eff_ctas)
             shapes = {
                 name: (shape, dtype)
                 for name, (dtype, shape) in multiquery_scratch_shapes(
                     rows,
                     eff_ctas,
-                    merge_splits=1 if use_inline else merge_splits,
-                    inline_merge=use_inline,
+                    merge_splits=merge_splits,
                 ).items()
             }
         else:
@@ -863,26 +842,17 @@ def _compile_multiquery_dense(
     specialize_shared_page_table: bool = False,
     specialize_pool_vec_aligned: bool = False,
     hoist_qs_scales: bool = True,
-    page_prefetch: bool | None = None,
-    inline_merge: bool = False,
 ):
     from .mxfp4 import (
         MultiQueryFusedMXFP4,
-        _MQArrivalReset,
         dsa_hier_prefilter_enabled,
         dsa_indexer_min_keys_per_cta,
-        dsa_indexer_page_prefetch_enabled,
         dsa_small_group_long_ctx_uncap_enabled,
     )
 
     min_keys_per_cta = dsa_indexer_min_keys_per_cta()
     prefilter = dsa_hier_prefilter_enabled()
     long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
-    eff_page_prefetch = (
-        dsa_indexer_page_prefetch_enabled()
-        if page_prefetch is None
-        else bool(page_prefetch)
-    )
     obj = MultiQueryFusedMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -898,8 +868,6 @@ def _compile_multiquery_dense(
         specialize_pool_vec_aligned=specialize_pool_vec_aligned,
         hoist_qs_scales=hoist_qs_scales,
         long_ctx_uncap=long_ctx_uncap,
-        page_prefetch=eff_page_prefetch,
-        inline_merge=inline_merge,
     )
     dtypes = (
         Uint8,
@@ -931,15 +899,12 @@ def _compile_multiquery_dense(
         bool(obj.specialize_pool_vec_aligned),
         bool(obj.hoist_qs_scales),
         bool(obj.long_ctx_uncap),
-        bool(obj.page_prefetch),
-        *(("omma_reorder",) if obj.omma_reorder else ()),
         *(("pack4b",) if obj.pack4b else ()),
         *(("cut_f32",) if obj.cut_f32 else ()),
         *(("carry5b",) if obj.carry5b else ()),
         *(("exact_2wave",) if obj.exact_2wave else ()),
         *(("const_evict_false",) if obj.const_evict_false else ()),
         *(("decode_port_w309",) if obj.decode_port_w309 else ()),
-        *(("inline_merge",) if obj.inline_merge else ()),
     )
     merge_spec_key = (*base_key, bool(prefilter), int(obj.merge_splits_active))
     local = b12x_compile(
@@ -959,20 +924,7 @@ def _compile_multiquery_dense(
         ),
     )
     merge = None
-    reset = None
-    if obj.inline_merge:
-        reset = b12x_compile(
-            _MQArrivalReset(obj.count_stride, obj.ctas),
-            pointers[12],
-            Int32(query.max_q_rows),
-            current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_mq_arrival_reset",
-                1,
-                (int(obj.count_stride), int(obj.ctas)),
-            ),
-        )
-    elif ctas > 1:
+    if ctas > 1:
         merge = b12x_compile(
             obj.merge,
             *pointers[8:13],
@@ -982,7 +934,7 @@ def _compile_multiquery_dense(
                 "attention.indexer.mxfp4_multiquery_merge", 11, merge_spec_key
             ),
         )
-    return local, merge, reset
+    return local, merge
 
 
 def _compile_multiquery_hierarchical(
@@ -997,7 +949,6 @@ def _compile_multiquery_hierarchical(
     p1_splits: int = 1,
     specialize_pool_vec_aligned: bool = False,
     hoist_qs_scales: bool = True,
-    page_prefetch: bool | None = None,
 ):
     from .hierarchical_fused import (
         MultiQueryHierarchicalMXFP4,
@@ -1007,7 +958,6 @@ def _compile_multiquery_hierarchical(
     )
     from .mxfp4 import (
         dsa_indexer_min_keys_per_cta,
-        dsa_indexer_page_prefetch_enabled,
         dsa_small_group_long_ctx_uncap_enabled,
     )
 
@@ -1016,11 +966,6 @@ def _compile_multiquery_hierarchical(
     ballot_emit = dsa_hier_merge_ballot_emit_enabled()
     prefilter = dsa_hier_prefilter_enabled()
     long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
-    eff_page_prefetch = (
-        dsa_indexer_page_prefetch_enabled()
-        if page_prefetch is None
-        else bool(page_prefetch)
-    )
     obj = MultiQueryHierarchicalMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -1037,7 +982,6 @@ def _compile_multiquery_hierarchical(
         long_ctx_uncap=long_ctx_uncap,
         specialize_pool_vec_aligned=specialize_pool_vec_aligned,
         hoist_qs_scales=hoist_qs_scales,
-        page_prefetch=eff_page_prefetch,
     )
     dtypes = (
         Uint8,
@@ -1069,10 +1013,8 @@ def _compile_multiquery_hierarchical(
         bool(obj.long_ctx_uncap),
         bool(obj.specialize_pool_vec_aligned),
         bool(obj.hoist_qs_scales),
-        bool(obj.page_prefetch),
         *(("hier_port_w309",) if obj.hier_port_w309 else ()),
         *(("cut_f32",) if obj.cut_f32 else ()),
-        *(("omma_reorder",) if obj.omma_reorder else ()),
     )
     merge_spec_key = (
         *base_key,
@@ -1174,7 +1116,6 @@ def _compile_hierarchical(query, config, facts):
 def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
     del config_payload
     from .fused_indexer import (
-        dsa_cand_block8_opt_enabled,
         dsa_fused_indexer_compact_smem_enabled,
         dsa_fused_self_reset_enabled,
     )
@@ -1189,15 +1130,12 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_decode_port_w309_enabled,
         dsa_hier_prefilter_enabled,
         dsa_indexer_min_keys_per_cta,
-        dsa_indexer_page_prefetch_enabled,
         dsa_mq_carry5b_enabled,
         dsa_mq_const_evict_enabled,
         dsa_mq_cut_f32_enabled,
         dsa_mq_exact_2wave_enabled,
         dsa_mq_hoist_qs_enabled,
-        dsa_mq_inline_merge_enabled,
         dsa_mq_merge_split_enabled,
-        dsa_mq_omma_reorder_enabled,
         dsa_mq_pack4b_enabled,
         dsa_mq_specialize_enabled,
         dsa_small_group_long_ctx_uncap_enabled,
@@ -1220,7 +1158,6 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_mq_hoist_qs_enabled(),
         dsa_fused_indexer_compact_smem_enabled(),
         dsa_small_group_long_ctx_uncap_enabled(),
-        dsa_indexer_page_prefetch_enabled(),
     )
     w3010_decode = (
         (
@@ -1229,20 +1166,15 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
                 dsa_decode_port_w309_enabled(),
                 dsa_mq_cut_f32_enabled(),
                 dsa_mq_carry5b_enabled(),
-                dsa_mq_omma_reorder_enabled(),
-                dsa_mq_inline_merge_enabled(),
                 dsa_hier_port_w309_enabled(),
                 dsa_hier_merge_p1_splits_m8(),
-                dsa_cand_block8_opt_enabled(),
             ),
         )
         if max_q_rows < 128
         else ()
     )
     if is_prefill_mq:
-        extra = (
-            ("w308_mq", dsa_mq_omma_reorder_enabled(), dsa_mq_pack4b_enabled()),
-        )
+        extra = (("w308_mq", dsa_mq_pack4b_enabled()),)
         if max_q_rows >= 128:
             extra = extra + (
                 (
@@ -1266,7 +1198,6 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     from .mxfp4 import (
         _compile,
         _FusedStateReset,
-        dsa_indexer_page_prefetch_enabled,
         dsa_mq_hoist_qs_enabled,
         dsa_mq_specialize_enabled,
     )
@@ -1308,7 +1239,6 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     mq_spec_shared_pt = False
     mq_spec_pool_aligned = bool(mq_spec_enabled and _query_pool_vec_aligned(query))
     mq_hoist_qs = bool(dsa_mq_hoist_qs_enabled())
-    mq_page_prefetch = bool(dsa_indexer_page_prefetch_enabled())
     facts = FrozenMapping(
         {
             "constructor": FrozenMapping(kwargs),
@@ -1322,7 +1252,6 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 mq_spec_pool_aligned,
                 mq_hoist_qs,
             ),
-            "page_prefetch": mq_page_prefetch,
             "compact_smem_v2": dsa_fused_indexer_compact_smem_enabled(),
             "use_pdl": use_pdl,
         }
@@ -1344,7 +1273,6 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     p1_splits=p1_splits,
                     specialize_pool_vec_aligned=mq_spec_pool_aligned,
                     hoist_qs_scales=mq_hoist_qs,
-                    page_prefetch=mq_page_prefetch,
                 )
             else:
                 local, merge = _compile_hierarchical(query, config, facts)
@@ -1352,8 +1280,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
         elif mq_dense is not None:
             q_tile, _ = mq_dense
             eff_ctas, weighted_split, launch_ctas, merge_splits = mq_dispatch
-            use_inline = _multiquery_dense_inline_merge(q_tile, eff_ctas)
-            local, merge, reset = _compile_multiquery_dense(
+            local, merge = _compile_multiquery_dense(
                 query,
                 q_tile,
                 eff_ctas,
@@ -1361,12 +1288,10 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 use_pdl=use_pdl,
                 weighted_split=weighted_split,
                 launch_ctas=launch_ctas,
-                merge_splits=1 if use_inline else merge_splits,
+                merge_splits=merge_splits,
                 specialize_shared_page_table=mq_spec_shared_pt,
                 specialize_pool_vec_aligned=mq_spec_pool_aligned,
                 hoist_qs_scales=mq_hoist_qs,
-                page_prefetch=mq_page_prefetch,
-                inline_merge=use_inline,
             )
         else:
             from .kernel import _to_kernel_tensor
@@ -1730,10 +1655,6 @@ class MXFP4PreparedState:
                         launcher=self.programs.sort,
                     )
             elif self.multiquery_dense is not None:
-                if self.programs.reset is not None:
-                    run_compiled(
-                        self.programs.reset, (binding.args[12], Int32(rows), stream)
-                    )
                 run_compiled(self.programs.local, (*binding.args, stream))
                 if self.programs.merge is not None:
                     run_compiled(self.programs.merge, (*binding.merge_args, stream))
