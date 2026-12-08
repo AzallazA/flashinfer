@@ -3343,6 +3343,10 @@ class PreparationJob:
         if clear_cache:
             self._program_cache.clear()
         evict_unretained(keep)
+        if getattr(self.session, "_tune_status", None) == "tuning" and hasattr(
+            self.session, "release_benchmark_cache"
+        ):
+            self.session.release_benchmark_cache()
         if force_gc:
             gc.collect()
         with self.session._gpu_scope():
