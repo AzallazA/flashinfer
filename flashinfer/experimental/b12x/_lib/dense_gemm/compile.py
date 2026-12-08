@@ -62,6 +62,7 @@ from b12x._lib.dense_gemm.config import (
     _dense_gemm_policy_for,
     _max_active_clusters_for,
     _prefill_128x256_quantize_c_enabled,
+    _prefill_128x256_v1_qc_enabled,
     _tile_major_cluster_limit,
 )
 from b12x._lib.dense_gemm._prefill_128x256 import Prefill128x256Mxfp8Kernel
@@ -186,8 +187,11 @@ class _DenseGemmLaunch:
                 )
         else:
             self._b_tile_n = 0
-        self._prefill_128x256_v2 = bool(quantize_c)
         self._prefill_128x256_quantize_c = _prefill_128x256_quantize_c_enabled()
+        self._prefill_128x256_v1_qc = _prefill_128x256_v1_qc_enabled()
+        self._prefill_128x256_v2 = bool(quantize_c) and not (
+            self._prefill_128x256_v1_qc and (alpha_is_one or n % 256 == 0)
+        )
         self._use_prefill_128x256 = (
             mma_tiler_mn == (128, 256)
             and tile_k == 64
@@ -336,7 +340,7 @@ class _DenseGemmLaunch:
         if self._use_prefill_128x256:
             key = key + (
                 (
-                    "prefill128x256_w31",
+                    "prefill128x256_w31_2",
                     self._prefill_128x256_v2,
                     self._prefill_128x256_quantize_c,
                 ),

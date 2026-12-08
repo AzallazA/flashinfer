@@ -17,8 +17,11 @@ import cutlass
 import cutlass.cute as cute
 from b12x.moe._shared.kernels.routing_ids import local_expert_id
 from b12x.moe._shared.kernels.w4a8_phase1 import (
+    w4a8_fine_m_ladder_enabled,
     w4a8_k128_bid_enabled,
+    w4a8_k128_bid_min_m,
     w4a8_ldmatrix_fused_mma_enabled,
+    w4a8_ldsm_pingpong_enabled,
     w4a8_n256_tma_enabled,
     w4a8_tma_intermediate_enabled,
 )
@@ -136,6 +139,9 @@ class W4A8MaterializedPhase2Kernel:
         ldsm_warp_fence: bool | None = None,
         tma_intermediate: bool | None = None,
         k128_bid: bool | None = None,
+        k128_bid_min_m: int | None = None,
+        ldsm_pingpong: bool | None = None,
+        fine_m_ladder: bool | None = None,
         csf_inline_branchless: bool | None = None,
         direct_routes: bool = False,
         fused_topk: int = 0,
@@ -254,6 +260,23 @@ class W4A8MaterializedPhase2Kernel:
             and not self.direct_routes
             and self.fast_k64_path
         )
+        self.k128_bid_min_m = (
+            w4a8_k128_bid_min_m()
+            if k128_bid_min_m is None
+            else int(k128_bid_min_m)
+        )
+        eff_pingpong = (
+            w4a8_ldsm_pingpong_enabled()
+            if ldsm_pingpong is None
+            else bool(ldsm_pingpong)
+        )
+        self.ldsm_pingpong = bool(eff_pingpong and self.ldmatrix_fused_mma)
+        eff_fine_m = (
+            w4a8_fine_m_ladder_enabled()
+            if fine_m_ladder is None
+            else bool(fine_m_ladder)
+        )
+        self.fine_m_ladder = bool(eff_fine_m and self.fast_k64_path)
         eff_csf_branchless = (
             csf_inline_branchless_enabled()
             if csf_inline_branchless is None
@@ -320,6 +343,9 @@ class W4A8MaterializedPhase2Kernel:
             self.ldsm_warp_fence,
             self.tma_intermediate,
             self.k128_bid,
+            self.k128_bid_min_m,
+            self.ldsm_pingpong,
+            self.fine_m_ladder,
             self.csf_inline_branchless if self.csf_inline else False,
             self.direct_routes,
             self.fused_topk,
@@ -1907,7 +1933,7 @@ class W4A8MaterializedPhase2Kernel:
 
         use_k128_bid = (
             self.k128_bid
-            and compute_m == 128
+            and compute_m >= self.k128_bid_min_m
             and not (self.n64_repacked and self.n64_tail)
         )
         mma_se = self.mma_side_effects or self.ldsm_warp_fence
@@ -2047,46 +2073,87 @@ class W4A8MaterializedPhase2Kernel:
                                 else (ldm_off_k0 ^ Int32(32))
                             )
                             a_ldm_base = a_base + ldm_off
-                            for blk in cutlass.range_constexpr(m_blocks):
-                                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
-                                    a_ldm_base + Int32(blk * 1024)
-                                )
-                                f0 = facc[blk][0]
-                                f1 = facc[blk][1]
-                                f2 = facc[blk][2]
-                                f3 = facc[blk][3]
-                                (
-                                    d00, d01, d02, d03,
-                                    d10, d11, d12, d13,
-                                    d20, d21, d22, d23,
-                                    d30, d31, d32, d33,
-                                ) = mxfp8_mma_m16n32k32_e2m1(
-                                    f0[0], f0[1], f0[2], f0[3],
-                                    f1[0], f1[1], f1[2], f1[3],
-                                    f2[0], f2[1], f2[2], f2[3],
-                                    f3[0], f3[1], f3[2], f3[3],
-                                    a0, a1, a2, a3,
-                                    dn_b0[0], dn_b1[0],
-                                    dn_b0[1], dn_b1[1],
-                                    dn_b0[2], dn_b1[2],
-                                    dn_b0[3], dn_b1[3],
-                                    asc[blk],
-                                    sfb_reg[0], sfb_reg[1], sfb_reg[2], sfb_reg[3],
-                                    bid_a=bid_val,
-                                    bid_b=bid_val,
-                                    side_effects=mma_se,
-                                )
-                                f0[0], f0[1], f0[2], f0[3] = d00, d01, d02, d03
-                                f1[0], f1[1], f1[2], f1[3] = d10, d11, d12, d13
-                                f2[0], f2[1], f2[2], f2[3] = d20, d21, d22, d23
-                                f3[0], f3[1], f3[2], f3[3] = d30, d31, d32, d33
-                                if cutlass.const_expr(
-                                    self.ldsm_warp_fence
-                                    and m_blocks >= 4
-                                    and (blk & 1) == 1
-                                    and (blk + 1 < m_blocks or kb == 0)
-                                ):
-                                    w4a8_warp_sched_fence()
+                            if cutlass.const_expr(
+                                self.ldsm_pingpong and m_blocks == 8
+                            ):
+                                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(a_ldm_base)
+                                for blk in cutlass.range_constexpr(m_blocks):
+                                    if cutlass.const_expr(blk + 1 < m_blocks):
+                                        na0, na1, na2, na3 = ldmatrix_m8n8x4_b16(
+                                            a_ldm_base + Int32((blk + 1) * 1024)
+                                        )
+                                    f0 = facc[blk][0]
+                                    f1 = facc[blk][1]
+                                    f2 = facc[blk][2]
+                                    f3 = facc[blk][3]
+                                    (
+                                        d00, d01, d02, d03,
+                                        d10, d11, d12, d13,
+                                        d20, d21, d22, d23,
+                                        d30, d31, d32, d33,
+                                    ) = mxfp8_mma_m16n32k32_e2m1(
+                                        f0[0], f0[1], f0[2], f0[3],
+                                        f1[0], f1[1], f1[2], f1[3],
+                                        f2[0], f2[1], f2[2], f2[3],
+                                        f3[0], f3[1], f3[2], f3[3],
+                                        a0, a1, a2, a3,
+                                        dn_b0[0], dn_b1[0],
+                                        dn_b0[1], dn_b1[1],
+                                        dn_b0[2], dn_b1[2],
+                                        dn_b0[3], dn_b1[3],
+                                        asc[blk],
+                                        sfb_reg[0], sfb_reg[1], sfb_reg[2], sfb_reg[3],
+                                        bid_a=bid_val,
+                                        bid_b=bid_val,
+                                        side_effects=mma_se,
+                                    )
+                                    f0[0], f0[1], f0[2], f0[3] = d00, d01, d02, d03
+                                    f1[0], f1[1], f1[2], f1[3] = d10, d11, d12, d13
+                                    f2[0], f2[1], f2[2], f2[3] = d20, d21, d22, d23
+                                    f3[0], f3[1], f3[2], f3[3] = d30, d31, d32, d33
+                                    if cutlass.const_expr(blk + 1 < m_blocks):
+                                        a0, a1, a2, a3 = na0, na1, na2, na3
+                            else:
+                                for blk in cutlass.range_constexpr(m_blocks):
+                                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                                        a_ldm_base + Int32(blk * 1024)
+                                    )
+                                    f0 = facc[blk][0]
+                                    f1 = facc[blk][1]
+                                    f2 = facc[blk][2]
+                                    f3 = facc[blk][3]
+                                    (
+                                        d00, d01, d02, d03,
+                                        d10, d11, d12, d13,
+                                        d20, d21, d22, d23,
+                                        d30, d31, d32, d33,
+                                    ) = mxfp8_mma_m16n32k32_e2m1(
+                                        f0[0], f0[1], f0[2], f0[3],
+                                        f1[0], f1[1], f1[2], f1[3],
+                                        f2[0], f2[1], f2[2], f2[3],
+                                        f3[0], f3[1], f3[2], f3[3],
+                                        a0, a1, a2, a3,
+                                        dn_b0[0], dn_b1[0],
+                                        dn_b0[1], dn_b1[1],
+                                        dn_b0[2], dn_b1[2],
+                                        dn_b0[3], dn_b1[3],
+                                        asc[blk],
+                                        sfb_reg[0], sfb_reg[1], sfb_reg[2], sfb_reg[3],
+                                        bid_a=bid_val,
+                                        bid_b=bid_val,
+                                        side_effects=mma_se,
+                                    )
+                                    f0[0], f0[1], f0[2], f0[3] = d00, d01, d02, d03
+                                    f1[0], f1[1], f1[2], f1[3] = d10, d11, d12, d13
+                                    f2[0], f2[1], f2[2], f2[3] = d20, d21, d22, d23
+                                    f3[0], f3[1], f3[2], f3[3] = d30, d31, d32, d33
+                                    if cutlass.const_expr(
+                                        self.ldsm_warp_fence
+                                        and m_blocks >= 4
+                                        and (blk & 1) == 1
+                                        and (blk + 1 < m_blocks or kb == 0)
+                                    ):
+                                        w4a8_warp_sched_fence()
                         else:
                             u_phys = (Int32(kb * 2) + (c >> Int32(1))) ^ (q >> Int32(1))
                             for blk in cutlass.range_constexpr(m_blocks):
@@ -2268,46 +2335,87 @@ class W4A8MaterializedPhase2Kernel:
                             else (ldm_off_k0 ^ Int32(32))
                         )
                         a_ldm_base = a_base + ldm_off
-                        for blk in cutlass.range_constexpr(m_blocks):
-                            a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
-                                a_ldm_base + Int32(blk * 1024)
-                            )
-                            f0 = facc[blk][0]
-                            f1 = facc[blk][1]
-                            f2 = facc[blk][2]
-                            f3 = facc[blk][3]
-                            (
-                                d00, d01, d02, d03,
-                                d10, d11, d12, d13,
-                                d20, d21, d22, d23,
-                                d30, d31, d32, d33,
-                            ) = mxfp8_mma_m16n32k32_e2m1(
-                                f0[0], f0[1], f0[2], f0[3],
-                                f1[0], f1[1], f1[2], f1[3],
-                                f2[0], f2[1], f2[2], f2[3],
-                                f3[0], f3[1], f3[2], f3[3],
-                                a0, a1, a2, a3,
-                                dn_b0[0], dn_b1[0],
-                                dn_b0[1], dn_b1[1],
-                                dn_b0[2], dn_b1[2],
-                                dn_b0[3], dn_b1[3],
-                                asc[blk],
-                                sfb_reg[0], sfb_reg[1], sfb_reg[2], sfb_reg[3],
-                                bid_a=kb,
-                                bid_b=kb,
-                                side_effects=mma_se,
-                            )
-                            f0[0], f0[1], f0[2], f0[3] = d00, d01, d02, d03
-                            f1[0], f1[1], f1[2], f1[3] = d10, d11, d12, d13
-                            f2[0], f2[1], f2[2], f2[3] = d20, d21, d22, d23
-                            f3[0], f3[1], f3[2], f3[3] = d30, d31, d32, d33
-                            if cutlass.const_expr(
-                                self.ldsm_warp_fence
-                                and m_blocks >= 4
-                                and (blk & 1) == 1
-                                and (blk + 1 < m_blocks or kb == 0)
-                            ):
-                                w4a8_warp_sched_fence()
+                        if cutlass.const_expr(
+                            self.ldsm_pingpong and m_blocks == 8
+                        ):
+                            a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(a_ldm_base)
+                            for blk in cutlass.range_constexpr(m_blocks):
+                                if cutlass.const_expr(blk + 1 < m_blocks):
+                                    na0, na1, na2, na3 = ldmatrix_m8n8x4_b16(
+                                        a_ldm_base + Int32((blk + 1) * 1024)
+                                    )
+                                f0 = facc[blk][0]
+                                f1 = facc[blk][1]
+                                f2 = facc[blk][2]
+                                f3 = facc[blk][3]
+                                (
+                                    d00, d01, d02, d03,
+                                    d10, d11, d12, d13,
+                                    d20, d21, d22, d23,
+                                    d30, d31, d32, d33,
+                                ) = mxfp8_mma_m16n32k32_e2m1(
+                                    f0[0], f0[1], f0[2], f0[3],
+                                    f1[0], f1[1], f1[2], f1[3],
+                                    f2[0], f2[1], f2[2], f2[3],
+                                    f3[0], f3[1], f3[2], f3[3],
+                                    a0, a1, a2, a3,
+                                    dn_b0[0], dn_b1[0],
+                                    dn_b0[1], dn_b1[1],
+                                    dn_b0[2], dn_b1[2],
+                                    dn_b0[3], dn_b1[3],
+                                    asc[blk],
+                                    sfb_reg[0], sfb_reg[1], sfb_reg[2], sfb_reg[3],
+                                    bid_a=kb,
+                                    bid_b=kb,
+                                    side_effects=mma_se,
+                                )
+                                f0[0], f0[1], f0[2], f0[3] = d00, d01, d02, d03
+                                f1[0], f1[1], f1[2], f1[3] = d10, d11, d12, d13
+                                f2[0], f2[1], f2[2], f2[3] = d20, d21, d22, d23
+                                f3[0], f3[1], f3[2], f3[3] = d30, d31, d32, d33
+                                if cutlass.const_expr(blk + 1 < m_blocks):
+                                    a0, a1, a2, a3 = na0, na1, na2, na3
+                        else:
+                            for blk in cutlass.range_constexpr(m_blocks):
+                                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                                    a_ldm_base + Int32(blk * 1024)
+                                )
+                                f0 = facc[blk][0]
+                                f1 = facc[blk][1]
+                                f2 = facc[blk][2]
+                                f3 = facc[blk][3]
+                                (
+                                    d00, d01, d02, d03,
+                                    d10, d11, d12, d13,
+                                    d20, d21, d22, d23,
+                                    d30, d31, d32, d33,
+                                ) = mxfp8_mma_m16n32k32_e2m1(
+                                    f0[0], f0[1], f0[2], f0[3],
+                                    f1[0], f1[1], f1[2], f1[3],
+                                    f2[0], f2[1], f2[2], f2[3],
+                                    f3[0], f3[1], f3[2], f3[3],
+                                    a0, a1, a2, a3,
+                                    dn_b0[0], dn_b1[0],
+                                    dn_b0[1], dn_b1[1],
+                                    dn_b0[2], dn_b1[2],
+                                    dn_b0[3], dn_b1[3],
+                                    asc[blk],
+                                    sfb_reg[0], sfb_reg[1], sfb_reg[2], sfb_reg[3],
+                                    bid_a=kb,
+                                    bid_b=kb,
+                                    side_effects=mma_se,
+                                )
+                                f0[0], f0[1], f0[2], f0[3] = d00, d01, d02, d03
+                                f1[0], f1[1], f1[2], f1[3] = d10, d11, d12, d13
+                                f2[0], f2[1], f2[2], f2[3] = d20, d21, d22, d23
+                                f3[0], f3[1], f3[2], f3[3] = d30, d31, d32, d33
+                                if cutlass.const_expr(
+                                    self.ldsm_warp_fence
+                                    and m_blocks >= 4
+                                    and (blk & 1) == 1
+                                    and (blk + 1 < m_blocks or kb == 0)
+                                ):
+                                    w4a8_warp_sched_fence()
                     else:
                         u_phys = (Int32(kb * 2) + (c >> Int32(1))) ^ (q >> Int32(1))
                         for blk in cutlass.range_constexpr(m_blocks):
@@ -2877,6 +2985,12 @@ class W4A8MaterializedPhase2Kernel:
                     elif valid_rows <= Int32(64):
                         mbar_stage, mbar_phase = self._run_task_m128(
                             *task_args, 64, **task_kw
+                        )
+                    elif cutlass.const_expr(self.fine_m_ladder) and valid_rows <= Int32(
+                        80
+                    ):
+                        mbar_stage, mbar_phase = self._run_task_m128(
+                            *task_args, 80, **task_kw
                         )
                     elif valid_rows <= Int32(96):
                         mbar_stage, mbar_phase = self._run_task_m128(

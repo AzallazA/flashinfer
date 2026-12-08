@@ -871,6 +871,7 @@ def _compile_multiquery_dense(
         MultiQueryFusedMXFP4,
         dsa_hier_prefilter_enabled,
         dsa_indexer_min_keys_per_cta,
+        dsa_mq_nat_align_enabled,
         dsa_small_group_long_ctx_uncap_enabled,
     )
 
@@ -909,8 +910,16 @@ def _compile_multiquery_dense(
         Int32,
         Int32,
     )
+    use_nat_align = bool(int(q_tile) >= 8 and dsa_mq_nat_align_enabled())
+    align_by_dtype = {Int32: 4, Float32: 4, Uint16: 2, BFloat16: 2, Uint8: 1}
     pointers = tuple(
-        make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
+        make_ptr(
+            d,
+            256,
+            cute.AddressSpace.gmem,
+            assumed_align=align_by_dtype[d] if use_nat_align else 1,
+        )
+        for d in dtypes
     )
     base_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
     local_spec_key = (
@@ -928,9 +937,18 @@ def _compile_multiquery_dense(
         *(("carry5b",) if obj.carry5b else ()),
         *(("exact_2wave",) if obj.exact_2wave else ()),
         *(("const_evict_false",) if obj.const_evict_false else ()),
+        *(("nat_align",) if use_nat_align else ()),
+        *(("fast_index",) if obj.fast_index else ()),
+        *(("prune_dead_b2",) if obj.prune_dead_batch2 else ()),
         *(("decode_port_w309",) if obj.decode_port_w309 else ()),
     )
-    merge_spec_key = (*base_key, bool(prefilter), int(obj.merge_splits_active))
+    merge_spec_key = (
+        *base_key,
+        bool(prefilter),
+        int(obj.merge_splits_active),
+        *(("nat_align",) if use_nat_align else ()),
+        *(("fast_merge2",) if obj.fast_merge2 else ()),
+    )
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -944,7 +962,7 @@ def _compile_multiquery_dense(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 19, local_spec_key
+            "attention.indexer.mxfp4_multiquery_local", 20, local_spec_key
         ),
     )
     merge = None
@@ -955,7 +973,7 @@ def _compile_multiquery_dense(
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_multiquery_merge", 11, merge_spec_key
+                "attention.indexer.mxfp4_multiquery_merge", 14, merge_spec_key
             ),
         )
     return local, merge
@@ -1158,9 +1176,14 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_mq_const_evict_enabled,
         dsa_mq_cut_f32_enabled,
         dsa_mq_exact_2wave_enabled,
+        dsa_mq_fast_index_enabled,
+        dsa_mq_fast_merge2_enabled,
         dsa_mq_hoist_qs_enabled,
         dsa_mq_merge_split_enabled,
+        dsa_mq_nat_align_enabled,
         dsa_mq_pack4b_enabled,
+        dsa_mq_pack4b_explicit_override,
+        dsa_mq_prune_dead_batch2_enabled,
         dsa_mq_specialize_enabled,
         dsa_small_group_long_ctx_uncap_enabled,
         dsa_straggler_balance_enabled,
@@ -1202,6 +1225,14 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
                 dsa_mq_carry5b_enabled(),
                 dsa_mq_exact_2wave_enabled(),
                 dsa_mq_const_evict_enabled(),
+            ),
+            (
+                "w312_mq",
+                dsa_mq_nat_align_enabled(),
+                dsa_mq_fast_index_enabled(),
+                dsa_mq_pack4b_explicit_override(),
+                dsa_mq_fast_merge2_enabled(),
+                dsa_mq_prune_dead_batch2_enabled(),
             ),
         )
         return base + extra

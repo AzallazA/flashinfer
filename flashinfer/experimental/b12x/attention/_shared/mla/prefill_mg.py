@@ -1853,6 +1853,53 @@ def _unpack_dsv41_scales_4x_sm120(
 
 
 @dsl_user_op
+def _qk_nvfp4_prmt_prescaled_sm120(
+    w0: Uint32,
+    w1: Uint32,
+    nv_qk_sel: Int32,
+    factors: Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Extract lane's byte from w0 and w1 via 1 PRMT, then decode both via .B0/.B2 F2FP."""
+    result = llvm.inline_asm(
+        ir.Type.parse("!llvm.struct<(i32, i32)>"),
+        [
+            Uint32(w0).ir_value(loc=loc, ip=ip),
+            Uint32(w1).ir_value(loc=loc, ip=ip),
+            Int32(nv_qk_sel).ir_value(loc=loc, ip=ip),
+            Uint32(factors).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 pk, v0, v1;
+            .reg .b16 h0, h1;
+            .reg .b8 q0, q1;
+            prmt.b32 pk, $2, $3, $4;
+            mov.b32 {h0, h1}, pk;
+            cvt.u8.u16 q0, h0;
+            cvt.u8.u16 q1, h1;
+            cvt.rn.bf16x2.e2m1x2 v0, q0;
+            cvt.rn.bf16x2.e2m1x2 v1, q1;
+            mul.bf16x2 $0, v0, $5;
+            mul.bf16x2 $1, v1, $5;
+        }
+        """,
+        "=r,=r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def _mixed_pairs_to_bf16x2_prescaled_sm120(
     packed0: Uint32,
     packed1: Uint32,
@@ -2045,6 +2092,41 @@ def _unpack_pv_scale08_predeq_sm120(
 
 
 @dsl_user_op
+def _interleave_nvfp4_predeq_lop3_sm120(
+    mine: Uint32,
+    peer: Uint32,
+    nv_mask: Uint32,
+    nv_rot: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Interleave raw E2M1 nibbles in 2 PTX ops (shf.r.wrap + lop3 0xE4)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(mine).ir_value(loc=loc, ip=ip),
+                Uint32(peer).ir_value(loc=loc, ip=ip),
+                Uint32(nv_mask).ir_value(loc=loc, ip=ip),
+                Uint32(nv_rot).ir_value(loc=loc, ip=ip),
+            ],
+            """{
+                .reg .b32 sh;
+                shf.r.wrap.b32 sh, $2, $2, $4;
+                lop3.b32 $0, $1, sh, $3, 0xE4;
+            }""",
+            "=r,r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _interleave_nvfp4_predeq_sm120(
     mine: Uint32,
     peer: Uint32,
@@ -2081,6 +2163,56 @@ def _interleave_nvfp4_predeq_sm120(
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def _pv_pair08_prescaled_nvfp4_b_sm120(
+    w0: Uint32,
+    w8: Uint32,
+    f0: Uint32,
+    f8: Uint32,
+    *,
+    b2: bool,
+    loc=None,
+    ip=None,
+):
+    """Decode byte 0 (b2=False) or byte 2 (b2=True) E2M1x2 directly via SM120 .B0/.B2 (0 SHF)."""
+    pick0 = "h0_hi" if b2 else "h0_lo"
+    pick8 = "h8_hi" if b2 else "h8_lo"
+    result = llvm.inline_asm(
+        ir.Type.parse("!llvm.struct<(i32, i32)>"),
+        [
+            Uint32(w0).ir_value(loc=loc, ip=ip),
+            Uint32(w8).ir_value(loc=loc, ip=ip),
+            Uint32(f0).ir_value(loc=loc, ip=ip),
+            Uint32(f8).ir_value(loc=loc, ip=ip),
+        ],
+        f"""
+        {{
+            .reg .b16 h0_lo, h0_hi, h8_lo, h8_hi;
+            .reg .b8 q0, q8;
+            .reg .b32 v0, v8;
+            mov.b32 {{h0_lo, h0_hi}}, $2;
+            mov.b32 {{h8_lo, h8_hi}}, $3;
+            cvt.u8.u16 q0, {pick0};
+            cvt.u8.u16 q8, {pick8};
+            cvt.rn.bf16x2.e2m1x2 v0, q0;
+            cvt.rn.bf16x2.e2m1x2 v8, q8;
+            mul.bf16x2 $0, v0, $4;
+            mul.bf16x2 $1, v8, $5;
+        }}
+        """,
+        "=r,=r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
     )
 
 
@@ -2152,11 +2284,25 @@ def _predeq_swap_nvfp4_words_sm120(
     v8_lo: Uint32,
     v8_hi: Uint32,
     entry_parity: Int32,
+    *,
+    predeq_lop3: cutlass.Constexpr = False,
 ):
     p0_lo = cute.arch.shuffle_sync_bfly(v0_lo, offset=4)
     p0_hi = cute.arch.shuffle_sync_bfly(v0_hi, offset=4)
     p8_lo = cute.arch.shuffle_sync_bfly(v8_lo, offset=4)
     p8_hi = cute.arch.shuffle_sync_bfly(v8_hi, offset=4)
+    if cutlass.const_expr(predeq_lop3):
+        nv_mask = Uint32(0x0F0F0F0F)
+        nv_rot = Uint32(28)
+        if entry_parity != Int32(0):
+            nv_mask = Uint32(0xF0F0F0F0)
+            nv_rot = Uint32(4)
+        return (
+            _interleave_nvfp4_predeq_lop3_sm120(v0_lo, p0_lo, nv_mask, nv_rot),
+            _interleave_nvfp4_predeq_lop3_sm120(v0_hi, p0_hi, nv_mask, nv_rot),
+            _interleave_nvfp4_predeq_lop3_sm120(v8_lo, p8_lo, nv_mask, nv_rot),
+            _interleave_nvfp4_predeq_lop3_sm120(v8_hi, p8_hi, nv_mask, nv_rot),
+        )
     return (
         _interleave_nvfp4_predeq_sm120(v0_lo, p0_lo, entry_parity),
         _interleave_nvfp4_predeq_sm120(v0_hi, p0_hi, entry_parity),
@@ -2259,6 +2405,7 @@ def s1_qk_dsv41_source_mg2(
     q_nope_bf16_stride: cutlass.Constexpr,
     swa: cutlass.Constexpr,
     n_hg: cutlass.Constexpr = 2,
+    qk_prmt: cutlass.Constexpr = False,
 ):
     """Compile-time source-specialized BF16 QK-NoPE for DSV4.1.
 
@@ -2289,6 +2436,9 @@ def s1_qk_dsv41_source_mg2(
         if cutlass.const_expr(swa):
             sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(512))
             sc_words = (sw0, sw1, sw2, sw3)
+            swa_qk_sel = (tid << Int32(1)) | (
+                ((tid << Int32(1)) + Int32(1)) << Int32(4)
+            )
             tid_pair = (tid & Int32(2)) != Int32(0)
             tid_hi_shift = ((tid & Int32(1)) * Int32(16)).to(Uint32)
             w0, w1, w2, w3 = ld_shared_v4_u32(row_addr)
@@ -2304,13 +2454,17 @@ def s1_qk_dsv41_source_mg2(
                         w0_n, w1_n, w2_n, w3_n = ld_shared_v4_u32(
                             row_addr + Int32((gstep + 1) * 16)
                         )
-                    wp0 = w0
-                    wp1 = w2
-                    if tid_pair:
-                        wp0 = w1
-                        wp1 = w3
-                    p0 = wp0 >> tid_hi_shift
-                    p1 = wp1 >> tid_hi_shift
+                    if cutlass.const_expr(qk_prmt):
+                        p0 = byte_perm(w0, w1, swa_qk_sel)
+                        p1 = byte_perm(w2, w3, swa_qk_sel)
+                    else:
+                        wp0 = w0
+                        wp1 = w2
+                        if tid_pair:
+                            wp0 = w1
+                            wp1 = w3
+                        p0 = wp0 >> tid_hi_shift
+                        p1 = wp1 >> tid_hi_shift
                     b0, b1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
                         p0, p1, factors_list[step], swa=True
                     )
@@ -2337,6 +2491,7 @@ def s1_qk_dsv41_source_mg2(
             sw4, sw5, sw6, sw7 = ld_shared_v4_u32(row_addr + Int32(272))
             sc_words = (sw0, sw1, sw2, sw3, sw4, sw5, sw6, sw7)
             tid_shift = (tid * Int32(8)).to(Uint32)
+            nv_qk_sel = tid | ((tid + Int32(4)) << Int32(8))
             # Each bank-conflict-free LDS.128 loads 16 B (2 k-steps) broadcast
             # across the 4-lane quad, cutting QK NVFP4 LDS count 4x (64 -> 16).
             w0, w1, w2, w3 = ld_shared_v4_u32(row_addr)
@@ -2353,9 +2508,14 @@ def s1_qk_dsv41_source_mg2(
                         )
                     fe, fo = factors_pair[half]
                     ko0 = h_idx * 32
-                    b0, b1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
-                        w0 >> tid_shift, w1 >> tid_shift, fe, swa=False
-                    )
+                    if cutlass.const_expr(qk_prmt):
+                        b0, b1 = _qk_nvfp4_prmt_prescaled_sm120(
+                            w0, w1, nv_qk_sel, fe
+                        )
+                    else:
+                        b0, b1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
+                            w0 >> tid_shift, w1 >> tid_shift, fe, swa=False
+                        )
                     a_byte0 = a_row * Int32(q_nope_bf16_stride * 2) + (
                         Int32(ko0) + a_col
                     ) * Int32(2)
@@ -2374,9 +2534,14 @@ def s1_qk_dsv41_source_mg2(
                         )
 
                     ko1 = ko0 + 16
-                    b0, b1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
-                        w2 >> tid_shift, w3 >> tid_shift, fo, swa=False
-                    )
+                    if cutlass.const_expr(qk_prmt):
+                        b0, b1 = _qk_nvfp4_prmt_prescaled_sm120(
+                            w2, w3, nv_qk_sel, fo
+                        )
+                    else:
+                        b0, b1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
+                            w2 >> tid_shift, w3 >> tid_shift, fo, swa=False
+                        )
                     a_byte1 = a_row * Int32(q_nope_bf16_stride * 2) + (
                         Int32(ko1) + a_col
                     ) * Int32(2)
@@ -2776,6 +2941,8 @@ def s6_xv_dsv41_source_mg2(
     swa_valid_mask: Uint32 = Uint32(0xFFFFFFFF),
     contig_pv: cutlass.Constexpr = False,
     predeq_pv: cutlass.Constexpr = False,
+    predeq_lop3: cutlass.Constexpr = False,
+    nvfp4_b2: cutlass.Constexpr = False,
 ):
     """Compile-time source-specialized BF16 P.V for DSV4.1.
 
@@ -2910,14 +3077,26 @@ def s6_xv_dsv41_source_mg2(
                             sc0_w, sc8_w, sc_sel, sc_merge_sel, swa=False
                         )
                         v0_lo, v0_hi, v8_lo, v8_hi = _predeq_swap_nvfp4_words_sm120(
-                            v0_lo, v0_hi, v8_lo, v8_hi, entry_parity
+                            v0_lo,
+                            v0_hi,
+                            v8_lo,
+                            v8_hi,
+                            entry_parity,
+                            predeq_lop3=predeq_lop3,
                         )
                     else:
                         f0, f8 = _unpack_pv_scale08_sm120(
                             sc0_w, sc8_w, sc_sel, swa=False
                         )
 
-                for at in cutlass.range_constexpr(8):
+                for step_at in cutlass.range_constexpr(8):
+                    at = (
+                        (0, 2, 1, 3, 4, 6, 5, 7)[step_at]
+                        if cutlass.const_expr(
+                            nvfp4_b2 and predeq_pv and not swa
+                        )
+                        else step_at
+                    )
                     if cutlass.const_expr(predeq_pv):
                         if cutlass.const_expr(swa):
                             b0, b1 = _pv_pair08_prescaled_swa_half_sm120(
@@ -2926,6 +3105,18 @@ def s6_xv_dsv41_source_mg2(
                                 f0,
                                 f8,
                                 hi=((at & 1) != 0),
+                            )
+                        elif cutlass.const_expr(nvfp4_b2):
+                            if cutlass.const_expr(step_at == 2):
+                                v0_lo = v0_lo >> Uint32(8)
+                                v8_lo = v8_lo >> Uint32(8)
+                            elif cutlass.const_expr(step_at == 6):
+                                v0_hi = v0_hi >> Uint32(8)
+                                v8_hi = v8_hi >> Uint32(8)
+                            w0 = v0_lo if cutlass.const_expr(step_at < 4) else v0_hi
+                            w8 = v8_lo if cutlass.const_expr(step_at < 4) else v8_hi
+                            b0, b1 = _pv_pair08_prescaled_nvfp4_b_sm120(
+                                w0, w8, f0, f8, b2=((step_at & 1) != 0)
                             )
                         else:
                             w0 = v0_lo if cutlass.const_expr(at < 4) else v0_hi
@@ -3086,14 +3277,26 @@ def s6_xv_dsv41_source_mg2(
                             sc0_w, sc8_w, sc_sel, sc_merge_sel, swa=False
                         )
                         v0_lo, v0_hi, v8_lo, v8_hi = _predeq_swap_nvfp4_words_sm120(
-                            v0_lo, v0_hi, v8_lo, v8_hi, entry_parity
+                            v0_lo,
+                            v0_hi,
+                            v8_lo,
+                            v8_hi,
+                            entry_parity,
+                            predeq_lop3=predeq_lop3,
                         )
                     else:
                         f0, f8 = _unpack_pv_scale08_sm120(
                             sc0_w, sc8_w, sc_sel, swa=False
                         )
 
-                for at in cutlass.range_constexpr(8):
+                for step_at in cutlass.range_constexpr(8):
+                    at = (
+                        (0, 2, 1, 3, 4, 6, 5, 7)[step_at]
+                        if cutlass.const_expr(
+                            nvfp4_b2 and predeq_pv and not swa
+                        )
+                        else step_at
+                    )
                     if cutlass.const_expr(predeq_pv):
                         if cutlass.const_expr(swa):
                             b0, b1 = _pv_pair08_prescaled_swa_half_sm120(
@@ -3102,6 +3305,18 @@ def s6_xv_dsv41_source_mg2(
                                 f0,
                                 f8,
                                 hi=((at & 1) != 0),
+                            )
+                        elif cutlass.const_expr(nvfp4_b2):
+                            if cutlass.const_expr(step_at == 2):
+                                v0_lo = v0_lo >> Uint32(8)
+                                v8_lo = v8_lo >> Uint32(8)
+                            elif cutlass.const_expr(step_at == 6):
+                                v0_hi = v0_hi >> Uint32(8)
+                                v8_hi = v8_hi >> Uint32(8)
+                            w0 = v0_lo if cutlass.const_expr(step_at < 4) else v0_hi
+                            w8 = v8_lo if cutlass.const_expr(step_at < 4) else v8_hi
+                            b0, b1 = _pv_pair08_prescaled_nvfp4_b_sm120(
+                                w0, w8, f0, f8, b2=((step_at & 1) != 0)
                             )
                         else:
                             w0 = v0_lo if cutlass.const_expr(at < 4) else v0_hi
@@ -3432,6 +3647,9 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
     n_hg: cutlass.Constexpr = 2,
     contig_pv: cutlass.Constexpr = False,
     predeq_pv: cutlass.Constexpr = False,
+    predeq_lop3: cutlass.Constexpr = False,
+    nvfp4_b2: cutlass.Constexpr = False,
+    qk_prmt: cutlass.Constexpr = False,
 ):
     """Fused register-recycled PV(t) + QK(t+1) for DSV4.1 indexed NVFP4 tiles.
 
@@ -3486,6 +3704,8 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
         ks_end=2,
         contig_pv=contig_pv,
         predeq_pv=predeq_pv,
+        predeq_lop3=predeq_lop3,
+        nvfp4_b2=nvfp4_b2,
     )
     for at in cutlass.range_constexpr(n_acc_tiles):
         acc0_frag[at * 4 + 0] = acc0_p1[at][0]
@@ -3556,6 +3776,7 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
         q10, q11, q12, q13 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
 
         tid_shift = (tid * Int32(8)).to(Uint32)
+        nv_qk_sel = tid | ((tid + Int32(4)) << Int32(8))
 
         sw0, sw1, sw2, sw3 = ld_shared_v4_u32(qk_row_addr + Int32(256))
         sw4, sw5, sw6, sw7 = ld_shared_v4_u32(qk_row_addr + Int32(272))
@@ -3587,11 +3808,16 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
 
         for i in cutlass.range_constexpr(16):
             ks_pv = 2 + (i >> 3)
-            vc = i & 7
+            vc_step = i & 7
+            vc = (
+                (0, 2, 1, 3, 4, 6, 5, 7)[vc_step]
+                if cutlass.const_expr(nvfp4_b2 and contig_pv and predeq_pv)
+                else vc_step
+            )
             blk = i >> 1
             half = i & 1
 
-            if cutlass.const_expr(vc == 0):
+            if cutlass.const_expr(vc_step == 0):
                 ap_byte = (
                     a_row * Int32(p_stride) + (Int32(ks_pv * 16) + a_col)
                 ) * Int32(2)
@@ -3609,7 +3835,12 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
                             pv_v8_lo,
                             pv_v8_hi,
                         ) = _predeq_swap_nvfp4_words_sm120(
-                            pv_v0_lo, pv_v0_hi, pv_v8_lo, pv_v8_hi, entry_parity
+                            pv_v0_lo,
+                            pv_v0_hi,
+                            pv_v8_lo,
+                            pv_v8_hi,
+                            entry_parity,
+                            predeq_lop3=predeq_lop3,
                         )
                     else:
                         pv_f0, pv_f8 = _unpack_pv_scale08_sm120(
@@ -3649,14 +3880,27 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
 
             # PV(t) step i + first QK(t+1) k-step (2*i)
             if cutlass.const_expr(contig_pv):
-                pw0 = pv_v0_lo if cutlass.const_expr(vc < 4) else pv_v0_hi
-                pw8 = pv_v8_lo if cutlass.const_expr(vc < 4) else pv_v8_hi
-                sh = (vc & 3) * 8
-                pv_p0_c = pw0 if cutlass.const_expr(sh == 0) else (pw0 >> Uint32(sh))
-                pv_p8_c = pw8 if cutlass.const_expr(sh == 0) else (pw8 >> Uint32(sh))
-                pair0, pair8 = _pv_pair08_prescaled_sm120(
-                    pv_p0_c, pv_p8_c, pv_f0, pv_f8, swa=False
-                )
+                if cutlass.const_expr(nvfp4_b2 and predeq_pv):
+                    if cutlass.const_expr(vc_step == 2):
+                        pv_v0_lo = pv_v0_lo >> Uint32(8)
+                        pv_v8_lo = pv_v8_lo >> Uint32(8)
+                    elif cutlass.const_expr(vc_step == 6):
+                        pv_v0_hi = pv_v0_hi >> Uint32(8)
+                        pv_v8_hi = pv_v8_hi >> Uint32(8)
+                    pw0 = pv_v0_lo if cutlass.const_expr(vc_step < 4) else pv_v0_hi
+                    pw8 = pv_v8_lo if cutlass.const_expr(vc_step < 4) else pv_v8_hi
+                    pair0, pair8 = _pv_pair08_prescaled_nvfp4_b_sm120(
+                        pw0, pw8, pv_f0, pv_f8, b2=((vc_step & 1) != 0)
+                    )
+                else:
+                    pw0 = pv_v0_lo if cutlass.const_expr(vc < 4) else pv_v0_hi
+                    pw8 = pv_v8_lo if cutlass.const_expr(vc < 4) else pv_v8_hi
+                    sh = (vc & 3) * 8
+                    pv_p0_c = pw0 if cutlass.const_expr(sh == 0) else (pw0 >> Uint32(sh))
+                    pv_p8_c = pw8 if cutlass.const_expr(sh == 0) else (pw8 >> Uint32(sh))
+                    pair0, pair8 = _pv_pair08_prescaled_sm120(
+                        pv_p0_c, pv_p8_c, pv_f0, pv_f8, swa=False
+                    )
                 if cutlass.const_expr(i == 7):
                     # All ks_pv=2 data & scales consumed; prefetch ks_pv=3 in-place (0 extra regs).
                     pv_v0_lo, pv_v0_hi = ld_shared_v2_u32(
@@ -3689,9 +3933,14 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
                 bpv1 = byte_perm(pair8, peer8, pair_selector)
 
             qfe, qfo = qk_factor_pairs[half]
-            bqk0, bqk1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
-                w0 >> tid_shift, w1 >> tid_shift, qfe, swa=False
-            )
+            if cutlass.const_expr(qk_prmt):
+                bqk0, bqk1 = _qk_nvfp4_prmt_prescaled_sm120(
+                    w0, w1, nv_qk_sel, qfe
+                )
+            else:
+                bqk0, bqk1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
+                    w0 >> tid_shift, w1 >> tid_shift, qfe, swa=False
+                )
             aq_byte0 = a_row * Int32(q_nope_bf16_stride * 2) + (
                 Int32(i * 32) + a_col
             ) * Int32(2)
@@ -3743,9 +3992,14 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
                 )
 
             # Second QK(t+1) k-step (2*i + 1) from the same LDS.128 quad
-            bqk0, bqk1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
-                w2 >> tid_shift, w3 >> tid_shift, qfo, swa=False
-            )
+            if cutlass.const_expr(qk_prmt):
+                bqk0, bqk1 = _qk_nvfp4_prmt_prescaled_sm120(
+                    w2, w3, nv_qk_sel, qfo
+                )
+            else:
+                bqk0, bqk1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
+                    w2 >> tid_shift, w3 >> tid_shift, qfo, swa=False
+                )
             aq_byte1 = a_row * Int32(q_nope_bf16_stride * 2) + (
                 Int32(i * 32 + 16) + a_col
             ) * Int32(2)
@@ -3818,6 +4072,8 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
             ks_end=4,
             contig_pv=contig_pv,
             predeq_pv=predeq_pv,
+            predeq_lop3=predeq_lop3,
+            nvfp4_b2=nvfp4_b2,
         )
         qk0_fb = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
         qk1_fb = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
@@ -3834,6 +4090,7 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
             q_nope_bf16_stride=q_nope_bf16_stride,
             swa=False,
             n_hg=n_hg,
+            qk_prmt=qk_prmt,
         )
         for at in cutlass.range_constexpr(n_acc_tiles):
             acc0_frag[at * 4 + 0] = acc0_fb[at][0]
@@ -3888,6 +4145,8 @@ def s6_s1_pv_qk_interleaved_swa_mg2(
     n_hg: cutlass.Constexpr = 2,
     contig_pv: cutlass.Constexpr = False,
     predeq_pv: cutlass.Constexpr = False,
+    predeq_lop3: cutlass.Constexpr = False,
+    nvfp4_b2: cutlass.Constexpr = False,
 ):
     """Fused register-recycled PV(t) + QK(t+1) for DSV4.1 SWA MXFP8 tiles.
 
@@ -3940,6 +4199,8 @@ def s6_s1_pv_qk_interleaved_swa_mg2(
         ks_end=2,
         contig_pv=contig_pv,
         predeq_pv=predeq_pv,
+        predeq_lop3=predeq_lop3,
+        nvfp4_b2=nvfp4_b2,
     )
     for at in cutlass.range_constexpr(n_acc_tiles):
         acc0_frag[at * 4 + 0] = acc0_p1[at][0]
@@ -4313,6 +4574,8 @@ def s6_s1_pv_qk_interleaved_swa_mg2(
             ks_end=4,
             contig_pv=contig_pv,
             predeq_pv=predeq_pv,
+            predeq_lop3=predeq_lop3,
+            nvfp4_b2=nvfp4_b2,
         )
         qk0_fb = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
         qk1_fb = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
@@ -4526,6 +4789,7 @@ def s1_qk_dsv41_swa32_mg2(
     lane: Int32,
     *,
     q_nope_bf16_stride: cutlass.Constexpr,
+    qk_prmt: cutlass.Constexpr = False,
 ):
     """Conflict-free 528B-stride 32-row SWA QK-NoPE for DSV4.1 BF16 (mg_n_hg=2).
 
@@ -4562,6 +4826,9 @@ def s1_qk_dsv41_swa32_mg2(
     if all_valid:
         sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(512))
         sc_words = (sw0, sw1, sw2, sw3)
+        swa_qk_sel = (tid << Int32(1)) | (
+            ((tid << Int32(1)) + Int32(1)) << Int32(4)
+        )
         tid_pair = (tid & Int32(2)) != Int32(0)
         tid_hi_shift = ((tid & Int32(1)) * Int32(16)).to(Uint32)
         w0, w1, w2, w3 = ld_shared_v4_u32(row_addr)
@@ -4575,13 +4842,17 @@ def s1_qk_dsv41_swa32_mg2(
                     w0_n, w1_n, w2_n, w3_n = ld_shared_v4_u32(
                         row_addr + Int32((gstep + 1) * 16)
                     )
-                wp0 = w0
-                wp1 = w2
-                if tid_pair:
-                    wp0 = w1
-                    wp1 = w3
-                p0 = wp0 >> tid_hi_shift
-                p1 = wp1 >> tid_hi_shift
+                if cutlass.const_expr(qk_prmt):
+                    p0 = byte_perm(w0, w1, swa_qk_sel)
+                    p1 = byte_perm(w2, w3, swa_qk_sel)
+                else:
+                    wp0 = w0
+                    wp1 = w2
+                    if tid_pair:
+                        wp0 = w1
+                        wp1 = w3
+                    p0 = wp0 >> tid_hi_shift
+                    p1 = wp1 >> tid_hi_shift
                 b0, b1 = _mixed_pairs_to_bf16x2_prescaled_sm120(
                     p0, p1, factors_list[step], swa=True
                 )
@@ -4653,6 +4924,7 @@ def _run_dsv41_bf16_swa32_subtile(
     math_threads: cutlass.Constexpr,
     contig_pv: cutlass.Constexpr = False,
     predeq_pv: cutlass.Constexpr = False,
+    qk_prmt: cutlass.Constexpr = False,
 ):
     """Execute one 32-row DSV4.1 SWA MXFP8 sub-tile at 528B stride (mg_n_hg=2).
 
@@ -4671,6 +4943,7 @@ def _run_dsv41_bf16_swa32_subtile(
         warp_id,
         lane,
         q_nope_bf16_stride=q_nope_bf16_stride,
+        qk_prmt=qk_prmt,
     )
 
     # S3: register-only masking from warp_mask8 + log2 scale.
@@ -9738,6 +10011,9 @@ class UnifiedPrefillMGKernel:
         predeq_pv=False,
         direct_s7=False,
         balanced_s0=False,
+        predeq_lop3=False,
+        nvfp4_b2=False,
+        qk_prmt=False,
         fuse_mxfp8_out=False,
         mxfp8_heads_per_group=0,
         inv_rope_angles_stride0=64,
@@ -9784,6 +10060,9 @@ class UnifiedPrefillMGKernel:
         self.predeq_pv = bool(predeq_pv and contig_pv)
         self.direct_s7 = bool(direct_s7 and contig_pv)
         self.balanced_s0 = bool(balanced_s0)
+        self.predeq_lop3 = bool(predeq_lop3 and self.predeq_pv)
+        self.nvfp4_b2 = bool(nvfp4_b2 and self.predeq_pv)
+        self.qk_prmt = bool(qk_prmt)
         self.fuse_mxfp8_out = bool(fuse_mxfp8_out)
         self.mxfp8_heads_per_group = int(mxfp8_heads_per_group)
         self.inv_rope_angles_stride_row = int(inv_rope_angles_stride0)
@@ -10780,6 +11059,9 @@ class UnifiedPrefillMGKernel:
             and self.contig_pv
         )
         dsv41_predeq_pv = cutlass.const_expr(dsv41_contig_pv and self.predeq_pv)
+        dsv41_predeq_lop3 = cutlass.const_expr(dsv41_predeq_pv and self.predeq_lop3)
+        dsv41_nvfp4_b2 = cutlass.const_expr(dsv41_predeq_pv and self.nvfp4_b2)
+        dsv41_qk_prmt = cutlass.const_expr(self.qk_prmt)
         dsv41_direct_s7 = cutlass.const_expr(dsv41_contig_pv and self.direct_s7)
         dsv41_balanced_s0 = cutlass.const_expr(self.balanced_s0)
         mbar_arrive_count = (
@@ -12008,6 +12290,7 @@ class UnifiedPrefillMGKernel:
                                     math_threads=self.math_threads,
                                     contig_pv=dsv41_contig_pv,
                                     predeq_pv=dsv41_predeq_pv,
+                                    qk_prmt=dsv41_qk_prmt,
                                 )
                             # #200 WAR fence: ensure generic SMEM reads complete
                             # before async TMA reuse of SWA sub-buffer or Indexed slots.
@@ -12348,6 +12631,7 @@ class UnifiedPrefillMGKernel:
                             q_nope_bf16_stride=L.q_nope_bf16_stride,
                             swa=False,
                             n_hg=n_hg,
+                            qk_prmt=dsv41_qk_prmt,
                         )
                         qk0_frag[0], qk0_frag[1], qk0_frag[2], qk0_frag[3] = (
                             qk0_p[0],
@@ -12451,6 +12735,9 @@ class UnifiedPrefillMGKernel:
                                     n_hg=n_hg,
                                     contig_pv=dsv41_contig_pv,
                                     predeq_pv=dsv41_predeq_pv,
+                                    predeq_lop3=dsv41_predeq_lop3,
+                                    nvfp4_b2=dsv41_nvfp4_b2,
+                                    qk_prmt=dsv41_qk_prmt,
                                 )
                                 # Release cur_slot immediately for IO tile t+3.
                                 # #198 WAR fence: ensure generic SMEM reads complete before async TMA reuse.
@@ -12548,6 +12835,8 @@ class UnifiedPrefillMGKernel:
                             n_hg=n_hg,
                             contig_pv=dsv41_contig_pv,
                             predeq_pv=dsv41_predeq_pv,
+                            predeq_lop3=dsv41_predeq_lop3,
+                            nvfp4_b2=dsv41_nvfp4_b2,
                         )
                         for at in cutlass.range_constexpr(n_acc_tiles):
                             acc0_frag[at * 4 + 0] = acc0_ep[at][0]
@@ -13972,6 +14261,21 @@ def _sparse_mla_prefill_mg_flat_launch(
         and os.environ.get("B12X_MLA_PREFILL_PREDEQ_PV", "1")
         not in ("0", "false", "False", "off")
     )
+    predeq_lop3 = bool(
+        predeq_pv
+        and os.environ.get("B12X_MLA_PREFILL_PREDEQ_LOP3", "1")
+        not in ("0", "false", "False", "off")
+    )
+    nvfp4_b2 = bool(
+        predeq_pv
+        and os.environ.get("B12X_MLA_PREFILL_NVFP4_B2", "1")
+        not in ("0", "false", "False", "off")
+    )
+    qk_prmt = bool(
+        is_dsv41_bf16
+        and os.environ.get("B12X_MLA_PREFILL_QK_PRMT", "1")
+        not in ("0", "false", "False", "off")
+    )
     direct_s7 = bool(
         contig_pv
         and os.environ.get("B12X_MLA_PREFILL_DIRECT_S7", "1")
@@ -14181,6 +14485,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         predeq_pv=predeq_pv,
         direct_s7=direct_s7,
         balanced_s0=balanced_s0,
+        predeq_lop3=predeq_lop3,
+        nvfp4_b2=nvfp4_b2,
+        qk_prmt=qk_prmt,
         fuse_mxfp8_out=fuse_mxfp8_out,
         mxfp8_heads_per_group=mxfp8_hpg,
         inv_rope_angles_stride0=int(inv_rope_angles_2d.stride(0))
@@ -14254,6 +14561,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         key_field("swa32_pipe", int(swa32_pipe)),
         key_field("contig_pv", int(contig_pv)),
         key_field("predeq_pv", int(predeq_pv)),
+        key_field("predeq_lop3", int(predeq_lop3)),
+        key_field("nvfp4_b2", int(nvfp4_b2)),
+        key_field("qk_prmt", int(qk_prmt)),
         key_field("direct_s7", int(direct_s7 and fuse_mxfp8_out)),
         key_field("balanced_s0", int(balanced_s0 and fuse_q_rope)),
         key_field("use_pdl", int(use_pdl)),
@@ -14382,7 +14692,11 @@ def _sparse_mla_prefill_mg_flat_launch(
         # (B12X_MLA_PREFILL_BALANCED_S0=1).
         # Version 16 (Wave 31): emit cute.arch.mbarrier_init_fence() before CTA barrier
         # after mbarrier_init (#254) and guard balanced_s0 on steps_nope <= 8.
-        16,
+        # Version 17 (Wave 31.2): 2-inst shf.r.wrap + lop3 NVFP4 predeq interleave
+        # (B12X_MLA_PREFILL_PREDEQ_LOP3=1), SM120 .B0/.B2 NVFP4 PV unpack
+        # (B12X_MLA_PREFILL_NVFP4_B2=1), and 1-PRMT+.B0/.B2 / 2-PRMT QK unpack
+        # (B12X_MLA_PREFILL_QK_PRMT=1).
+        17,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

@@ -150,6 +150,11 @@ def _prefill_128x256_quantize_c_enabled() -> bool:
     """Enable fused quantize_c epilogue on Prefill128x256 (default ON: 0-bit diff, 1.06x win on wo_a M=1408)."""
     return _env_flag_default_on("B12X_MXFP8_PREFILL128X256_QUANTIZE_C")
 
+
+def _prefill_128x256_v1_qc_enabled() -> bool:
+    """Use 288-thread kernel_v1 fused quantize_c epilogue instead of 384-thread kernel_v2 (W31.2 B4a)."""
+    return _env_flag_default_on("B12X_MXFP8_PREFILL128X256_V1_QC")
+
 # MX-FP6 decode uses at most three mainloop stages when two CTAs share an SM.
 _FP6_DECODE_TILE = (16, 64)
 

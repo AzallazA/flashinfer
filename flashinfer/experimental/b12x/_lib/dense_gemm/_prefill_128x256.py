@@ -496,6 +496,9 @@ class Prefill128x256Mxfp8Kernel:
             tma_atom_c,
             tma_tensor_c,
             c,
+            quant_c_values,
+            quant_c_scale_rows,
+            quant_c_scale_mma,
             self.tiled_mma,
             self.mma_atom,
             self.cta_layout_mnk,
@@ -1572,6 +1575,24 @@ class Prefill128x256Mxfp8Kernel:
             total_quant_chunks = Int32(quantC_values.shape[1] // 32)
             quant_k_tiles = (total_quant_chunks + Int32(3)) // Int32(4)
             saved_sf_lo = cute.make_rmem_tensor((quant_iters,), Uint32)
+            # With epi_stage=2 double buffering and an even number of epi sub-tiles,
+            # the post-R2S barrier of sub-tile i-1 already orders all warps' reads of
+            # buffer (i-2)%2 == i%2 before sub-tile i writes buffer i%2 (and across
+            # persistent tiles, tile t iter 7's barrier orders tile t iter 6's reads
+            # of buffer 0 before tile t+1 iter 0 writes buffer 0).
+            skip_pre_r2s_barrier = (
+                (not self.use_v2)
+                and self.epi_stage >= 2
+                and (epi_rest_m * epi_rest_n) % self.epi_stage == 0
+            )
+            n_aligned_256 = (
+                (not self.use_v2)
+                and isinstance(directC_mnl.shape[1], int)
+                and isinstance(quantC_values.shape[1], int)
+                and directC_mnl.shape[1] % self.TILE_N == 0
+                and quantC_values.shape[1] % 128 == 0
+                and self.oob_tile_skip
+            )
 
             for epi_m in cutlass.range_constexpr(epi_rest_m):
                 for epi_n in cutlass.range_constexpr(epi_rest_n):
@@ -1598,7 +1619,8 @@ class Prefill128x256Mxfp8Kernel:
                     tRS_rD_out.store(acc_vec)
 
                     epi_buffer = (epi_m * epi_rest_n + epi_n) % self.epi_stage
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    if cutlass.const_expr(not skip_pre_r2s_barrier):
+                        self.epilog_sync_barrier.arrive_and_wait()
                     cute.copy(
                         tiled_copy_r2s,
                         tRS_rD_out,
@@ -1617,14 +1639,19 @@ class Prefill128x256Mxfp8Kernel:
                             + Int32(epi_m * self.epi_tile[0])
                             + quant_row_local
                         )
-                        quant_local_n = (
-                            tile_n * Int32(self.TILE_N)
-                            + Int32(epi_n * self.epi_tile[1])
-                            + quant_chunk * Int32(32)
-                        )
-                        quant_valid = (quant_global_row < Int32(quantC_values.shape[0])) and (
-                            quant_local_n < Int32(directC_mnl.shape[1])
-                        )
+                        if cutlass.const_expr(n_aligned_256):
+                            quant_valid = quant_global_row < Int32(
+                                quantC_values.shape[0]
+                            )
+                        else:
+                            quant_local_n = (
+                                tile_n * Int32(self.TILE_N)
+                                + Int32(epi_n * self.epi_tile[1])
+                                + quant_chunk * Int32(32)
+                            )
+                            quant_valid = (
+                                quant_global_row < Int32(quantC_values.shape[0])
+                            ) and (quant_local_n < Int32(directC_mnl.shape[1]))
                         quant_elem0 = quant_chunk * Int32(32) + quant_lane * Int32(8)
 
                         if cutlass.const_expr(
@@ -1771,44 +1798,20 @@ class Prefill128x256Mxfp8Kernel:
                                     if row_in_bounds
                                     else Uint32(0x7F7F7F7F)
                                 )
-                                if (
-                                    (local_chunk_base4 + Int32(3) < local_quant_chunks)
-                                    and (chunk_base4 & Int32(3)) == Int32(0)
-                                    and (chunk_base4 + Int32(3) < total_quant_chunks)
-                                ):
+                                if cutlass.const_expr(n_aligned_256):
                                     if cutlass.const_expr(
                                         self.quantize_c_write_scale_rows
                                     ):
                                         if row_in_bounds:
-                                            if (total_quant_chunks & Int32(3)) == Int32(0):
-                                                st_global_u32(
-                                                    get_ptr_as_int64(
-                                                        quantC_scale_rows,
-                                                        Int64(quant_global_row)
-                                                        * Int64(total_quant_chunks)
-                                                        + Int64(chunk_base4),
-                                                    ),
-                                                    packed_sf32,
-                                                )
-                                            else:
-                                                for bi in cutlass.range_constexpr(4):
-                                                    st_global_u8(
-                                                        get_ptr_as_int64(
-                                                            quantC_scale_rows,
-                                                            Int64(quant_global_row)
-                                                            * Int64(total_quant_chunks)
-                                                            + Int64(
-                                                                chunk_base4 + Int32(bi)
-                                                            ),
-                                                        ),
-                                                        Uint8(
-                                                            (
-                                                                packed_sf32
-                                                                >> Uint32(bi * 8)
-                                                            )
-                                                            & Uint32(0xFF)
-                                                        ),
-                                                    )
+                                            st_global_u32(
+                                                get_ptr_as_int64(
+                                                    quantC_scale_rows,
+                                                    Int64(quant_global_row)
+                                                    * Int64(total_quant_chunks)
+                                                    + Int64(chunk_base4),
+                                                ),
+                                                packed_sf32,
+                                            )
                                     mma_off = (
                                         Int64(quant_global_row // Int32(128))
                                         * Int64(quant_k_tiles * Int32(512))
@@ -1822,52 +1825,103 @@ class Prefill128x256Mxfp8Kernel:
                                         mma_sf32,
                                     )
                                 else:
-                                    # Partial tail (< 4 chunks remaining) or unaligned batch
-                                    # boundary fallback byte stores, strictly bounded to the
-                                    # current batch's local N-chunks so L > 1, N % 256 != 0
-                                    # never overwrites batch tile_l + 1.
-                                    for bi in cutlass.range_constexpr(4):
-                                        local_c_idx = local_chunk_base4 + Int32(bi)
-                                        c_idx = chunk_base4 + Int32(bi)
-                                        if (
-                                            local_c_idx < local_quant_chunks
-                                            and c_idx < total_quant_chunks
+                                    if (
+                                        (local_chunk_base4 + Int32(3) < local_quant_chunks)
+                                        and (chunk_base4 & Int32(3)) == Int32(0)
+                                        and (chunk_base4 + Int32(3) < total_quant_chunks)
+                                    ):
+                                        if cutlass.const_expr(
+                                            self.quantize_c_write_scale_rows
                                         ):
-                                            sb_i = Uint8(
-                                                (mma_sf32 >> Uint32(bi * 8))
-                                                & Uint32(0xFF)
-                                            )
-                                            if cutlass.const_expr(
-                                                self.quantize_c_write_scale_rows
-                                            ):
-                                                if row_in_bounds:
-                                                    st_global_u8(
+                                            if row_in_bounds:
+                                                if (total_quant_chunks & Int32(3)) == Int32(0):
+                                                    st_global_u32(
                                                         get_ptr_as_int64(
                                                             quantC_scale_rows,
                                                             Int64(quant_global_row)
                                                             * Int64(total_quant_chunks)
-                                                            + Int64(c_idx),
+                                                            + Int64(chunk_base4),
                                                         ),
-                                                        sb_i,
+                                                        packed_sf32,
                                                     )
-                                            mma_off_b = (
-                                                Int64(quant_global_row // Int32(128))
-                                                * Int64(quant_k_tiles * Int32(512))
-                                                + Int64(c_idx // Int32(4)) * Int64(512)
-                                                + Int64(quant_global_row % Int32(32))
-                                                * Int64(16)
-                                                + Int64(
-                                                    (quant_global_row // Int32(32)) % Int32(4)
+                                                else:
+                                                    for bi in cutlass.range_constexpr(4):
+                                                        st_global_u8(
+                                                            get_ptr_as_int64(
+                                                                quantC_scale_rows,
+                                                                Int64(quant_global_row)
+                                                                * Int64(total_quant_chunks)
+                                                                + Int64(
+                                                                    chunk_base4 + Int32(bi)
+                                                                ),
+                                                            ),
+                                                            Uint8(
+                                                                (
+                                                                    packed_sf32
+                                                                    >> Uint32(bi * 8)
+                                                                )
+                                                                & Uint32(0xFF)
+                                                            ),
+                                                        )
+                                        mma_off = (
+                                            Int64(quant_global_row // Int32(128))
+                                            * Int64(quant_k_tiles * Int32(512))
+                                            + Int64(chunk_base4 // Int32(4)) * Int64(512)
+                                            + Int64(quant_global_row % Int32(32)) * Int64(16)
+                                            + Int64((quant_global_row // Int32(32)) % Int32(4))
+                                            * Int64(4)
+                                        )
+                                        st_global_u32(
+                                            get_ptr_as_int64(quantC_scale_mma, mma_off),
+                                            mma_sf32,
+                                        )
+                                    else:
+                                        # Partial tail (< 4 chunks remaining) or unaligned batch
+                                        # boundary fallback byte stores, strictly bounded to the
+                                        # current batch's local N-chunks so L > 1, N % 256 != 0
+                                        # never overwrites batch tile_l + 1.
+                                        for bi in cutlass.range_constexpr(4):
+                                            local_c_idx = local_chunk_base4 + Int32(bi)
+                                            c_idx = chunk_base4 + Int32(bi)
+                                            if (
+                                                local_c_idx < local_quant_chunks
+                                                and c_idx < total_quant_chunks
+                                            ):
+                                                sb_i = Uint8(
+                                                    (mma_sf32 >> Uint32(bi * 8))
+                                                    & Uint32(0xFF)
                                                 )
-                                                * Int64(4)
-                                                + Int64(c_idx % Int32(4))
-                                            )
-                                            st_global_u8(
-                                                get_ptr_as_int64(
-                                                    quantC_scale_mma, mma_off_b
-                                                ),
-                                                sb_i,
-                                            )
+                                                if cutlass.const_expr(
+                                                    self.quantize_c_write_scale_rows
+                                                ):
+                                                    if row_in_bounds:
+                                                        st_global_u8(
+                                                            get_ptr_as_int64(
+                                                                quantC_scale_rows,
+                                                                Int64(quant_global_row)
+                                                                * Int64(total_quant_chunks)
+                                                                + Int64(c_idx),
+                                                            ),
+                                                            sb_i,
+                                                        )
+                                                mma_off_b = (
+                                                    Int64(quant_global_row // Int32(128))
+                                                    * Int64(quant_k_tiles * Int32(512))
+                                                    + Int64(c_idx // Int32(4)) * Int64(512)
+                                                    + Int64(quant_global_row % Int32(32))
+                                                    * Int64(16)
+                                                    + Int64(
+                                                        (quant_global_row // Int32(32)) % Int32(4)
+                                                    )
+                                                    * Int64(4)
+                                                    + Int64(c_idx % Int32(4))
+                                                )
+                                                st_global_u8(
+                                                    get_ptr_as_int64(
+                                                        quantC_scale_mma, mma_off_b
+                                                    ),
+                                                    sb_i,
+                                                )
             return
 
         # Standard BF16/FP16 double-buffered sub-tiled TMA store epilogue
@@ -2351,6 +2405,9 @@ class Prefill128x256Mxfp8Kernel:
         tma_atom_c: cute.CopyAtom,
         mC_mnl: cute.Tensor,
         directC_mnl: cute.Tensor,
+        quantC_values: cute.Tensor,
+        quantC_scale_rows: cute.Tensor,
+        quantC_scale_mma: cute.Tensor,
         tiled_mma: cute.TiledMma,
         mma_atom: cute.MmaAtom,
         cta_layout_mnk: cute.Layout,
@@ -2370,7 +2427,8 @@ class Prefill128x256Mxfp8Kernel:
         if warp_idx == 0:
             cpasync.prefetch_descriptor(tma_atom_a)
             cpasync.prefetch_descriptor(tma_atom_b)
-            cpasync.prefetch_descriptor(tma_atom_c)
+            if cutlass.const_expr(not self.quantize_c):
+                cpasync.prefetch_descriptor(tma_atom_c)
 
         a_smem_layout = cute.slice_(a_smem_layout_staged, (None, None, 0))
         b_smem_layout = cute.slice_(b_smem_layout_staged, (None, None, 0))
@@ -2577,21 +2635,25 @@ class Prefill128x256Mxfp8Kernel:
             tRS_rAcc = tiled_copy_r2s.retile(accumulators)
             rD_shape = cute.shape(thr_copy_r2s.partition_S(sC))
             tRS_rD_layout = cute.make_layout(rD_shape[:3])
-            tRS_rD = cute.make_rmem_tensor(tRS_rD_layout.shape, self.acc_dtype)
             sepi_for_tma = cute.group_modes(sC, 0, 2)
-
-            tma_store_producer_group = pipeline.CooperativeGroup(
-                pipeline.Agent.Thread,
-                self.num_mma_warps * self.num_threads_per_warp,
+            tRS_rD = (
+                None
+                if self.quantize_c
+                else cute.make_rmem_tensor(tRS_rD_layout.shape, self.acc_dtype)
             )
-            tma_store_pipeline = pipeline.PipelineTmaStore.create(
-                num_stages=self.epi_stage,
-                producer_group=tma_store_producer_group,
-            )
+            tma_store_pipeline = None
+            if cutlass.const_expr(not self.quantize_c):
+                tma_store_producer_group = pipeline.CooperativeGroup(
+                    pipeline.Agent.Thread,
+                    self.num_mma_warps * self.num_threads_per_warp,
+                )
+                tma_store_pipeline = pipeline.PipelineTmaStore.create(
+                    num_stages=self.epi_stage,
+                    producer_group=tma_store_producer_group,
+                )
 
             while work_tile.is_valid_tile:
                 tile_coord_mnl = work_tile.tile_idx
-                gC_mnl_slice = gC_mnl[(None, None, *tile_coord_mnl)]
                 accumulators.fill(0.0)
                 mainloop_consumer_state = self._consumer_k_segment_v1(
                     Int32(k_tile_cnt),
@@ -2617,61 +2679,87 @@ class Prefill128x256Mxfp8Kernel:
                     accumulators,
                 )
 
-                tcgc_for_tma = cute.zipped_divide(gC_mnl_slice, self.epi_tile)
-                bSG_sD, bSG_gD = cpasync.tma_partition(
-                    tma_atom_c,
-                    0,
-                    cute.make_layout(1),
-                    sepi_for_tma,
-                    tcgc_for_tma,
-                )
-                epi_rest_m = bSG_gD.shape[1][0]
-                epi_rest_n = bSG_gD.shape[1][1]
-                mma_tile_m = self.TILE_M // cute.size(tRS_rAcc, mode=[1])
-                mma_tile_n = self.TILE_N // cute.size(tRS_rAcc, mode=[2])
-                MmaMPerEpiM = self.epi_tile[0] // mma_tile_m
-                MmaNPerEpiN = self.epi_tile[1] // mma_tile_n
+                if cutlass.const_expr(self.quantize_c):
+                    self._run_epilogue_tile(
+                        tile_coord_mnl[0],
+                        tile_coord_mnl[1],
+                        tile_coord_mnl[2],
+                        tidx,
+                        warp_idx,
+                        alpha_value,
+                        gC_mnl,
+                        directC_mnl,
+                        sC,
+                        shared_ptr_to_u32(sC.iterator),
+                        epi_smem_layout_staged,
+                        tma_atom_c,
+                        sepi_for_tma,
+                        tma_store_pipeline,
+                        tiled_copy_r2s,
+                        tRS_rAcc,
+                        tRS_rD_layout,
+                        tRS_sD,
+                        quantC_values,
+                        quantC_scale_rows,
+                        quantC_scale_mma,
+                    )
+                else:
+                    gC_mnl_slice = gC_mnl[(None, None, *tile_coord_mnl)]
+                    tcgc_for_tma = cute.zipped_divide(gC_mnl_slice, self.epi_tile)
+                    bSG_sD, bSG_gD = cpasync.tma_partition(
+                        tma_atom_c,
+                        0,
+                        cute.make_layout(1),
+                        sepi_for_tma,
+                        tcgc_for_tma,
+                    )
+                    epi_rest_m = bSG_gD.shape[1][0]
+                    epi_rest_n = bSG_gD.shape[1][1]
+                    mma_tile_m = self.TILE_M // cute.size(tRS_rAcc, mode=[1])
+                    mma_tile_n = self.TILE_N // cute.size(tRS_rAcc, mode=[2])
+                    MmaMPerEpiM = self.epi_tile[0] // mma_tile_m
+                    MmaNPerEpiN = self.epi_tile[1] // mma_tile_n
 
-                for epi_m in cutlass.range_constexpr(epi_rest_m):
-                    for epi_n in cutlass.range_constexpr(epi_rest_n):
-                        for mma_n_in_epi in cutlass.range_constexpr(MmaNPerEpiN):
-                            for mma_m_in_epi in cutlass.range_constexpr(MmaMPerEpiM):
-                                mma_n = (epi_n * MmaNPerEpiN) + mma_n_in_epi
-                                mma_m = (epi_m * MmaMPerEpiM) + mma_m_in_epi
-                                tRS_rD_slice = tRS_rD[(None, mma_m_in_epi, mma_n_in_epi)]
-                                tRS_rAcc_slice = tRS_rAcc[(None, mma_m, mma_n)]
-                                for elem_idx in cutlass.range_constexpr(
-                                    cute.size(tRS_rD_slice)
-                                ):
-                                    tRS_rD_slice[elem_idx] = tRS_rAcc_slice[elem_idx]
+                    for epi_m in cutlass.range_constexpr(epi_rest_m):
+                        for epi_n in cutlass.range_constexpr(epi_rest_n):
+                            for mma_n_in_epi in cutlass.range_constexpr(MmaNPerEpiN):
+                                for mma_m_in_epi in cutlass.range_constexpr(MmaMPerEpiM):
+                                    mma_n = (epi_n * MmaNPerEpiN) + mma_n_in_epi
+                                    mma_m = (epi_m * MmaMPerEpiM) + mma_m_in_epi
+                                    tRS_rD_slice = tRS_rD[(None, mma_m_in_epi, mma_n_in_epi)]
+                                    tRS_rAcc_slice = tRS_rAcc[(None, mma_m, mma_n)]
+                                    for elem_idx in cutlass.range_constexpr(
+                                        cute.size(tRS_rD_slice)
+                                    ):
+                                        tRS_rD_slice[elem_idx] = tRS_rAcc_slice[elem_idx]
 
-                        tRS_rD_out = cute.make_rmem_tensor(
-                            tRS_rD_layout.shape, self.c_dtype
-                        )
-                        acc_vec = tRS_rD.load()
-                        if cutlass.const_expr(self.alpha_is_one):
-                            acc_vec = acc_vec.to(self.c_dtype)
-                        else:
-                            acc_vec = (alpha_value * acc_vec).to(self.c_dtype)
-                        tRS_rD_out.store(acc_vec)
-
-                        epi_buffer = (epi_m * epi_rest_n + epi_n) % self.epi_stage
-                        self.epilog_sync_barrier.arrive_and_wait()
-                        cute.copy(
-                            tiled_copy_r2s,
-                            tRS_rD_out,
-                            tRS_sD[(None, None, None, epi_buffer)],
-                        )
-                        cute.arch.fence_proxy("async.shared", space="cta")
-                        self.epilog_sync_barrier.arrive_and_wait()
-                        if warp_idx == 0:
-                            cute.copy(
-                                tma_atom_c,
-                                bSG_sD[(None, epi_buffer)],
-                                bSG_gD[(None, (epi_m, epi_n))],
+                            tRS_rD_out = cute.make_rmem_tensor(
+                                tRS_rD_layout.shape, self.c_dtype
                             )
-                            tma_store_pipeline.producer_commit()
-                            tma_store_pipeline.producer_acquire()
+                            acc_vec = tRS_rD.load()
+                            if cutlass.const_expr(self.alpha_is_one):
+                                acc_vec = acc_vec.to(self.c_dtype)
+                            else:
+                                acc_vec = (alpha_value * acc_vec).to(self.c_dtype)
+                            tRS_rD_out.store(acc_vec)
+
+                            epi_buffer = (epi_m * epi_rest_n + epi_n) % self.epi_stage
+                            self.epilog_sync_barrier.arrive_and_wait()
+                            cute.copy(
+                                tiled_copy_r2s,
+                                tRS_rD_out,
+                                tRS_sD[(None, None, None, epi_buffer)],
+                            )
+                            cute.arch.fence_proxy("async.shared", space="cta")
+                            self.epilog_sync_barrier.arrive_and_wait()
+                            if warp_idx == 0:
+                                cute.copy(
+                                    tma_atom_c,
+                                    bSG_sD[(None, epi_buffer)],
+                                    bSG_gD[(None, (epi_m, epi_n))],
+                                )
+                                tma_store_pipeline.producer_commit()
+                                tma_store_pipeline.producer_acquire()
 
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
@@ -2681,7 +2769,8 @@ class Prefill128x256Mxfp8Kernel:
                     ):
                         tile_sched.advance_to_next_work()
                         work_tile = tile_sched.get_current_work()
-                tma_store_pipeline.producer_tail()
+                if cutlass.const_expr(not self.quantize_c):
+                    tma_store_pipeline.producer_tail()
 
         elif warp_idx == self.tma_load_warp_id:
             cute.arch.setmaxregister_decrease(self.load_register_requirement)

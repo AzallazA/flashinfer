@@ -12455,12 +12455,17 @@ def _get_dynamic_kernel(
         swap_ab = False
     dynamic_down_n = align_up(n, 32) if quant_mode == "nvfp4" and n % 32 == 16 else n
     from b12x.moe._shared.kernels.w4a8_phase1 import (
+        w4a8_fine_m_ladder_enabled,
+        w4a8_hoist_a_gather_enabled,
         w4a8_k128_bid_enabled,
+        w4a8_k128_bid_min_m,
         w4a8_l2_multitile_enabled,
+        w4a8_ldsm_pingpong_enabled,
         w4a8_ldsm_warp_fence_enabled,
         w4a8_mma_side_effects_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_group_n,
+        w4a8_p1_tma_sfb_enabled,
         w4a8_pdl_enabled,
         w4a8_tma_intermediate_enabled,
     )
@@ -12549,6 +12554,24 @@ def _get_dynamic_kernel(
         and activation_spec.activation in ("silu", SITU)
         and w4a8_k128_bid_enabled()
     )
+    w4a8_w312_m128 = (
+        (
+            w4a8_fine_m_ladder_enabled(),
+            w4a8_k128_bid_min_m(),
+            w4a8_hoist_a_gather_enabled(),
+            w4a8_p1_tma_sfb_enabled(),
+            w4a8_ldsm_pingpong_enabled(),
+        )
+        if (
+            is_w4a8
+            and w4a8_repacked
+            and int(trellis_bits) == 0
+            and materialize_intermediate
+            and int(mma_tiler_mn[0]) == 128
+            and activation_spec.activation in ("silu", SITU)
+        )
+        else None
+    )
     w4a8_csf_branchless = bool(
         is_w4a8
         and (csf_inline_scales or csf_inline_phase2)
@@ -12625,6 +12648,7 @@ def _get_dynamic_kernel(
         *(("w4a8_ldsm_warp_fence",) if w4a8_ldsm_warp_fence else ()),
         *(("w4a8_tma_intermediate",) if w4a8_tma_intermediate else ()),
         *(("w4a8_k128_bid",) if w4a8_k128_bid else ()),
+        *(("w4a8_w312_m128", w4a8_w312_m128) if w4a8_w312_m128 is not None else ()),
         *(("w4a8_csf_branchless",) if w4a8_csf_branchless else ()),
         *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
     )
