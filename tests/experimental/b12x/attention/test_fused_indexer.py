@@ -34,8 +34,18 @@ _PS = 64  # compressed-index page size
 
 
 def test_fused_indexer_warmup_rows_cover_glm_policies(monkeypatch):
+    from b12x.attention.dsa_indexer import fused_indexer
+
     props = type("Props", (), {"multi_processor_count": 188})()
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    monkeypatch.setattr(
+        fused_indexer,
+        "effective_cooperative_sms",
+        lambda _dev, reserve_sms=0, *, available_sms=None: (
+            188 if available_sms is None else available_sms
+        )
+        - reserve_sms,
+    )
 
     rows = fused_indexer_decode_warmup_rows(
         topk=2048,
@@ -48,8 +58,18 @@ def test_fused_indexer_warmup_rows_cover_glm_policies(monkeypatch):
 
 
 def test_fused_indexer_warmup_rows_deduplicate_policies(monkeypatch):
+    from b12x.attention.dsa_indexer import fused_indexer
+
     props = type("Props", (), {"multi_processor_count": 4})()
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    monkeypatch.setattr(
+        fused_indexer,
+        "effective_cooperative_sms",
+        lambda _dev, reserve_sms=0, *, available_sms=None: (
+            4 if available_sms is None else available_sms
+        )
+        - reserve_sms,
+    )
 
     rows = fused_indexer_decode_warmup_rows(
         topk=2048,
@@ -62,12 +82,22 @@ def test_fused_indexer_warmup_rows_deduplicate_policies(monkeypatch):
 
 
 def test_fused_indexer_warmup_rows_cover_sm120_c4_policies(monkeypatch):
+    from b12x.attention.dsa_indexer import fused_indexer
+
     props = type(
         "Props",
         (),
         {"major": 12, "minor": 0, "multi_processor_count": 188},
     )()
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    monkeypatch.setattr(
+        fused_indexer,
+        "effective_cooperative_sms",
+        lambda _dev, reserve_sms=0, *, available_sms=None: (
+            188 if available_sms is None else available_sms
+        )
+        - reserve_sms,
+    )
 
     rows = fused_indexer_decode_warmup_rows(
         topk=512,
@@ -80,12 +110,22 @@ def test_fused_indexer_warmup_rows_cover_sm120_c4_policies(monkeypatch):
 
 
 def test_fused_indexer_warmup_rows_cover_glm53_flash_c4_policies(monkeypatch):
+    from b12x.attention.dsa_indexer import fused_indexer
+
     props = type(
         "Props",
         (),
         {"major": 12, "minor": 0, "multi_processor_count": 188},
     )()
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    monkeypatch.setattr(
+        fused_indexer,
+        "effective_cooperative_sms",
+        lambda _dev, reserve_sms=0, *, available_sms=None: (
+            188 if available_sms is None else available_sms
+        )
+        - reserve_sms,
+    )
 
     rows = fused_indexer_decode_warmup_rows(
         topk=512,
@@ -898,7 +938,7 @@ def test_dsa_indexer_config_and_merge_thresholds() -> None:
             {
                 "backend": "native",
                 "fused_merge": FUSED_MERGE_AUTO,
-                "mxfp4_score_kind": None,
+                "mxfp4": None,
             }
         )
     )

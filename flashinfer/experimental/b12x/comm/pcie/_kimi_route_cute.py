@@ -16,7 +16,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_u32,
     st_global_v4_u32,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from ._cute_intrinsics import (
     graph_epoch_arrive_serialized,
     ld_relaxed_gpu_u32,
@@ -537,6 +537,12 @@ def compile_row_route(rank, device_slot_selection, rows=4):
     )
 
     def run(down, router, bias, latent, logits, weights, ids, stages, signals, delta):
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            rows,
+            stream=launch_stream,
+            owner="PCIe row_gather_kimi_topk",
+        )
         raw(
             _u32_ptr(down, align=4),
             _u32_ptr(router, align=4),
@@ -548,7 +554,7 @@ def compile_row_route(rank, device_slot_selection, rows=4):
             tuple(_u8_ptr(v) for v in stages),
             tuple(_u32_ptr(v, align=4) for v in signals),
             delta,
-            current_cuda_stream(),
+            launch_stream,
         )
 
     return attach_programs(run, raw)

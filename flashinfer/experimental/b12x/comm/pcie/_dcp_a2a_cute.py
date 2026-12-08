@@ -24,7 +24,7 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import (
@@ -3185,6 +3185,12 @@ def _get_compiled_lse_reduce_scatter(
         """Launch the compiled LSE reduce-scatter with runtime arguments."""
         stages = _pad_ptrs(staging_ptrs, world_size)
         signals = _pad_ptrs(signal_ptrs, world_size)
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner="PCIe dcp_a2a.lse_reduce_scatter",
+        )
         raw(
             _u32_ptr(local_output_ptr),
             _f32_ptr(local_lse_ptr),
@@ -3202,7 +3208,7 @@ def _get_compiled_lse_reduce_scatter(
             int(bool(natural_log)),
             int(slot_delta_256b),
             int(blocks),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     if not pairwise:
@@ -3349,6 +3355,12 @@ def _get_compiled_all_gather_heads(
         packs_per_head = row_bytes // 16
         stages = _pad_ptrs(staging_ptrs, world_size)
         signals = _pad_ptrs(signal_ptrs, world_size)
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner="PCIe dcp_a2a.all_gather_heads",
+        )
         raw(
             _u32_ptr(local_input_ptr),
             _u32_ptr(output_ptr),
@@ -3360,7 +3372,7 @@ def _get_compiled_all_gather_heads(
             packs_per_head,
             int(slot_delta_256b),
             int(blocks),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     _PREPARED_GATHER_LAUNCHERS.add(key)
@@ -3498,6 +3510,13 @@ def _get_compiled_all_gather_pair(
         """Launch the compiled paired all-gather kernel with runtime arguments."""
         stages = _pad_ptrs(staging_ptrs, world_size)
         signals = _pad_ptrs(signal_ptrs, world_size)
+        grid_x = min(int(batch), int(row_blocks))
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            grid_x,
+            stream=launch_stream,
+            owner="PCIe dcp_a2a.all_gather_pair",
+        )
         raw(
             _u32_ptr(local_first_ptr),
             _u32_ptr(local_second_ptr),
@@ -3511,8 +3530,8 @@ def _get_compiled_all_gather_pair(
             int(first_packs),
             int(second_packs),
             int(slot_delta_256b),
-            min(int(batch), row_blocks),
-            current_cuda_stream(),
+            grid_x,
+            launch_stream,
         )
 
     _PREPARED_PAIR_LAUNCHERS.add(key)

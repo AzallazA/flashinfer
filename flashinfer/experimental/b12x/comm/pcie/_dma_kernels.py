@@ -42,7 +42,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_half2
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 
@@ -1776,10 +1776,16 @@ class DmaKernels:
 
     def dma_wait_flag(self, flag_ptr: int, counter_ptr: int) -> None:
         raw = self._require_launchers().wait_flag
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            1,
+            stream=launch_stream,
+            owner="PCIe DMA wait_flag",
+        )
         raw(
             _ptr(Uint32, flag_ptr, 4),
             _ptr(Uint32, counter_ptr, 4),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     def dma_add(
@@ -1798,6 +1804,13 @@ class DmaKernels:
         packs = int(elems) // elems_per_pack
         launchers = self._require_launchers()
         raw = (launchers.add if wait is None else launchers.wait_add)[int(dtype_code)]
+        launch_stream = current_cuda_stream()
+        if wait is not None:
+            require_min_compute_sms(
+                1,
+                stream=launch_stream,
+                owner="PCIe DMA wait_add",
+            )
         raw(
             _ptr(dtype, dst_ptr, 16),
             _ptr(dtype, a_ptr, 16),
@@ -1805,7 +1818,7 @@ class DmaKernels:
             () if wait is None else tuple(_ptr(Uint32, p, 4) for p in wait),
             packs,
             _grid_for_packs(packs),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     def dma_add3(

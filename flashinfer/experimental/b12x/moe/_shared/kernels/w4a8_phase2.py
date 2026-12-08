@@ -2744,6 +2744,7 @@ class W4A8MaterializedPhase2Kernel:
             if tid == Int32(0):
                 for s in cutlass.range_constexpr(self.stages):
                     cute.arch.mbarrier_init(mbar_base + Int32(s), Int32(1))
+            cute.arch.mbarrier_init_fence()
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(p1_task_head is not None):

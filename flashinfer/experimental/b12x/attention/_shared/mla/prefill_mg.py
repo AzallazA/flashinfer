@@ -10814,7 +10814,10 @@ class UnifiedPrefillMGKernel:
                         cute.arch.mbarrier_init(
                             mbar_base + n_buf + s, Int32(self.math_threads)
                         )
+        cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
+        idx_empty_bar = mbar_base + Int32(5)
+        swa_empty_bar = mbar_base + Int32(8)
 
         # Consumer-side SM120 PDL wait: SMEM allocation, pointer setup, and
         # mbarrier initialization above overlap with the prior grid; synchronize
@@ -11138,7 +11141,7 @@ class UnifiedPrefillMGKernel:
                                 b_s = done_s & Int32(1)
                                 p_s = (done_s >> Int32(1)) & Int32(1)
                                 cute.arch.mbarrier_wait(
-                                    mbar_base + Int32(8) + b_s, phase=p_s
+                                    swa_empty_bar + b_s, phase=p_s
                                 )
                                 next_s = done_s + Int32(2)
                                 g_start_s = next_s * Int32(32)
@@ -11193,13 +11196,13 @@ class UnifiedPrefillMGKernel:
                                     # without any CTA-wide barrier(1).
                                     last_s = swa_sub_tiles - Int32(1)
                                     cute.arch.mbarrier_wait(
-                                        mbar_base + Int32(8) + (last_s & Int32(1)),
+                                        swa_empty_bar + (last_s & Int32(1)),
                                         phase=(last_s >> Int32(1)) & Int32(1),
                                     )
                                     if swa_sub_tiles > Int32(1):
                                         prev_s = swa_sub_tiles - Int32(2)
                                         cute.arch.mbarrier_wait(
-                                            mbar_base + Int32(8) + (prev_s & Int32(1)),
+                                            swa_empty_bar + (prev_s & Int32(1)),
                                             phase=(prev_s >> Int32(1)) & Int32(1),
                                         )
                 elif active_main_tiles > Int32(0):
@@ -11327,7 +11330,7 @@ class UnifiedPrefillMGKernel:
                                 b_swa = done_swa & Int32(1)
                                 p_swa = (done_swa >> Int32(1)) & Int32(1)
                                 cute.arch.mbarrier_wait(
-                                    mbar_base + Int32(8) + b_swa, phase=p_swa
+                                    swa_empty_bar + b_swa, phase=p_swa
                                 )
                                 next_swa = done_swa + Int32(2)
                                 g_start = next_swa * Int32(_CAND_WINDOW)
@@ -11362,7 +11365,7 @@ class UnifiedPrefillMGKernel:
                                     pb_swa = prev_swa & Int32(1)
                                     pp_swa = (prev_swa >> Int32(1)) & Int32(1)
                                     cute.arch.mbarrier_wait(
-                                        mbar_base + Int32(8) + pb_swa, phase=pp_swa
+                                        swa_empty_bar + pb_swa, phase=pp_swa
                                     )
                                 g_end_i0 = Int32(_CAND_WINDOW)
                                 if g_end_i0 > extra_section_len:
@@ -11485,7 +11488,7 @@ class UnifiedPrefillMGKernel:
                                 num_extra_tiles - Int32(3), unroll=1
                             ):
                                 cute.arch.mbarrier_wait(
-                                    mbar_base + Int32(5) + io_slot, phase=io_phase
+                                    idx_empty_bar + io_slot, phase=io_phase
                                 )
                                 next_cis = Int32(lc_io_idx_rem) + Int32(3)
                                 phys_s = io_slot + idx_phys_offset
@@ -12008,9 +12011,7 @@ class UnifiedPrefillMGKernel:
                             # #200 WAR fence: ensure generic SMEM reads complete
                             # before async TMA reuse of SWA sub-buffer or Indexed slots.
                             cute.arch.fence_view_async_shared()
-                            cute.arch.mbarrier_arrive(
-                                mbar_base + Int32(8) + buf_s32
-                            )
+                            cute.arch.mbarrier_arrive(swa_empty_bar + buf_s32)
                 elif active_main_tiles > Int32(0):
                     if cutlass.const_expr(not hybrid_dsv41_kv and self.swa_pipe):
                         # 2-stage register-recycled SWA MXFP8 pipeline:
@@ -12147,7 +12148,7 @@ class UnifiedPrefillMGKernel:
                                 # #198 WAR fence: ensure generic SMEM reads complete before async TMA reuse.
                                 cute.arch.fence_view_async_shared()
                                 cute.arch.mbarrier_arrive(
-                                    mbar_base + Int32(8) + cur_swa_buf
+                                    swa_empty_bar + cur_swa_buf
                                 )
                                 s3_mask_and_scale_dsv41_mg2(
                                     qk0_frag,
@@ -12248,9 +12249,7 @@ class UnifiedPrefillMGKernel:
                                 acc1_frag[at * 4 + 2] = acc1_swa_ep[at][2]
                                 acc1_frag[at * 4 + 3] = acc1_swa_ep[at][3]
                         cute.arch.fence_view_async_shared()
-                        cute.arch.mbarrier_arrive(
-                            mbar_base + Int32(8) + last_swa_buf_ep
-                        )
+                        cute.arch.mbarrier_arrive(swa_empty_bar + last_swa_buf_ep)
                     else:
                         for lc_swa in cutlass.range(active_main_tiles, unroll=1):
                             ci_swa = Int32(lc_swa)
@@ -12304,9 +12303,7 @@ class UnifiedPrefillMGKernel:
                                     barrier_id=1, number_of_threads=self.block_threads
                                 )
                             else:
-                                cute.arch.mbarrier_arrive(
-                                    mbar_base + Int32(8) + buf_swa
-                                )
+                                cute.arch.mbarrier_arrive(swa_empty_bar + buf_swa)
                     if cutlass.const_expr(not hybrid_dsv41_kv and has_extra):
                         if num_extra_tiles > Int32(0):
                             cute.arch.fence_view_async_shared()
@@ -12457,9 +12454,7 @@ class UnifiedPrefillMGKernel:
                                 # Release cur_slot immediately for IO tile t+3.
                                 # #198 WAR fence: ensure generic SMEM reads complete before async TMA reuse.
                                 cute.arch.fence_view_async_shared()
-                                cute.arch.mbarrier_arrive(
-                                    mbar_base + Int32(5) + cur_slot
-                                )
+                                cute.arch.mbarrier_arrive(idx_empty_bar + cur_slot)
                                 s3_mask_and_scale_dsv41_mg2(
                                     qk0_frag,
                                     qk1_frag,
@@ -14384,7 +14379,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         # (B12X_MLA_PREFILL_PREDEQ_PV=1), zero-SMEM direct-register S7 MXFP8 inv-RoPE epilogue
         # (B12X_MLA_PREFILL_DIRECT_S7=1), and 8x load-balanced S0 Q-RoPE
         # (B12X_MLA_PREFILL_BALANCED_S0=1).
-        15,
+        # Version 16 (Wave 31): emit cute.arch.mbarrier_init_fence() before CTA barrier
+        # after mbarrier_init (#254) and guard balanced_s0 on steps_nope <= 8.
+        16,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

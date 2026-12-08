@@ -34,7 +34,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys, _threadfence_sys
@@ -56,9 +56,7 @@ from ._twoshot_cute import (
     _FLAG_STRIDE,
     _SELF_COUNTER_BYTES,
     _fence_sc_sys,
-    _ld_generic_v4_u32,
     _ld_global_u32,
-    _st_generic_v4_u32,
     _st_global_u32,
     _st_relaxed_sys_u32,
     _st_release_sys_u32,
@@ -740,6 +738,12 @@ def get_twoshot_bf16_launcher(
             raise ValueError("two-shot launcher does not accept an addend address")
         if len(staging_addresses) != 16 or len(signal_addresses) != 16:
             raise ValueError("two-shot scalar pointer ABI requires sixteen peers")
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid_x),
+            stream=launch_stream,
+            owner=f"PCIe twoshot_bf16.{operation}",
+        )
         raw_args = (
             make_ptr(
                 cutlass.Uint32,
@@ -783,7 +787,7 @@ def get_twoshot_bf16_launcher(
             shard_packs,
             total_packs,
             grid_x,
-            current_cuda_stream(),
+            launch_stream,
         )
         raw(*raw_args)
 
@@ -1331,6 +1335,12 @@ def _get_twoshot_bf16_allreduce_launcher_cached(
                 f"shard_packs * (world_size - 1) >= total_packs "
                 f"(got {shard_packs} * {world_size - 1} < {total_packs})"
             )
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid_x),
+            stream=launch_stream,
+            owner="PCIe twoshot_bf16.all_reduce_pull",
+        )
         raw_args = (
             make_ptr(
                 cutlass.Uint32,
@@ -1374,7 +1384,7 @@ def _get_twoshot_bf16_allreduce_launcher_cached(
             shard_packs,
             total_packs,
             grid_x,
-            current_cuda_stream(),
+            launch_stream,
         )
         raw(*raw_args)
 

@@ -6079,6 +6079,8 @@ class MoEDynamicKernelBackend:
                                                 w4a8_facc_u[_fi + 1] = u1
                                                 w4a8_facc_u[_fi + 2] = u2
                                                 w4a8_facc_u[_fi + 3] = u3
+                                if cutlass.const_expr(self.is_w4a8 and self.w4a8_b_tma):
+                                    cute.arch.fence_view_async_shared()
                                 if cutlass.const_expr(self.w4a8_named_pipeline):
                                     self._arrive_w4a8_stage_done(par)
                                 else:
@@ -8447,6 +8449,8 @@ class MoEDynamicKernelBackend:
                                     # before the next output reuses sC.
                                     self.epilog_sync_barrier.arrive_and_wait()
 
+                        if cutlass.const_expr(self.is_w4a8 and self.w4a8_b_tma):
+                            cute.arch.fence_view_async_shared()
                         if cutlass.const_expr(self.w4a8_named_pipeline):
                             self._arrive_w4a8_stage_done(par)
                         elif cutlass.const_expr(self.is_w4a8):

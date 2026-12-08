@@ -15,7 +15,10 @@ from cutlass import Float32, Int32, Uint32
 from cutlass.cute.runtime import from_dlpack
 
 from b12x._lib.intrinsics.memory import (
+    elem_offset_3d_i64,
+    elem_offset_4d_i64,
     get_ptr_as_int64,
+    ld_global_f32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
 )
@@ -214,37 +217,6 @@ def _tensor_compile_key(
         dynamic_dims=dynamic_dims,
         dynamic_strides=dynamic_strides,
         layout=("leading_dim", _dynamic_leading_dim(tensor)),
-    )
-
-
-@cute.jit
-def _split_output_lane_view(
-    tmp_output: cute.Tensor,
-    q_idx: Int32,
-    head_idx: Int32,
-    out_base: Int32,
-) -> cute.Tensor:
-    return cute.make_tensor(
-        attention_ops.elem_pointer(tmp_output, (q_idx, head_idx, Int32(0), out_base)),
-        cute.make_layout(
-            (tmp_output.shape[2], 4),
-            stride=(tmp_output.stride[2], 1),
-        ),
-    )
-
-
-@cute.jit
-def _split_lse_head_view(
-    tmp_lse: cute.Tensor,
-    q_idx: Int32,
-    head_idx: Int32,
-) -> cute.Tensor:
-    return cute.make_tensor(
-        attention_ops.elem_pointer(tmp_lse, (q_idx, head_idx, Int32(0))),
-        cute.make_layout(
-            (tmp_lse.shape[2],),
-            stride=(tmp_lse.stride[2],),
-        ),
     )
 
 
@@ -580,7 +552,7 @@ def _merge_accumulate_pass(
                 if w != Float32(0.0):
                     src = get_ptr_as_int64(
                         tmp_output,
-                        cute.crd2idx((q_idx, head_idx, slot, dim0), tmp_output.layout),
+                        elem_offset_4d_i64(tmp_output, q_idx, head_idx, slot, dim0),
                     )
                     x0, x1, x2, x3 = ld_global_v4_u32(src)
                     i = 0
@@ -596,10 +568,13 @@ def _merge_accumulate_pass(
             if slot < num_chunks:
                 w = ld_shared_f32(weights_addr + slot * Int32(4))
                 if w != Float32(0.0):
+                    part_vec = cute.make_tensor(
+                        tmp_output.iterator
+                        + elem_offset_4d_i64(tmp_output, q_idx, head_idx, slot, dim0),
+                        cute.make_layout((8,), stride=(tmp_output.stride[3],)),
+                    )
                     for i in cutlass.range_constexpr(8):
-                        acc[i] = acc[i] + w * Float32(
-                            tmp_output[q_idx, head_idx, slot, dim0 + Int32(i)]
-                        )
+                        acc[i] = acc[i] + w * Float32(part_vec[Int32(i)])
 
 
 @cute.jit
@@ -675,7 +650,11 @@ def _merge_split_partials(
             ):
                 c = lane + Int32(j * _MLA_WARP_THREADS)
                 if c < num_chunks:
-                    lse_j = Float32(tmp_lse[q_idx, head_idx, c])
+                    lse_j = ld_global_f32(
+                        get_ptr_as_int64(
+                            tmp_lse, elem_offset_3d_i64(tmp_lse, q_idx, head_idx, c)
+                        )
+                    )
             lane_w[j] = lse_j
             m = attention_ops.fmax(m, lse_j)
         for off in (16, 8, 4, 2, 1):
@@ -724,7 +703,7 @@ def _merge_split_partials(
                 if w != Float32(0.0):
                     src = get_ptr_as_int64(
                         tmp_output,
-                        cute.crd2idx((q_idx, head_idx, slot, dim0), tmp_output.layout),
+                        elem_offset_4d_i64(tmp_output, q_idx, head_idx, slot, dim0),
                     )
                     x0, x1, x2, x3 = ld_global_v4_u32(src)
                     i = 0
@@ -739,10 +718,13 @@ def _merge_split_partials(
             while slot < num_chunks:
                 w = ld_shared_f32(weights_addr + slot * Int32(4))
                 if w != Float32(0.0):
+                    part_vec = cute.make_tensor(
+                        tmp_output.iterator
+                        + elem_offset_4d_i64(tmp_output, q_idx, head_idx, slot, dim0),
+                        cute.make_layout((8,), stride=(tmp_output.stride[3],)),
+                    )
                     for i in cutlass.range_constexpr(8):
-                        acc[i] = acc[i] + w * Float32(
-                            tmp_output[q_idx, head_idx, slot, dim0 + Int32(i)]
-                        )
+                        acc[i] = acc[i] + w * Float32(part_vec[Int32(i)])
                 slot += Int32(2)
 
         if slot_lane == Int32(1):
@@ -757,7 +739,7 @@ def _merge_split_partials(
                 acc[i] = acc[i] + ld_shared_f32(base + Int32(i * 4))
             if cutlass.const_expr(vector_output):
                 dst = get_ptr_as_int64(
-                    output, cute.crd2idx((q_idx, head_idx, dim0), output.layout)
+                    output, elem_offset_3d_i64(output, q_idx, head_idx, dim0)
                 )
                 store_v4_bf16x2(
                     dst,
@@ -771,10 +753,12 @@ def _merge_split_partials(
                     acc[7],
                 )
             else:
+                out_vec = cute.make_tensor(
+                    output.iterator + elem_offset_3d_i64(output, q_idx, head_idx, dim0),
+                    cute.make_layout((8,), stride=(output.stride[2],)),
+                )
                 for i in cutlass.range_constexpr(8):
-                    output[q_idx, head_idx, dim0 + Int32(i)] = acc[i].to(
-                        output.element_type
-                    )
+                    out_vec[Int32(i)] = acc[i].to(output.element_type)
     else:
         vec = tid & Int32(_MERGE_VECTORS - 1)
         slot_lane = tid >> Int32(4)
@@ -830,7 +814,7 @@ def _merge_split_partials(
             out_dim0 = group_idx * Int32(_MLA_GROUP_SIZE) + tid * Int32(8)
             if cutlass.const_expr(vector_output):
                 dst = get_ptr_as_int64(
-                    output, cute.crd2idx((q_idx, head_idx, out_dim0), output.layout)
+                    output, elem_offset_3d_i64(output, q_idx, head_idx, out_dim0)
                 )
                 store_v4_bf16x2(
                     dst,
@@ -844,10 +828,13 @@ def _merge_split_partials(
                     out[7],
                 )
             else:
+                out_vec = cute.make_tensor(
+                    output.iterator
+                    + elem_offset_3d_i64(output, q_idx, head_idx, out_dim0),
+                    cute.make_layout((8,), stride=(output.stride[2],)),
+                )
                 for i in cutlass.range_constexpr(8):
-                    output[q_idx, head_idx, out_dim0 + Int32(i)] = out[i].to(
-                        output.element_type
-                    )
+                    out_vec[Int32(i)] = out[i].to(output.element_type)
 
 
 @cute.jit
@@ -894,7 +881,11 @@ def _merge_split_partials_reg_direct(
         if head_idx < num_heads:
             lse_val = Float32(_NEG_INF)
             if lane < Int32(s_count):
-                lse_val = Float32(tmp_lse[q_idx, head_idx, lane])
+                lse_val = ld_global_f32(
+                    get_ptr_as_int64(
+                        tmp_lse, elem_offset_3d_i64(tmp_lse, q_idx, head_idx, lane)
+                    )
+                )
             m = lse_val
             for off in cutlass.range_constexpr(len(red_offsets)):
                 m = attention_ops.fmax(
@@ -931,14 +922,14 @@ def _merge_split_partials_reg_direct(
                     if cutlass.const_expr(vector_partials):
                         src0 = get_ptr_as_int64(
                             tmp_output,
-                            cute.crd2idx(
-                                (q_idx, head_idx, Int32(s), dim0), tmp_output.layout
+                            elem_offset_4d_i64(
+                                tmp_output, q_idx, head_idx, Int32(s), dim0
                             ),
                         )
                         src1 = get_ptr_as_int64(
                             tmp_output,
-                            cute.crd2idx(
-                                (q_idx, head_idx, Int32(s), dim1), tmp_output.layout
+                            elem_offset_4d_i64(
+                                tmp_output, q_idx, head_idx, Int32(s), dim1
                             ),
                         )
                         x0, x1, x2, x3 = ld_global_v4_u32(src0)
@@ -958,20 +949,30 @@ def _merge_split_partials_reg_direct(
                             )
                             i += 2
                     else:
+                        part0 = cute.make_tensor(
+                            tmp_output.iterator
+                            + elem_offset_4d_i64(
+                                tmp_output, q_idx, head_idx, Int32(s), dim0
+                            ),
+                            cute.make_layout((8,), stride=(tmp_output.stride[3],)),
+                        )
+                        part1 = cute.make_tensor(
+                            tmp_output.iterator
+                            + elem_offset_4d_i64(
+                                tmp_output, q_idx, head_idx, Int32(s), dim1
+                            ),
+                            cute.make_layout((8,), stride=(tmp_output.stride[3],)),
+                        )
                         for i in cutlass.range_constexpr(8):
-                            acc0[i] = acc0[i] + ws * Float32(
-                                tmp_output[q_idx, head_idx, Int32(s), dim0 + Int32(i)]
-                            )
-                            acc1[i] = acc1[i] + ws * Float32(
-                                tmp_output[q_idx, head_idx, Int32(s), dim1 + Int32(i)]
-                            )
+                            acc0[i] = acc0[i] + ws * Float32(part0[Int32(i)])
+                            acc1[i] = acc1[i] + ws * Float32(part1[Int32(i)])
 
             if cutlass.const_expr(vector_output):
                 dst0 = get_ptr_as_int64(
-                    output, cute.crd2idx((q_idx, head_idx, dim0), output.layout)
+                    output, elem_offset_3d_i64(output, q_idx, head_idx, dim0)
                 )
                 dst1 = get_ptr_as_int64(
-                    output, cute.crd2idx((q_idx, head_idx, dim1), output.layout)
+                    output, elem_offset_3d_i64(output, q_idx, head_idx, dim1)
                 )
                 store_v4_bf16x2(
                     dst0,
@@ -996,13 +997,17 @@ def _merge_split_partials_reg_direct(
                     acc1[7],
                 )
             else:
+                out0 = cute.make_tensor(
+                    output.iterator + elem_offset_3d_i64(output, q_idx, head_idx, dim0),
+                    cute.make_layout((8,), stride=(output.stride[2],)),
+                )
+                out1 = cute.make_tensor(
+                    output.iterator + elem_offset_3d_i64(output, q_idx, head_idx, dim1),
+                    cute.make_layout((8,), stride=(output.stride[2],)),
+                )
                 for i in cutlass.range_constexpr(8):
-                    output[q_idx, head_idx, dim0 + Int32(i)] = acc0[i].to(
-                        output.element_type
-                    )
-                    output[q_idx, head_idx, dim1 + Int32(i)] = acc1[i].to(
-                        output.element_type
-                    )
+                    out0[Int32(i)] = acc0[i].to(output.element_type)
+                    out1[Int32(i)] = acc1[i].to(output.element_type)
         h_off += Int32(_REG_MERGE_WARPS)
 
 
@@ -1048,7 +1053,11 @@ def _merge_split_partials_reg_direct_split_d(
         if head_idx < num_heads:
             lse_val = Float32(_NEG_INF)
             if lane < Int32(s_count):
-                lse_val = Float32(tmp_lse[q_idx, head_idx, lane])
+                lse_val = ld_global_f32(
+                    get_ptr_as_int64(
+                        tmp_lse, elem_offset_3d_i64(tmp_lse, q_idx, head_idx, lane)
+                    )
+                )
             m = lse_val
             for off in cutlass.range_constexpr(len(red_offsets)):
                 m = attention_ops.fmax(
@@ -1084,8 +1093,8 @@ def _merge_split_partials_reg_direct_split_d(
                     if cutlass.const_expr(vector_partials):
                         src = get_ptr_as_int64(
                             tmp_output,
-                            cute.crd2idx(
-                                (q_idx, head_idx, Int32(s), dim0), tmp_output.layout
+                            elem_offset_4d_i64(
+                                tmp_output, q_idx, head_idx, Int32(s), dim0
                             ),
                         )
                         x0, x1, x2, x3 = ld_global_v4_u32(src)
@@ -1097,14 +1106,19 @@ def _merge_split_partials_reg_direct_split_d(
                             )
                             i += 2
                     else:
+                        part_vec = cute.make_tensor(
+                            tmp_output.iterator
+                            + elem_offset_4d_i64(
+                                tmp_output, q_idx, head_idx, Int32(s), dim0
+                            ),
+                            cute.make_layout((8,), stride=(tmp_output.stride[3],)),
+                        )
                         for i in cutlass.range_constexpr(8):
-                            acc[i] = acc[i] + ws * Float32(
-                                tmp_output[q_idx, head_idx, Int32(s), dim0 + Int32(i)]
-                            )
+                            acc[i] = acc[i] + ws * Float32(part_vec[Int32(i)])
 
             if cutlass.const_expr(vector_output):
                 dst = get_ptr_as_int64(
-                    output, cute.crd2idx((q_idx, head_idx, dim0), output.layout)
+                    output, elem_offset_3d_i64(output, q_idx, head_idx, dim0)
                 )
                 store_v4_bf16x2(
                     dst,
@@ -1118,10 +1132,12 @@ def _merge_split_partials_reg_direct_split_d(
                     acc[7],
                 )
             else:
+                out_vec = cute.make_tensor(
+                    output.iterator + elem_offset_3d_i64(output, q_idx, head_idx, dim0),
+                    cute.make_layout((8,), stride=(output.stride[2],)),
+                )
                 for i in cutlass.range_constexpr(8):
-                    output[q_idx, head_idx, dim0 + Int32(i)] = acc[i].to(
-                        output.element_type
-                    )
+                    out_vec[Int32(i)] = acc[i].to(output.element_type)
         h_off += Int32(_REG_MERGE_WARPS // 2)
 
 
@@ -1171,7 +1187,11 @@ def _merge_split_partials_reg_direct_c1_fast(
         if head_idx < num_heads:
             lse_val = Float32(_NEG_INF)
             if lane < Int32(s_count):
-                lse_val = Float32(tmp_lse[q_idx, head_idx, lane])
+                lse_val = ld_global_f32(
+                    get_ptr_as_int64(
+                        tmp_lse, elem_offset_3d_i64(tmp_lse, q_idx, head_idx, lane)
+                    )
+                )
             m = lse_val
             for off in cutlass.range_constexpr(len(red_offsets)):
                 m = attention_ops.fmax(
@@ -1209,8 +1229,8 @@ def _merge_split_partials_reg_direct_c1_fast(
                         if cutlass.const_expr(vector_partials):
                             src = get_ptr_as_int64(
                                 tmp_output,
-                                cute.crd2idx(
-                                    (q_idx, head_idx, slot, dim0), tmp_output.layout
+                                elem_offset_4d_i64(
+                                    tmp_output, q_idx, head_idx, slot, dim0
                                 ),
                             )
                             x0, x1, x2, x3 = ld_global_v4_u32(src)
@@ -1222,10 +1242,15 @@ def _merge_split_partials_reg_direct_c1_fast(
                                 )
                                 i += 2
                         else:
+                            part_vec = cute.make_tensor(
+                                tmp_output.iterator
+                                + elem_offset_4d_i64(
+                                    tmp_output, q_idx, head_idx, slot, dim0
+                                ),
+                                cute.make_layout((8,), stride=(tmp_output.stride[3],)),
+                            )
                             for i in cutlass.range_constexpr(8):
-                                acc[i] = acc[i] + ws * Float32(
-                                    tmp_output[q_idx, head_idx, slot, dim0 + Int32(i)]
-                                )
+                                acc[i] = acc[i] + ws * Float32(part_vec[Int32(i)])
                 else:
                     safe_slot = Int32(0)
                     if slot < Int32(s_count):
@@ -1235,8 +1260,8 @@ def _merge_split_partials_reg_direct_c1_fast(
                         if cutlass.const_expr(vector_partials):
                             src = get_ptr_as_int64(
                                 tmp_output,
-                                cute.crd2idx(
-                                    (q_idx, head_idx, slot, dim0), tmp_output.layout
+                                elem_offset_4d_i64(
+                                    tmp_output, q_idx, head_idx, slot, dim0
                                 ),
                             )
                             x0, x1, x2, x3 = ld_global_v4_u32(src)
@@ -1248,10 +1273,15 @@ def _merge_split_partials_reg_direct_c1_fast(
                                 )
                                 i += 2
                         else:
+                            part_vec = cute.make_tensor(
+                                tmp_output.iterator
+                                + elem_offset_4d_i64(
+                                    tmp_output, q_idx, head_idx, slot, dim0
+                                ),
+                                cute.make_layout((8,), stride=(tmp_output.stride[3],)),
+                            )
                             for i in cutlass.range_constexpr(8):
-                                acc[i] = acc[i] + ws * Float32(
-                                    tmp_output[q_idx, head_idx, slot, dim0 + Int32(i)]
-                                )
+                                acc[i] = acc[i] + ws * Float32(part_vec[Int32(i)])
 
             if cutlass.const_expr(s_count > 2):
                 for i in cutlass.range_constexpr(8):
@@ -1263,7 +1293,7 @@ def _merge_split_partials_reg_direct_c1_fast(
             if s_group == Int32(0):
                 if cutlass.const_expr(vector_output):
                     dst = get_ptr_as_int64(
-                        output, cute.crd2idx((q_idx, head_idx, dim0), output.layout)
+                        output, elem_offset_3d_i64(output, q_idx, head_idx, dim0)
                     )
                     store_v4_bf16x2(
                         dst,
@@ -1277,10 +1307,13 @@ def _merge_split_partials_reg_direct_c1_fast(
                         acc[7],
                     )
                 else:
+                    out_vec = cute.make_tensor(
+                        output.iterator
+                        + elem_offset_3d_i64(output, q_idx, head_idx, dim0),
+                        cute.make_layout((8,), stride=(output.stride[2],)),
+                    )
                     for i in cutlass.range_constexpr(8):
-                        output[q_idx, head_idx, dim0 + Int32(i)] = acc[i].to(
-                            output.element_type
-                        )
+                        out_vec[Int32(i)] = acc[i].to(output.element_type)
         h_off += Int32(1)
 
 
@@ -1854,7 +1887,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         )
         merge_spec = KernelCompileSpec.from_key(
             "attention.mla.merge",
-            12,
+            13,
             merge_cache_key,
             labels=(
                 "tmp_output",
@@ -1927,7 +1960,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.mla.sink_merge",
-        12,
+        13,
         merge_cache_key,
         labels=(
             "tmp_output",

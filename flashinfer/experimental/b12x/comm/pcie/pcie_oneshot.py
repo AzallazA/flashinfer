@@ -15,6 +15,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from b12x._lib.utils.device import get_visible_sm_count, require_min_compute_sms
 from b12x.preparation.types import Plan, require_prepared
 from ._cuda_ipc import CudaRTError, CudaRTLibrary
 
@@ -314,7 +315,7 @@ def _eager_storage_shards(
 
 
 def _payload_ready_capability(
-    *, device, exchange_group, world_size
+    *, device, exchange_group, world_size, max_concurrent_channels: int = 1
 ) -> tuple[bool, int]:
     if world_size not in SUPPORTED_WORLD_SIZES:
         return False, ONESHOT_REQUIRED_SMS
@@ -323,20 +324,21 @@ def _payload_ready_capability(
         exchange_group=exchange_group,
         setup=lambda: (
             *torch.cuda.get_device_capability(device),
-            torch.cuda.get_device_properties(device).multi_processor_count,
+            get_visible_sm_count(device),
         ),
     )
     capabilities = _broadcast_gather_object(capability, exchange_group)
+    channels = max(1, int(max_concurrent_channels))
     supported = all(
-        int(major) >= 8 and int(sms) >= ONESHOT_REQUIRED_SMS
+        int(major) >= 8 and int(sms) >= ONESHOT_REQUIRED_SMS * channels
         for major, _minor, sms in capabilities
     )
     if not supported:
         return False, ONESHOT_REQUIRED_SMS
-    hw_max_blocks = min(
-        _PAYLOAD_READY_HARD_MAX_BLOCKS,
-        min(int(sms) for _major, _minor, sms in capabilities),
+    per_channel_sms = (
+        min(int(sms) for _major, _minor, sms in capabilities) // channels
     )
+    hw_max_blocks = min(_PAYLOAD_READY_HARD_MAX_BLOCKS, per_channel_sms)
     cap = pcie_oneshot_block_limit(_PAYLOAD_READY_DEFAULT_BLOCK_LIMIT)
     return True, max(1, min(hw_max_blocks, cap))
 
@@ -938,9 +940,7 @@ def _require_full_grid_residency(
     local_error: BaseException | None = None
     visible_sms = 0
     try:
-        visible_sms = int(
-            torch.cuda.get_device_properties(device).multi_processor_count
-        )
+        visible_sms = int(get_visible_sm_count(device))
         test_visible_sms = int(os.getenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", "0") or "0")
         if test_visible_sms > 0:
             visible_sms = min(visible_sms, test_visible_sms)
@@ -4100,6 +4100,7 @@ class PCIeOneshotAllReducePool:
                     device=self.device,
                     exchange_group=self.exchange_group,
                     world_size=self.world_size,
+                    max_concurrent_channels=self.max_concurrent_channels,
                 )
             )
             self._eager_storage_shards = _eager_storage_shards(
@@ -4663,6 +4664,7 @@ class PCIeOneshotAllReducePool:
         ranks construct them in a different order, so guessing is unsafe.
         """
         previous_channels: Optional[dict[int, PCIeOneshotAllReduce]] = None
+        logical_id: Optional[str] = None
         if not self.single_channel and _is_current_stream_capturing(self.device):
             raise RuntimeError(
                 "PCIe oneshot capture context must be entered before CUDA graph "
@@ -4709,7 +4711,6 @@ class PCIeOneshotAllReducePool:
             channel = self._logical_channels[logical_id]
             channel._bind_stream_key(stream_key)
             self._channels[channel_key] = channel
-            self._captured_channel_ids.add(logical_id)
         else:
             stream_key = _current_stream_key(self.device, stream)
             channel_key = 0 if stream_key is None else int(stream_key)
@@ -4723,6 +4724,25 @@ class PCIeOneshotAllReducePool:
         with channel.capture(stream=stream):
             self._capture_channel_stack.append(channel)
             try:
+                if self.max_concurrent_channels > 1:
+                    per_channel_sms = max(
+                        ONESHOT_REQUIRED_SMS,
+                        int(
+                            getattr(
+                                self,
+                                "_payload_ready_max_blocks",
+                                ONESHOT_REQUIRED_SMS,
+                            )
+                        ),
+                    )
+                    require_min_compute_sms(
+                        per_channel_sms * self.max_concurrent_channels,
+                        device=self.device,
+                        stream=stream,
+                        owner="PCIe oneshot pool capture",
+                    )
+                if logical_id is not None:
+                    self._captured_channel_ids.add(logical_id)
                 yield channel
             finally:
                 popped = self._capture_channel_stack.pop()

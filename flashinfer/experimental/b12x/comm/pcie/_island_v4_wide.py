@@ -23,6 +23,7 @@ from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     current_cuda_stream,
+    require_min_compute_sms,
 )
 from b12x._lib.utils.pointers import make_ptr
 from ._cute_intrinsics import pack_f32x2_to_bf16x2, unpack_bf16x2
@@ -1193,6 +1194,12 @@ def get_island_resnorm7168_wide_launcher(
         res_out_address, norm_out_address, stage_offset, part_offset, final_offset,
         quarter_capacity, res_stride, res_out_stride, norm_out_stride, eps, blocks, stream=None,
     ):
+        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner="PCIe island_v4_resnorm7168_wide",
+        )
         raw(
             *(make_ptr(cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256) for a in slab_addresses),
             make_ptr(cutlass.BFloat16, int(input_address), cute.AddressSpace.gmem, assumed_align=16),
@@ -1203,7 +1210,7 @@ def get_island_resnorm7168_wide_launcher(
             int(stage_offset), int(part_offset), int(final_offset), int(quarter_capacity),
             int(res_stride), int(res_out_stride), int(norm_out_stride),
             Float32(float(eps)), int(blocks),
-            cuda_stream_from_int_or_current(cuda_stream_to_int(stream)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)
@@ -1244,6 +1251,12 @@ def get_island_norm3584_wide_launcher(
         slab_addresses, input_address, weight_address, out_address, begin_address,
         stage_offset, part_offset, final_offset, quarter_capacity, eps, blocks, stream=None,
     ):
+        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner="PCIe island_v4_norm3584_wide",
+        )
         raw(
             *(make_ptr(cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256) for a in slab_addresses),
             make_ptr(cutlass.BFloat16, int(input_address), cute.AddressSpace.gmem, assumed_align=16),
@@ -1252,7 +1265,7 @@ def get_island_norm3584_wide_launcher(
             make_ptr(Int32, int(begin_address), cute.AddressSpace.gmem, assumed_align=4),
             int(stage_offset), int(part_offset), int(final_offset), int(quarter_capacity),
             Float32(float(eps)), int(blocks),
-            cuda_stream_from_int_or_current(cuda_stream_to_int(stream)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)
@@ -1302,6 +1315,12 @@ def get_island_mix7168_wide_launcher(
         final_offset, quarter_capacity, prefix_stride, block_row_stride, block_stride,
         output_stride, mixture_stride, eps, output_eps, blocks, stream=None,
     ):
+        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner="PCIe island_v4_mix7168_wide",
+        )
         raw(
             *(make_ptr(cutlass.Uint8, int(a), cute.AddressSpace.gmem, assumed_align=256) for a in slab_addresses),
             make_ptr(cutlass.BFloat16, int(input_address), cute.AddressSpace.gmem, assumed_align=16),
@@ -1315,7 +1334,7 @@ def get_island_mix7168_wide_launcher(
             int(stage_offset), int(part_offset), int(final_offset), int(quarter_capacity),
             int(prefix_stride), int(block_row_stride), int(block_stride), int(output_stride), int(mixture_stride),
             Float32(float(eps)), Float32(float(output_eps)), int(blocks),
-            cuda_stream_from_int_or_current(cuda_stream_to_int(stream)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)

@@ -29,7 +29,7 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
@@ -3570,6 +3570,12 @@ def _get_oneshot_launcher_cached(
                 raise ValueError(
                     "Simple incoming capacity must leave space for CTA flags"
                 )
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid_x),
+            stream=launch_stream,
+            owner="PCIe oneshot",
+        )
         raw(
             make_ptr(
                 cutlass.Uint64,
@@ -3609,7 +3615,7 @@ def _get_oneshot_launcher_cached(
             int(plain_local_slot1),
             int(plain_peer_slot1),
             int(grid_x),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     _PREPARED_ONESHOT_LAUNCHERS.add(process_key)
@@ -3749,6 +3755,12 @@ def _get_trimmed_oneshot_launcher_cached(
                 raise ValueError(
                     "Simple incoming capacity must leave space for CTA flags"
                 )
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid_x),
+            stream=launch_stream,
+            owner="PCIe oneshot_trimmed",
+        )
         raw(
             make_ptr(
                 cutlass.Uint64,
@@ -3795,7 +3807,7 @@ def _get_trimmed_oneshot_launcher_cached(
             int(plain_local_slot1),
             int(plain_peer_slot1),
             int(grid_x),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     _PREPARED_TRIMMED_ONESHOT_LAUNCHERS.add(process_key)
@@ -4120,6 +4132,12 @@ def _get_fused_oneshot_launcher_cached(
         group_weights_address: int = 0,
         group_ids_address: int = 0,
     ) -> None:
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid_x),
+            stream=launch_stream,
+            owner="PCIe oneshot_fused_rmsnorm",
+        )
         raw(
             make_ptr(
                 cutlass.Uint64,
@@ -4179,7 +4197,7 @@ def _get_fused_oneshot_launcher_cached(
                 cute.AddressSpace.gmem,
                 assumed_align=4,
             ),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     _PREPARED_FUSED_ONESHOT_LAUNCHERS.add(process_key)
