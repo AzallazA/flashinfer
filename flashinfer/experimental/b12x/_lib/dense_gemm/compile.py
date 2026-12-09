@@ -43,6 +43,7 @@ import cuda.bindings.driver as cuda
 from b12x._lib.utils.device import cuda_stream_from_int_or_current
 from b12x._lib.utils.device import cuda_stream_to_int
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import zero_u32_async
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
@@ -62,11 +63,21 @@ from b12x._lib.dense_gemm.config import (
     _dense_gemm_oob_tile_skip_enabled,
     _dense_gemm_policy_for,
     _max_active_clusters_for,
+    _prefill_128x256_atom241_force_enabled,
+    _prefill_128x256_atom241_race_enabled,
     _prefill_128x256_quantize_c_enabled,
+    _prefill_128x256_streamk_enabled,
+    _prefill_128x256_v15_enabled,
     _prefill_128x256_v1_qc_enabled,
     _tile_major_cluster_limit,
 )
-from b12x._lib.dense_gemm._prefill_128x256 import Prefill128x256Mxfp8Kernel
+from b12x._lib.dense_gemm._prefill_128x256 import (
+    STREAMK_LOCKS_WORDS,
+    Prefill128x256Mxfp8Kernel,
+    Prefill128x256SwiGLUQuantKernel,
+    split_streamk_workspace,
+    streamk_rem_tiles,
+)
 from b12x._lib.dense_gemm.kernel import DenseGemmKernel
 from b12x._lib.dense_gemm.policy import _select_default_dense_gemm_plan
 
@@ -118,6 +129,9 @@ class _DenseGemmLaunch:
         rope_inverse: bool = False,
         swizzle_cap: int = 16,
         split_k_all_m: bool = False,
+        prefill_v15: Optional[bool] = None,
+        prefill_atom_241: Optional[bool] = None,
+        prefill_streamk: Optional[bool] = None,
     ):
         self._weight_only = weight_only
         self._mma_warps = mma_warps
@@ -190,9 +204,23 @@ class _DenseGemmLaunch:
             self._b_tile_n = 0
         self._prefill_128x256_quantize_c = _prefill_128x256_quantize_c_enabled()
         self._prefill_128x256_v1_qc = _prefill_128x256_v1_qc_enabled()
-        self._prefill_128x256_v2 = bool(quantize_c) and not (
-            self._prefill_128x256_v1_qc and (alpha_is_one or n % 256 == 0)
+        # Wave 32: strictly 288-thread architecture (NEVER 384-thread kernel_v2).
+        self._prefill_128x256_v2 = False
+        self._prefill_128x256_v15 = (
+            _prefill_128x256_v15_enabled()
+            if prefill_v15 is None
+            else bool(prefill_v15)
         )
+        self._prefill_128x256_atom241 = (
+            _prefill_128x256_atom241_force_enabled()
+            if prefill_atom_241 is None
+            else bool(prefill_atom_241)
+        ) and self._prefill_128x256_v15
+        self._prefill_128x256_streamk = (
+            _prefill_128x256_streamk_enabled()
+            if prefill_streamk is None
+            else bool(prefill_streamk)
+        ) and self._prefill_128x256_v15
         self._use_prefill_128x256 = (
             mma_tiler_mn == (128, 256)
             and tile_k == 64
@@ -341,8 +369,10 @@ class _DenseGemmLaunch:
         if self._use_prefill_128x256:
             key = key + (
                 (
-                    "prefill128x256_w31_2",
-                    self._prefill_128x256_v2,
+                    "prefill128x256_w32_rev1",
+                    self._prefill_128x256_v15,
+                    self._prefill_128x256_atom241,
+                    self._prefill_128x256_streamk,
                     self._prefill_128x256_quantize_c,
                 ),
             )
@@ -510,7 +540,10 @@ class _DenseGemmLaunch:
                 swizzle_cap=self._swizzle_cap,
                 exact_swizzle=self._exact_swizzle,
                 oob_tile_skip=self._oob_tile_skip,
-                use_v2=self._prefill_128x256_v2,
+                use_v2=False,
+                use_v15=self._prefill_128x256_v15,
+                atom_shape_241=self._prefill_128x256_atom241,
+                use_streamk=False,
                 quantize_c=self._quantize_c,
                 quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
             )(
@@ -750,7 +783,10 @@ class _StridedADenseGemmLaunch(_DenseGemmLaunch):
                 swizzle_cap=self._swizzle_cap,
                 exact_swizzle=self._exact_swizzle,
                 oob_tile_skip=self._oob_tile_skip,
-                use_v2=self._prefill_128x256_v2,
+                use_v2=False,
+                use_v15=self._prefill_128x256_v15,
+                atom_shape_241=self._prefill_128x256_atom241,
+                use_streamk=False,
                 quantize_c=self._quantize_c,
                 quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
             )(
@@ -826,6 +862,561 @@ class _StridedADenseGemmLaunch(_DenseGemmLaunch):
             residual=residual_tensor,
             rope_cos_sin=rope_cos_sin_tensor,
         )
+
+
+class _Prefill128x256Launch(_DenseGemmLaunch):
+    """Dedicated 288-thread Prefill128x256 launch with transient Stream-K scratch & lock pointers.
+
+    Isolates the extra Stream-K arguments completely from ``_DenseGemmLaunch``
+    so decode and non-128x256 kernel signatures and cache keys stay unchanged.
+    """
+
+    @cute.jit
+    def __call__(
+        self,
+        a_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        sfa_ptr: cute.Pointer,
+        sfb_ptr: cute.Pointer,
+        c_ptr: cute.Pointer,
+        quant_c_values_ptr: cute.Pointer,
+        quant_c_scale_rows_ptr: cute.Pointer,
+        quant_c_scale_mma_ptr: cute.Pointer,
+        alpha_ptr: cute.Pointer,
+        sk_partials_ptr: cute.Pointer,
+        sk_locks_ptr: cute.Pointer,
+        m: cutlass.Int32,
+        max_sk_slots: cutlass.Int32,
+        current_stream: cuda.CUstream,
+    ):
+        a_tensor = cute.make_tensor(
+            a_ptr,
+            layout=cute.make_ordered_layout(
+                (m, self._input_k, self._l),
+                order=(0, 1, 2) if self._a_major == "m" else (1, 0, 2),
+            ),
+        )
+        b_tensor = cute.make_tensor(
+            b_ptr,
+            layout=cute.make_ordered_layout(
+                (self._n, self._storage_k, self._l),
+                order=(0, 1, 2) if self._b_major == "n" else (1, 0, 2),
+            ),
+        )
+        c_tensor = cute.make_tensor(
+            c_ptr,
+            layout=cute.make_ordered_layout(
+                (cutlass.Int64(m), self._n, self._c_l),
+                order=(0, 1, 2) if self._c_major == "m" else (1, 0, 2),
+            ),
+        )
+        quant_c_width = self._n * self._l
+        quant_c_chunks = max(1, (quant_c_width + 31) // 32)
+        quant_c_values_tensor = cute.make_tensor(
+            quant_c_values_ptr,
+            layout=cute.make_ordered_layout((m, quant_c_width), order=(1, 0)),
+        )
+        quant_c_scale_rows_tensor = cute.make_tensor(
+            quant_c_scale_rows_ptr,
+            layout=cute.make_ordered_layout((m, quant_c_chunks), order=(1, 0)),
+        )
+        quant_c_scale_mma_tensor = cute.make_tensor(
+            quant_c_scale_mma_ptr, layout=cute.make_layout((1,))
+        )
+        alpha_tensor = cute.make_tensor(
+            alpha_ptr, layout=cute.make_ordered_layout((1,), order=(0,))
+        )
+        sfa_tensor = cute.make_tensor(sfa_ptr, layout=cute.make_layout((1,)))
+        sfb_tensor = cute.make_tensor(sfb_ptr, layout=cute.make_layout((1,)))
+        sk_partials_tensor = cute.make_tensor(
+            sk_partials_ptr, layout=cute.make_layout((1,))
+        )
+        sk_locks_tensor = cute.make_tensor(
+            sk_locks_ptr, layout=cute.make_layout((STREAMK_LOCKS_WORDS,))
+        )
+        policy = self._policy
+        Prefill128x256Mxfp8Kernel(
+            sf_vec_size=self._sf_vec_size,
+            large_m_unroll=policy.large_m_unroll,
+            preserve_raster=policy.preserve_raster,
+            alpha_is_one=self._alpha_is_one,
+            swizzle_cap=self._swizzle_cap,
+            exact_swizzle=self._exact_swizzle,
+            oob_tile_skip=self._oob_tile_skip,
+            use_v2=False,
+            use_v15=self._prefill_128x256_v15,
+            atom_shape_241=self._prefill_128x256_atom241,
+            use_streamk=self._prefill_128x256_streamk,
+            quantize_c=self._quantize_c,
+            quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
+        )(
+            a_tensor,
+            b_tensor,
+            sfa_tensor,
+            sfb_tensor,
+            c_tensor,
+            alpha_tensor,
+            self._max_active_clusters,
+            current_stream,
+            quant_c_values=quant_c_values_tensor,
+            quant_c_scale_rows=quant_c_scale_rows_tensor,
+            quant_c_scale_mma=quant_c_scale_mma_tensor,
+            sk_partials=sk_partials_tensor,
+            sk_locks=sk_locks_tensor,
+            max_sk_slots=max_sk_slots,
+        )
+
+
+class _StridedAPrefill128x256Launch(_DenseGemmLaunch):
+    """Strided-A 288-thread Prefill128x256 launch with transient Stream-K scratch & locks."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _validate_strided_a(
+            l=self._l,
+            a_major=self._a_major,
+            ab_dtype=self._ab_dtype,
+            swap_ab=self._swap_ab,
+            programmatic_serialization=self._programmatic_serialization,
+            quantize_c=self._quantize_c,
+            weight_only=self._weight_only,
+            block_fp8=self._block_fp8,
+            plain_fp8=self._plain_fp8,
+        )
+
+    def compile_key(self):
+        return super().compile_key() + (("strided_a", True),)
+
+    @cute.jit
+    def __call__(
+        self,
+        a_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        sfa_ptr: cute.Pointer,
+        sfb_ptr: cute.Pointer,
+        c_ptr: cute.Pointer,
+        quant_c_values_ptr: cute.Pointer,
+        quant_c_scale_rows_ptr: cute.Pointer,
+        quant_c_scale_mma_ptr: cute.Pointer,
+        alpha_ptr: cute.Pointer,
+        sk_partials_ptr: cute.Pointer,
+        sk_locks_ptr: cute.Pointer,
+        m: cutlass.Int32,
+        a_row_stride: cutlass.Int32,
+        max_sk_slots: cutlass.Int32,
+        current_stream: cuda.CUstream,
+    ):
+        a_tensor = cute.make_tensor(
+            a_ptr,
+            layout=cute.make_layout(
+                (m, self._input_k, 1),
+                stride=(cute.assume(a_row_stride, divby=16), 1, 0),
+            ),
+        )
+        b_tensor = cute.make_tensor(
+            b_ptr,
+            layout=cute.make_ordered_layout(
+                (self._n, self._storage_k, 1),
+                order=(0, 1, 2) if self._b_major == "n" else (1, 0, 2),
+            ),
+        )
+        c_tensor = cute.make_tensor(
+            c_ptr,
+            layout=cute.make_ordered_layout(
+                (cutlass.Int64(m), self._n, self._c_l),
+                order=(0, 1, 2) if self._c_major == "m" else (1, 0, 2),
+            ),
+        )
+        quant_c_values_tensor = cute.make_tensor(
+            quant_c_values_ptr,
+            layout=cute.make_ordered_layout((m, self._n), order=(1, 0)),
+        )
+        quant_c_scale_rows_tensor = cute.make_tensor(
+            quant_c_scale_rows_ptr,
+            layout=cute.make_ordered_layout(
+                (m, max(1, (self._n + 31) // 32)), order=(1, 0)
+            ),
+        )
+        quant_c_scale_mma_tensor = cute.make_tensor(
+            quant_c_scale_mma_ptr, layout=cute.make_layout((1,))
+        )
+        alpha_tensor = cute.make_tensor(
+            alpha_ptr, layout=cute.make_ordered_layout((1,), order=(0,))
+        )
+        sfa_tensor = cute.make_tensor(sfa_ptr, layout=cute.make_layout((1,)))
+        sfb_tensor = cute.make_tensor(sfb_ptr, layout=cute.make_layout((1,)))
+        sk_partials_tensor = cute.make_tensor(
+            sk_partials_ptr, layout=cute.make_layout((1,))
+        )
+        sk_locks_tensor = cute.make_tensor(
+            sk_locks_ptr, layout=cute.make_layout((STREAMK_LOCKS_WORDS,))
+        )
+        policy = self._policy
+        Prefill128x256Mxfp8Kernel(
+            sf_vec_size=self._sf_vec_size,
+            large_m_unroll=policy.large_m_unroll,
+            preserve_raster=policy.preserve_raster,
+            alpha_is_one=self._alpha_is_one,
+            swizzle_cap=self._swizzle_cap,
+            exact_swizzle=self._exact_swizzle,
+            oob_tile_skip=self._oob_tile_skip,
+            use_v2=False,
+            use_v15=self._prefill_128x256_v15,
+            atom_shape_241=self._prefill_128x256_atom241,
+            use_streamk=self._prefill_128x256_streamk,
+            quantize_c=self._quantize_c,
+            quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
+        )(
+            a_tensor,
+            b_tensor,
+            sfa_tensor,
+            sfb_tensor,
+            c_tensor,
+            alpha_tensor,
+            self._max_active_clusters,
+            current_stream,
+            quant_c_values=quant_c_values_tensor,
+            quant_c_scale_rows=quant_c_scale_rows_tensor,
+            quant_c_scale_mma=quant_c_scale_mma_tensor,
+            sk_partials=sk_partials_tensor,
+            sk_locks=sk_locks_tensor,
+            max_sk_slots=max_sk_slots,
+        )
+
+
+class _Prefill128x256SwiGLUQuantLaunch:
+    """288-thread v1.5 + Stream-K launcher for fused ``sh_up + SwiGLU + MXFP8Quant``."""
+
+    def __init__(
+        self,
+        *,
+        n_half: int,
+        k: int,
+        sm_count: int,
+        alpha_is_one: bool = True,
+        write_scale_rows: bool = False,
+        swiglu_limit: Optional[float] = None,
+        swiglu_alpha: float = 1.0,
+        swiglu_beta: float = 0.0,
+        clamp_after_silu: bool = False,
+        round_silu: bool = False,
+        swizzle_cap: int = 16,
+        atom_shape_241: bool = False,
+        use_streamk: bool = True,
+    ):
+        if n_half <= 0 or n_half % 128 != 0 or k <= 0 or k % 128 != 0:
+            raise ValueError(
+                f"Prefill128x256SwiGLUQuant requires 128-aligned n_half and k, got ({n_half}, {k})"
+            )
+        self._n_half = int(n_half)
+        self._k = int(k)
+        self._sm_count = int(sm_count)
+        self._alpha_is_one = bool(alpha_is_one)
+        self._write_scale_rows = bool(write_scale_rows)
+        self._swiglu_limit = None if swiglu_limit is None else float(swiglu_limit)
+        self._swiglu_alpha = float(swiglu_alpha)
+        self._swiglu_beta = float(swiglu_beta)
+        self._clamp_after_silu = bool(clamp_after_silu)
+        self._round_silu = bool(round_silu)
+        self._swizzle_cap = int(swizzle_cap)
+        self._atom_shape_241 = bool(atom_shape_241)
+        self._use_streamk = bool(use_streamk)
+
+    def compile_key(self) -> tuple[object, ...]:
+        return (
+            "prefill128x256_swiglu_quant_w32_288t_rev1",
+            self._n_half,
+            self._k,
+            self._sm_count,
+            self._alpha_is_one,
+            self._write_scale_rows,
+            self._swiglu_limit,
+            self._swiglu_alpha,
+            self._swiglu_beta,
+            self._clamp_after_silu,
+            self._round_silu,
+            self._swizzle_cap,
+            self._atom_shape_241,
+            self._use_streamk,
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        a_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        sfa_ptr: cute.Pointer,
+        sfb_ptr: cute.Pointer,
+        quant_c_values_ptr: cute.Pointer,
+        quant_c_scale_rows_ptr: cute.Pointer,
+        quant_c_scale_mma_ptr: cute.Pointer,
+        alpha_ptr: cute.Pointer,
+        sk_partials_ptr: cute.Pointer,
+        sk_locks_ptr: cute.Pointer,
+        m: cutlass.Int32,
+        a_row_stride: cutlass.Int32,
+        max_sk_slots: cutlass.Int32,
+        current_stream: cuda.CUstream,
+    ):
+        a_tensor = cute.make_tensor(
+            a_ptr,
+            layout=cute.make_layout(
+                (m, self._k, 1),
+                stride=(cute.assume(a_row_stride, divby=16), 1, 0),
+            ),
+        )
+        b_tensor = cute.make_tensor(
+            b_ptr,
+            layout=cute.make_ordered_layout(
+                (self._n_half * 2, self._k, 1), order=(1, 0, 2)
+            ),
+        )
+        sfa_tensor = cute.make_tensor(sfa_ptr, layout=cute.make_layout((1,)))
+        sfb_tensor = cute.make_tensor(sfb_ptr, layout=cute.make_layout((1,)))
+        quant_c_values_tensor = cute.make_tensor(
+            quant_c_values_ptr,
+            layout=cute.make_ordered_layout((m, self._n_half), order=(1, 0)),
+        )
+        quant_c_scale_rows_tensor = cute.make_tensor(
+            quant_c_scale_rows_ptr,
+            layout=cute.make_ordered_layout((m, self._n_half // 32), order=(1, 0)),
+        )
+        quant_c_scale_mma_tensor = cute.make_tensor(
+            quant_c_scale_mma_ptr, layout=cute.make_layout((1,))
+        )
+        alpha_tensor = cute.make_tensor(
+            alpha_ptr, layout=cute.make_ordered_layout((1,), order=(0,))
+        )
+        sk_partials_tensor = cute.make_tensor(
+            sk_partials_ptr, layout=cute.make_layout((1,))
+        )
+        sk_locks_tensor = cute.make_tensor(
+            sk_locks_ptr, layout=cute.make_layout((STREAMK_LOCKS_WORDS,))
+        )
+        Prefill128x256SwiGLUQuantKernel(
+            sf_vec_size=32,
+            alpha_is_one=self._alpha_is_one,
+            swizzle_cap=self._swizzle_cap,
+            atom_shape_241=self._atom_shape_241,
+            use_streamk=self._use_streamk,
+            quantize_c_write_scale_rows=self._write_scale_rows,
+            swiglu_limit=self._swiglu_limit,
+            swiglu_alpha=self._swiglu_alpha,
+            swiglu_beta=self._swiglu_beta,
+            clamp_after_silu=self._clamp_after_silu,
+            round_silu=self._round_silu,
+        )(
+            a_tensor,
+            b_tensor,
+            sfa_tensor,
+            sfb_tensor,
+            quant_c_values_tensor,
+            quant_c_scale_rows_tensor,
+            quant_c_scale_mma_tensor,
+            alpha_tensor,
+            sk_partials_tensor,
+            sk_locks_tensor,
+            max_sk_slots,
+            self._sm_count,
+            current_stream,
+        )
+
+
+@program_cache(context_key=_dense_gemm_env_context_key)
+def _get_compiled_prefill_128x256_swiglu_quant(
+    *,
+    n_half: int,
+    k: int,
+    sm_count: int,
+    alpha_is_one: bool = True,
+    write_scale_rows: bool = False,
+    swiglu_limit: Optional[float] = None,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
+    clamp_after_silu: bool = False,
+    round_silu: bool = False,
+    swizzle_cap: int = 16,
+    atom_shape_241: Optional[bool] = None,
+    use_streamk: Optional[bool] = None,
+    device_ordinal: Optional[int] = None,
+) -> Callable:
+    """Compile and cache 288-thread fused ``sh_up + SwiGLU + MXFP8Quant`` launcher."""
+    del device_ordinal
+    sk_enabled = (
+        _prefill_128x256_streamk_enabled() if use_streamk is None else bool(use_streamk)
+    )
+    use_241 = (
+        (_prefill_128x256_atom241_race_enabled() and sk_enabled)
+        or _prefill_128x256_atom241_force_enabled()
+        if atom_shape_241 is None
+        else bool(atom_shape_241)
+    )
+    launch = _Prefill128x256SwiGLUQuantLaunch(
+        n_half=n_half,
+        k=k,
+        sm_count=sm_count,
+        alpha_is_one=alpha_is_one,
+        write_scale_rows=write_scale_rows,
+        swiglu_limit=swiglu_limit,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
+        clamp_after_silu=clamp_after_silu,
+        round_silu=round_silu,
+        swizzle_cap=swizzle_cap,
+        atom_shape_241=use_241,
+        use_streamk=sk_enabled,
+    )
+    compile_key = launch.compile_key()
+    raise_if_kernel_resolution_frozen(
+        "cute.compile",
+        target=launch,
+        cache_key=compile_key,
+    )
+
+    def _ptrs(
+        a: Optional[torch.Tensor],
+        b: Optional[torch.Tensor],
+        sfa: Optional[torch.Tensor],
+        sfb: Optional[torch.Tensor],
+        qv: Optional[torch.Tensor],
+        qsr: Optional[torch.Tensor],
+        qsm: Optional[torch.Tensor],
+        alpha: Optional[torch.Tensor],
+        sk_p: Optional[torch.Tensor],
+        sk_l: Optional[torch.Tensor],
+    ):
+        return (
+            make_ptr(
+                cutlass.Float8E4M3FN,
+                16 if a is None else a.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float8E4M3FN,
+                16 if b is None else b.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float8E8M0FNU,
+                16 if sfa is None else sfa.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float8E8M0FNU,
+                16 if sfb is None else sfb.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float8E4M3FN,
+                16 if qv is None else qv.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float8E8M0FNU,
+                16 if qsr is None else qsr.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float8E8M0FNU,
+                16 if qsm is None else qsm.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float32,
+                16 if alpha is None else alpha.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float32,
+                16 if sk_p is None else sk_p.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                16 if sk_l is None else sk_l.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+        )
+
+    compiled_kernel = b12x_compile(
+        launch,
+        *_ptrs(None, None, None, None, None, None, None, None, None, None),
+        1,
+        k,
+        0,
+        current_cuda_stream(),
+        compile_spec=KernelCompileSpec.from_key(
+            "gemm.dense.p128x256_swiglu_quant", 3, compile_key
+        ),
+    )
+
+    def tensor_api(
+        a_tensor_gpu: torch.Tensor,
+        b_tensor_gpu: torch.Tensor,
+        sfa_tensor_gpu: torch.Tensor,
+        sfb_tensor_gpu: torch.Tensor,
+        quant_c_values_gpu: torch.Tensor,
+        quant_c_scale_mma_gpu: torch.Tensor,
+        *,
+        quant_c_scale_rows_gpu: Optional[torch.Tensor] = None,
+        alpha_tensor_gpu: Optional[torch.Tensor] = None,
+        streamk_workspace_gpu: Optional[torch.Tensor] = None,
+        stream_int: Optional[int] = None,
+    ) -> None:
+        m = int(a_tensor_gpu.shape[0])
+        if m == 0:
+            return
+        if alpha_tensor_gpu is None:
+            alpha_tensor_gpu = _cached_alpha_one(a_tensor_gpu.device)
+        scale_rows_launch = (
+            quant_c_scale_rows_gpu
+            if quant_c_scale_rows_gpu is not None
+            else quant_c_scale_mma_gpu
+        )
+        a_row_stride = int(a_tensor_gpu.stride(0)) if m > 1 else k
+        if a_row_stride < k or a_row_stride % 16 != 0:
+            raise ValueError(
+                f"a_row_stride must be >= {k} and 16-byte aligned, got {a_row_stride}"
+            )
+        resolved_stream = cuda_stream_from_int_or_current(stream_int)
+        sk_partials = None
+        sk_locks = None
+        max_sk_slots = 0
+        if sk_enabled and streamk_workspace_gpu is not None:
+            rem_tiles = streamk_rem_tiles(m, n_half, 1, k, sm_count, tile_n=128)
+            if rem_tiles > 0:
+                sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
+                    streamk_workspace_gpu, rem_tiles
+                )
+                if sk_locks is not None:
+                    # Native cuMemsetD32Async of <= 448 B captures cleanly into
+                    # CUDA graphs and protects against dirty ScratchArena reuse.
+                    zero_u32_async(sk_locks[:rem_tiles], resolved_stream)
+        ptrs = _ptrs(
+            a_tensor_gpu,
+            b_tensor_gpu,
+            sfa_tensor_gpu,
+            sfb_tensor_gpu,
+            quant_c_values_gpu,
+            scale_rows_launch,
+            quant_c_scale_mma_gpu,
+            alpha_tensor_gpu,
+            sk_partials if sk_partials is not None else alpha_tensor_gpu,
+            sk_locks if sk_locks is not None else alpha_tensor_gpu,
+        )
+        compiled_kernel(*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
+
+    return attach_programs(tensor_api, compiled_kernel)
 
 
 class _DenseGemmMxfp6Launch(_DenseGemmLaunch):
@@ -2087,6 +2678,9 @@ def _get_compiled_dense_gemm(
     strided_a: bool = False,
     swizzle_cap: int = 16,
     split_k_all_m: bool = False,
+    prefill_v15: Optional[bool] = None,
+    prefill_atom_241: Optional[bool] = None,
+    prefill_streamk: Optional[bool] = None,
 ) -> Callable:
     def _make_runtime_pointers(
         input_tensors: Optional[List[torch.Tensor]],
@@ -2187,7 +2781,13 @@ def _get_compiled_dense_gemm(
         ]
 
     strided_a = bool(strided_a)
-    launch_cls = _StridedADenseGemmLaunch if strided_a else _DenseGemmLaunch
+    use_p128x256_cls = mma_tiler_mn == (128, 256)
+    if use_p128x256_cls:
+        launch_cls = (
+            _StridedAPrefill128x256Launch if strided_a else _Prefill128x256Launch
+        )
+    else:
+        launch_cls = _StridedADenseGemmLaunch if strided_a else _DenseGemmLaunch
     launch = launch_cls(
         n=n,
         k=k,
@@ -2251,6 +2851,9 @@ def _get_compiled_dense_gemm(
         rope_inverse=rope_inverse,
         swizzle_cap=swizzle_cap,
         split_k_all_m=split_k_all_m,
+        prefill_v15=prefill_v15,
+        prefill_atom_241=prefill_atom_241,
+        prefill_streamk=prefill_streamk,
     )
     if weight_only is not None and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("A16 dense GEMM must be prewarmed before CUDA graph capture")
@@ -2261,7 +2864,53 @@ def _get_compiled_dense_gemm(
         cache_key=compile_key,
     )
     input_k_val = k if input_k is None else input_k
-    if strided_a:
+
+    def _make_p128x256_ptrs(
+        input_tensors: Optional[List[torch.Tensor]],
+        quant_c_tensors: Optional[List[torch.Tensor]],
+        sk_partials_tensor: Optional[torch.Tensor],
+        sk_locks_tensor: Optional[torch.Tensor],
+    ) -> List[cute.Pointer]:
+        base = _make_runtime_pointers(input_tensors, quant_c_tensors)[:-2]
+        sk_p_ptr = (
+            16 if sk_partials_tensor is None else sk_partials_tensor.data_ptr()
+        )
+        sk_l_ptr = 16 if sk_locks_tensor is None else sk_locks_tensor.data_ptr()
+        return [
+            *base,
+            make_ptr(
+                cutlass.Float32, sk_p_ptr, cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                cutlass.Int32, sk_l_ptr, cute.AddressSpace.gmem, assumed_align=16
+            ),
+        ]
+
+    if launch._use_prefill_128x256:
+        if strided_a:
+            compiled_kernel = b12x_compile(
+                launch,
+                *_make_p128x256_ptrs(None, None, None, None),
+                1,
+                input_k_val,
+                0,
+                current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key(
+                    "gemm.dense.p128x256", 6, compile_key
+                ),
+            )
+        else:
+            compiled_kernel = b12x_compile(
+                launch,
+                *_make_p128x256_ptrs(None, None, None, None),
+                1,
+                0,
+                current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key(
+                    "gemm.dense.p128x256", 5, compile_key
+                ),
+            )
+    elif strided_a:
         compiled_kernel = b12x_compile(
             launch,
             *_make_runtime_pointers(None),
@@ -2292,6 +2941,7 @@ def _get_compiled_dense_gemm(
         quant_c_scale_mma_gpu: Optional[torch.Tensor] = None,
         residual_gpu: Optional[torch.Tensor] = None,
         rope_cos_sin_gpu: Optional[torch.Tensor] = None,
+        streamk_workspace_gpu: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         m = a_tensor_gpu.shape[0]
         if alpha_tensor_gpu is None:
@@ -2337,6 +2987,46 @@ def _get_compiled_dense_gemm(
             raise ValueError("rope_cos_sin tensor is required when rope_dim > 0")
 
         nonlocal compiled_kernel
+        if launch._use_prefill_128x256:
+            resolved_stream = cuda_stream_from_int_or_current(stream_int)
+            sk_partials = None
+            sk_locks = None
+            max_sk_slots = 0
+            if launch._prefill_128x256_streamk and streamk_workspace_gpu is not None:
+                rem_tiles = streamk_rem_tiles(
+                    m, n, l, k, launch._max_active_clusters
+                )
+                if rem_tiles > 0:
+                    sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
+                        streamk_workspace_gpu, rem_tiles
+                    )
+                    if sk_locks is not None:
+                        zero_u32_async(sk_locks[:rem_tiles], resolved_stream)
+            ptrs = _make_p128x256_ptrs(
+                [
+                    a_tensor_gpu,
+                    b_tensor_gpu,
+                    sfa_tensor_gpu,
+                    sfb_tensor_gpu,
+                    c_launch_gpu,
+                    alpha_tensor_gpu,
+                ],
+                quant_c_tensors,
+                sk_partials if sk_partials is not None else alpha_tensor_gpu,
+                sk_locks if sk_locks is not None else alpha_tensor_gpu,
+            )
+            if strided_a:
+                a_row_stride = int(a_tensor_gpu.stride(0)) if m > 1 else input_k_val
+                if a_row_stride < input_k_val or a_row_stride % 16 != 0:
+                    raise ValueError(
+                        f"strided_a row stride must be >= {input_k_val} and 16-byte aligned, "
+                        f"got {a_row_stride}"
+                    )
+                compiled_kernel(*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
+            else:
+                compiled_kernel(*ptrs, m, max_sk_slots, resolved_stream)
+            return result_tensor
+
         ptrs = _make_runtime_pointers(
             [
                 a_tensor_gpu,

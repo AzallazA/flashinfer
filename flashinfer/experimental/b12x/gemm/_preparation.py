@@ -106,9 +106,27 @@ def _configured_lowering(query, config, device):
     return _lower_query(query, device, launch_options(query, config))
 
 
-def _split_k_elements(p):
+def _split_k_elements(p, *, allow_streamk_scratch: bool = False):
     if p.policy.split_k_slices > 1 and not p.policy.split_k_atomic_bf16:
         return p.policy.split_k_slices * p.m * p.n
+    if (
+        allow_streamk_scratch
+        and p.mma_tiler_mn == (128, 256)
+        and not p.quantize_c
+        and not p.plain_fp8
+        and not p.block_fp8
+        and not p.swap_ab
+    ):
+        from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+        from b12x._lib.dense_gemm.config import (
+            _prefill_128x256_streamk_enabled,
+            _prefill_128x256_v15_enabled,
+        )
+
+        if _prefill_128x256_v15_enabled() and _prefill_128x256_streamk_enabled():
+            sk_bytes = streamk_required_bytes(p.m, p.n, p.l, p.k, p.sm_count)
+            if sk_bytes > 0:
+                return (sk_bytes + 3) // 4
     return 0
 
 
@@ -169,7 +187,9 @@ def plan(query: DenseGemmQuery, *, invocation=FrozenMapping(), override=None):
 
     def memory(config, device):
         p = lower(config, device)
-        needed = _split_k_elements(p)
+        needed = _split_k_elements(
+            p, allow_streamk_scratch=(query.workspace_form == "provided")
+        )
         scratch = ()
         if query.workspace_form == "provided" and needed:
             scratch = (

@@ -12457,6 +12457,7 @@ def _get_dynamic_kernel(
     from b12x.moe._shared.kernels.w4a8_phase1 import (
         w4a8_fine_m_ladder_enabled,
         w4a8_hoist_a_gather_enabled,
+        w4a8_icache_opt_enabled,
         w4a8_k128_bid_enabled,
         w4a8_k128_bid_min_m,
         w4a8_l2_multitile_enabled,
@@ -12464,9 +12465,11 @@ def _get_dynamic_kernel(
         w4a8_ldsm_pingpong_enabled,
         w4a8_ldsm_warp_fence_enabled,
         w4a8_mma_side_effects_enabled,
+        w4a8_mma_split2x_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_group_n,
         w4a8_p1_tma_sfb_enabled,
+        w4a8_pair2_mtile_enabled,
         w4a8_pdl_enabled,
         w4a8_tma_intermediate_enabled,
     )
@@ -12573,6 +12576,15 @@ def _get_dynamic_kernel(
         )
         else None
     )
+    w4a8_w32_m128 = (
+        (
+            w4a8_pair2_mtile_enabled(),
+            w4a8_icache_opt_enabled(),
+            w4a8_mma_split2x_enabled(),
+        )
+        if w4a8_w312_m128 is not None
+        else None
+    )
     w4a8_csf_branchless = bool(
         is_w4a8
         and (csf_inline_scales or csf_inline_phase2)
@@ -12653,6 +12665,7 @@ def _get_dynamic_kernel(
         *(("w4a8_tma_intermediate",) if w4a8_tma_intermediate else ()),
         *(("w4a8_k128_bid",) if w4a8_k128_bid else ()),
         *(("w4a8_w312_m128", w4a8_w312_m128) if w4a8_w312_m128 is not None else ()),
+        *(("w4a8_w32_m128", w4a8_w32_m128) if w4a8_w32_m128 is not None else ()),
         *(("w4a8_csf_branchless",) if w4a8_csf_branchless else ()),
         *(
             ("w4a8_ldmatrix_fused_mma", False)

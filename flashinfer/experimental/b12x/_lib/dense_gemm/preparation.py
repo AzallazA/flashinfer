@@ -911,6 +911,24 @@ def _compile_dense_lowering(payload, device_ordinal):
                 fused_quant=p.fused_quant,
             )
         else:
+            from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+            from b12x._lib.dense_gemm.config import (
+                _prefill_128x256_atom241_race_enabled,
+                _prefill_128x256_streamk_enabled,
+                _prefill_128x256_v15_enabled,
+            )
+
+            sk_eligible = (
+                p.mma_tiler_mn == (128, 256)
+                and _prefill_128x256_v15_enabled()
+                and _prefill_128x256_streamk_enabled()
+                and not p.quantize_c
+                and not p.plain_fp8
+                and not p.block_fp8
+                and not p.swap_ab
+                and p.policy.split_k_slices == 1
+                and streamk_required_bytes(p.m, p.n, p.l, p.k, p.sm_count) > 0
+            )
             gemm = _get_compiled_dense_gemm(
                 **common,
                 load_path=p.load_path,
@@ -931,6 +949,12 @@ def _compile_dense_lowering(payload, device_ordinal):
                 strided_a=p.strided_a,
                 swizzle_cap=p.swizzle_cap,
                 split_k_all_m=p.split_k_all_m,
+                prefill_streamk=sk_eligible if p.mma_tiler_mn == (128, 256) else None,
+                prefill_atom_241=(
+                    (sk_eligible and _prefill_128x256_atom241_race_enabled())
+                    if p.mma_tiler_mn == (128, 256)
+                    else None
+                ),
             )
         programs = {"gemm": gemm}
         if split and not atomic:
@@ -1115,6 +1139,9 @@ class _DenseExecutionState:
                 quant_c_values_gpu=values,
                 quant_c_scale_rows_gpu=rows if p.quantize_c_write_scale_rows else None,
                 quant_c_scale_mma_gpu=mma,
+                streamk_workspace_gpu=(
+                    split_k_workspace if p.mma_tiler_mn == (128, 256) else None
+                ),
             )
         split = p.policy.split_k_slices > 1
         atomic = split and p.policy.split_k_atomic_bf16
@@ -1133,6 +1160,9 @@ class _DenseExecutionState:
             c_tensor_gpu=out if temporary is None else temporary.permute(1, 2, 0),
             alpha_tensor_gpu=alpha_value,
             stream_int=stream_int,
+            streamk_workspace_gpu=(
+                split_k_workspace if p.mma_tiler_mn == (128, 256) else None
+            ),
         )
         if temporary is not None:
             self.reduction[(triton.cdiv(m * p.n, 1024), 1, 1)](

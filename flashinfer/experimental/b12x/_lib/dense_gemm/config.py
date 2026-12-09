@@ -152,8 +152,41 @@ def _prefill_128x256_quantize_c_enabled() -> bool:
 
 
 def _prefill_128x256_v1_qc_enabled() -> bool:
-    """Use 288-thread kernel_v1 fused quantize_c epilogue instead of 384-thread kernel_v2 (W31.2 B4a)."""
+    """Use 288-thread kernel_v1/v1.5 fused quantize_c epilogue (always 288t in Wave 32)."""
     return _env_flag_default_on("B12X_MXFP8_PREFILL128X256_V1_QC")
+
+
+def _prefill_128x256_v15_enabled() -> bool:
+    """Enable 288-thread Prefill128x256 v1.5 (back-to-back TMA-A+B, K=128 SF reuse, hoisted tail, evict_first, non-pow2 swizzle)."""
+    return _env_flag_default_on("B12X_PREFILL128X256_V15")
+
+
+def _prefill_128x256_atom241_race_enabled() -> bool:
+    """Include 288-thread atom_shape=(2,4,1) in Prefill128x256 candidate races (W32-2A, default ON)."""
+    return _env_flag_default_on("B12X_PREFILL128X256_ATOM241")
+
+
+def _prefill_128x256_atom241_force_enabled() -> bool:
+    """Force 288-thread atom_shape=(2,4,1) as default Prefill128x256 atom shape (B12X_PREFILL128X256_ATOM241=force or B12X_PREFILL128X256_ATOM241_FORCE=1)."""
+    raw = os.getenv("B12X_PREFILL128X256_ATOM241", "1").strip().lower()
+    if raw == "force":
+        return True
+    return os.getenv("B12X_PREFILL128X256_ATOM241_FORCE", "0").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+
+def _prefill_128x256_streamk_enabled() -> bool:
+    """Enable 288-thread Hybrid DP + Tail-Wave Stream-K on Prefill128x256 v1.5 & v1_qc (W32-2B, default ON)."""
+    return _env_flag_default_on("B12X_PREFILL128X256_STREAMK_V1")
+
+
+def _prefill_128x256_swiglu_enabled() -> bool:
+    """Enable 288-thread fused sh_up + SwiGLU + MXFP8Quant on Prefill128x256 v1.5 + Stream-K (W32-2C, default ON)."""
+    return _env_flag_default_on("B12X_FUSED_SWIGLU_V15")
 
 
 def _dense_gemm_env_context_key(*_args, **_kwargs) -> tuple[object, ...]:
@@ -163,6 +196,11 @@ def _dense_gemm_env_context_key(*_args, **_kwargs) -> tuple[object, ...]:
         _dense_gemm_oob_tile_skip_enabled(),
         _prefill_128x256_quantize_c_enabled(),
         _prefill_128x256_v1_qc_enabled(),
+        _prefill_128x256_v15_enabled(),
+        _prefill_128x256_atom241_race_enabled(),
+        _prefill_128x256_atom241_force_enabled(),
+        _prefill_128x256_streamk_enabled(),
+        _prefill_128x256_swiglu_enabled(),
         _dense_gemm_bk64_min_k(),
     )
 

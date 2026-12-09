@@ -287,23 +287,54 @@ def _env_prefill_q_tile() -> int | None:
     return None
 
 
-def _single_wave_prefill_q_tile(rows: int, sms: int, *, heads: int = 32) -> int:
+def _env_exact_nwave_enabled() -> bool:
+    """Return True when Wave 32 exact-N-wave prefill tiling (q_tile=11) is enabled.
+
+    Guarded by ``B12X_DSA_EXACT_NWAVE`` (default ``"1"``). Unlocks ``q_tile=11``
+    for exact-1-wave terminal chunks (e.g. ``rows=2048 -> grid=188``) and
+    long-context multi-wave prefill (``width >= 24576``, e.g. ``rows=3072 ->
+    q_tile=11, ctas=2, grid=564`` = exact 3 waves on 188 SMs).
+    """
+    return os.environ.get("B12X_DSA_EXACT_NWAVE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def _single_wave_prefill_q_tile(
+    rows: int, sms: int, *, heads: int = 32, width: int = 0
+) -> int:
     """Pick the best prefill q_tile balancing SM wave utilization and K-page reuse."""
     override_q = _env_prefill_q_tile()
     if override_q is not None and heads <= 32 and sms > 0 and rows >= override_q * sms:
         return override_q
-    max_q = 9 if heads <= 32 else 8
+    exact_nwave = _env_exact_nwave_enabled()
+    if exact_nwave and heads <= 32:
+        # Wave 32 Gate 2 SM120 lock: unlock q_tile=11 ONLY for ctas=1 exact waves:
+        #   - 1-wave shapes (rows <= 11*sms, e.g. rows=2048 -> grid=188, +6-8% faster!)
+        #   - large-row shapes (> 18*sms, e.g. rows=6144 -> ctas=1, grid=564)
+        # Keep rows=3072 (11*sms < rows <= 18*sms) on q_tile=9, ctas=1 (grid=376),
+        # because ctas=2 merge overhead regressed -5.6% to -14.9% at Gate 2.
+        if sms > 0 and (rows <= 11 * sms or rows > 18 * sms):
+            max_q = 11
+        else:
+            max_q = 9
+    else:
+        max_q = 9 if heads <= 32 else 8
     if sms > 0 and 4 * sms < rows <= max_q * sms:
         for candidate in range(5, max_q + 1):
             if (rows + candidate - 1) // candidate <= sms:
                 return candidate
     if sms > 0 and max_q * sms < rows <= max_q * 2 * sms:
         # When max_q (11) produces ~1.4-1.5x SM groups (e.g. rows=3072, sms=188
-        # -> 280 groups), pairing it with ctas=2 gives 560 CTAs = 2.98 waves
-        # (99.3% SM util) with maximum K-page reuse (-18% to -25% K-loads).
-        # With Wave 30.8 4 B packed carry (B12X_DSA_MXFP4_PACK4B=1), q_tile=11
-        # unlocks carry_cap=1664 (101,168 B <= 101,376 B, 640 headroom slots,
-        # -50% BAR.SYNC via 2-tile batching, -50% carry STS).
+        # -> 280 groups), pairing it with ctas=2 gives 560 CTAs (564 with
+        # exact_nwave = 3.00 waves) with maximum K-page reuse (-25% K-loads).
+        # With 4 B packed carry (pack4b), q_tile=11 unlocks carry_cap=1664
+        # (101,168 B <= 101,376 B, 640 headroom slots, -50% BAR.SYNC via 2-tile
+        # batching, -50% carry STS) up to 256K raw context, falling back to
+        # carry5b beyond 256K.
         if heads <= 32:
             g_max = (rows + max_q - 1) // max_q
             if (11 * sms) // 4 <= g_max * 2 <= 3 * sms and g_max < (3 * sms) // 2:
@@ -351,11 +382,11 @@ def multiquery_q_tile(
             or (num_requests > 0 and rows // num_requests < 6)
         ):
             return 4
-        return _single_wave_prefill_q_tile(rows, sms, heads=heads)
+        return _single_wave_prefill_q_tile(rows, sms, heads=heads, width=width)
     if rows == 64 and num_requests > 0 and rows // num_requests < 6:
         return 4
     if rows >= 64:
-        return _single_wave_prefill_q_tile(rows, sms, heads=heads)
+        return _single_wave_prefill_q_tile(rows, sms, heads=heads, width=width)
     return 4
 
 

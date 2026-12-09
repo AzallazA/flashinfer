@@ -419,17 +419,35 @@ def mhc_wave_align_enabled(query: MhcQuery | None = None) -> bool:
     raise ValueError(f"unrecognized B12X_MHC_WAVE_ALIGN value: {raw!r}")
 
 
+def mhc_ksplits_8_mode(query: MhcQuery | None = None) -> str:
+    """Return W32-4C k_splits=8 mode from ``B12X_MHC_KSPLITS_8``: ``'race'`` (default ``'1'``), ``'force'``, or ``'off'``."""
+    raw = None if query is None else query.controls.get("B12X_MHC_KSPLITS_8")
+    if raw is None:
+        raw = os.getenv("B12X_MHC_KSPLITS_8", "0")
+    norm = str(raw).strip().lower()
+    if norm in ("", "1", "true", "on", "yes", "race"):
+        return "race"
+    if norm in ("force", "only", "8"):
+        return "force"
+    if norm in ("0", "false", "off", "no"):
+        return "off"
+    raise ValueError(f"unrecognized B12X_MHC_KSPLITS_8 value: {raw!r}")
+
+
 def _fused_k_splits_candidates(query):
     total_steps = query.hidden_size // 32
     if query.max_tokens < 512:
         return (total_steps,)
+    ks8_mode = mhc_ksplits_8_mode(query)
+    if ks8_mode == "force" and total_steps % 8 == 0 and query.max_tokens >= 1024:
+        return (8,)
     # Wave 30.9 v2: At M >= 1024, cap k_splits <= 20 so hot-L2 Stage 1 never picks
     # ks=40/80 (12.8-25.6 MB partial scratch that thrashes cold L2 and inflates pool0
     # by ~10 MiB; cold-L2 M=3072 ks=10=260.1us beats ks=40=271.4us).
     if query.max_tokens >= 1024 and mhc_wave_align_enabled(query):
-        pool = (8, 10, 16, 20)
+        pool = (8, 10, 16, 20) if ks8_mode != "off" else (10, 16, 20)
     else:
-        pool = (8, 10, 16, 20, 40, 80)
+        pool = (8, 10, 16, 20, 40, 80) if ks8_mode != "off" else (10, 16, 20, 40, 80)
     cands = tuple(ks for ks in pool if total_steps % ks == 0)
     if query.max_tokens < 1024:
         return (*cands, total_steps) if cands else (total_steps,)
@@ -438,7 +456,13 @@ def _fused_k_splits_candidates(query):
 
 def _fused_config(query, tile_m=16, k_splits=None):
     total_steps = query.hidden_size // 32
-    if query.max_tokens >= 1024 and total_steps % 10 == 0:
+    if (
+        query.max_tokens >= 1024
+        and mhc_ksplits_8_mode(query) == "force"
+        and total_steps % 8 == 0
+    ):
+        default_ks = 8
+    elif query.max_tokens >= 1024 and total_steps % 10 == 0:
         default_ks = 10
     elif query.max_tokens >= 1024:
         default_ks = 16

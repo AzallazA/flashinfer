@@ -256,9 +256,13 @@ def make_smem_layout_mg(
 
     off = _align_up(off, 16)
     mbar_off = off
-    # DSV4.1 BF16 reserves 10 mbarriers (80 B): SWA full[0..1], indexed
-    # full[0..2], indexed empty[0..2], and SWA empty[0..1].
-    mbar_bytes = 10 * 8 if dsv41_bf16 else _MBAR_BYTES
+    # DSV4.1 BF16 reserves 10 mbarriers (80 B) for mg1 and 14 mbarriers (112 B)
+    # for mg2 hybrid KV (fits in existing 48 B trailing 128B-alignment pad ->
+    # +0 B total SMEM, still 99,968 B):
+    #   [0..1]: SWA full, [2..4]: Indexed full, [5..7]: Indexed empty,
+    #   [8..9]: SWA empty, [10]: persistent Q full, [11]: persistent Q empty,
+    #   [12]: persistent KV item empty, [13]: reserved alignment slot.
+    mbar_bytes = 14 * 8 if dsv41_hybrid_kv else (10 * 8 if dsv41_bf16 else _MBAR_BYTES)
     off = mbar_off + mbar_bytes
 
     reduce_off = off
@@ -592,8 +596,9 @@ def _run_module_asserts() -> None:
     # Indexed Slot 2 [38,912..58,368) with zero extra SMEM (total 99,968B <= 101,376B).
     assert 2 * 32 * 528 + 8 <= v41_bf16_2.kv_fp8_buf_bytes * 2
     assert v41_bf16_2.kv_fp8_buf_bytes * v41_bf16_2.kv_bufs >= 64 * 544 + 64 * 304
-    assert v41_bf16_2.mbar_bytes == 80
+    assert v41_bf16_2.mbar_bytes == 112
     assert v41_bf16_2.mbar_bytes % 16 == 0
+    assert v41_bf16_2.total_bytes == 99968
     assert v41_bf16_2.total_bytes < SM120_SMEM_CARVEOUT_BYTES, (
         f"V4.1 BF16 MG2 prefill smem {v41_bf16_2.total_bytes}B exceeds "
         f"SM120 carveout {SM120_SMEM_CARVEOUT_BYTES}B"

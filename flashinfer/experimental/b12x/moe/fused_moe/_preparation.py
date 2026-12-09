@@ -1387,15 +1387,18 @@ def _fused_moe_env_key(query_payload, config_payload, ordinal):
     from b12x.moe._shared.kernels.w4a8_phase1 import (
         w4a8_fine_m_ladder_enabled,
         w4a8_hoist_a_gather_enabled,
+        w4a8_icache_opt_enabled,
         w4a8_k128_bid_enabled,
         w4a8_k128_bid_min_m,
         w4a8_l2_multitile_enabled,
         w4a8_ldmatrix_fused_mma_enabled,
         w4a8_ldsm_pingpong_enabled,
         w4a8_mma_side_effects_enabled,
+        w4a8_mma_split2x_enabled,
         w4a8_n256_tma_enabled,
         w4a8_p1_group_n,
         w4a8_p1_tma_sfb_enabled,
+        w4a8_pair2_mtile_enabled,
         w4a8_pdl_enabled,
         w4a8_tma_intermediate_enabled,
     )
@@ -1443,6 +1446,12 @@ def _fused_moe_env_key(query_payload, config_payload, ordinal):
                     w4a8_hoist_a_gather_enabled(),
                     w4a8_p1_tma_sfb_enabled(),
                     w4a8_ldsm_pingpong_enabled(),
+                ),
+                (
+                    "w32_w4a8",
+                    w4a8_pair2_mtile_enabled(),
+                    w4a8_icache_opt_enabled(),
+                    w4a8_mma_split2x_enabled(),
                 ),
             )
         return base + extra

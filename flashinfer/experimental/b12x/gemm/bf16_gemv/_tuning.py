@@ -51,8 +51,11 @@ _PREFILL_TK128_TILES = (
 )
 
 _PREFILL_ROUTER_TILES = (
-    (48, 64, 64, 3, 2),
+    (64, 64, 64, 2, 2),
     (64, 64, 64, 4, 2),
+    (64, 128, 64, 4, 2),
+    (64, 128, 64, 2, 4),
+    (48, 64, 64, 3, 2),
     (48, 64, 128, 3, 2),
     (64, 64, 128, 4, 2),
     (128, 64, 128, 4, 2),
@@ -201,12 +204,13 @@ def bf16_gemv_large_m_opt_enabled() -> bool:
 
 
 def bf16_prefill_router_race_enabled() -> bool:
-    """Opt-in SM120 Bf16PrefillKernel race for prefill router shapes (M>=256, N=128..8191, PF29-9)."""
-    return os.environ.get(_BF16_PREFILL_ROUTER_RACE_ENV, "0").strip().lower() in (
-        "1",
-        "true",
-        "on",
-        "yes",
+    """SM120 Bf16PrefillKernel race for prefill router & compress shapes (Gate 2: nvjet won 3/3 -> default OFF)."""
+    return os.environ.get(_BF16_PREFILL_ROUTER_RACE_ENV, "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "off",
+        "no",
     )
 
 
@@ -646,7 +650,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=30,
+    candidate_contract_version=31,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

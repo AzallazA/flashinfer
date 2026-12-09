@@ -673,6 +673,15 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
                 _env_flag("B12X_MLA_PREFILL_NVFP4_B2", "1"),
                 _env_flag("B12X_MLA_PREFILL_QK_PRMT", "1"),
             ),
+            (
+                "w32_mla",
+                _env_flag("B12X_MLA_PREFILL_OPT_3D", "1"),
+                os.environ.get("B12X_MLA_S7_COAL", "").strip().lower(),
+                os.environ.get("B12X_MLA_SWA32_KSPLIT", "").strip().lower(),
+                os.environ.get("B12X_MLA_SWA32_INTERLEAVE", "").strip().lower(),
+                _env_flag("B12X_MLA_PREFILL_PERSISTENT", "1"),
+                os.environ.get("B12X_MLA_PERSISTENT_CTAS", "").strip(),
+            ),
         )
     return base
 

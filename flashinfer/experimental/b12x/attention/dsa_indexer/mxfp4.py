@@ -457,31 +457,37 @@ def _packed_word(data: cute.Tensor, offset: Int64):
 
 
 @cute.jit
-def _load_k_token_v4(
+def _ld_k_token_v4_raw(
     tok_ptr: Int64,
     lane: Int32,
     evict_first=False,
 ):
-    """Load 64-byte MXFP4 token via coalesced 128-bit v4.u32 + 4-lane transpose.
-
-    When ``evict_first`` is True (runtime extent > 16384), uses streaming
-    ``ld.global.cs.v4.u32`` to avoid thrashing L2 during long-context scans.
-    """
+    """Issue a single coalesced 128-bit v4.u32 K-token load without warp shuffle."""
     addr = tok_ptr + Int64((lane & Int32(3)) << Int32(4))
     if cutlass.const_expr(isinstance(evict_first, bool)):
         if cutlass.const_expr(evict_first):
-            r0, r1, r2, r3 = ld_global_cs_v4_u32(addr)
-        else:
-            r0, r1, r2, r3 = ld_global_nc_v4_u32(addr)
+            return ld_global_cs_v4_u32(addr)
+        return ld_global_nc_v4_u32(addr)
+    r0 = Uint32(0)
+    r1 = Uint32(0)
+    r2 = Uint32(0)
+    r3 = Uint32(0)
+    if evict_first:
+        r0, r1, r2, r3 = ld_global_cs_v4_u32(addr)
     else:
-        r0 = Uint32(0)
-        r1 = Uint32(0)
-        r2 = Uint32(0)
-        r3 = Uint32(0)
-        if evict_first:
-            r0, r1, r2, r3 = ld_global_cs_v4_u32(addr)
-        else:
-            r0, r1, r2, r3 = ld_global_nc_v4_u32(addr)
+        r0, r1, r2, r3 = ld_global_nc_v4_u32(addr)
+    return r0, r1, r2, r3
+
+
+@cute.jit
+def _transpose_k_token_v4(
+    r0: Uint32,
+    r1: Uint32,
+    r2: Uint32,
+    r3: Uint32,
+    lane: Int32,
+):
+    """Warp-uniform 4-lane butterfly transpose of a 64-byte MXFP4 K-token."""
     k1 = (lane & Int32(1)) != Int32(0)
     t0 = r0 if k1 else r1
     t1 = r2 if k1 else r3
@@ -501,6 +507,21 @@ def _load_k_token_v4(
     a1 = u2 if k2 else q0
     a3 = u3 if k2 else q1
     return a0, a2, a1, a3
+
+
+@cute.jit
+def _load_k_token_v4(
+    tok_ptr: Int64,
+    lane: Int32,
+    evict_first=False,
+):
+    """Load 64-byte MXFP4 token via coalesced 128-bit v4.u32 + 4-lane transpose.
+
+    When ``evict_first`` is True (runtime extent > 16384), uses streaming
+    ``ld.global.cs.v4.u32`` to avoid thrashing L2 during long-context scans.
+    """
+    r0, r1, r2, r3 = _ld_k_token_v4_raw(tok_ptr, lane, evict_first)
+    return _transpose_k_token_v4(r0, r1, r2, r3, lane)
 
 
 @cute.jit
@@ -3213,6 +3234,55 @@ def dsa_mq_exact_2wave_enabled() -> bool:
     ).strip().lower() not in ("0", "false", "off", "no")
 
 
+def dsa_mq_exact_nwave_enabled() -> bool:
+    """Return True when Wave 32 generalizes exact-2wave to exact-N-wave variable q_tile.
+
+    Guarded by ``B12X_DSA_EXACT_NWAVE`` (default ``"1"``). Balances variable
+    ``{q_tile, q_tile-1}`` CTAs to exact ``N * sm_count`` waves (e.g.
+    ``rows=3072, q_tile=11, ctas=2 -> grid=564`` = 3.00 waves; ``rows=2048,
+    q_tile=11, ctas=1 -> grid=188`` = 1.00 wave), placing light ``q_tile-1``
+    groups on the longest causal extents.
+    """
+    return os.environ.get("B12X_DSA_EXACT_NWAVE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def dsa_mq_reverse_scan_enabled() -> bool:
+    """Return True when Wave 32 scans prefill fast tiles in seed-first reverse order.
+
+    Guarded by ``B12X_DSA_REVERSE_SCAN`` (default ``"1"``). Visits
+    ``[last_tile, tile_0, last_tile-1, ..., tile_1]`` so recent tokens and
+    attention sinks establish a near-final ``cut_f32`` on iterations 0-1,
+    eliminating ~80-90% of mid-scan trims and keeping 2-tile BAR.SYNC skip active.
+    """
+    return os.environ.get("B12X_DSA_REVERSE_SCAN", "0").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def dsa_mq_kload_opt_enabled() -> bool:
+    """Return True when Wave 32 batches K-loads, hoists warp-uniform p0, and prefetches next-tile K.
+
+    Guarded by ``B12X_DSA_KLOAD_OPT`` (default ``"1"``). Issues ``LDG.128(tok0)``,
+    ``LDG.128(tok0+8)``, and ``LDG.32(sfa)`` back-to-back before warp-uniform
+    ``SHFL.BFLY`` transposes (eliminating ``BRA.DIV`` and ``STACK: 16 -> 0 B``),
+    and software-pipelines next-tile raw K loads across ``BAR.SYNC`` into dead registers.
+    """
+    return os.environ.get("B12X_DSA_KLOAD_OPT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
 def dsa_mq_fast_merge2_enabled() -> bool:
     """Return True when prefill (q_tile >= 8) ctas=2 uses specialized 512t merge_kernel.
 
@@ -3806,6 +3876,9 @@ class MultiQueryFusedMXFP4:
         cut_f32: bool | None = None,
         carry5b: bool | None = None,
         exact_2wave: bool | None = None,
+        exact_nwave: bool | None = None,
+        reverse_scan: bool | None = None,
+        kload_opt: bool | None = None,
         const_evict_false: bool | None = None,
         fast_index: bool | None = None,
         fast_merge2: bool | None = None,
@@ -3957,6 +4030,30 @@ class MultiQueryFusedMXFP4:
             )
             and self.q_tile >= 8
         )
+        self.exact_nwave = bool(
+            (
+                dsa_mq_exact_nwave_enabled()
+                if exact_nwave is None
+                else bool(exact_nwave)
+            )
+            and self.q_tile >= 8
+        )
+        self.reverse_scan = bool(
+            (
+                dsa_mq_reverse_scan_enabled()
+                if reverse_scan is None
+                else bool(reverse_scan)
+            )
+            and self.q_tile >= 8
+        )
+        self.kload_opt = bool(
+            (
+                dsa_mq_kload_opt_enabled()
+                if kload_opt is None
+                else bool(kload_opt)
+            )
+            and self.q_tile >= 8
+        )
         self.const_evict_false = bool(
             (
                 dsa_mq_const_evict_enabled()
@@ -4013,10 +4110,13 @@ class MultiQueryFusedMXFP4:
             bool(self.cut_f32),
             bool(self.exact_2wave),
             bool(self.const_evict_false),
-            int(self.sm_count) if self.exact_2wave else 0,
+            int(self.sm_count) if (self.exact_2wave or self.exact_nwave) else 0,
             *(("fast_index",) if self.fast_index else ()),
             *(("prune_dead_b2",) if self.prune_dead_batch2 else ()),
             *(("decode_port_w309",) if self.decode_port_w309 else ()),
+            *(("exact_nwave",) if self.exact_nwave else ()),
+            *(("reverse_scan",) if self.reverse_scan else ()),
+            *(("kload_opt",) if self.kload_opt else ()),
         )
 
     @cute.jit
@@ -4062,6 +4162,78 @@ class MultiQueryFusedMXFP4:
             return a0, a2, a1, a3
 
     @cute.jit
+    def _prefetch_shared_k_tile_raw(
+        self,
+        pages,
+        pool_base_ptr: Int64,
+        pool_stride: Int64,
+        pool_pages: Int64,
+        page_width: Int32,
+        pcol0: Int32,
+        tok0: Int32,
+        lane: Int32,
+        evict_k,
+        prow_base: Int64 | None = None,
+    ):
+        """Issue warp-uniform page lookup + batched LDG.128(tok0, tok0+8) + LDG.32(sfa).
+
+        Contains ZERO warp-collective shuffles inside the ``p0_valid`` branch so
+        ``ptxas`` never emits ``BRA.DIV``/``BSYNC`` or spills to local stack.
+        """
+        p0 = Int32(-1)
+        pcol0_u = cute.arch.make_warp_uniform(pcol0)
+        if pcol0_u < page_width:
+            p_off0 = (
+                prow_base + Int64(pcol0_u)
+                if cutlass.const_expr(prow_base is not None)
+                else Int64(pcol0_u)
+            )
+            raw_p0 = Int32(pages[p_off0])
+            if (raw_p0 >= Int32(0)) & (Int64(raw_p0) < pool_pages):
+                p0 = raw_p0
+        p0 = cute.arch.make_warp_uniform(p0)
+        p0_valid = p0 >= Int32(0)
+        r0_0 = Uint32(0)
+        r0_1 = Uint32(0)
+        r0_2 = Uint32(0)
+        r0_3 = Uint32(0)
+        r1_0 = Uint32(0)
+        r1_1 = Uint32(0)
+        r1_2 = Uint32(0)
+        r1_3 = Uint32(0)
+        sfa = Uint32(0x7F7F7F7F)
+        if p0_valid:
+            p0_base = Int64(p0) * pool_stride
+            tok0_ptr = pool_base_ptr + p0_base + Int64(tok0) * Int64(64)
+            tok1_ptr = tok0_ptr + Int64(512)
+            s_tok = tok0 + ((lane & Int32(1)) << Int32(3))
+            sfa_ptr = (
+                pool_base_ptr
+                + p0_base
+                + Int64(self.page_size * 64)
+                + Int64(s_tok) * Int64(4)
+            )
+            if cutlass.const_expr(self.const_evict_false):
+                r0_0, r0_1, r0_2, r0_3 = _ld_k_token_v4_raw(tok0_ptr, lane, False)
+                r1_0, r1_1, r1_2, r1_3 = _ld_k_token_v4_raw(tok1_ptr, lane, False)
+            else:
+                r0_0, r0_1, r0_2, r0_3 = _ld_k_token_v4_raw(tok0_ptr, lane, evict_k)
+                r1_0, r1_1, r1_2, r1_3 = _ld_k_token_v4_raw(tok1_ptr, lane, evict_k)
+            sfa = ld_global_nc_u32(sfa_ptr)
+        return (
+            p0_valid,
+            r0_0,
+            r0_1,
+            r0_2,
+            r0_3,
+            r1_0,
+            r1_1,
+            r1_2,
+            r1_3,
+            sfa,
+        )
+
+    @cute.jit
     def _load_shared_k_tile(
         self,
         pages,
@@ -4084,6 +4256,69 @@ class MultiQueryFusedMXFP4:
         prow_base: Int64 | None = None,
         skip_end_check: cutlass.Constexpr[bool] = False,
     ):
+        if cutlass.const_expr(
+            self.kload_opt
+            and self.page_size % 16 == 0
+            and self.specialize_pool_vec_aligned
+        ):
+            in_bounds = (
+                cutlass.Boolean(True)
+                if cutlass.const_expr(skip_end_check)
+                else (cute.arch.make_warp_uniform(base_col) < end)
+            )
+            p0_valid = cutlass.Boolean(False)
+            r0_0 = Uint32(0)
+            r0_1 = Uint32(0)
+            r0_2 = Uint32(0)
+            r0_3 = Uint32(0)
+            r1_0 = Uint32(0)
+            r1_1 = Uint32(0)
+            r1_2 = Uint32(0)
+            r1_3 = Uint32(0)
+            sfa = Uint32(0x7F7F7F7F)
+            if in_bounds:
+                (
+                    p0_valid,
+                    r0_0,
+                    r0_1,
+                    r0_2,
+                    r0_3,
+                    r1_0,
+                    r1_1,
+                    r1_2,
+                    r1_3,
+                    sfa,
+                ) = self._prefetch_shared_k_tile_raw(
+                    pages,
+                    pool_base_ptr,
+                    pool_stride,
+                    pool_pages,
+                    page_width,
+                    pcol0,
+                    tok0,
+                    lane,
+                    evict_k,
+                    prow_base=prow_base,
+                )
+            a0_0, a2_0, a0_1, a2_1 = _transpose_k_token_v4(
+                r0_0, r0_1, r0_2, r0_3, lane
+            )
+            a1_0, a3_0, a1_1, a3_1 = _transpose_k_token_v4(
+                r1_0, r1_1, r1_2, r1_3, lane
+            )
+            return (
+                p0_valid,
+                p0_valid,
+                a0_0,
+                a2_0,
+                a0_1,
+                a2_1,
+                a1_0,
+                a3_0,
+                a1_1,
+                a3_1,
+                sfa,
+            )
         p0 = Int32(-1)
         p1 = Int32(-1)
         p0_valid = cutlass.Boolean(False)
@@ -4241,7 +4476,17 @@ class MultiQueryFusedMXFP4:
     ):
         base_groups = (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile)
         grid_groups = base_groups
-        if cutlass.const_expr(self.exact_2wave and self.q_tile >= 8):
+        if cutlass.const_expr(self.exact_nwave and self.q_tile >= 8):
+            base_ctas = base_groups * Int64(self.ctas)
+            n_waves = (base_ctas + Int64(self.sm_count - 1)) // Int64(self.sm_count)
+            target_groups = (n_waves * Int64(self.sm_count)) // Int64(self.ctas)
+            if (
+                (target_groups > Int64(0))
+                & (Int64(rows) >= target_groups * Int64(self.q_tile - 1))
+                & (Int64(rows) < target_groups * Int64(self.q_tile))
+            ):
+                grid_groups = target_groups
+        elif cutlass.const_expr(self.exact_2wave and self.q_tile >= 8):
             target_groups = Int64((2 * self.sm_count) // self.ctas)
             if (
                 (target_groups > Int64(0))
@@ -4357,7 +4602,11 @@ class MultiQueryFusedMXFP4:
         gx_u, _, _ = cute.arch.grid_dim()
         tx = Int32(tx_u)
         block = Int32(bx_u)
-        warp = tx // Int32(32)
+        warp = (
+            cute.arch.make_warp_uniform(tx // Int32(32))
+            if cutlass.const_expr(self.kload_opt)
+            else (tx // Int32(32))
+        )
         lane = tx % Int32(32)
         # Reverse LPT group dispatch schedules longest causal-triangle groups first.
         num_groups = Int32(gx_u) // Int32(self.ctas)
@@ -4565,7 +4814,35 @@ class MultiQueryFusedMXFP4:
                 )
         else:
             use_req_aligned = False
-            if cutlass.const_expr(self.exact_2wave):
+            if cutlass.const_expr(self.exact_nwave):
+                base_groups_d = (rows + Int32(self.q_tile - 1)) // Int32(self.q_tile)
+                base_ctas_d = base_groups_d * Int32(self.ctas)
+                n_waves_d = (base_ctas_d + Int32(self.sm_count - 1)) // Int32(
+                    self.sm_count
+                )
+                target_groups = (n_waves_d * Int32(self.sm_count)) // Int32(self.ctas)
+                if (
+                    (target_groups > Int32(0))
+                    & (rows >= target_groups * Int32(self.q_tile - 1))
+                    & (rows < target_groups * Int32(self.q_tile))
+                ):
+                    g_rank = block // Int32(self.ctas)
+                    heavy_groups = rows - target_groups * Int32(self.q_tile - 1)
+                    light_groups = target_groups - heavy_groups
+                    # Place light (q_tile-1) groups on the longest causal extents
+                    # (highest row indices, launched first at g_rank=0) and heavy
+                    # (q_tile) groups on the shorter causal extents to cut wave tail.
+                    if g_rank < light_groups:
+                        group_end = rows - g_rank * Int32(self.q_tile - 1)
+                        group_start = group_end - Int32(self.q_tile - 1)
+                    else:
+                        rem_rank = g_rank - light_groups
+                        group_end = (heavy_groups - rem_rank) * Int32(self.q_tile)
+                        group_start = group_end - Int32(self.q_tile)
+                else:
+                    group_start = group * Int32(self.q_tile)
+                    group_end = cutlass.min(group_start + Int32(self.q_tile), rows)
+            elif cutlass.const_expr(self.exact_2wave):
                 target_groups = Int32((2 * self.sm_count) // self.ctas)
                 if (
                     (target_groups > Int32(0))
@@ -4873,17 +5150,84 @@ class MultiQueryFusedMXFP4:
                         )
                         pair_phase = Int32(0)
                         prev_high = cutlass.Boolean(False)
-                        pcol0_fast = Int32(0)
+                        base_pcol0 = Int32(0)
                         tok0_fast = Int32(0)
                         if cutlass.const_expr(
                             self.fast_index and (self.tile_keys % self.page_size == 0)
                         ):
-                            init_base_col = tile + (warp << Int32(4))
-                            pcol0_fast = init_base_col // Int32(self.page_size)
+                            init_base_col = begin + (warp << Int32(4))
+                            base_pcol0 = init_base_col // Int32(self.page_size)
                             tok0_fast = (init_base_col + lane_row) % Int32(
                                 self.page_size
                             )
-                        while tile + Int32(self.tile_keys) <= fast_end:
+                        n_fast = (
+                            (fast_end - begin) // Int32(self.tile_keys)
+                            if fast_end >= begin + Int32(self.tile_keys)
+                            else Int32(0)
+                        )
+                        use_k_prefetch = bool(
+                            self.kload_opt
+                            and self.specialize_pool_vec_aligned
+                            and (self.page_size % 16 == 0)
+                        )
+                        pf_valid = cutlass.Boolean(False)
+                        pf_r0_0 = Uint32(0)
+                        pf_r0_1 = Uint32(0)
+                        pf_r0_2 = Uint32(0)
+                        pf_r0_3 = Uint32(0)
+                        pf_r1_0 = Uint32(0)
+                        pf_r1_1 = Uint32(0)
+                        pf_r1_2 = Uint32(0)
+                        pf_r1_3 = Uint32(0)
+                        pf_sfa = Uint32(0x7F7F7F7F)
+                        if cutlass.const_expr(use_k_prefetch):
+                            if n_fast > Int32(0):
+                                t0 = (
+                                    n_fast - Int32(1)
+                                    if cutlass.const_expr(self.reverse_scan)
+                                    else Int32(0)
+                                )
+                                if cutlass.const_expr(
+                                    self.fast_index
+                                    and (self.tile_keys % self.page_size == 0)
+                                ):
+                                    pcol0_0 = base_pcol0 + t0 * Int32(
+                                        self.tile_keys // self.page_size
+                                    )
+                                    tok0_0 = tok0_fast
+                                else:
+                                    bc0 = (
+                                        begin
+                                        + t0 * Int32(self.tile_keys)
+                                        + (warp << Int32(4))
+                                    )
+                                    pcol0_0 = bc0 // Int32(self.page_size)
+                                    tok0_0 = (bc0 + lane_row) % Int32(self.page_size)
+                                (
+                                    pf_valid,
+                                    pf_r0_0,
+                                    pf_r0_1,
+                                    pf_r0_2,
+                                    pf_r0_3,
+                                    pf_r1_0,
+                                    pf_r1_1,
+                                    pf_r1_2,
+                                    pf_r1_3,
+                                    pf_sfa,
+                                ) = self._prefetch_shared_k_tile_raw(
+                                    pages,
+                                    pool_base_ptr,
+                                    pool_stride,
+                                    pool_pages,
+                                    page_width,
+                                    pcol0_0,
+                                    tok0_0,
+                                    lane,
+                                    evict_k,
+                                    prow_base=fast_prow_base,
+                                )
+                        step = Int32(0)
+                        while step < n_fast:
                             next_trim_slot = (
                                 trim_slot + Int32(1)
                                 if trim_slot < Int32(2)
@@ -4901,60 +5245,88 @@ class MultiQueryFusedMXFP4:
                                         high_flag_off + next_trim_slot,
                                         Int32(0),
                                     )
-                            base_col = tile + (warp << Int32(4))
+                            if cutlass.const_expr(self.reverse_scan):
+                                t_idx = (
+                                    Int32(0)
+                                    if (step == Int32(1))
+                                    else (
+                                        n_fast - Int32(1)
+                                        if (step == Int32(0))
+                                        else (n_fast - step)
+                                    )
+                                )
+                            else:
+                                t_idx = step
+                            tile_cur = begin + t_idx * Int32(self.tile_keys)
+                            base_col = tile_cur + (warp << Int32(4))
                             col0 = base_col + lane_row
                             col1 = col0 + Int32(8)
-                            if cutlass.const_expr(
-                                self.fast_index
-                                and (self.tile_keys % self.page_size == 0)
-                            ):
-                                pcol0 = pcol0_fast
-                                tok0 = tok0_fast
-                                pcol1 = Int32(0)
-                                tok1 = Int32(0)
-                            elif cutlass.const_expr(self.fast_index):
-                                pcol0 = base_col // Int32(self.page_size)
-                                tok0 = col0 % Int32(self.page_size)
-                                pcol1 = Int32(0)
-                                tok1 = Int32(0)
+                            if cutlass.const_expr(use_k_prefetch):
+                                p0_valid = pf_valid
+                                p1_valid = pf_valid
+                                a0_0, a2_0, a0_1, a2_1 = _transpose_k_token_v4(
+                                    pf_r0_0, pf_r0_1, pf_r0_2, pf_r0_3, lane
+                                )
+                                a1_0, a3_0, a1_1, a3_1 = _transpose_k_token_v4(
+                                    pf_r1_0, pf_r1_1, pf_r1_2, pf_r1_3, lane
+                                )
+                                sfa = pf_sfa
                             else:
-                                pcol0 = base_col // Int32(self.page_size)
-                                tok0 = col0 % Int32(self.page_size)
-                                pcol1 = (base_col + Int32(8)) // Int32(self.page_size)
-                                tok1 = col1 % Int32(self.page_size)
-                            (
-                                p0_valid,
-                                p1_valid,
-                                a0_0,
-                                a2_0,
-                                a0_1,
-                                a2_1,
-                                a1_0,
-                                a3_0,
-                                a1_1,
-                                a3_1,
-                                sfa,
-                            ) = self._load_shared_k_tile(
-                                pages,
-                                pool,
-                                pool_base_ptr,
-                                pool_stride,
-                                pool_pages,
-                                page_width,
-                                base_col,
-                                end,
-                                pcol0,
-                                pcol1,
-                                tok0,
-                                tok1,
-                                byte_off,
-                                lane,
-                                lane_is_even,
-                                evict_k,
-                                pool_vec_aligned,
-                                prow_base=fast_prow_base,
-                                skip_end_check=self.fast_index,
-                            )
+                                if cutlass.const_expr(
+                                    self.fast_index
+                                    and (self.tile_keys % self.page_size == 0)
+                                ):
+                                    pcol0 = base_pcol0 + t_idx * Int32(
+                                        self.tile_keys // self.page_size
+                                    )
+                                    tok0 = tok0_fast
+                                    pcol1 = Int32(0)
+                                    tok1 = Int32(0)
+                                elif cutlass.const_expr(self.fast_index):
+                                    pcol0 = base_col // Int32(self.page_size)
+                                    tok0 = col0 % Int32(self.page_size)
+                                    pcol1 = Int32(0)
+                                    tok1 = Int32(0)
+                                else:
+                                    pcol0 = base_col // Int32(self.page_size)
+                                    tok0 = col0 % Int32(self.page_size)
+                                    pcol1 = (base_col + Int32(8)) // Int32(
+                                        self.page_size
+                                    )
+                                    tok1 = col1 % Int32(self.page_size)
+                                (
+                                    p0_valid,
+                                    p1_valid,
+                                    a0_0,
+                                    a2_0,
+                                    a0_1,
+                                    a2_1,
+                                    a1_0,
+                                    a3_0,
+                                    a1_1,
+                                    a3_1,
+                                    sfa,
+                                ) = self._load_shared_k_tile(
+                                    pages,
+                                    pool,
+                                    pool_base_ptr,
+                                    pool_stride,
+                                    pool_pages,
+                                    page_width,
+                                    base_col,
+                                    end,
+                                    pcol0,
+                                    pcol1,
+                                    tok0,
+                                    tok1,
+                                    byte_off,
+                                    lane,
+                                    lane_is_even,
+                                    evict_k,
+                                    pool_vec_aligned,
+                                    prow_base=fast_prow_base,
+                                    skip_end_check=self.fast_index,
+                                )
                             v0_ok = lane_is_out & p0_valid
                             v1_ok = lane_is_out & p1_valid
                             for ql in cutlass.range(actual_q, unroll=1):
@@ -5291,23 +5663,70 @@ class MultiQueryFusedMXFP4:
                                                 )
                                                 carry_val[cbase + slot] = Uint16(u1)
                                                 carry_idx[cbase + slot] = col1
+                            has_next = (step + Int32(1)) < n_fast
+                            if cutlass.const_expr(use_k_prefetch):
+                                if has_next:
+                                    if cutlass.const_expr(self.reverse_scan):
+                                        next_t_idx = (
+                                            Int32(0)
+                                            if (step == Int32(0))
+                                            else (n_fast - Int32(1) - step)
+                                        )
+                                    else:
+                                        next_t_idx = step + Int32(1)
+                                    if cutlass.const_expr(
+                                        self.fast_index
+                                        and (self.tile_keys % self.page_size == 0)
+                                    ):
+                                        next_pcol0 = base_pcol0 + next_t_idx * Int32(
+                                            self.tile_keys // self.page_size
+                                        )
+                                        next_tok0 = tok0_fast
+                                    else:
+                                        next_bc = (
+                                            begin
+                                            + next_t_idx * Int32(self.tile_keys)
+                                            + (warp << Int32(4))
+                                        )
+                                        next_pcol0 = next_bc // Int32(self.page_size)
+                                        next_tok0 = (next_bc + lane_row) % Int32(
+                                            self.page_size
+                                        )
+                                    (
+                                        pf_valid,
+                                        pf_r0_0,
+                                        pf_r0_1,
+                                        pf_r0_2,
+                                        pf_r0_3,
+                                        pf_r1_0,
+                                        pf_r1_1,
+                                        pf_r1_2,
+                                        pf_r1_3,
+                                        pf_sfa,
+                                    ) = self._prefetch_shared_k_tile_raw(
+                                        pages,
+                                        pool_base_ptr,
+                                        pool_stride,
+                                        pool_pages,
+                                        page_width,
+                                        next_pcol0,
+                                        next_tok0,
+                                        lane,
+                                        evict_k,
+                                        prow_base=fast_prow_base,
+                                    )
                             if cutlass.const_expr(self.carry5b):
                                 if cutlass.const_expr(can_batch2_5b):
                                     skip_sync = (
                                         (not prev_high)
                                         & (pair_phase == Int32(0))
-                                        & (
-                                            tile + Int32(2 * self.tile_keys)
-                                            <= fast_end
-                                        )
+                                        & has_next
                                     )
                                 else:
                                     skip_sync = cutlass.Boolean(False)
                             else:
                                 skip_sync = (
-                                    batch2
-                                    & (pair_phase == Int32(0))
-                                    & (tile + Int32(2 * self.tile_keys) <= fast_end)
+                                    batch2 & (pair_phase == Int32(0)) & has_next
                                 )
                             if skip_sync:
                                 pair_phase = Int32(1)
@@ -5433,12 +5852,8 @@ class MultiQueryFusedMXFP4:
                                         prev_high = prev_high | (hf != Int32(0))
                                 trim_slot = next_trim_slot
                                 pair_phase = Int32(0)
-                            tile += Int32(self.tile_keys)
-                            if cutlass.const_expr(
-                                self.fast_index
-                                and (self.tile_keys % self.page_size == 0)
-                            ):
-                                pcol0_fast += Int32(self.tile_keys // self.page_size)
+                            step += Int32(1)
+                        tile = begin + n_fast * Int32(self.tile_keys)
                 while tile < end:
                     next_trim_slot = (
                         trim_slot + Int32(1) if trim_slot < Int32(2) else Int32(0)

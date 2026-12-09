@@ -201,9 +201,19 @@ class _DmaExecutionState:
     def release_all_gather_scratch(self):
         return self.runtime._release_prepared_all_gather_scratch(state=self)
 
-    def run_reduce_scatter(self, inp, *, out=None, piece_slice=None):
+    def run_reduce_scatter(
+        self, inp, *, out=None, piece_slice=None, p2p_done_event=None
+    ):
+        if p2p_done_event is None:
+            return self.runtime._run_prepared_reduce_scatter(
+                inp, out=out, state=self, piece_slice=piece_slice
+            )
         return self.runtime._run_prepared_reduce_scatter(
-            inp, out=out, state=self, piece_slice=piece_slice
+            inp,
+            out=out,
+            state=self,
+            piece_slice=piece_slice,
+            p2p_done_event=p2p_done_event,
         )
 
     def run_all_to_all(self, inp, *, out=None):
@@ -220,7 +230,10 @@ class _DmaExecutionState:
                 "128-element shard alignment"
             )
         self.runtime._prime_prepared(self)
-        if getattr(self.runtime, "all_reduce_capable", True):
+        if getattr(self.runtime, "all_reduce_capable", True) or (
+            getattr(self.runtime, "half_slot_all_reduce", False)
+            and out.shape == inp.shape
+        ):
             self.run(inp, out=out)
         else:
             shard_rows = inp.shape[0] // self.runtime.world_size

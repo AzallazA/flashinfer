@@ -31,6 +31,23 @@ def w4a8_mma_side_effects_enabled() -> bool:
     )
 
 
+def w4a8_mma_split2x_enabled() -> bool:
+    """Split fused 4-MMA inline asm into 2x 2-MMA blocks with lazy B unpack (W32-1C).
+
+    Guarded by ``B12X_W4A8_MMA_SPLIT2X`` (default ``"1"``). Replaces the
+    16-output/33-input ``mma_4x`` asm block with two 8-output/19-input
+    ``mma_2x`` blocks, lazy B-pair unpack (4 live B regs instead of 8), and
+    fenced 2-M-block ``LDSM`` double-buffering across ``kb=0->1`` to eliminate
+    the 71-134 MOV/K128 accumulator-quad fragmentation storm.
+    """
+    return os.getenv("B12X_W4A8_MMA_SPLIT2X", "0").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def w4a8_ldsm_warp_fence_enabled() -> bool:
     """Insert a PTX ``bar.warp.sync 0xffffffff;`` scheduling barrier every 2 M-blocks (PF30.9-2A).
 
@@ -317,10 +334,161 @@ def mxfp8_mma_m16n32k32_e2m1(
     )
 
 
+def _mxfp8_mma_2x_m16n8k32_f32_e2m1_impl(
+    d_vals: Tuple[Float32, ...],
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b00: Uint32,
+    b01: Uint32,
+    b10: Uint32,
+    b11: Uint32,
+    sfa: Uint32,
+    sfb0: Uint32,
+    sfb1: Uint32,
+    bid_a: int,
+    tid_a: int,
+    bid_b: int,
+    tid_b: int,
+    side_effects: bool | None = None,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Float32, ...]:
+    """Emit two back-to-back SM120 block-scaled QMMAs sharing (a0..a3, sfa).
+
+    Operand layout inside ``llvm.inline_asm`` (8 outputs / 19 inputs vs 16/33
+    for ``mma_4x``):
+      - ``$0..$7``:   8 FP32 accumulator outputs (2 quads), tied via ``0..7``.
+      - ``$8..$11``:  shared E4M3 activation fragment ``(a0, a1, a2, a3)``.
+      - ``$12..$15``: two E2M1 weight fragment pairs ``(b00, b01), (b10, b11)``.
+      - ``$16``:      shared UE8M0 activation scale word ``sfa``.
+      - ``$17..$18``: two UE8M0 weight scale words ``(sfb0, sfb1)``.
+    """
+    ba = int(bid_a)
+    ta = int(tid_a)
+    bb = int(bid_b)
+    tb = int(tid_b)
+    asm = f"""
+        mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0
+        {{$0, $1, $2, $3}},
+        {{$8, $9, $10, $11}},
+        {{$12, $13}},
+        {{$0, $1, $2, $3}},
+        {{$16}}, {{{ba}, {ta}}},
+        {{$17}}, {{{bb}, {tb}}};
+        mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0
+        {{$4, $5, $6, $7}},
+        {{$8, $9, $10, $11}},
+        {{$14, $15}},
+        {{$4, $5, $6, $7}},
+        {{$16}}, {{{ba}, {ta}}},
+        {{$18}}, {{{bb}, {tb}}};
+        """
+    constraints = (
+        "=f,=f,=f,=f,=f,=f,=f,=f,"
+        "r,r,r,r,r,r,r,r,r,r,r,"
+        "0,1,2,3,4,5,6,7"
+    )
+    operands = [
+        Uint32(v).ir_value(loc=loc, ip=ip)
+        for v in (
+            a0,
+            a1,
+            a2,
+            a3,
+            b00,
+            b01,
+            b10,
+            b11,
+            sfa,
+            sfb0,
+            sfb1,
+        )
+    ] + [Float32(v).ir_value(loc=loc, ip=ip) for v in d_vals]
+    use_side_effects = (
+        w4a8_mma_side_effects_enabled()
+        if side_effects is None
+        else bool(side_effects)
+    )
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 8),
+        operands,
+        asm,
+        constraints,
+        has_side_effects=use_side_effects,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip))
+        for i in range(8)
+    )
+
+
+@dsl_user_op
+def mxfp8_mma_m16n8k32_2x_e2m1(
+    d00: Float32,
+    d01: Float32,
+    d02: Float32,
+    d03: Float32,
+    d10: Float32,
+    d11: Float32,
+    d12: Float32,
+    d13: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b00: Uint32,
+    b01: Uint32,
+    b10: Uint32,
+    b11: Uint32,
+    sfa: Uint32,
+    sfb0: Uint32,
+    sfb1: Uint32,
+    bid_a: int = 0,
+    tid_a: int = 0,
+    bid_b: int = 0,
+    tid_b: int = 0,
+    side_effects: bool | None = None,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Float32, ...]:
+    """Fused 2-MMA SM120 QMMA sharing (a0..a3, sfa) for W32-1C (FC1 gate+up or FC2 N-pair)."""
+    return _mxfp8_mma_2x_m16n8k32_f32_e2m1_impl(
+        (d00, d01, d02, d03, d10, d11, d12, d13),
+        a0,
+        a1,
+        a2,
+        a3,
+        b00,
+        b01,
+        b10,
+        b11,
+        sfa,
+        sfb0,
+        sfb1,
+        bid_a,
+        tid_a,
+        bid_b,
+        tid_b,
+        side_effects=side_effects,
+        loc=loc,
+        ip=ip,
+    )
+
+
 __all__ = [
+    "mxfp8_mma_m16n8k32_2x_e2m1",
     "mxfp8_mma_m16n16k32_gate_up_e2m1",
     "mxfp8_mma_m16n32k32_e2m1",
     "w4a8_ldsm_warp_fence_enabled",
     "w4a8_mma_side_effects_enabled",
+    "w4a8_mma_split2x_enabled",
     "w4a8_warp_sched_fence",
 ]

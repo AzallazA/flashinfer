@@ -877,7 +877,9 @@ def _compile_multiquery_dense(
         MultiQueryFusedMXFP4,
         dsa_hier_prefilter_enabled,
         dsa_indexer_min_keys_per_cta,
+        dsa_mq_exact_nwave_enabled,
         dsa_mq_nat_align_enabled,
+        dsa_mq_pack4b_enabled,
         dsa_small_group_long_ctx_uncap_enabled,
     )
 
@@ -886,6 +888,23 @@ def _compile_multiquery_dense(
     long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
     sm_override = os.environ.get("B12X_DSA_MXFP4_SM_COUNT", "").strip()
     eff_sms = 0 if sm_override else int(facts.get("effective_sms", 0) or 0)
+    # Wave 32-3B: For q_tile >= 10 (heads <= 32), prefer pack4b (carry_cap=1664
+    # at q_tile=11, 2-tile BAR.SYNC skip, 1x STS.32) whenever cta_span <= 65536
+    # (up to 256K raw context at ctas=2), and fall back cleanly to carry5b
+    # (24-bit carry, carry_cap=1328) beyond 256K where pack4b would overflow.
+    pack4b_kw: dict[str, bool] = {}
+    if (
+        dsa_mq_exact_nwave_enabled()
+        and int(q_tile) >= 10
+        and int(query.num_q_heads) <= 32
+        and dsa_mq_pack4b_enabled()
+        and "B12X_DSA_MXFP4_CARRY5B" not in os.environ
+    ):
+        width = int(query.max_page_table_width) * int(query.page_size)
+        total_tiles16 = (width + 15) // 16
+        max_cta_span = ((total_tiles16 + int(ctas) - 1) // int(ctas)) * 16
+        if max_cta_span <= 65536:
+            pack4b_kw = {"pack4b": True, "carry5b": False}
     obj = MultiQueryFusedMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -901,6 +920,7 @@ def _compile_multiquery_dense(
         specialize_pool_vec_aligned=specialize_pool_vec_aligned,
         hoist_qs_scales=hoist_qs_scales,
         long_ctx_uncap=long_ctx_uncap,
+        **pack4b_kw,
         **({"sm_count": eff_sms} if eff_sms > 0 else {}),
     )
     dtypes = (
@@ -944,7 +964,14 @@ def _compile_multiquery_dense(
         *(("pack4b",) if obj.pack4b else ()),
         *(("cut_f32",) if obj.cut_f32 else ()),
         *(("carry5b",) if obj.carry5b else ()),
-        *(("exact_2wave", int(obj.sm_count)) if obj.exact_2wave else ()),
+        *(
+            ("exact_2wave", int(obj.sm_count))
+            if (obj.exact_2wave or obj.exact_nwave)
+            else ()
+        ),
+        *(("exact_nwave",) if obj.exact_nwave else ()),
+        *(("reverse_scan",) if obj.reverse_scan else ()),
+        *(("kload_opt",) if obj.kload_opt else ()),
         *(("const_evict_false",) if obj.const_evict_false else ()),
         *(("nat_align",) if use_nat_align else ()),
         *(("fast_index",) if obj.fast_index else ()),
@@ -1185,14 +1212,17 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_mq_const_evict_enabled,
         dsa_mq_cut_f32_enabled,
         dsa_mq_exact_2wave_enabled,
+        dsa_mq_exact_nwave_enabled,
         dsa_mq_fast_index_enabled,
         dsa_mq_fast_merge2_enabled,
         dsa_mq_hoist_qs_enabled,
+        dsa_mq_kload_opt_enabled,
         dsa_mq_merge_split_enabled,
         dsa_mq_nat_align_enabled,
         dsa_mq_pack4b_enabled,
         dsa_mq_pack4b_explicit_override,
         dsa_mq_prune_dead_batch2_enabled,
+        dsa_mq_reverse_scan_enabled,
         dsa_mq_specialize_enabled,
         dsa_small_group_long_ctx_uncap_enabled,
         dsa_straggler_balance_enabled,
@@ -1242,6 +1272,12 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
                 dsa_mq_pack4b_explicit_override(),
                 dsa_mq_fast_merge2_enabled(),
                 dsa_mq_prune_dead_batch2_enabled(),
+            ),
+            (
+                "w32_mq",
+                dsa_mq_exact_nwave_enabled(),
+                dsa_mq_reverse_scan_enabled(),
+                dsa_mq_kload_opt_enabled(),
             ),
         )
         return base + extra

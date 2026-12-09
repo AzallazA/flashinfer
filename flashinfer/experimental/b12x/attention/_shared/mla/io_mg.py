@@ -421,3 +421,41 @@ def io_issue_gather_dsv41_swa32(
         cute.arch.sync_warp()
         if io_lane == Int32(0):
             cute.arch.mbarrier_arrive(full_mbar_ptr)
+
+
+@cute.jit
+def io_issue_q_bf16_tma(
+    q_token: cute.Tensor,
+    q_nope_bf16_g0_addr: Int32,
+    q_nope_bf16_g1_addr: Int32,
+    q_full_mbar_ptr,
+    head_base: Int32,
+    io_lane: Int32,
+    *,
+    q_stride_head: cutlass.Constexpr,
+    q_nope_bf16_stride: cutlass.Constexpr,
+):
+    """TMA-fetch 32 BF16 Q heads (32 x 1024 B = 32,768 B) into q_nope_bf16 (mg2).
+
+    Runs on a single IO warp (``io_lane < 32``) while math warps finish the
+    prior persistent item's final PV + S7 epilogue. Requires 16B-aligned Q
+    head rows (``q_stride_dim == 1``, ``q_stride_head % 8 == 0``).
+    """
+    if io_lane < Int32(32):
+        if io_lane == Int32(0):
+            cute.arch.mbarrier_expect_tx(q_full_mbar_ptr, Int32(32 * 1024))
+        cute.arch.sync_warp()
+        q_full_u32 = shared_ptr_to_u32(q_full_mbar_ptr)
+        g = io_lane >> Int32(4)
+        hl = io_lane & Int32(15)
+        dst_base = q_nope_bf16_g0_addr
+        if g != Int32(0):
+            dst_base = q_nope_bf16_g1_addr
+        dst_addr = dst_base + hl * Int32(q_nope_bf16_stride * 2)
+        src_ptr = get_ptr_as_int64(q_token, Int64(0)) + (
+            (head_base + io_lane).to(Int64) * Int64(q_stride_head) * Int64(2)
+        )
+        cp_async_bulk_g2s_mbar(dst_addr, src_ptr, Int32(1024), q_full_u32)
+        cute.arch.sync_warp()
+        if io_lane == Int32(0):
+            cute.arch.mbarrier_arrive(q_full_mbar_ptr)

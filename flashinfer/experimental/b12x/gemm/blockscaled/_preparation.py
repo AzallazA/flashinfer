@@ -397,6 +397,44 @@ def _workspace_bytes(query, config, device=None):
     )
 
 
+def _streamk_workspace_bytes(query, config, device) -> int:
+    """Transient Stream-K scratch for Prefill128x256 (0 B for owned/non-128x256)."""
+    if (
+        query.workspace_form != "provided"
+        or config.mode == "a16"
+        or query.recipe != "mxfp8"
+        or config.dense_config is None
+    ):
+        return 0
+    if (
+        config.dense_config.get("tile_m") != 128
+        or config.dense_config.get("tile_n") != 256
+        or (config.dense_config.get("split_k_slices") or 1) != 1
+        or config.dense_config.get("swap_ab")
+    ):
+        return 0
+    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+    from b12x._lib.dense_gemm.config import (
+        _prefill_128x256_streamk_enabled,
+        _prefill_128x256_v15_enabled,
+    )
+
+    if not (_prefill_128x256_v15_enabled() and _prefill_128x256_streamk_enabled()):
+        return 0
+    sm_count = (
+        int(device.sm_count)
+        if device is not None and getattr(device, "sm_count", None)
+        else 188
+    )
+    return streamk_required_bytes(
+        query.num_tokens,
+        query.out_features,
+        1,
+        query.padded_in_features,
+        sm_count,
+    )
+
+
 def _projection_workspace_bytes(query, config, device):
     if config.mode == "a16":
         if config.a16_backend == "tc_gemv":
@@ -425,11 +463,12 @@ def _projection_workspace_bytes(query, config, device):
             return max(partials, query.out_features * query.in_features * 2)
         return partials
     if functional_mxfp8_quantization(query, config):
+        base_bytes = 0
         if not query.codegen["split_k_atomic"] or not query.allow_bf16_atomic_reduction:
             slices = _quantized_workspace_slices(query, config, device)
             if slices > 1:
-                return slices * query.num_tokens * query.out_features * 4
-        return 0
+                base_bytes = slices * query.num_tokens * query.out_features * 4
+        return max(base_bytes, _streamk_workspace_bytes(query, config, device))
     return _quantized_layout(query, config, device)[-1]
 
 
@@ -447,7 +486,7 @@ def _quantized_workspace_slices(query, config, device):
 def _quantized_layout(query, config, device):
     from ._a16 import _layout
 
-    return _layout(
+    scale_start, alpha_start, partial_start, needed = _layout(
         query.num_tokens,
         query.out_features,
         query.padded_in_features,
@@ -455,6 +494,10 @@ def _quantized_layout(query, config, device):
         group=16 if query.recipe == "nvfp4" else 32,
         split_k=_quantized_workspace_slices(query, config, device),
     )
+    sk_bytes = _streamk_workspace_bytes(query, config, device)
+    if sk_bytes > 0:
+        needed = max(needed, partial_start + sk_bytes)
+    return scale_start, alpha_start, partial_start, needed
 
 
 @dataclass(frozen=True)

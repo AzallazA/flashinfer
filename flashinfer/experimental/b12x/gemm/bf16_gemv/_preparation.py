@@ -54,10 +54,13 @@ def query_from_call(
 
 
 def _bf16_gemv_pdl_key(query_payload, config_payload, ordinal):
+    from ._prefill import bf16_prefill_direct_vec_enabled
+
     del query_payload, config_payload
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL"),
         sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
+        bf16_prefill_direct_vec_enabled(),
     )
 
 

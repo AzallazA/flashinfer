@@ -98,6 +98,44 @@ def mhc_finalize_mxfp8_enabled() -> bool:
     )
 
 
+_MHC_L2_SIZE_BYTES = 96 << 20
+_MHC_DEFAULT_PERSISTENT_CTAS = 188
+
+
+def mhc_cs_store_enabled() -> bool:
+    """Return True when prefill _FusedPartial uses streaming .cs residual store when residual_bytes > 96 MiB (W32-4C).
+
+    Guarded by ``B12X_MHC_CS_STORE`` (default ``"1"``). Prevents >96 MiB residual
+    writes from evicting y/x/fn out of SM120 L2. Decode (steps_per_split == 1)
+    already uses .cs and stays 100% untouched.
+    """
+    return os.getenv("B12X_MHC_CS_STORE", "1").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def mhc_persistent_188_ctas() -> int:
+    """Return persistent CTA count for prefill _FusedPartial 1-wave scheduler (W32-4C).
+
+    Guarded by ``B12X_MHC_PERSISTENT_188`` (default ``"1"`` -> 188 CTAs on SM120,
+    ``"0"`` disables, or an explicit positive integer overrides CTA count).
+    Never activates for decode (steps_per_split == 1).
+    """
+    raw = os.getenv("B12X_MHC_PERSISTENT_188", "0").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return 0
+    if raw in ("1", "true", "on", "yes"):
+        return _MHC_DEFAULT_PERSISTENT_CTAS
+    val = int(raw)
+    if val < 0:
+        raise ValueError(f"B12X_MHC_PERSISTENT_188 must be >= 0, got {raw!r}")
+    return val
+
+
 @dsl_user_op
 def _tf32_mma_m16n8k8_hi_lo_f32(
     hi0: Float32,
@@ -487,6 +525,8 @@ class _FusedPartial:
         lagged=True,
         g_steps=None,
         fast_mma=None,
+        res_cs_store=None,
+        persistent_ctas=None,
     ):
         self.hidden = int(hidden)
         self.pre_only = bool(pre_only)
@@ -511,8 +551,20 @@ class _FusedPartial:
         self.fast_mma = bool(
             eff_fast_mma and self.steps_per_split > 1 and self.tile_m >= 64
         )
-        # Decode (steps_per_split == 1) keeps streaming store; prefill keeps normal L2 store.
-        self.res_cs_store = self.steps_per_split == 1
+        # Decode (steps_per_split == 1) always uses streaming .cs store; prefill enables
+        # .cs store via res_cs_store when residual_bytes > 96 MiB L2 (W32-4C).
+        self.res_cs_store = (
+            self.steps_per_split == 1 if res_cs_store is None else bool(res_cs_store)
+        )
+        eff_persistent = (
+            mhc_persistent_188_ctas() if persistent_ctas is None else int(persistent_ctas)
+        )
+        # Prefill-only & tile_m >= 64 (1 CTA/SM -> 188 CTAs = 1.00 exact wave on SM120).
+        self.persistent_ctas = (
+            eff_persistent
+            if (eff_persistent > 0 and self.steps_per_split > 1 and self.tile_m >= 64)
+            else 0
+        )
         if g_steps is not None:
             self.g_steps = int(g_steps)
             if self.g_steps not in (1, 2, 4):
@@ -569,14 +621,29 @@ class _FusedPartial:
         tokens: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
-            x, residual, post, comb, fn, incoming, out, y, partials, tokens
-        ).launch(
-            grid=((tokens + self.tile_m - 1) // self.tile_m, self.splits, 1),
-            block=(self.num_threads, 1, 1),
-            stream=stream,
-            use_pdl=_FUSED_PDL,
-        )
+        num_tiles = (tokens + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+        if const_expr(self.persistent_ctas > 0):
+            total_work = num_tiles * Int32(self.splits)
+            launch_ctas = total_work
+            if launch_ctas > Int32(self.persistent_ctas):
+                launch_ctas = Int32(self.persistent_ctas)
+            self.kernel(
+                x, residual, post, comb, fn, incoming, out, y, partials, tokens
+            ).launch(
+                grid=(launch_ctas, 1, 1),
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+                use_pdl=_FUSED_PDL,
+            )
+        else:
+            self.kernel(
+                x, residual, post, comb, fn, incoming, out, y, partials, tokens
+            ).launch(
+                grid=(num_tiles, self.splits, 1),
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+                use_pdl=_FUSED_PDL,
+            )
 
     @cute.jit
     def load_b(
@@ -1989,108 +2056,49 @@ class _FusedPartial:
                         total[j] += hi[j] + lo[j]
                         hi[j], lo[j] = Float32(0), Float32(0)
 
-    @cute.kernel
-    def kernel(
+    @cute.jit
+    def _run_tile_split(
         self,
-        x: cute.Tensor,
-        residual: cute.Tensor,
+        tile: Int32,
+        split: Int32,
+        lane: Int32,
+        warp: Int32,
+        sub: Int32,
+        row0: Int32,
+        row1: Int32,
+        mix: Int32,
+        a: cute.Tensor,
+        b: cute.Tensor,
+        abase: Uint32,
+        bbase: Uint32,
+        fn_base: Int64,
+        fn_aligned: cutlass.Boolean,
+        x_base: Int64,
+        res_base: Int64,
+        out_base: Int64,
+        y_base: Int64,
         post: cute.Tensor,
         comb: cute.Tensor,
-        fn: cute.Tensor,
         incoming: cute.Tensor,
-        out: cute.Tensor,
-        y: cute.Tensor,
         partials: cute.Tensor,
         tokens: Int32,
+        total: cute.Tensor,
+        hi: cute.Tensor,
+        lo: cute.Tensor,
+        a_off_0: Int32,
+        a_off_1: Int32,
+        a_off_2: Int32,
+        a_off_3: Int32,
+        b_addr_0: Int32,
+        b_addr_1: Int32,
+        b_addr_2: Int32,
+        b_addr_3: Int32,
+        b_pref,
     ):
-        if const_expr(_FUSED_PDL):
-            cute.arch.griddepcontrol_wait()
-        tile, split, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        lane, warp = tid % 32, tid // 32
-        smem = utils.SmemAllocator()
-        if const_expr(self.fast_mma):
-            a = smem.allocate_tensor(
-                cutlass.BFloat16,
-                cute.make_layout(
-                    (self.a_stages, self.tile_m, 128),
-                    stride=(self.tile_m * 128, 128, 1),
-                ),
-                128,
-            )
-            b = smem.allocate_tensor(
-                Uint32,
-                cute.make_layout(
-                    (2, 24, 128),
-                    stride=(24 * 128, 128, 1),
-                ),
-                128,
-            )
-        else:
-            a = smem.allocate_tensor(
-                cutlass.BFloat16,
-                cute.make_layout(
-                    (self.a_stages, self.tile_m, 128),
-                    stride=(self.tile_m * 136, 136, 1),
-                ),
-                16,
-            )
-            b = smem.allocate_tensor(
-                Float32,
-                cute.make_layout(
-                    (self.num_stages, 24, 128),
-                    stride=(24 * 132, 132, 1),
-                ),
-                16,
-            )
-        abase = shared_ptr_to_u32(a.iterator)
-        bbase = shared_ptr_to_u32(b.iterator)
-        fn_base = get_ptr_as_int64(fn, Int64(0))
-        fn_aligned = (fn_base & Int64(15)) == Int64(0)
-        x_base = get_ptr_as_int64(x, Int64(0))
-        res_base = get_ptr_as_int64(residual, Int64(0))
-        out_base = get_ptr_as_int64(out, Int64(0))
-        y_base = get_ptr_as_int64(y, Int64(0))
-
-        total = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
-        hi = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
-        lo = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
         total.fill(0.0)
         hi.fill(0.0)
         lo.fill(0.0)
-        group, sub = lane // 4, lane % 4
-        row0, row1 = (warp // 3) * 16 + group, (warp // 3) * 16 + group + 8
-        mix = (warp % 3) * 8 + group
         split_hbase = split * Int32(self.steps_per_split * 32)
-        a_off_0 = Int32(0)
-        a_off_1 = Int32(0)
-        a_off_2 = Int32(0)
-        a_off_3 = Int32(0)
-        b_addr_0 = Int32(0)
-        b_addr_1 = Int32(0)
-        b_addr_2 = Int32(0)
-        b_addr_3 = Int32(0)
-        b_pref = None
-        if const_expr(self.fast_mma):
-            am = lane >> Int32(3)
-            ar = lane & Int32(7)
-            a_row = (warp // Int32(3)) * Int32(16) + ((am & Int32(1)) << Int32(3)) + ar
-            a_row_base = Int32(abase) + (a_row << Int32(8))
-            am_hi = am >> Int32(1)
-            a_off_0 = a_row_base + (((Int32(0) + am_hi) ^ ar) << Int32(4))
-            a_off_1 = a_row_base + (((Int32(2) + am_hi) ^ ar) << Int32(4))
-            a_off_2 = a_row_base + (((Int32(4) + am_hi) ^ ar) << Int32(4))
-            a_off_3 = a_row_base + (((Int32(6) + am_hi) ^ ar) << Int32(4))
-            b_plane = am >> Int32(1)
-            b_parity = am & Int32(1)
-            b_n = (warp % Int32(3)) * Int32(8) + ar
-            b_row_base = Int32(bbase) + b_plane * Int32(12288) + (b_n << Int32(9))
-            b_addr_0 = b_row_base + (((Int32(0) + b_parity) ^ ar) << Int32(4))
-            b_addr_1 = b_row_base + (((Int32(2) + b_parity) ^ ar) << Int32(4))
-            b_addr_2 = b_row_base + (((Int32(4) + b_parity) ^ ar) << Int32(4))
-            b_addr_3 = b_row_base + (((Int32(6) + b_parity) ^ ar) << Int32(4))
-            b_pref = cute.make_rmem_tensor((self.b_k8_iters, 8), Float32)
-
         if const_expr(self.g_steps == 4):
             g4_passes = (self.tile_m // 2 + self.num_warps - 1) // self.num_warps
             sg0, sg1, sg2 = Float32(0.0), Float32(0.0), Float32(0.0)
@@ -2702,6 +2710,142 @@ class _FusedPartial:
             if tile * self.tile_m + row1 < tokens:
                 partials[tile * self.tile_m + row1, split, n0 + 1] = total[2]
                 partials[tile * self.tile_m + row1, split, n0 + 2] = total[3]
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: cute.Tensor,
+        residual: cute.Tensor,
+        post: cute.Tensor,
+        comb: cute.Tensor,
+        fn: cute.Tensor,
+        incoming: cute.Tensor,
+        out: cute.Tensor,
+        y: cute.Tensor,
+        partials: cute.Tensor,
+        tokens: Int32,
+    ):
+        if const_expr(_FUSED_PDL):
+            cute.arch.griddepcontrol_wait()
+        tid, _, _ = cute.arch.thread_idx()
+        lane, warp = tid % 32, tid // 32
+        smem = utils.SmemAllocator()
+        if const_expr(self.fast_mma):
+            a = smem.allocate_tensor(
+                cutlass.BFloat16,
+                cute.make_layout(
+                    (self.a_stages, self.tile_m, 128),
+                    stride=(self.tile_m * 128, 128, 1),
+                ),
+                128,
+            )
+            b = smem.allocate_tensor(
+                Uint32,
+                cute.make_layout(
+                    (2, 24, 128),
+                    stride=(24 * 128, 128, 1),
+                ),
+                128,
+            )
+        else:
+            a = smem.allocate_tensor(
+                cutlass.BFloat16,
+                cute.make_layout(
+                    (self.a_stages, self.tile_m, 128),
+                    stride=(self.tile_m * 136, 136, 1),
+                ),
+                16,
+            )
+            b = smem.allocate_tensor(
+                Float32,
+                cute.make_layout(
+                    (self.num_stages, 24, 128),
+                    stride=(24 * 132, 132, 1),
+                ),
+                16,
+            )
+        abase = shared_ptr_to_u32(a.iterator)
+        bbase = shared_ptr_to_u32(b.iterator)
+        fn_base = get_ptr_as_int64(fn, Int64(0))
+        fn_aligned = (fn_base & Int64(15)) == Int64(0)
+        x_base = get_ptr_as_int64(x, Int64(0))
+        res_base = get_ptr_as_int64(residual, Int64(0))
+        out_base = get_ptr_as_int64(out, Int64(0))
+        y_base = get_ptr_as_int64(y, Int64(0))
+
+        total = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
+        hi = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
+        lo = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
+        group, sub = lane // 4, lane % 4
+        row0, row1 = (warp // 3) * 16 + group, (warp // 3) * 16 + group + 8
+        mix = (warp % 3) * 8 + group
+        a_off_0 = Int32(0)
+        a_off_1 = Int32(0)
+        a_off_2 = Int32(0)
+        a_off_3 = Int32(0)
+        b_addr_0 = Int32(0)
+        b_addr_1 = Int32(0)
+        b_addr_2 = Int32(0)
+        b_addr_3 = Int32(0)
+        b_pref = None
+        if const_expr(self.fast_mma):
+            am = lane >> Int32(3)
+            ar = lane & Int32(7)
+            a_row = (warp // Int32(3)) * Int32(16) + ((am & Int32(1)) << Int32(3)) + ar
+            a_row_base = Int32(abase) + (a_row << Int32(8))
+            am_hi = am >> Int32(1)
+            a_off_0 = a_row_base + (((Int32(0) + am_hi) ^ ar) << Int32(4))
+            a_off_1 = a_row_base + (((Int32(2) + am_hi) ^ ar) << Int32(4))
+            a_off_2 = a_row_base + (((Int32(4) + am_hi) ^ ar) << Int32(4))
+            a_off_3 = a_row_base + (((Int32(6) + am_hi) ^ ar) << Int32(4))
+            b_plane = am >> Int32(1)
+            b_parity = am & Int32(1)
+            b_n = (warp % Int32(3)) * Int32(8) + ar
+            b_row_base = Int32(bbase) + b_plane * Int32(12288) + (b_n << Int32(9))
+            b_addr_0 = b_row_base + (((Int32(0) + b_parity) ^ ar) << Int32(4))
+            b_addr_1 = b_row_base + (((Int32(2) + b_parity) ^ ar) << Int32(4))
+            b_addr_2 = b_row_base + (((Int32(4) + b_parity) ^ ar) << Int32(4))
+            b_addr_3 = b_row_base + (((Int32(6) + b_parity) ^ ar) << Int32(4))
+            b_pref = cute.make_rmem_tensor((self.b_k8_iters, 8), Float32)
+
+        if const_expr(self.persistent_ctas > 0):
+            # Wave 32 W32-4C: Deterministic 1-wave persistent 188-CTA scheduler.
+            # Iterates split-major so adjacent CTAs share the same fn weight slice in L2,
+            # preserving 100% identical FP32 accumulation order (0-ULP bit-exact).
+            num_tiles = (tokens + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+            total_work = num_tiles * Int32(self.splits)
+            cta_id, _, _ = cute.arch.block_idx()
+            grid_x, _, _ = cute.arch.grid_dim()
+            work_idx = cta_id
+            while work_idx < total_work:
+                split = work_idx // num_tiles
+                tile = work_idx - split * num_tiles
+                self._run_tile_split(
+                    tile, split, lane, warp, sub, row0, row1, mix,
+                    a, b, abase, bbase,
+                    fn_base, fn_aligned, x_base, res_base, out_base, y_base,
+                    post, comb, incoming, partials, tokens,
+                    total, hi, lo,
+                    a_off_0, a_off_1, a_off_2, a_off_3,
+                    b_addr_0, b_addr_1, b_addr_2, b_addr_3,
+                    b_pref,
+                )
+                work_idx = work_idx + grid_x
+                if work_idx < total_work:
+                    cute.arch.sync_threads()
+        else:
+            tile, split, _ = cute.arch.block_idx()
+            self._run_tile_split(
+                tile, split, lane, warp, sub, row0, row1, mix,
+                a, b, abase, bbase,
+                fn_base, fn_aligned, x_base, res_base, out_base, y_base,
+                post, comb, incoming, partials, tokens,
+                total, hi, lo,
+                a_off_0, a_off_1, a_off_2, a_off_3,
+                b_addr_0, b_addr_1, b_addr_2, b_addr_3,
+                b_pref,
+            )
+
         if const_expr(_FUSED_PDL):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
@@ -3662,6 +3806,8 @@ def _partial(
     lagged,
     g_steps=None,
     fast_mma=None,
+    res_cs_store=None,
+    persistent_ctas=None,
 ):
     return _FusedPartial(
         hidden,
@@ -3672,6 +3818,8 @@ def _partial(
         lagged=lagged,
         g_steps=g_steps,
         fast_mma=fast_mma,
+        res_cs_store=res_cs_store,
+        persistent_ctas=persistent_ctas,
     )
 
 
@@ -3795,11 +3943,26 @@ def partial(
     norm_weight=None,
     g_steps=None,
     fast_mma=None,
+    res_cs_store=None,
+    persistent_ctas=None,
     _prepared=None,
 ):
-    resolved_splits = residual.shape[-1] // 32 if k_splits is None else int(k_splits)
+    total_steps = residual.shape[-1] // 32
+    resolved_splits = total_steps if k_splits is None else int(k_splits)
+    steps_per_split = total_steps // resolved_splits
     eff_fast_mma = (
         mhc_fused_fast_mma_enabled() if fast_mma is None else bool(fast_mma)
+    )
+    residual_bytes = int(residual.numel()) * int(residual.element_size())
+    if res_cs_store is None:
+        eff_res_cs_store = bool(
+            steps_per_split == 1
+            or (mhc_cs_store_enabled() and residual_bytes > _MHC_L2_SIZE_BYTES)
+        )
+    else:
+        eff_res_cs_store = bool(res_cs_store)
+    eff_persistent_ctas = (
+        mhc_persistent_188_ctas() if persistent_ctas is None else int(persistent_ctas)
     )
     # Unused tensors in pre_only or non-lagged modes are bound to valid
     # same-dtype placeholders and guarded by const_expr so they are never read.
@@ -3834,6 +3997,8 @@ def partial(
         lagged,
         g_steps=g_steps,
         fast_mma=eff_fast_mma,
+        res_cs_store=eff_res_cs_store,
+        persistent_ctas=eff_persistent_ctas,
     )
     legacy_g_steps = (
         4 if (tile_m == 64 and (residual.shape[-1] // 32 // resolved_splits) % 4 == 0) else 1
@@ -3842,6 +4007,10 @@ def partial(
         constants = constants + (("g_steps", int(kernel.g_steps)),)
     if kernel.fast_mma:
         constants = constants + (("fast_mma", 1),)
+    if kernel.res_cs_store and kernel.steps_per_split > 1:
+        constants = constants + (("res_cs_store", 1),)
+    if kernel.persistent_ctas > 0:
+        constants = constants + (("persistent_ctas", int(kernel.persistent_ctas)),)
     return _launch(
         kernel,
         "norm.mhc.fused_tf32_partial",

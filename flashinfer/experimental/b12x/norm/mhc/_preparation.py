@@ -321,6 +321,9 @@ def _mhc_compile_context_key(query_payload, config_payload, native_payload, ordi
     return (
         _fused_tf32.mhc_fused_fast_mma_enabled(),
         _fused_tf32.mhc_finalize_mxfp8_enabled(),
+        _fused_tf32.mhc_cs_store_enabled(),
+        _fused_tf32.mhc_persistent_188_ctas(),
+        os.environ.get("B12X_MHC_KSPLITS_8", "").strip().lower(),
         os.environ.get("B12X_MHC_FUSED_PDL", "").strip().lower(),
         os.environ.get("B12X_MHC_POSTY_EARLY_PDL", "").strip().lower(),
         os.environ.get("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", "").strip(),
