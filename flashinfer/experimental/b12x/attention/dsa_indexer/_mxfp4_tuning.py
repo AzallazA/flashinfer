@@ -312,12 +312,11 @@ def _single_wave_prefill_q_tile(
         return override_q
     exact_nwave = _env_exact_nwave_enabled()
     if exact_nwave and heads <= 32:
-        # Wave 32 Gate 2 SM120 lock: unlock q_tile=11 ONLY for ctas=1 exact waves:
-        #   - 1-wave shapes (rows <= 11*sms, e.g. rows=2048 -> grid=188, +6-8% faster!)
-        #   - large-row shapes (> 18*sms, e.g. rows=6144 -> ctas=1, grid=564)
-        # Keep rows=3072 (11*sms < rows <= 18*sms) on q_tile=9, ctas=1 (grid=376),
-        # because ctas=2 merge overhead regressed -5.6% to -14.9% at Gate 2.
-        if sms > 0 and (rows <= 11 * sms or rows > 18 * sms):
+        # Wave 32 Gate 2 + nsys SM120 lock: unlock q_tile=11 ONLY for 1-wave ctas=1
+        # shapes (rows <= 11*sms, e.g. rows=2048 -> grid=188, +6-8% faster!).
+        # Keep rows > 11*sms (r3072, r6144) on q_tile=9, ctas=1 to avoid ctas=2
+        # merge overhead (+6.3 ms on 128K C=1 nsys trace).
+        if sms > 0 and rows <= 11 * sms:
             max_q = 11
         else:
             max_q = 9
