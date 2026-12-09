@@ -75,6 +75,8 @@ from b12x._lib.dense_gemm._prefill_128x256 import (
     STREAMK_LOCKS_WORDS,
     Prefill128x256Mxfp8Kernel,
     Prefill128x256SwiGLUQuantKernel,
+    Prefill256x128Mxfp8Kernel,
+    _prefill_256x128_enabled,
     split_streamk_workspace,
     streamk_rem_tiles,
 )
@@ -243,12 +245,46 @@ class _DenseGemmLaunch:
             and policy.split_k_slices == 1
             and not self._split_k_all_m
         )
+        self._use_prefill_256x128 = (
+            mma_tiler_mn == (256, 128)
+            and _prefill_256x128_enabled()
+            and tile_k == 64
+            and k % 128 == 0
+            and n % 8 == 0
+            and a_major == "k"
+            and b_major == "k"
+            and c_major == "n"
+            and ab_dtype == cutlass.Float8E4M3FN
+            and sf_dtype == cutlass.Float8E8M0FNU
+            and c_dtype == cutlass.BFloat16
+            and sf_vec_size == 32
+            and load_path == "tma"
+            and not swap_ab
+            and not self._plain_fp8
+            and not self._block_fp8
+            and weight_only is None
+            and not b_tile_major
+            and not quantize_c
+            and not sfb_k_reuse
+            and not programmatic_serialization
+            and not evict_first
+            and not self._has_residual
+            and self._rope_dim == 0
+            and policy.split_k_slices == 1
+            and not self._split_k_all_m
+        )
         if mma_tiler_mn == (128, 256) and not self._use_prefill_128x256:
             raise TypeError(
                 "dense_gemm (128, 256) tile requires unswapped MXFP8 BK64 TMA "
                 "without split-K, residual/RoPE, PDL, or evict-first"
             )
-        if not DenseGemmKernel.can_implement(
+        if mma_tiler_mn == (256, 128) and not self._use_prefill_256x128:
+            raise TypeError(
+                "dense_gemm (256, 128) tile requires B12X_PREFILL_256X128=1 and "
+                "unswapped MXFP8 BK64 TMA BF16 without quantize_c, split-K, "
+                "residual/RoPE, PDL, or evict-first"
+            )
+        if not self._use_prefill_256x128 and not DenseGemmKernel.can_implement(
             ab_dtype,
             sf_dtype,
             sf_vec_size,
@@ -374,6 +410,13 @@ class _DenseGemmLaunch:
                     self._prefill_128x256_atom241,
                     self._prefill_128x256_streamk,
                     self._prefill_128x256_quantize_c,
+                ),
+            )
+        if self._use_prefill_256x128:
+            key = key + (
+                (
+                    "prefill256x128_w322_rev1",
+                    self._prefill_128x256_streamk,
                 ),
             )
         return key
@@ -935,6 +978,30 @@ class _Prefill128x256Launch(_DenseGemmLaunch):
             sk_locks_ptr, layout=cute.make_layout((STREAMK_LOCKS_WORDS,))
         )
         policy = self._policy
+        if cutlass.const_expr(self._use_prefill_256x128):
+            Prefill256x128Mxfp8Kernel(
+                sf_vec_size=self._sf_vec_size,
+                large_m_unroll=policy.large_m_unroll,
+                preserve_raster=policy.preserve_raster,
+                alpha_is_one=self._alpha_is_one,
+                swizzle_cap=self._swizzle_cap,
+                exact_swizzle=self._exact_swizzle,
+                oob_tile_skip=self._oob_tile_skip,
+                use_streamk=self._prefill_128x256_streamk,
+            )(
+                a_tensor,
+                b_tensor,
+                sfa_tensor,
+                sfb_tensor,
+                c_tensor,
+                alpha_tensor,
+                self._max_active_clusters,
+                current_stream,
+                sk_partials=sk_partials_tensor,
+                sk_locks=sk_locks_tensor,
+                max_sk_slots=max_sk_slots,
+            )
+            return
         Prefill128x256Mxfp8Kernel(
             sf_vec_size=self._sf_vec_size,
             large_m_unroll=policy.large_m_unroll,
@@ -1052,6 +1119,30 @@ class _StridedAPrefill128x256Launch(_DenseGemmLaunch):
             sk_locks_ptr, layout=cute.make_layout((STREAMK_LOCKS_WORDS,))
         )
         policy = self._policy
+        if cutlass.const_expr(self._use_prefill_256x128):
+            Prefill256x128Mxfp8Kernel(
+                sf_vec_size=self._sf_vec_size,
+                large_m_unroll=policy.large_m_unroll,
+                preserve_raster=policy.preserve_raster,
+                alpha_is_one=self._alpha_is_one,
+                swizzle_cap=self._swizzle_cap,
+                exact_swizzle=self._exact_swizzle,
+                oob_tile_skip=self._oob_tile_skip,
+                use_streamk=self._prefill_128x256_streamk,
+            )(
+                a_tensor,
+                b_tensor,
+                sfa_tensor,
+                sfb_tensor,
+                c_tensor,
+                alpha_tensor,
+                self._max_active_clusters,
+                current_stream,
+                sk_partials=sk_partials_tensor,
+                sk_locks=sk_locks_tensor,
+                max_sk_slots=max_sk_slots,
+            )
+            return
         Prefill128x256Mxfp8Kernel(
             sf_vec_size=self._sf_vec_size,
             large_m_unroll=policy.large_m_unroll,
@@ -2781,7 +2872,7 @@ def _get_compiled_dense_gemm(
         ]
 
     strided_a = bool(strided_a)
-    use_p128x256_cls = mma_tiler_mn == (128, 256)
+    use_p128x256_cls = mma_tiler_mn in ((128, 256), (256, 128))
     if use_p128x256_cls:
         launch_cls = (
             _StridedAPrefill128x256Launch if strided_a else _Prefill128x256Launch
@@ -2886,7 +2977,7 @@ def _get_compiled_dense_gemm(
             ),
         ]
 
-    if launch._use_prefill_128x256:
+    if launch._use_prefill_128x256 or launch._use_prefill_256x128:
         if strided_a:
             compiled_kernel = b12x_compile(
                 launch,
@@ -2987,14 +3078,20 @@ def _get_compiled_dense_gemm(
             raise ValueError("rope_cos_sin tensor is required when rope_dim > 0")
 
         nonlocal compiled_kernel
-        if launch._use_prefill_128x256:
+        if launch._use_prefill_128x256 or launch._use_prefill_256x128:
             resolved_stream = cuda_stream_from_int_or_current(stream_int)
             sk_partials = None
             sk_locks = None
             max_sk_slots = 0
             if launch._prefill_128x256_streamk and streamk_workspace_gpu is not None:
                 rem_tiles = streamk_rem_tiles(
-                    m, n, l, k, launch._max_active_clusters
+                    m,
+                    n,
+                    l,
+                    k,
+                    launch._max_active_clusters,
+                    tile_m=launch._mma_tiler_mn[0],
+                    tile_n=launch._mma_tiler_mn[1],
                 )
                 if rem_tiles > 0:
                     sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(

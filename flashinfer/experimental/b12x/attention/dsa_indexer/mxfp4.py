@@ -3338,6 +3338,16 @@ def dsa_mq_const_evict_enabled() -> bool:
     ).strip().lower() not in ("0", "false", "off", "no")
 
 
+def dsa_mq_w322_wide_qtile_enabled() -> bool:
+    """Return True when Wave 32.2 Track 4E wide q_tile (12..16, blk=512, pack4b/carry5b + k_prefetch) is enabled.
+
+    Guarded by ``B12X_DSA_INDEXER_W322_WIDE_QTILE`` (default ``"0"``).
+    """
+    return os.environ.get(
+        "B12X_DSA_INDEXER_W322_WIDE_QTILE", "0"
+    ).strip().lower() in ("1", "true", "on", "yes")
+
+
 def dsa_mq_nat_align_enabled() -> bool:
     """Return True when prefill (q_tile >= 8) MultiQuery pointers use natural element alignment.
 
@@ -3457,7 +3467,7 @@ def compute_discrete_waterfill_alloc(
 
 
 _MULTIQUERY_MAX_SMEM_BYTES = 101_376
-_MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+_MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
 _DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA = 512
 _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP = 64
 _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT = 16384
@@ -3751,8 +3761,12 @@ def _multiquery_dense_carry_cap(
                     return 1184
                 if int(q_tile) == 13:
                     return 1056
-                if int(q_tile) >= 14:
+                if int(q_tile) == 14:
                     return 952
+                if int(q_tile) == 15:
+                    return 856
+                if int(q_tile) >= 16:
+                    return 776
             return 952 if int(q_tile) >= 12 else 1280
         if int(heads) <= 32:
             if int(q_tile) >= 11:
@@ -3775,8 +3789,12 @@ def _multiquery_dense_carry_cap(
                     return 1480
                 if int(q_tile) == 13:
                     return 1320
-                if int(q_tile) >= 14:
+                if int(q_tile) == 14:
                     return 1184
+                if int(q_tile) == 15:
+                    return 1072
+                if int(q_tile) >= 16:
+                    return 968
             return 1152 if int(q_tile) >= 12 else 1536
         if int(heads) <= 32:
             if int(q_tile) >= 11:
@@ -3951,7 +3969,16 @@ class MultiQueryFusedMXFP4:
             int(q_tile) >= 8
             and carry5b is None
             and pack4b is None
-            and dsa_mq_pack4b_explicit_override()
+            and (
+                dsa_mq_pack4b_explicit_override()
+                or (
+                    dsa_mq_w322_wide_qtile_enabled()
+                    and 12 <= int(q_tile) <= 14
+                    and int(heads) <= 32
+                    and dsa_mq_pack4b_enabled()
+                    and "B12X_DSA_MXFP4_CARRY5B" not in os.environ
+                )
+            )
         )
         eff_carry5b = bool(
             (
@@ -4067,7 +4094,10 @@ class MultiQueryFusedMXFP4:
         )
         self.k_prefetch = bool(
             (
-                dsa_mq_kload_opt_enabled()
+                (
+                    dsa_mq_kload_opt_enabled()
+                    or (dsa_mq_w322_wide_qtile_enabled() and self.q_tile >= 12)
+                )
                 if kload_opt is None
                 else bool(kload_opt)
             )
@@ -5146,10 +5176,16 @@ class MultiQueryFusedMXFP4:
                     batch2 = cutlass.Boolean(False)
                     trim_thresh = Int32(carry_cap - self.tile_keys)
                 elif cutlass.const_expr(self.pack4b):
-                    use_pack4b = cta_span <= Int32(65536)
-                    eff_carry_cap = (
-                        Int32(carry_cap) if use_pack4b else Int32(carry_cap_6b)
-                    )
+                    if cutlass.const_expr(carry_cap_6b < 512 + self.tile_keys):
+                        # q_tile=15..16 pack4b (carry_cap=1072/968): 4B path is strictly
+                        # for cta_span <= 65536 (use carry5b=True for cta_span > 65536).
+                        use_pack4b = cutlass.Boolean(True)
+                        eff_carry_cap = Int32(carry_cap)
+                    else:
+                        use_pack4b = cta_span <= Int32(65536)
+                        eff_carry_cap = (
+                            Int32(carry_cap) if use_pack4b else Int32(carry_cap_6b)
+                        )
                     batch2 = (
                         use_pack4b
                         if cutlass.const_expr(carry_cap >= 512 + 2 * self.tile_keys)

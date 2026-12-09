@@ -2364,6 +2364,646 @@ def _prequant_route_scatter_kernel(
     tl.store(task_valid_rows + meta_idx, valid_rows, mask=is_tile_first)
 
 
+# =============================================================================
+# Wave 32.2-2C: SMEM-Privatized CuTeDSL Prequant Route (Zero Global Atomics)
+# =============================================================================
+
+_SMEM_PREQUANT_MAX_GRID = 64
+_SMEM_PREQUANT_ROUTES_PER_CTA = 512
+_SMEM_PREQUANT_THREADS = 256
+_SMEM_PREQUANT_CACHE: dict[tuple[object, ...], object] = {}
+_SMEM_PREQUANT_CTA_COUNTS: dict[tuple[int, int], torch.Tensor] = {}
+register_program_cache(_SMEM_PREQUANT_CACHE)
+
+
+def moe_smem_prequant_route_enabled() -> bool:
+    """Return True when SMEM-privatized CuTeDSL _prequant_route is enabled (W32.2-2C).
+
+    Guarded by ``B12X_MOE_SMEM_PREQUANT_ROUTE`` (default ``"0"``).
+    """
+    return os.getenv("B12X_MOE_SMEM_PREQUANT_ROUTE", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _make_smem_prequant_ops():
+    from b12x._lib.intrinsics.memory import shared_ptr_to_u32 as _shared_ptr_to_u32
+    from cutlass._mlir.dialects import llvm as _llvm
+    from cutlass.cutlass_dsl import T as _T, dsl_user_op as _dsl_user_op
+
+    @_dsl_user_op
+    def _red_shared_add_u32(
+        smem_addr: cutlass.Uint32, val: cutlass.Int32, *, loc=None, ip=None
+    ) -> None:
+        _llvm.inline_asm(
+            None,
+            [
+                cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(val).ir_value(loc=loc, ip=ip),
+            ],
+            "red.shared.add.u32 [$0], $1;",
+            "r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @_dsl_user_op
+    def _atom_shared_add_i32(
+        smem_addr: cutlass.Uint32, val: cutlass.Int32, *, loc=None, ip=None
+    ) -> cutlass.Int32:
+        return cutlass.Int32(
+            _llvm.inline_asm(
+                _T.i32(),
+                [
+                    cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip),
+                    cutlass.Int32(val).ir_value(loc=loc, ip=ip),
+                ],
+                "atom.shared.add.u32 $0, [$1], $2;",
+                "=r,r,r",
+                has_side_effects=True,
+                is_align_stack=False,
+                asm_dialect=_llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    return _red_shared_add_u32, _atom_shared_add_i32, _shared_ptr_to_u32
+
+
+_red_shared_add_u32, _atom_shared_add_i32, _smem_prequant_ptr_to_u32 = (
+    _make_smem_prequant_ops()
+)
+
+
+class _SmemPrequantRouteHistKernel:
+    """Kernel 1 (W32.2-2C): Per-CTA SMEM histogram + scalar counter zeroing (0 global atomics)."""
+
+    def __init__(
+        self,
+        num_experts: int,
+        reset_barrier: bool,
+        ids_is_i32: bool,
+    ) -> None:
+        self.num_experts = int(num_experts)
+        self.reset_barrier = bool(reset_barrier)
+        self.ids_is_i32 = bool(ids_is_i32)
+        self.e_iters = (self.num_experts + _SMEM_PREQUANT_THREADS - 1) // _SMEM_PREQUANT_THREADS
+
+    @cute.jit
+    def __call__(
+        self,
+        topk_ids: cute.Pointer,
+        cta_counts: cute.Pointer,
+        barrier_count: cute.Pointer,
+        barrier_epoch: cute.Pointer,
+        task_head: cute.Pointer,
+        p2_task_head: cute.Pointer,
+        live_routes: Int32,
+        grid_x: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            topk_ids,
+            cta_counts,
+            barrier_count,
+            barrier_epoch,
+            task_head,
+            p2_task_head,
+            live_routes,
+            grid_x,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(_SMEM_PREQUANT_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        topk_ids: cute.Pointer,
+        cta_counts: cute.Pointer,
+        barrier_count: cute.Pointer,
+        barrier_epoch: cute.Pointer,
+        task_head: cute.Pointer,
+        p2_task_head: cute.Pointer,
+        live_routes: Int32,
+        grid_x: Int32,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        tid = Int32(tidx)
+        cta = Int32(bidx)
+
+        smem = cutlass.utils.SmemAllocator()
+        smem_hist = smem.allocate_tensor(
+            Int32, cute.make_layout((self.num_experts,), stride=(1,)), 16
+        )
+        smem_hist_base = _smem_prequant_ptr_to_u32(smem_hist.iterator)
+
+        for it in cutlass.range_constexpr(self.e_iters):
+            e = Int32(it * _SMEM_PREQUANT_THREADS) + tid
+            if e < Int32(self.num_experts):
+                smem_hist[e] = Int32(0)
+
+        if cta == Int32(0) and tid == Int32(0):
+            task_head[0] = Int32(0)
+            p2_task_head[0] = Int32(0)
+            if cutlass.const_expr(self.reset_barrier):
+                barrier_count[0] = Int32(0)
+                barrier_epoch[0] = Int32(0)
+        cute.arch.sync_threads()
+
+        chunk = (live_routes + grid_x - Int32(1)) // grid_x
+        start = cta * chunk
+        end = start + chunk
+        if end > live_routes:
+            end = live_routes
+
+        i = start + tid
+        while i < end:
+            if cutlass.const_expr(self.ids_is_i32):
+                e_raw = Int32(topk_ids[i])
+                if e_raw >= Int32(0) and e_raw < Int32(self.num_experts):
+                    _red_shared_add_u32(
+                        smem_hist_base + cutlass.Uint32(e_raw << Int32(2)),
+                        Int32(1),
+                    )
+            else:
+                e_raw64 = cutlass.Int64(topk_ids[i])
+                if e_raw64 >= cutlass.Int64(0) and e_raw64 < cutlass.Int64(
+                    self.num_experts
+                ):
+                    e32 = Int32(e_raw64)
+                    _red_shared_add_u32(
+                        smem_hist_base + cutlass.Uint32(e32 << Int32(2)),
+                        Int32(1),
+                    )
+            i = i + Int32(_SMEM_PREQUANT_THREADS)
+        cute.arch.sync_threads()
+
+        out_row = cta * Int32(self.num_experts)
+        for it in cutlass.range_constexpr(self.e_iters):
+            e = Int32(it * _SMEM_PREQUANT_THREADS) + tid
+            if e < Int32(self.num_experts):
+                cta_counts[out_row + e] = smem_hist[e]
+
+
+class _SmemPrequantRoutePrefixScatterKernel:
+    """Kernel 2 (W32.2-2C): Cross-CTA prefix sum + zero-global-atomic scatter."""
+
+    def __init__(
+        self,
+        num_experts: int,
+        num_topk: int,
+        tile_m: int,
+        full_route_plan: bool,
+        store_pair_idx: bool,
+        ids_is_i32: bool,
+    ) -> None:
+        self.num_experts = int(num_experts)
+        self.num_topk = int(num_topk)
+        self.tile_m = int(tile_m)
+        self.full_route_plan = bool(full_route_plan)
+        self.store_pair_idx = bool(store_pair_idx)
+        self.ids_is_i32 = bool(ids_is_i32)
+        self.e_iters = (self.num_experts + _SMEM_PREQUANT_THREADS - 1) // _SMEM_PREQUANT_THREADS
+
+    @cute.jit
+    def __call__(
+        self,
+        topk_ids: cute.Pointer,
+        topk_weights: cute.Pointer,
+        cta_counts: cute.Pointer,
+        row_counts: cute.Pointer,
+        expert_write_rows: cute.Pointer,
+        expert_tile_base: cute.Pointer,
+        token_map: cute.Pointer,
+        token_weights: cute.Pointer,
+        task_expert: cute.Pointer,
+        task_valid_rows: cute.Pointer,
+        live_routes: Int32,
+        gate_tile_cnt: Int32,
+        hist_grid_x: Int32,
+        launch_grid_x: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            topk_ids,
+            topk_weights,
+            cta_counts,
+            row_counts,
+            expert_write_rows,
+            expert_tile_base,
+            token_map,
+            token_weights,
+            task_expert,
+            task_valid_rows,
+            live_routes,
+            gate_tile_cnt,
+            hist_grid_x,
+        ).launch(
+            grid=(launch_grid_x, 1, 1),
+            block=(_SMEM_PREQUANT_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        topk_ids: cute.Pointer,
+        topk_weights: cute.Pointer,
+        cta_counts: cute.Pointer,
+        row_counts: cute.Pointer,
+        expert_write_rows: cute.Pointer,
+        expert_tile_base: cute.Pointer,
+        token_map: cute.Pointer,
+        token_weights: cute.Pointer,
+        task_expert: cute.Pointer,
+        task_valid_rows: cute.Pointer,
+        live_routes: Int32,
+        gate_tile_cnt: Int32,
+        hist_grid_x: Int32,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        tid = Int32(tidx)
+        cta = Int32(bidx)
+        warp = tid >> Int32(5)
+        lane = tid & Int32(31)
+
+        smem = cutlass.utils.SmemAllocator()
+        smem_row_counts = smem.allocate_tensor(
+            Int32, cute.make_layout((self.num_experts,), stride=(1,)), 16
+        )
+        smem_write_cursor = smem.allocate_tensor(
+            Int32, cute.make_layout((self.num_experts,), stride=(1,)), 16
+        )
+        smem_tile_base = smem.allocate_tensor(
+            Int32, cute.make_layout((self.num_experts,), stride=(1,)), 16
+        )
+        warp_sums = smem.allocate_tensor(
+            Int32, cute.make_layout((8,), stride=(1,)), 16
+        )
+        warp_excl = smem.allocate_tensor(
+            Int32, cute.make_layout((9,), stride=(1,)), 16
+        )
+        smem_cursor_base = _smem_prequant_ptr_to_u32(smem_write_cursor.iterator)
+
+        # Phase 1: Reduce per-CTA histograms (L2-resident [G, E]) to get total count
+        # and exclusive cross-CTA write cursor for this CTA.
+        for it in cutlass.range_constexpr(self.e_iters):
+            e = Int32(it * _SMEM_PREQUANT_THREADS) + tid
+            if e < Int32(self.num_experts):
+                total_e = Int32(0)
+                prefix_e = Int32(0)
+                g = Int32(0)
+                while g < hist_grid_x:
+                    c = Int32(cta_counts[g * Int32(self.num_experts) + e])
+                    if g < cta:
+                        prefix_e = prefix_e + c
+                    total_e = total_e + c
+                    g = g + Int32(1)
+                smem_row_counts[e] = total_e
+                smem_write_cursor[e] = prefix_e
+                tiles_e = (total_e + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+                smem_tile_base[e] = tiles_e
+                if cta == Int32(0):
+                    row_counts[e] = total_e
+                    if cutlass.const_expr(self.full_route_plan):
+                        expert_write_rows[e] = total_e
+                    else:
+                        expert_write_rows[e] = Int32(0)
+        cute.arch.sync_threads()
+
+        # Phase 2: Exclusive prefix sum of per-expert tile counts in SMEM.
+        running_base = Int32(0)
+        for it in cutlass.range_constexpr(self.e_iters):
+            e = Int32(it * _SMEM_PREQUANT_THREADS) + tid
+            val = smem_tile_base[e] if e < Int32(self.num_experts) else Int32(0)
+            w_inc = val
+            for step in cutlass.range_constexpr(5):
+                d = 1 << step
+                up = cute.arch.shuffle_sync_up(w_inc, offset=d)
+                if lane >= Int32(d):
+                    w_inc = w_inc + up
+            if lane == Int32(31):
+                warp_sums[warp] = w_inc
+            cute.arch.sync_threads()
+            if warp == Int32(0):
+                ws = warp_sums[lane] if lane < Int32(8) else Int32(0)
+                ws_inc = ws
+                for step in cutlass.range_constexpr(3):
+                    d = 1 << step
+                    up = cute.arch.shuffle_sync_up(ws_inc, offset=d)
+                    if lane >= Int32(d):
+                        ws_inc = ws_inc + up
+                if lane < Int32(8):
+                    warp_excl[lane] = ws_inc - ws
+                if lane == Int32(7):
+                    warp_excl[8] = ws_inc
+            cute.arch.sync_threads()
+            excl = running_base + warp_excl[warp] + (w_inc - val)
+            if e < Int32(self.num_experts):
+                smem_tile_base[e] = excl
+                if cta == Int32(0):
+                    expert_tile_base[e] = excl
+            running_base = running_base + warp_excl[8]
+            cute.arch.sync_threads()
+
+        if cta == Int32(0) and tid == Int32(0):
+            expert_tile_base[self.num_experts] = running_base
+
+        # Phase 3: Zero-global-atomic scatter using per-CTA SMEM write cursors.
+        if cutlass.const_expr(self.full_route_plan):
+            chunk = (live_routes + hist_grid_x - Int32(1)) // hist_grid_x
+            start = cta * chunk
+            end = start + chunk
+            if end > live_routes:
+                end = live_routes
+
+            i = start + tid
+            while i < end:
+                if cutlass.const_expr(self.ids_is_i32):
+                    e = Int32(topk_ids[i])
+                    valid = (e >= Int32(0)) & (e < Int32(self.num_experts))
+                else:
+                    e_raw64 = cutlass.Int64(topk_ids[i])
+                    valid = (e_raw64 >= cutlass.Int64(0)) & (
+                        e_raw64 < cutlass.Int64(self.num_experts)
+                    )
+                    e = Int32(e_raw64)
+                if valid:
+                    w = cutlass.Float32(topk_weights[i])
+                    row = _atom_shared_add_i32(
+                        smem_cursor_base + cutlass.Uint32(e << Int32(2)),
+                        Int32(1),
+                    )
+                    tile_in_e = row // Int32(self.tile_m)
+                    row_in_tile = row - tile_in_e * Int32(self.tile_m)
+                    phys_tile = smem_tile_base[e] + tile_in_e
+                    phys_row = cutlass.Int64(phys_tile) * cutlass.Int64(
+                        self.tile_m
+                    ) + cutlass.Int64(row_in_tile)
+                    map_val = (
+                        i
+                        if cutlass.const_expr(self.store_pair_idx)
+                        else (i // Int32(self.num_topk))
+                    )
+                    token_map[phys_row] = map_val
+                    token_weights[phys_row] = w
+                    if row_in_tile == Int32(0):
+                        total_e_rows = smem_row_counts[e]
+                        rem = total_e_rows - row
+                        valid_rows = (
+                            Int32(self.tile_m)
+                            if rem > Int32(self.tile_m)
+                            else rem
+                        )
+                        meta_idx = cutlass.Int64(phys_tile) * cutlass.Int64(
+                            gate_tile_cnt
+                        )
+                        task_expert[meta_idx] = e
+                        task_valid_rows[meta_idx] = valid_rows
+                i = i + Int32(_SMEM_PREQUANT_THREADS)
+
+
+def _get_smem_prequant_cta_counts(device: torch.device, num_experts: int) -> torch.Tensor:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (int(dev_idx), int(num_experts))
+    buf = _SMEM_PREQUANT_CTA_COUNTS.get(key)
+    if buf is None:
+        buf = torch.empty(
+            (_SMEM_PREQUANT_MAX_GRID, int(num_experts)),
+            dtype=torch.int32,
+            device=device,
+        )
+        _SMEM_PREQUANT_CTA_COUNTS[key] = buf
+    return buf
+
+
+def _launch_smem_prequant_route(
+    *,
+    flat_ids: torch.Tensor,
+    flat_weights: torch.Tensor,
+    row_counts: torch.Tensor,
+    expert_write_rows: torch.Tensor,
+    expert_tile_base: torch.Tensor,
+    token_map: torch.Tensor,
+    token_weights: torch.Tensor,
+    task_expert: torch.Tensor,
+    task_valid_rows: torch.Tensor,
+    barrier_count: torch.Tensor,
+    barrier_epoch: torch.Tensor,
+    task_head: torch.Tensor,
+    p2_task_head: torch.Tensor,
+    live_routes: int,
+    gate_tile_cnt: int,
+    num_experts: int,
+    num_topk: int,
+    tile_m: int,
+    full_route_plan: bool,
+    store_pair_idx: bool,
+    ids_is_i32: bool,
+) -> None:
+    """Launch 2-kernel SMEM-privatized CuTeDSL _prequant_route (W32.2-2C)."""
+    from b12x._lib.compiler import run_compiled
+
+    device = flat_ids.device
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    hist_grid_x = max(
+        1,
+        min(
+            _SMEM_PREQUANT_MAX_GRID,
+            (int(live_routes) + _SMEM_PREQUANT_ROUTES_PER_CTA - 1)
+            // _SMEM_PREQUANT_ROUTES_PER_CTA,
+        ),
+    )
+    cta_counts = torch.empty(
+        (hist_grid_x, int(num_experts)),
+        dtype=torch.int32,
+        device=device,
+    )
+    launch_grid_x = hist_grid_x if full_route_plan else 1
+    ids_dtype = cutlass.Int32 if ids_is_i32 else cutlass.Int64
+    ids_align = 4 if ids_is_i32 else 8
+
+    def _p(dt, t, align=4):
+        return make_ptr(dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
+
+    stream = current_cuda_stream()
+    hist_args = (
+        _p(ids_dtype, flat_ids, ids_align),
+        _p(cutlass.Int32, cta_counts, 16),
+        _p(cutlass.Int32, barrier_count, 4),
+        _p(cutlass.Int32, barrier_epoch, 4),
+        _p(cutlass.Int32, task_head, 4),
+        _p(cutlass.Int32, p2_task_head, 4),
+        Int32(int(live_routes)),
+        Int32(int(hist_grid_x)),
+        stream,
+    )
+    hist_key = ("hist", int(num_experts), not bool(full_route_plan), bool(ids_is_i32))
+    compiled_hist = _SMEM_PREQUANT_CACHE.get(hist_key)
+    if compiled_hist is None:
+        spec = KernelCompileSpec.from_key("moe.smem_prequant_route_hist", 1, hist_key)
+        compiled_hist = b12x_compile(
+            _SmemPrequantRouteHistKernel(
+                num_experts=num_experts,
+                reset_barrier=not bool(full_route_plan),
+                ids_is_i32=bool(ids_is_i32),
+            ),
+            *hist_args,
+            compile_spec=spec,
+        )
+        _SMEM_PREQUANT_CACHE[hist_key] = compiled_hist
+    run_compiled(compiled_hist, hist_args)
+
+    ps_args = (
+        _p(ids_dtype, flat_ids, ids_align),
+        _p(cutlass.Float32, flat_weights, 4),
+        _p(cutlass.Int32, cta_counts, 16),
+        _p(cutlass.Int32, row_counts, 4),
+        _p(cutlass.Int32, expert_write_rows, 4),
+        _p(cutlass.Int32, expert_tile_base, 4),
+        _p(cutlass.Int32, token_map, 4),
+        _p(cutlass.Float32, token_weights, 4),
+        _p(cutlass.Int32, task_expert, 4),
+        _p(cutlass.Int32, task_valid_rows, 4),
+        Int32(int(live_routes)),
+        Int32(int(gate_tile_cnt)),
+        Int32(int(hist_grid_x)),
+        Int32(int(launch_grid_x)),
+        stream,
+    )
+    ps_key = (
+        "prefix_scatter",
+        int(num_experts),
+        int(num_topk),
+        int(tile_m),
+        bool(full_route_plan),
+        bool(store_pair_idx),
+        bool(ids_is_i32),
+    )
+    compiled_ps = _SMEM_PREQUANT_CACHE.get(ps_key)
+    if compiled_ps is None:
+        spec = KernelCompileSpec.from_key(
+            "moe.smem_prequant_route_prefix_scatter", 1, ps_key
+        )
+        compiled_ps = b12x_compile(
+            _SmemPrequantRoutePrefixScatterKernel(
+                num_experts=num_experts,
+                num_topk=num_topk,
+                tile_m=tile_m,
+                full_route_plan=bool(full_route_plan),
+                store_pair_idx=bool(store_pair_idx),
+                ids_is_i32=bool(ids_is_i32),
+            ),
+            *ps_args,
+            compile_spec=spec,
+        )
+        _SMEM_PREQUANT_CACHE[ps_key] = compiled_ps
+    run_compiled(compiled_ps, ps_args)
+
+
+def _compile_smem_prequant_route_programs(
+    *,
+    dev_idx: int,
+    num_experts: int,
+    num_topk: int,
+    tile_m: int,
+    full_route_plan: bool,
+    store_pair_idx: bool,
+    ids_is_i32: bool,
+) -> tuple:
+    """Pre-compile the 2 SMEM-privatized _prequant_route CuTe programs for PreparationSession."""
+    ids_dtype = cutlass.Int32 if ids_is_i32 else cutlass.Int64
+    ids_align = 4 if ids_is_i32 else 8
+
+    def _fake_ptr(dt, align=4):
+        return make_ptr(dt, 0, cute.AddressSpace.gmem, assumed_align=align)
+
+    stream = current_cuda_stream()
+    hist_args = (
+        _fake_ptr(ids_dtype, ids_align),
+        _fake_ptr(cutlass.Int32, 16),
+        _fake_ptr(cutlass.Int32, 4),
+        _fake_ptr(cutlass.Int32, 4),
+        _fake_ptr(cutlass.Int32, 4),
+        _fake_ptr(cutlass.Int32, 4),
+        Int32(0),
+        Int32(1),
+        stream,
+    )
+    hist_key = ("hist", int(num_experts), not bool(full_route_plan), bool(ids_is_i32))
+    compiled_hist = _SMEM_PREQUANT_CACHE.get(hist_key)
+    if compiled_hist is None:
+        spec = KernelCompileSpec.from_key("moe.smem_prequant_route_hist", 1, hist_key)
+        compiled_hist = b12x_compile(
+            _SmemPrequantRouteHistKernel(
+                num_experts=num_experts,
+                reset_barrier=not bool(full_route_plan),
+                ids_is_i32=bool(ids_is_i32),
+            ),
+            *hist_args,
+            compile_spec=spec,
+        )
+        _SMEM_PREQUANT_CACHE[hist_key] = compiled_hist
+
+    ps_args = (
+        _fake_ptr(ids_dtype, ids_align),
+        _fake_ptr(cutlass.Float32, 4),
+        _fake_ptr(cutlass.Int32, 16),
+        _fake_ptr(cutlass.Int32, 4),
+        _fake_ptr(cutlass.Int32, 4),
+        _fake_ptr(cutlass.Int32, 4),
+        _fake_ptr(cutlass.Int32, 4),
+        _fake_ptr(cutlass.Float32, 4),
+        _fake_ptr(cutlass.Int32, 4),
+        _fake_ptr(cutlass.Int32, 4),
+        Int32(0),
+        Int32(1),
+        Int32(1),
+        Int32(1),
+        stream,
+    )
+    ps_key = (
+        "prefix_scatter",
+        int(num_experts),
+        int(num_topk),
+        int(tile_m),
+        bool(full_route_plan),
+        bool(store_pair_idx),
+        bool(ids_is_i32),
+    )
+    compiled_ps = _SMEM_PREQUANT_CACHE.get(ps_key)
+    if compiled_ps is None:
+        spec = KernelCompileSpec.from_key(
+            "moe.smem_prequant_route_prefix_scatter", 1, ps_key
+        )
+        compiled_ps = b12x_compile(
+            _SmemPrequantRoutePrefixScatterKernel(
+                num_experts=num_experts,
+                num_topk=num_topk,
+                tile_m=tile_m,
+                full_route_plan=bool(full_route_plan),
+                store_pair_idx=bool(store_pair_idx),
+                ids_is_i32=bool(ids_is_i32),
+            ),
+            *ps_args,
+            compile_spec=spec,
+        )
+        _SMEM_PREQUANT_CACHE[ps_key] = compiled_ps
+    return (compiled_hist, compiled_ps)
+
+
 def _dynamic_direct_routing_candidate(
     *,
     quant_mode: str,
@@ -13403,73 +14043,103 @@ def _launch_dynamic_flat(
             )
             if zero_output:
                 scatter_output[:scatter_rows].zero_()
-            launch_triton(
-                _prequant_route_init_zero_kernel,
-                (1,),
-                row_counts,
-                expert_write_rows,
-                barrier_count,
-                barrier_epoch,
-                task_head,
-                producers_done_count,
-                NUM_EXPERTS=E,
-                BLOCK_E=block_e,
-                RESET_BARRIER=not full_route_plan,
-                num_warps=4,
-            )
-            hist_grid = max(
-                1,
-                (routed_rows + _PREQUANT_ROUTE_HIST_BLOCK - 1)
-                // _PREQUANT_ROUTE_HIST_BLOCK,
-            )
-            launch_triton(
-                _prequant_route_hist_kernel,
-                (hist_grid,),
-                flat_ids,
-                row_counts,
-                routed_rows,
-                NUM_EXPERTS=E,
-                BLOCK_ROUTES=_PREQUANT_ROUTE_HIST_BLOCK,
-                num_warps=4,
-            )
-            launch_triton(
-                _prequant_route_prefix_kernel,
-                (1,),
-                row_counts,
-                expert_tile_base,
-                NUM_EXPERTS=E,
-                TILE_M=selected_tile_m,
-                BLOCK_E=block_e,
-                num_warps=4,
-            )
-            if full_route_plan:
-                gate_tile_cnt = (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
-                scatter_grid = max(
-                    1,
-                    (routed_rows + _PREQUANT_ROUTE_SCATTER_BLOCK - 1)
-                    // _PREQUANT_ROUTE_SCATTER_BLOCK,
+            if moe_smem_prequant_route_enabled():
+                gate_tile_cnt = (
+                    (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
+                    if full_route_plan
+                    else 1
                 )
+                _launch_smem_prequant_route(
+                    flat_ids=flat_ids,
+                    flat_weights=flat_weights,
+                    row_counts=row_counts,
+                    expert_write_rows=expert_write_rows,
+                    expert_tile_base=expert_tile_base,
+                    token_map=token_map,
+                    token_weights=token_weights,
+                    task_expert=task_expert,
+                    task_valid_rows=task_valid_rows,
+                    barrier_count=barrier_count,
+                    barrier_epoch=barrier_epoch,
+                    task_head=task_head,
+                    p2_task_head=producers_done_count,
+                    live_routes=routed_rows,
+                    gate_tile_cnt=gate_tile_cnt,
+                    num_experts=E,
+                    num_topk=num_topk,
+                    tile_m=selected_tile_m,
+                    full_route_plan=full_route_plan,
+                    store_pair_idx=bool(deterministic_output or raw_routes),
+                    ids_is_i32=bool(topk_ids_are_i32),
+                )
+            else:
                 launch_triton(
-                    _prequant_route_scatter_kernel,
-                    (scatter_grid,),
-                    flat_ids,
-                    flat_weights,
+                    _prequant_route_init_zero_kernel,
+                    (1,),
                     row_counts,
                     expert_write_rows,
-                    expert_tile_base,
-                    token_map,
-                    token_weights,
-                    task_expert,
-                    task_valid_rows,
-                    routed_rows,
-                    gate_tile_cnt,
+                    barrier_count,
+                    barrier_epoch,
+                    task_head,
+                    producers_done_count,
                     NUM_EXPERTS=E,
-                    NUM_TOPK=num_topk,
-                    TILE_M=selected_tile_m,
-                    BLOCK_ROUTES=_PREQUANT_ROUTE_SCATTER_BLOCK,
-                    STORE_PAIR_IDX=bool(deterministic_output or raw_routes),
+                    BLOCK_E=block_e,
+                    RESET_BARRIER=not full_route_plan,
                     num_warps=4,
                 )
+                hist_grid = max(
+                    1,
+                    (routed_rows + _PREQUANT_ROUTE_HIST_BLOCK - 1)
+                    // _PREQUANT_ROUTE_HIST_BLOCK,
+                )
+                launch_triton(
+                    _prequant_route_hist_kernel,
+                    (hist_grid,),
+                    flat_ids,
+                    row_counts,
+                    routed_rows,
+                    NUM_EXPERTS=E,
+                    BLOCK_ROUTES=_PREQUANT_ROUTE_HIST_BLOCK,
+                    num_warps=4,
+                )
+                launch_triton(
+                    _prequant_route_prefix_kernel,
+                    (1,),
+                    row_counts,
+                    expert_tile_base,
+                    NUM_EXPERTS=E,
+                    TILE_M=selected_tile_m,
+                    BLOCK_E=block_e,
+                    num_warps=4,
+                )
+                if full_route_plan:
+                    gate_tile_cnt = (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
+                    scatter_grid = max(
+                        1,
+                        (routed_rows + _PREQUANT_ROUTE_SCATTER_BLOCK - 1)
+                        // _PREQUANT_ROUTE_SCATTER_BLOCK,
+                    )
+                    launch_triton(
+                        _prequant_route_scatter_kernel,
+                        (scatter_grid,),
+                        flat_ids,
+                        flat_weights,
+                        row_counts,
+                        expert_write_rows,
+                        expert_tile_base,
+                        token_map,
+                        token_weights,
+                        task_expert,
+                        task_valid_rows,
+                        routed_rows,
+                        gate_tile_cnt,
+                        NUM_EXPERTS=E,
+                        NUM_TOPK=num_topk,
+                        TILE_M=selected_tile_m,
+                        BLOCK_ROUTES=_PREQUANT_ROUTE_SCATTER_BLOCK,
+                        STORE_PAIR_IDX=bool(deterministic_output or raw_routes),
+                        num_warps=4,
+                    )
         else:
             # A planned launch: compile-only planning warms and records this
             # specialization, so the race and the frozen serving path never

@@ -79,6 +79,8 @@ from b12x._lib.intrinsics.packed import (
     bfloat2_hmax2,
     bfloat2_hmax_to_f32,
     bfloat2_to_float2_scaled,
+    byte_perm,
+    pack_f32x2_to_bfloat2,
 )
 from b12x._lib.intrinsics.sync import (
     spin_wait_global_ge_i32,
@@ -166,8 +168,28 @@ def _prefill_tma_first_enabled() -> bool:
     return _env_flag_default_off("B12X_PREFILL_TMA_FIRST")
 
 
+def _prefill_direct_stg_enabled() -> bool:
+    """Wave 32.2 4B: zero-SMEM warp-shuffle direct-STG BF16 epilogue on Prefill128x256."""
+    return _env_flag_default_off("B12X_PREFILL_DIRECT_STG")
+
+
+def _prefill_reg_quant_epi_enabled() -> bool:
+    """Wave 32.2 4C: zero-SMEM register-only MXFP8 quant epilogue on quantize_c and SwiGLUQuant."""
+    return _env_flag_default_off("B12X_PREFILL_REG_QUANT_EPI")
+
+
+def _prefill_256x128_enabled() -> bool:
+    """Wave 32.2 4D: enable 256x128x64 MXFP8 prefill tile (atom=(4,2,1), direct-STG BF16)."""
+    return _env_flag_default_off("B12X_PREFILL_256X128")
+
+
+def _prefill_fix_241_dp_enabled() -> bool:
+    """Wave 32.2 4D: compile v15_241_DP with unified SK-guarded CFG (sk_tiles=0) matching v15_241_SK schedule."""
+    return _env_flag_default_off("B12X_PREFILL_FIX_241_DP")
+
+
 def _prefill_w321_env_context_key() -> tuple[object, ...]:
-    """Live Wave 32.1 prefill env flags affecting lowering, cache keys, or kernel codegen."""
+    """Live Wave 32.1 + 32.2 prefill env flags affecting lowering, cache keys, or kernel codegen."""
     return (
         _prefill_fix_qb_and_241_enabled(),
         streamk_tail_max_tiles(),
@@ -177,11 +199,15 @@ def _prefill_w321_env_context_key() -> tuple[object, ...]:
         _prefill_swiglu_single_bar_enabled(),
         _prefill_v2_half_a_enabled(),
         _prefill_tma_first_enabled(),
+        _prefill_direct_stg_enabled(),
+        _prefill_reg_quant_epi_enabled(),
+        _prefill_256x128_enabled(),
+        _prefill_fix_241_dp_enabled(),
     )
 
 
 def _prefill_w321_compile_key_suffix() -> tuple[object, ...]:
-    """Non-empty compile_key suffix whenever any Wave 32.1 kernel-codegen toggle is active."""
+    """Non-empty compile_key suffix whenever any Wave 32.1/32.2 kernel-codegen toggle is active."""
     flags = (
         _prefill_fix_qb_and_241_enabled(),
         streamk_tail_max_tiles(),
@@ -191,22 +217,35 @@ def _prefill_w321_compile_key_suffix() -> tuple[object, ...]:
         _prefill_v2_half_a_enabled(),
         _prefill_tma_first_enabled(),
     )
-    if flags == (False, STREAMK_TAIL_MAX_TILES_DEFAULT, False, False, False, False, False):
-        return ()
-    return (("w321_prefill", *flags),)
+    w322_flags = (
+        _prefill_direct_stg_enabled(),
+        _prefill_reg_quant_epi_enabled(),
+        _prefill_256x128_enabled(),
+        _prefill_fix_241_dp_enabled(),
+    )
+    suffix: tuple[object, ...] = ()
+    if flags != (False, STREAMK_TAIL_MAX_TILES_DEFAULT, False, False, False, False, False):
+        suffix = suffix + (("w321_prefill", *flags),)
+    if any(w322_flags):
+        suffix = suffix + (("w322_prefill", *w322_flags),)
+    return suffix
 
 
 _W321_CACHE_HOOKS_INSTALLED = False
 
 
 def install_prefill_w321_cache_hooks() -> None:
-    """Ensure compile_key and @program_cache include live Wave 32.1 prefill env toggles."""
+    """Ensure compile_key and @program_cache include live Wave 32.1/32.2 prefill env toggles."""
     global _W321_CACHE_HOOKS_INSTALLED
     if _W321_CACHE_HOOKS_INSTALLED:
         return
     import b12x._lib.dense_gemm.compile as _compile_mod
 
-    for cls_name in ("_Prefill128x256Launch", "_Prefill128x256SwiGLUQuantLaunch"):
+    for cls_name in (
+        "_Prefill128x256Launch",
+        "_StridedAPrefill128x256Launch",
+        "_Prefill128x256SwiGLUQuantLaunch",
+    ):
         cls = getattr(_compile_mod, cls_name, None)
         if cls is None or getattr(cls.compile_key, "_w321_wrapped", False):
             continue
@@ -244,14 +283,15 @@ def streamk_should_auto_enable(
     k: int,
     sm_count: int,
     *,
+    tile_m: int = 128,
     tile_n: int = 256,
 ) -> bool:
     """Return True when auto-policy should select Stream-K (gating tiny-tail shapes in 2A)."""
-    if streamk_rem_tiles(m, n, l, k, sm_count, tile_n=tile_n) <= 0:
+    if streamk_rem_tiles(m, n, l, k, sm_count, tile_m=tile_m, tile_n=tile_n) <= 0:
         return False
     if not _prefill_fix_qb_and_241_enabled():
         return True
-    total_tiles = ((m + 127) // 128) * ((n + tile_n - 1) // tile_n) * l
+    total_tiles = ((m + tile_m - 1) // tile_m) * ((n + tile_n - 1) // tile_n) * l
     full_waves = total_tiles // sm_count
     rem_tiles = total_tiles % sm_count
     return full_waves <= 8 or (rem_tiles / total_tiles) >= 0.04
@@ -264,6 +304,7 @@ def streamk_rem_tiles(
     k: int,
     sm_count: int,
     *,
+    tile_m: int = 128,
     tile_n: int = 256,
 ) -> int:
     """Return active Stream-K tile slot count (1-wave tail or 2-wave ``sm_count + rem``) or ``0``."""
@@ -272,7 +313,7 @@ def streamk_rem_tiles(
     k_tiles = k // 64
     if k_tiles < STREAMK_MIN_K_TILES:
         return 0
-    total_tiles = ((m + 127) // 128) * ((n + tile_n - 1) // tile_n) * l
+    total_tiles = ((m + tile_m - 1) // tile_m) * ((n + tile_n - 1) // tile_n) * l
     full_waves = total_tiles // sm_count
     rem_tiles = total_tiles % sm_count
     if rem_tiles <= 0:
@@ -297,6 +338,7 @@ def streamk_required_bytes(
     k: int,
     sm_count: int,
     *,
+    tile_m: int = 128,
     tile_n: int = 256,
 ) -> int:
     """Return transient FP32 partial + lock scratch bytes for Hybrid / 2-Wave Stream-K.
@@ -305,7 +347,7 @@ def streamk_required_bytes(
     ``<= 23.376 MiB`` (1-wave 187-tile cap) or ``<= 31.501 MiB`` (2-wave 252-tile cap)
     in transient ``ScratchArena`` (0 MiB persistent VRAM).
     """
-    sk_tiles = streamk_rem_tiles(m, n, l, k, sm_count, tile_n=tile_n)
+    sk_tiles = streamk_rem_tiles(m, n, l, k, sm_count, tile_m=tile_m, tile_n=tile_n)
     if sk_tiles <= 0:
         return 0
     return sk_tiles * STREAMK_SLOT_BYTES + STREAMK_LOCKS_BYTES
@@ -357,6 +399,64 @@ def _f32_as_u32(value: Float32, *, loc=None, ip=None) -> Uint32:
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v2_u32(
+    base_ptr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Store 64 bits (2 x uint32) to global memory with streaming (.cs) cache hint."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v2.u32 [$0], {$1, $2};",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_global_v4_u32(
+    base_ptr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Store 128 bits (4 x uint32) to global memory with default L2 write-back policy."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -443,7 +543,7 @@ class Prefill128x256Mxfp8Kernel:
         self.use_streamk = bool(use_streamk) and self.use_v15
         self.quantize_c = bool(quantize_c)
         self.quantize_c_write_scale_rows = bool(quantize_c_write_scale_rows)
-        # Wave 32.1 feature flags (captured at compile time; all default OFF for Gate 2 A/B).
+        # Wave 32.1 + 32.2 feature flags (captured at compile time; all default OFF for Gate 2 A/B).
         self.fix_241_klen = _prefill_fix_qb_and_241_enabled()
         self.sk_tail_max_tiles = streamk_tail_max_tiles()
         self.use_2wave_sk = _prefill_2wave_sk_enabled()
@@ -451,6 +551,17 @@ class Prefill128x256Mxfp8Kernel:
         self.swiglu_single_bar = _prefill_swiglu_single_bar_enabled()
         self.v2_half_a = _prefill_v2_half_a_enabled()
         self.tma_first = _prefill_tma_first_enabled()
+        self.direct_stg_req = _prefill_direct_stg_enabled()
+        self.reg_quant_epi_req = _prefill_reg_quant_epi_enabled()
+        self.fix_241_dp = _prefill_fix_241_dp_enabled()
+        self.direct_stg = False
+        self.reg_quant_epi = False
+        self.use_grp32 = False
+        self.use_zero_smem_epi = False
+        self.use_streamk_codegen = bool(
+            self.use_streamk
+            or (self.fix_241_dp and self.atom_shape_241 and self.use_v15)
+        )
         # 288-thread atom_shape=(2,4,1) uses 1-slot B (b_pingpong=False) so
         # register usage stays strictly <= 168 regs/thread with 0 B stack.
         self.b_pingpong = False if self.atom_shape_241 else bool(b_pingpong)
@@ -485,7 +596,17 @@ class Prefill128x256Mxfp8Kernel:
             self.sf_dtype,
         )
         atom_layout = cute.make_layout(self.atom_shape)
-        if self.atom_shape_241:
+        if self.use_grp32:
+            # Wave 32.2 4B/4C: 32-column contiguous per-warp N-groups so each
+            # 4-lane warp-quad owns all 32 contiguous columns (1 exact MXFP8
+            # block or 64B BF16 direct-STG sector) in registers with 0 sC SMEM.
+            n_warps = self.atom_shape[1]
+            permutation_mnk = (
+                min(self.TILE_M, 128),
+                cute.make_layout((8, n_warps, 4), stride=(1, 32, 8)),
+                32,
+            )
+        elif self.atom_shape_241:
             # Square 64x64 warp tile (atom_shape=(2, 4, 1)): pair 2 N-tiles per
             # ldmatrix.x4 across 4 N-warps so every B ldmatrix.x4 feeds 8 MMAs.
             permutation_mnk = (
@@ -661,6 +782,25 @@ class Prefill128x256Mxfp8Kernel:
         self.b_layout = utils.LayoutEnum.from_tensor(b)
         self.c_layout = utils.LayoutEnum.from_tensor(c)
 
+        self.direct_stg = bool(
+            self.direct_stg_req
+            and self.use_v15
+            and not self.quantize_c
+            and self.c_dtype == cutlass.BFloat16
+            and self.c_layout.is_n_major_c()
+        )
+        self.reg_quant_epi = bool(
+            self.reg_quant_epi_req
+            and self.use_v15
+            and self.quantize_c
+            and self.c_dtype == cutlass.BFloat16
+            and self.c_layout.is_n_major_c()
+            and isinstance(b.shape[0], int)
+            and (b.shape[0] % 32 == 0)
+        )
+        self.use_grp32 = bool(self.direct_stg or self.reg_quant_epi)
+        self.use_zero_smem_epi = self.use_grp32
+
         self._setup_attributes()
 
         tma_atom_a, tma_tensor_a = self._make_tma_atom_g2s(
@@ -669,9 +809,12 @@ class Prefill128x256Mxfp8Kernel:
         tma_atom_b, tma_tensor_b = self._make_tma_atom_g2s(
             b, self.b_smem_layout_staged, (self.TILE_N, self.TILE_K)
         )
-        tma_atom_c, tma_tensor_c = self._make_tma_atom_s2g(
-            c, self.epi_smem_layout_staged, self.epi_tile
-        )
+        if cutlass.const_expr(self.use_zero_smem_epi):
+            tma_atom_c, tma_tensor_c = tma_atom_a, c
+        else:
+            tma_atom_c, tma_tensor_c = self._make_tma_atom_s2g(
+                c, self.epi_smem_layout_staged, self.epi_tile
+            )
 
         # Provide valid dummy tensors for unused optional args so @cute.kernel
         # always receives typed cute.Tensors.
@@ -686,43 +829,76 @@ class Prefill128x256Mxfp8Kernel:
         if cutlass.const_expr(sk_locks is None):
             sk_locks = alpha
 
-        @cute.struct
-        class SharedStorage:
-            mainloop_pipeline_array_ptr: cute.struct.MemRange[
-                cutlass.Int64, self.ab_stage * 2
-            ]
-            sA: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.a_dtype, cute.cosize(self.a_smem_layout_staged)
-                ],
-                self.buffer_align_bytes,
-            ]
-            sB: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.b_dtype, cute.cosize(self.b_smem_layout_staged)
-                ],
-                self.buffer_align_bytes,
-            ]
-            sSFA: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.sf_dtype, self.ab_stage * self.SFA_STAGE_STRIDE
-                ],
-                self.sf_align_bytes,
-            ]
-            sSFB: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.sf_dtype, self.ab_stage * self.SFB_STAGE_STRIDE
-                ],
-                self.sf_align_bytes,
-            ]
-            sC: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.c_dtype, cute.cosize(self.epi_smem_layout_staged)
-                ],
-                self.buffer_align_bytes,
-            ]
+        if cutlass.const_expr(self.use_zero_smem_epi):
+            @cute.struct
+            class SharedStorageNoSC:
+                mainloop_pipeline_array_ptr: cute.struct.MemRange[
+                    cutlass.Int64, self.ab_stage * 2
+                ]
+                sA: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.a_dtype, cute.cosize(self.a_smem_layout_staged)
+                    ],
+                    self.buffer_align_bytes,
+                ]
+                sB: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.b_dtype, cute.cosize(self.b_smem_layout_staged)
+                    ],
+                    self.buffer_align_bytes,
+                ]
+                sSFA: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.sf_dtype, self.ab_stage * self.SFA_STAGE_STRIDE
+                    ],
+                    self.sf_align_bytes,
+                ]
+                sSFB: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.sf_dtype, self.ab_stage * self.SFB_STAGE_STRIDE
+                    ],
+                    self.sf_align_bytes,
+                ]
 
-        self.shared_storage = SharedStorage
+            self.shared_storage = SharedStorageNoSC
+        else:
+            @cute.struct
+            class SharedStorage:
+                mainloop_pipeline_array_ptr: cute.struct.MemRange[
+                    cutlass.Int64, self.ab_stage * 2
+                ]
+                sA: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.a_dtype, cute.cosize(self.a_smem_layout_staged)
+                    ],
+                    self.buffer_align_bytes,
+                ]
+                sB: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.b_dtype, cute.cosize(self.b_smem_layout_staged)
+                    ],
+                    self.buffer_align_bytes,
+                ]
+                sSFA: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.sf_dtype, self.ab_stage * self.SFA_STAGE_STRIDE
+                    ],
+                    self.sf_align_bytes,
+                ]
+                sSFB: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.sf_dtype, self.ab_stage * self.SFB_STAGE_STRIDE
+                    ],
+                    self.sf_align_bytes,
+                ]
+                sC: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.c_dtype, cute.cosize(self.epi_smem_layout_staged)
+                    ],
+                    self.buffer_align_bytes,
+                ]
+
+            self.shared_storage = SharedStorage
 
         if cutlass.const_expr(self.use_v15):
             tiles_m = (Int32(c.shape[0]) + Int32(self.TILE_M - 1)) // Int32(self.TILE_M)
@@ -2205,6 +2381,400 @@ class Prefill128x256Mxfp8Kernel:
                     st_global_release_i32(lock_addr, turn_idx + Int32(1))
 
     @cute.jit
+    def _consumer_k_segment_grp32(
+        self,
+        k_len: Int32,
+        mainloop_pipeline,
+        mainloop_consumer_state,
+        tCsA_cv,
+        tCrA_1k_cv,
+        tCrA_1k,
+        tCsB_cv,
+        tCrB_4_cv,
+        tCrB_4,
+        tCsSFA_cv,
+        tCrSFA_1k_cv,
+        tCrSFA_1k,
+        tCsSFB_cv,
+        tCrSFB_4_cv,
+        tCrSFB_4,
+        smem_tiled_copy_A,
+        smem_tiled_copy_B,
+        smem_tiled_copy_SFA,
+        smem_tiled_copy_SFB,
+        mma_atom,
+        accumulators,
+    ):
+        """32-column contiguous per-warp N-group consumer K-loop (Wave 32.2 4B/4C).
+
+        Loads 4 consecutive N-tiles (32 contiguous cols = 2 x ldmatrix.x4, 8 regs)
+        and 4 SFB bytes (1 reg) per N-group, feeding ``num_m_tiles * 4`` MMAs so
+        every 4-lane warp-quad holds 32 contiguous output columns in registers.
+        """
+        num_ng = self.num_n_tiles // 4  # 4 for (4,2,1), 2 for (2,4,1)
+        for _k_tile in range(0, k_len, 1, unroll=1):
+            peek_full = mainloop_pipeline.consumer_try_wait(mainloop_consumer_state)
+            mainloop_pipeline.consumer_wait(mainloop_consumer_state, peek_full)
+            stage_c = mainloop_consumer_state.index
+            tCsA_p = tCsA_cv[None, None, None, stage_c]
+            tCsB_p = tCsB_cv[None, None, None, stage_c]
+            tCsSFA_p = tCsSFA_cv[None, None, None, stage_c]
+            tCsSFB_p = tCsSFB_cv[None, None, None, stage_c]
+
+            for _kb in cutlass.range_constexpr(self.num_k_blocks):
+                cute.copy(
+                    smem_tiled_copy_A,
+                    tCsA_p[None, None, _kb],
+                    tCrA_1k_cv[None, None, 0],
+                )
+                cute.copy(
+                    smem_tiled_copy_SFA,
+                    cute.filter_zeros(tCsSFA_p[None, None, _kb]),
+                    cute.filter_zeros(tCrSFA_1k_cv[None, None, 0]),
+                )
+                for _ng in cutlass.range_constexpr(num_ng):
+                    cute.copy(
+                        smem_tiled_copy_B,
+                        tCsB_p[None, _ng, _kb],
+                        tCrB_4_cv[None, 0, 0],
+                    )
+                    if cutlass.const_expr(self.atom_shape_241):
+                        sfb_src = tCsSFB_p[None, _ng, _kb]
+                    else:
+                        sfb_src = tCsSFB_p[None, (_ng % 2, _ng // 2), _kb]
+                    cute.copy(
+                        smem_tiled_copy_SFB,
+                        cute.filter_zeros(sfb_src),
+                        cute.filter_zeros(tCrSFB_4_cv[None, 0, 0]),
+                    )
+                    if cutlass.const_expr(
+                        _kb == self.num_k_blocks - 1 and _ng == num_ng - 1
+                    ):
+                        mainloop_pipeline.consumer_release(mainloop_consumer_state)
+                        mainloop_consumer_state.advance()
+                    for _mt in cutlass.range_constexpr(self.num_m_tiles):
+                        mma_atom.set(
+                            WarpField.SFA, tCrSFA_1k[None, _mt, 0].iterator
+                        )
+                        for _ig in cutlass.range_constexpr(4):
+                            _nt = _ng * 4 + _ig
+                            mma_atom.set(
+                                WarpField.SFB, tCrSFB_4[None, _ig, 0].iterator
+                            )
+                            cute.gemm(
+                                mma_atom,
+                                accumulators[None, _mt, _nt],
+                                tCrA_1k[None, _mt, 0],
+                                tCrB_4[None, _ig, 0],
+                                accumulators[None, _mt, _nt],
+                            )
+        return mainloop_consumer_state
+
+    @cute.jit
+    def _run_direct_stg_bf16_epilogue(
+        self,
+        tile_m: Int32,
+        tile_n: Int32,
+        tile_l: Int32,
+        tidx: Int32,
+        warp_idx: Int32,
+        alpha_value: Float32,
+        directC_mnl,
+        accumulators,
+    ):
+        """Wave 32.2 4B: Zero-SMEM warp-shuffle direct-STG BF16 epilogue.
+
+        Requires ``grp32`` MMA permutation: each 4-lane warp-quad holds 32
+        contiguous BF16 columns across 4 consecutive ``nt`` tiles. Two
+        butterfly shuffles (xor 1, xor 2) transpose the 4x4 bf16x2 matrix so
+        each lane writes 8 contiguous BF16s (16 B, 64 B/quad) via
+        ``st.global.cs.v4.u32`` (when ``c_bytes >= 64 MiB``) or
+        ``st.global.v4.u32`` with 0 sC SMEM and 0 CTA barriers.
+        """
+        lane = tidx & Int32(31)
+        gid = lane >> Int32(2)
+        tid = lane & Int32(3)
+        k1 = (tid & Int32(1)) != Int32(0)
+        k2 = (tid & Int32(2)) != Int32(0)
+        m_warps = self.atom_shape[0]
+        n_warps = self.atom_shape[1]
+        warp_m = warp_idx & Int32(m_warps - 1)
+        warp_n = warp_idx >> Int32(1 if m_warps == 2 else 2)
+        m_step = m_warps * 16  # 64 for (4,2,1), 32 for (2,4,1)
+        ng_col_stride = n_warps * 32  # 64 for (4,2,1), 128 for (2,4,1)
+        num_ng = self.num_n_tiles // 4
+
+        m_dim = Int32(directC_mnl.shape[0])
+        n_dim = Int32(directC_mnl.shape[1])
+        l_dim = Int32(directC_mnl.shape[2])
+        c_bytes = Int64(m_dim) * Int64(n_dim) * Int64(l_dim) * Int64(2)
+        evict_c = c_bytes >= Int64(_EVICT_C_THRESHOLD_BYTES)
+        n_aligned = isinstance(directC_mnl.shape[1], int) and (
+            directC_mnl.shape[1] % self.TILE_N == 0
+        )
+        l_elem_base = Int64(tile_l) * Int64(m_dim) * Int64(n_dim)
+
+        for _mt in cutlass.range_constexpr(self.num_m_tiles):
+            row0_base = (
+                tile_m * Int32(self.TILE_M)
+                + Int32(_mt * m_step)
+                + warp_m * Int32(16)
+                + gid
+            )
+            for _ng in cutlass.range_constexpr(num_ng):
+                col_base = (
+                    tile_n * Int32(self.TILE_N)
+                    + Int32(_ng * ng_col_stride)
+                    + warp_n * Int32(32)
+                    + tid * Int32(8)
+                )
+                col_ok = True if cutlass.const_expr(n_aligned) else (col_base < n_dim)
+                a0 = accumulators[None, _mt, _ng * 4 + 0]
+                a1 = accumulators[None, _mt, _ng * 4 + 1]
+                a2 = accumulators[None, _mt, _ng * 4 + 2]
+                a3 = accumulators[None, _mt, _ng * 4 + 3]
+                for _rh in cutlass.range_constexpr(2):
+                    e0 = _rh * 2
+                    e1 = e0 + 1
+                    if cutlass.const_expr(self.alpha_is_one):
+                        p0 = pack_f32x2_to_bfloat2(a0[e0], a0[e1])
+                        p1 = pack_f32x2_to_bfloat2(a1[e0], a1[e1])
+                        p2 = pack_f32x2_to_bfloat2(a2[e0], a2[e1])
+                        p3 = pack_f32x2_to_bfloat2(a3[e0], a3[e1])
+                    else:
+                        p0 = pack_f32x2_to_bfloat2(
+                            a0[e0] * alpha_value, a0[e1] * alpha_value
+                        )
+                        p1 = pack_f32x2_to_bfloat2(
+                            a1[e0] * alpha_value, a1[e1] * alpha_value
+                        )
+                        p2 = pack_f32x2_to_bfloat2(
+                            a2[e0] * alpha_value, a2[e1] * alpha_value
+                        )
+                        p3 = pack_f32x2_to_bfloat2(
+                            a3[e0] * alpha_value, a3[e1] * alpha_value
+                        )
+                    # Stage 1: 4x4 quad butterfly transpose (xor 1)
+                    t0 = p1
+                    t1 = p3
+                    if k1:
+                        t0 = p0
+                        t1 = p2
+                    q0 = cute.arch.shuffle_sync_bfly(t0, offset=1)
+                    q1 = cute.arch.shuffle_sync_bfly(t1, offset=1)
+                    u0 = p0
+                    u1 = q0
+                    u2 = p2
+                    u3 = q1
+                    if k1:
+                        u0 = q0
+                        u1 = p1
+                        u2 = q1
+                        u3 = p3
+                    # Stage 2: 4x4 quad butterfly transpose (xor 2)
+                    s0 = u2
+                    s1 = u3
+                    if k2:
+                        s0 = u0
+                        s1 = u1
+                    r0 = cute.arch.shuffle_sync_bfly(s0, offset=2)
+                    r1 = cute.arch.shuffle_sync_bfly(s1, offset=2)
+                    w0 = u0
+                    w1 = u1
+                    w2 = r0
+                    w3 = r1
+                    if k2:
+                        w0 = r0
+                        w1 = r1
+                        w2 = u2
+                        w3 = u3
+
+                    grow = row0_base + Int32(_rh * 8)
+                    if (grow < m_dim) and col_ok:
+                        ptr = get_ptr_as_int64(
+                            directC_mnl,
+                            l_elem_base + Int64(grow) * Int64(n_dim) + Int64(col_base),
+                        )
+                        if evict_c:
+                            st_global_cs_v4_u32(ptr, w0, w1, w2, w3)
+                        else:
+                            _st_global_v4_u32(ptr, w0, w1, w2, w3)
+
+    @cute.jit
+    def _run_reg_quant_epilogue(
+        self,
+        tile_m: Int32,
+        tile_n: Int32,
+        tile_l: Int32,
+        tidx: Int32,
+        warp_idx: Int32,
+        alpha_value: Float32,
+        directC_mnl,
+        accumulators,
+        quantC_values,
+        quantC_scale_rows,
+        quantC_scale_mma,
+    ):
+        """Wave 32.2 4C: Zero-SMEM register-only MXFP8 quant epilogue for quantize_c.
+
+        Uses ``grp32`` so each 4-lane warp-quad holds all 32 contiguous columns
+        of one MXFP8 block in registers: exact BF16 rounding -> 2 shfl_xor
+        absmax -> pow2_ceil_ue8m0 -> cvt_f32x4_to_e4m3x4 -> 2 shfl_xor + prmt
+        -> coalesced 32B/quad ``st.global.cs.v2.u32`` (0 sC SMEM, 0 barriers).
+        """
+        lane = tidx & Int32(31)
+        gid = lane >> Int32(2)
+        tid = lane & Int32(3)
+        k1 = (tid & Int32(1)) != Int32(0)
+        k2 = (tid & Int32(2)) != Int32(0)
+        m_warps = self.atom_shape[0]
+        n_warps = self.atom_shape[1]
+        warp_m = warp_idx & Int32(m_warps - 1)
+        warp_n = warp_idx >> Int32(1 if m_warps == 2 else 2)
+        m_step = m_warps * 16
+        ng_col_stride = n_warps * 32
+        num_ng = self.num_n_tiles // 4
+
+        m_dim = Int32(quantC_values.shape[0])
+        local_n = Int32(directC_mnl.shape[1])
+        total_n = Int32(quantC_values.shape[1])
+        local_quant_chunks = local_n // Int32(32)
+        total_quant_chunks = total_n // Int32(32)
+        quant_k_tiles = (total_quant_chunks + Int32(3)) // Int32(4)
+        n_aligned = isinstance(directC_mnl.shape[1], int) and (
+            directC_mnl.shape[1] % self.TILE_N == 0
+        )
+
+        for _mt in cutlass.range_constexpr(self.num_m_tiles):
+            row0_base = (
+                tile_m * Int32(self.TILE_M)
+                + Int32(_mt * m_step)
+                + warp_m * Int32(16)
+                + gid
+            )
+            for _ng in cutlass.range_constexpr(num_ng):
+                local_col_base = (
+                    tile_n * Int32(self.TILE_N)
+                    + Int32(_ng * ng_col_stride)
+                    + warp_n * Int32(32)
+                )
+                col_ok = (
+                    True
+                    if cutlass.const_expr(n_aligned)
+                    else (local_col_base < local_n)
+                )
+                global_chunk = (
+                    tile_l * local_quant_chunks + (local_col_base >> Int32(5))
+                )
+                global_col = global_chunk * Int32(32) + tid * Int32(8)
+                a0 = accumulators[None, _mt, _ng * 4 + 0]
+                a1 = accumulators[None, _mt, _ng * 4 + 1]
+                a2 = accumulators[None, _mt, _ng * 4 + 2]
+                a3 = accumulators[None, _mt, _ng * 4 + 3]
+
+                for _rh in cutlass.range_constexpr(2):
+                    e0 = _rh * 2
+                    e1 = e0 + 1
+                    if cutlass.const_expr(self.alpha_is_one):
+                        qw0 = pack_f32x2_to_bfloat2(a0[e0], a0[e1])
+                        qw1 = pack_f32x2_to_bfloat2(a1[e0], a1[e1])
+                        qw2 = pack_f32x2_to_bfloat2(a2[e0], a2[e1])
+                        qw3 = pack_f32x2_to_bfloat2(a3[e0], a3[e1])
+                    else:
+                        qw0 = pack_f32x2_to_bfloat2(
+                            a0[e0] * alpha_value, a0[e1] * alpha_value
+                        )
+                        qw1 = pack_f32x2_to_bfloat2(
+                            a1[e0] * alpha_value, a1[e1] * alpha_value
+                        )
+                        qw2 = pack_f32x2_to_bfloat2(
+                            a2[e0] * alpha_value, a2[e1] * alpha_value
+                        )
+                        qw3 = pack_f32x2_to_bfloat2(
+                            a3[e0] * alpha_value, a3[e1] * alpha_value
+                        )
+                    qmax = bfloat2_hmax_to_f32(
+                        bfloat2_hmax2(
+                            bfloat2_hmax2(bfloat2_habs2(qw0), bfloat2_habs2(qw1)),
+                            bfloat2_hmax2(bfloat2_habs2(qw2), bfloat2_habs2(qw3)),
+                        )
+                    )
+                    qmax = fmax_f32(
+                        qmax, cute.arch.shuffle_sync_bfly(qmax, offset=1)
+                    )
+                    qmax = fmax_f32(
+                        qmax, cute.arch.shuffle_sync_bfly(qmax, offset=2)
+                    )
+                    _, sf_byte = pow2_ceil_ue8m0(
+                        qmax * Float32(1.0 / FLOAT8_E4M3_MAX)
+                    )
+                    if qmax == Float32(0.0):
+                        sf_byte = Uint32(127)
+                    inv_sf = ue8m0_to_output_scale(sf_byte)
+
+                    s0, s1 = bfloat2_to_float2_scaled(qw0, inv_sf)
+                    s2, s3 = bfloat2_to_float2_scaled(qw1, inv_sf)
+                    s4, s5 = bfloat2_to_float2_scaled(qw2, inv_sf)
+                    s6, s7 = bfloat2_to_float2_scaled(qw3, inv_sf)
+                    e_lo = cvt_f32x4_to_e4m3x4(s0, s1, s2, s3)
+                    e_hi = cvt_f32x4_to_e4m3x4(s4, s5, s6, s7)
+
+                    # Warp-quad transpose of 32 E4M3 bytes -> 8 contiguous bytes/lane
+                    p_lo = cute.arch.shuffle_sync_bfly(e_lo, offset=1)
+                    p_hi = cute.arch.shuffle_sync_bfly(e_hi, offset=1)
+                    m_lo = byte_perm(e_lo, p_lo, Int32(0x5410))
+                    m_hi = byte_perm(e_hi, p_hi, Int32(0x5410))
+                    if k1:
+                        m_lo = byte_perm(p_lo, e_lo, Int32(0x7632))
+                        m_hi = byte_perm(p_hi, e_hi, Int32(0x7632))
+                    s_swap = m_hi
+                    if k2:
+                        s_swap = m_lo
+                    r_swap = cute.arch.shuffle_sync_bfly(s_swap, offset=2)
+                    v0 = m_lo
+                    v1 = r_swap
+                    if k2:
+                        v0 = r_swap
+                        v1 = m_hi
+
+                    grow = row0_base + Int32(_rh * 8)
+                    row_ok = grow < m_dim
+                    if row_ok and col_ok:
+                        _st_global_cs_v2_u32(
+                            get_ptr_as_int64(
+                                quantC_values,
+                                Int64(grow) * Int64(total_n) + Int64(global_col),
+                            ),
+                            v0,
+                            v1,
+                        )
+                    if (tid == Int32(0)) and col_ok:
+                        sb_u8 = Uint8(sf_byte & Uint32(0xFF))
+                        if cutlass.const_expr(self.quantize_c_write_scale_rows):
+                            if row_ok:
+                                st_global_u8(
+                                    get_ptr_as_int64(
+                                        quantC_scale_rows,
+                                        Int64(grow) * Int64(total_quant_chunks)
+                                        + Int64(global_chunk),
+                                    ),
+                                    sb_u8,
+                                )
+                        mma_sb = Uint8(127)
+                        if row_ok:
+                            mma_sb = sb_u8
+                        mma_off = (
+                            Int64(grow >> Int32(7)) * Int64(quant_k_tiles * Int32(512))
+                            + Int64(global_chunk >> Int32(2)) * Int64(512)
+                            + Int64(grow & Int32(31)) * Int64(16)
+                            + Int64((grow >> Int32(5)) & Int32(3)) * Int64(4)
+                            + Int64(global_chunk & Int32(3))
+                        )
+                        st_global_u8(
+                            get_ptr_as_int64(quantC_scale_mma, mma_off), mma_sb
+                        )
+
+    @cute.jit
     def _run_epilogue_tile(
         self,
         tile_m: Int32,
@@ -2776,7 +3346,7 @@ class Prefill128x256Mxfp8Kernel:
         if warp_idx == Int32(0):
             cpasync.prefetch_descriptor(tma_atom_a)
             cpasync.prefetch_descriptor(tma_atom_b)
-            if cutlass.const_expr(not self.quantize_c):
+            if cutlass.const_expr(not self.quantize_c and not self.use_zero_smem_epi):
                 cpasync.prefetch_descriptor(tma_atom_c)
 
         a_smem_layout = cute.slice_(a_smem_layout_staged, (None, None, 0))
@@ -2816,15 +3386,23 @@ class Prefill128x256Mxfp8Kernel:
         )
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
-        sC = storage.sC.get_tensor(
-            epi_smem_layout_staged.outer, swizzle=epi_smem_layout_staged.inner
-        )
+        if cutlass.const_expr(not self.use_zero_smem_epi):
+            sC = storage.sC.get_tensor(
+                epi_smem_layout_staged.outer, swizzle=epi_smem_layout_staged.inner
+            )
+        else:
+            sC = None
         ssfa_base_addr = shared_ptr_to_u32(storage.sSFA.data_ptr())
         ssfb_base_addr = shared_ptr_to_u32(storage.sSFB.data_ptr())
 
         gA_mkl = cute.local_tile(mA_mkl, (self.TILE_M, self.TILE_K), (None, None, None))
         gB_nkl = cute.local_tile(mB_nkl, (self.TILE_N, self.TILE_K), (None, None, None))
-        gC_mnl = cute.local_tile(mC_mnl, (self.TILE_M, self.TILE_N), (None, None, None))
+        if cutlass.const_expr(not self.use_zero_smem_epi):
+            gC_mnl = cute.local_tile(
+                mC_mnl, (self.TILE_M, self.TILE_N), (None, None, None)
+            )
+        else:
+            gC_mnl = None
 
         thr_mma = tiled_mma.get_slice(tidx)
 
@@ -2856,21 +3434,36 @@ class Prefill128x256Mxfp8Kernel:
             self.a_dtype,
         )
         tCrB_full_template = tiled_mma.make_fragment_B(tCsB[None, None, None, 0])
-        b_slots = 2 if self.b_pingpong else 1
-        tCrB_pp = cute.make_rmem_tensor(
-            cute.make_layout(
-                (tCrB_full_template.shape[0], (2, b_slots), 1),
-                stride=(
-                    tCrB_full_template.stride[0],
-                    (
+        if cutlass.const_expr(self.use_grp32):
+            tCrB_pp = cute.make_rmem_tensor(
+                cute.make_layout(
+                    (tCrB_full_template.shape[0], 4, 1),
+                    stride=(
+                        tCrB_full_template.stride[0],
                         cute.size(tCrB_full_template.shape[0]),
-                        cute.size(tCrB_full_template.shape[0]) * 2 if b_slots > 1 else 0,
+                        0,
                     ),
-                    0,
                 ),
-            ),
-            self.b_dtype,
-        )
+                self.b_dtype,
+            )
+        else:
+            b_slots = 2 if self.b_pingpong else 1
+            tCrB_pp = cute.make_rmem_tensor(
+                cute.make_layout(
+                    (tCrB_full_template.shape[0], (2, b_slots), 1),
+                    stride=(
+                        tCrB_full_template.stride[0],
+                        (
+                            cute.size(tCrB_full_template.shape[0]),
+                            cute.size(tCrB_full_template.shape[0]) * 2
+                            if b_slots > 1
+                            else 0,
+                        ),
+                        0,
+                    ),
+                ),
+                self.b_dtype,
+            )
 
         tCrSFA_full = sm120_utils.partition_fragment_SFA(
             sSFA[None, None, 0], thr_mma, tidx
@@ -2885,13 +3478,23 @@ class Prefill128x256Mxfp8Kernel:
         tCrSFB_full = sm120_utils.partition_fragment_SFB(
             sSFB[None, None, 0], thr_mma, tidx
         )
-        tCrSFB_pp = cute.make_rmem_tensor(
-            cute.make_layout(
-                (tCrSFB_full.shape[0], (2, b_slots), 1),
-                stride=(tCrSFB_full.stride[0], (1, 2 if b_slots > 1 else 0), 0),
-            ),
-            self.sf_dtype,
-        )
+        if cutlass.const_expr(self.use_grp32):
+            tCrSFB_pp = cute.make_rmem_tensor(
+                cute.make_layout(
+                    (tCrSFB_full.shape[0], 4, 1),
+                    stride=(tCrSFB_full.stride[0], 1, 0),
+                ),
+                self.sf_dtype,
+            )
+        else:
+            b_slots = 2 if self.b_pingpong else 1
+            tCrSFB_pp = cute.make_rmem_tensor(
+                cute.make_layout(
+                    (tCrSFB_full.shape[0], (2, b_slots), 1),
+                    stride=(tCrSFB_full.stride[0], (1, 2 if b_slots > 1 else 0), 0),
+                ),
+                self.sf_dtype,
+            )
 
         acc_shape = thr_mma.partition_shape_C((self.TILE_M, self.TILE_N))
         accumulators = cute.make_rmem_tensor(acc_shape, self.acc_dtype)
@@ -2911,7 +3514,7 @@ class Prefill128x256Mxfp8Kernel:
         total_tiles = tiles_m * tiles_n * tiles_l
         rem_tiles = Int32(0)
         dp_tiles = total_tiles
-        if cutlass.const_expr(self.use_streamk):
+        if cutlass.const_expr(self.use_streamk_codegen):
             if sk_active > Int32(0):
                 rem_tiles = sk_active
                 dp_tiles = total_tiles - rem_tiles
@@ -2921,7 +3524,7 @@ class Prefill128x256Mxfp8Kernel:
         sk_base = Int32(0)
         sk_extra = Int32(0)
         sk_big_units = Int32(0)
-        if cutlass.const_expr(self.use_streamk):
+        if cutlass.const_expr(self.use_streamk_codegen):
             if sk_active > Int32(0):
                 total_sk_units = rem_tiles * k_pair_cnt
                 sk_base = total_sk_units // grid_x
@@ -2990,32 +3593,38 @@ class Prefill128x256Mxfp8Kernel:
             tCrSFB_pp_cv = thr_copy_SFB.retile(tCrSFB_pp)
 
             # Epilogue copy setup (hoisted outside persistent tile loop)
-            copy_atom_r2s = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), self.c_dtype
-            )
-            copy_atom_C = cute.make_copy_atom(
-                cute.nvgpu.warp.StMatrix8x8x16bOp(self.c_layout.is_m_major_c(), 2),
-                self.c_dtype,
-            )
-            tiled_copy_C_Atom = cute.make_tiled_copy_C_atom(copy_atom_C, tiled_mma)
-            tiled_copy_r2s = cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_C_Atom)
-            thr_copy_r2s = tiled_copy_r2s.get_slice(tidx)
-            tRS_sD = thr_copy_r2s.partition_D(sC)
-            tRS_rAcc = tiled_copy_r2s.retile(accumulators)
-            rD_shape = cute.shape(thr_copy_r2s.partition_S(sC))
-            tRS_rD_layout = cute.make_layout(rD_shape[:3])
-            sepi_for_tma = cute.group_modes(sC, 0, 2)
-
             tma_store_pipeline = None
-            if cutlass.const_expr(not self.quantize_c):
-                tma_store_producer_group = pipeline.CooperativeGroup(
-                    pipeline.Agent.Thread,
-                    self.num_mma_warps * self.num_threads_per_warp,
+            tiled_copy_r2s = None
+            tRS_sD = None
+            tRS_rAcc = None
+            tRS_rD_layout = None
+            sepi_for_tma = None
+            if cutlass.const_expr(not self.use_zero_smem_epi):
+                copy_atom_r2s = cute.make_copy_atom(
+                    cute.nvgpu.CopyUniversalOp(), self.c_dtype
                 )
-                tma_store_pipeline = pipeline.PipelineTmaStore.create(
-                    num_stages=self.epi_stage,
-                    producer_group=tma_store_producer_group,
+                copy_atom_C = cute.make_copy_atom(
+                    cute.nvgpu.warp.StMatrix8x8x16bOp(self.c_layout.is_m_major_c(), 2),
+                    self.c_dtype,
                 )
+                tiled_copy_C_Atom = cute.make_tiled_copy_C_atom(copy_atom_C, tiled_mma)
+                tiled_copy_r2s = cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_C_Atom)
+                thr_copy_r2s = tiled_copy_r2s.get_slice(tidx)
+                tRS_sD = thr_copy_r2s.partition_D(sC)
+                tRS_rAcc = tiled_copy_r2s.retile(accumulators)
+                rD_shape = cute.shape(thr_copy_r2s.partition_S(sC))
+                tRS_rD_layout = cute.make_layout(rD_shape[:3])
+                sepi_for_tma = cute.group_modes(sC, 0, 2)
+
+                if cutlass.const_expr(not self.quantize_c):
+                    tma_store_producer_group = pipeline.CooperativeGroup(
+                        pipeline.Agent.Thread,
+                        self.num_mma_warps * self.num_threads_per_warp,
+                    )
+                    tma_store_pipeline = pipeline.PipelineTmaStore.create(
+                        num_stages=self.epi_stage,
+                        producer_group=tma_store_producer_group,
+                    )
 
             # Unified DP + Tail-Wave Stream-K consumer loop (single K-loop + single
             # epilogue body keeps 288t register usage strictly <= 168 with 0 B stack).
@@ -3058,7 +3667,31 @@ class Prefill128x256Mxfp8Kernel:
                     work_sk_end = seg_u_start
 
                 accumulators.fill(0.0)
-                if cutlass.const_expr(self.atom_shape_241):
+                if cutlass.const_expr(self.use_grp32):
+                    mainloop_consumer_state = self._consumer_k_segment_grp32(
+                        k_len,
+                        mainloop_pipeline,
+                        mainloop_consumer_state,
+                        tCsA_cv,
+                        tCrA_1k_cv,
+                        tCrA_1k,
+                        tCsB_cv,
+                        tCrB_pp_cv,
+                        tCrB_pp,
+                        tCsSFA_cv,
+                        tCrSFA_1k_cv,
+                        tCrSFA_1k,
+                        tCsSFB_cv,
+                        tCrSFB_pp_cv,
+                        tCrSFB_pp,
+                        smem_tiled_copy_A,
+                        smem_tiled_copy_B,
+                        smem_tiled_copy_SFA,
+                        smem_tiled_copy_SFB,
+                        mma_atom,
+                        accumulators,
+                    )
+                elif cutlass.const_expr(self.atom_shape_241):
                     mainloop_consumer_state = self._consumer_k_segment_v2(
                         k_len,
                         mainloop_pipeline,
@@ -3108,7 +3741,7 @@ class Prefill128x256Mxfp8Kernel:
                     )
 
                 run_epilogue = cutlass.Boolean(True)
-                if cutlass.const_expr(self.use_streamk):
+                if cutlass.const_expr(self.use_streamk_codegen):
                     if is_sk_seg:
                         if not (is_first and is_last):
                             tile_u_start_r = sk_slot_r * k_pair_cnt
@@ -3136,32 +3769,58 @@ class Prefill128x256Mxfp8Kernel:
                     tile_m, tile_n, tile_l = _decode_strip_tile(
                         linear_idx, tiles_m, tiles_n, group_n
                     )
-                    self._run_epilogue_tile(
-                        tile_m,
-                        tile_n,
-                        tile_l,
-                        tidx,
-                        warp_idx,
-                        alpha_value,
-                        gC_mnl,
-                        directC_mnl,
-                        sC,
-                        shared_ptr_to_u32(sC.iterator),
-                        epi_smem_layout_staged,
-                        tma_atom_c,
-                        sepi_for_tma,
-                        tma_store_pipeline,
-                        tiled_copy_r2s,
-                        tRS_rAcc,
-                        tRS_rD_layout,
-                        tRS_sD,
-                        quantC_values,
-                        quantC_scale_rows,
-                        quantC_scale_mma,
-                    )
+                    if cutlass.const_expr(self.direct_stg):
+                        self._run_direct_stg_bf16_epilogue(
+                            tile_m,
+                            tile_n,
+                            tile_l,
+                            tidx,
+                            warp_idx,
+                            alpha_value,
+                            directC_mnl,
+                            accumulators,
+                        )
+                    elif cutlass.const_expr(self.reg_quant_epi):
+                        self._run_reg_quant_epilogue(
+                            tile_m,
+                            tile_n,
+                            tile_l,
+                            tidx,
+                            warp_idx,
+                            alpha_value,
+                            directC_mnl,
+                            accumulators,
+                            quantC_values,
+                            quantC_scale_rows,
+                            quantC_scale_mma,
+                        )
+                    else:
+                        self._run_epilogue_tile(
+                            tile_m,
+                            tile_n,
+                            tile_l,
+                            tidx,
+                            warp_idx,
+                            alpha_value,
+                            gC_mnl,
+                            directC_mnl,
+                            sC,
+                            shared_ptr_to_u32(sC.iterator),
+                            epi_smem_layout_staged,
+                            tma_atom_c,
+                            sepi_for_tma,
+                            tma_store_pipeline,
+                            tiled_copy_r2s,
+                            tRS_rAcc,
+                            tRS_rD_layout,
+                            tRS_sD,
+                            quantC_values,
+                            quantC_scale_rows,
+                            quantC_scale_mma,
+                        )
 
             # Hoisted outside tile loop so next tile TMA loads overlap prior tile TMA store!
-            if cutlass.const_expr(not self.quantize_c):
+            if cutlass.const_expr(not self.quantize_c and not self.use_zero_smem_epi):
                 tma_store_pipeline.producer_tail()
 
         elif warp_idx == Int32(self.tma_load_warp_id):
@@ -3220,7 +3879,7 @@ class Prefill128x256Mxfp8Kernel:
                 linear_idx = linear_idx + grid_x
 
             # Phase 2: Partial tail-wave Stream-K segments (reverse order matching consumer!)
-            if cutlass.const_expr(self.use_streamk):
+            if cutlass.const_expr(self.use_streamk_codegen):
                 cur_u_end = u_end
                 while cur_u_end > u_start:
                     sk_slot = (cur_u_end - Int32(1)) // k_pair_cnt
@@ -3276,6 +3935,8 @@ class Prefill128x256Mxfp8Kernel:
 
             mainloop_pipeline.producer_tail(mainloop_producer_state)
         return
+
+
 
     # -----------------------------------------------------------------------
     # Legacy v1 kernel (preserved for clean A/B benchmarking via env toggle)
@@ -3354,15 +4015,23 @@ class Prefill128x256Mxfp8Kernel:
         )
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
-        sC = storage.sC.get_tensor(
-            epi_smem_layout_staged.outer, swizzle=epi_smem_layout_staged.inner
-        )
+        if cutlass.const_expr(not self.use_zero_smem_epi):
+            sC = storage.sC.get_tensor(
+                epi_smem_layout_staged.outer, swizzle=epi_smem_layout_staged.inner
+            )
+        else:
+            sC = None
         ssfa_base_addr = shared_ptr_to_u32(storage.sSFA.data_ptr())
         ssfb_base_addr = shared_ptr_to_u32(storage.sSFB.data_ptr())
 
         gA_mkl = cute.local_tile(mA_mkl, (self.TILE_M, self.TILE_K), (None, None, None))
         gB_nkl = cute.local_tile(mB_nkl, (self.TILE_N, self.TILE_K), (None, None, None))
-        gC_mnl = cute.local_tile(mC_mnl, (self.TILE_M, self.TILE_N), (None, None, None))
+        if cutlass.const_expr(not self.use_zero_smem_epi):
+            gC_mnl = cute.local_tile(
+                mC_mnl, (self.TILE_M, self.TILE_N), (None, None, None)
+            )
+        else:
+            gC_mnl = None
 
         thr_mma = tiled_mma.get_slice(tidx)
 
@@ -3808,6 +4477,8 @@ class Prefill128x256Mxfp8Kernel:
 
             mainloop_pipeline.producer_tail(mainloop_producer_state)
         return
+
+
 
 
 class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
@@ -4432,6 +5103,188 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                                 )
 
     @cute.jit
+    def _run_swiglu_reg_quant_epilogue(
+        self,
+        tile_m: Int32,
+        n_pair: Int32,
+        tidx: Int32,
+        warp_idx: Int32,
+        alpha_value: Float32,
+        accumulators,
+        quantC_values,
+        quantC_scale_rows,
+        quantC_scale_mma,
+    ):
+        """Wave 32.2 4C: Zero-SMEM register-only SwiGLU + MXFP8 quant epilogue.
+
+        Pairs ``gate`` (cols 0..127) with ``up`` (cols 128..255) directly in
+        registers on the exact same thread under ``grp32``: exact BF16-rounded
+        SwiGLU -> 2 shfl_xor absmax -> pow2_ceil_ue8m0 -> cvt_f32x4_to_e4m3x4
+        -> 2 shfl_xor + prmt -> coalesced 32B/quad ``st.global.cs.v2.u32``
+        with 0 sC SMEM, 0 stmatrix, and 0 CTA barriers.
+        """
+        lane = tidx & Int32(31)
+        gid = lane >> Int32(2)
+        tid = lane & Int32(3)
+        k1 = (tid & Int32(1)) != Int32(0)
+        k2 = (tid & Int32(2)) != Int32(0)
+        m_warps = self.atom_shape[0]
+        n_warps = self.atom_shape[1]
+        warp_m = warp_idx & Int32(m_warps - 1)
+        warp_n = warp_idx >> Int32(1 if m_warps == 2 else 2)
+        m_step = m_warps * 16
+        ng_col_stride = n_warps * 32  # 64 for (4,2,1), 128 for (2,4,1)
+        num_ng_half = self.num_n_tiles // 8  # 2 for (4,2,1), 1 for (2,4,1)
+
+        m_dim = Int32(quantC_values.shape[0])
+        total_n = Int32(quantC_values.shape[1])
+        total_quant_chunks = total_n // Int32(32)
+        quant_k_tiles = total_quant_chunks // Int32(4)
+
+        for _mt in cutlass.range_constexpr(self.num_m_tiles):
+            row0_base = (
+                tile_m * Int32(self.TILE_M)
+                + Int32(_mt * m_step)
+                + warp_m * Int32(16)
+                + gid
+            )
+            for _ng in cutlass.range_constexpr(num_ng_half):
+                col_in_128 = Int32(_ng * ng_col_stride) + warp_n * Int32(32)
+                global_chunk = n_pair * Int32(4) + (col_in_128 >> Int32(5))
+                global_col = global_chunk * Int32(32) + tid * Int32(8)
+                ng_up = _ng + num_ng_half
+                g0 = accumulators[None, _mt, _ng * 4 + 0]
+                g1 = accumulators[None, _mt, _ng * 4 + 1]
+                g2 = accumulators[None, _mt, _ng * 4 + 2]
+                g3 = accumulators[None, _mt, _ng * 4 + 3]
+                u0 = accumulators[None, _mt, ng_up * 4 + 0]
+                u1 = accumulators[None, _mt, ng_up * 4 + 1]
+                u2 = accumulators[None, _mt, ng_up * 4 + 2]
+                u3 = accumulators[None, _mt, ng_up * 4 + 3]
+
+                for _rh in cutlass.range_constexpr(2):
+                    e0 = _rh * 2
+                    e1 = e0 + 1
+                    if cutlass.const_expr(self.alpha_is_one):
+                        y0 = self._swiglu_exact_bf16(g0[e0], u0[e0])
+                        y1 = self._swiglu_exact_bf16(g0[e1], u0[e1])
+                        y2 = self._swiglu_exact_bf16(g1[e0], u1[e0])
+                        y3 = self._swiglu_exact_bf16(g1[e1], u1[e1])
+                        y4 = self._swiglu_exact_bf16(g2[e0], u2[e0])
+                        y5 = self._swiglu_exact_bf16(g2[e1], u2[e1])
+                        y6 = self._swiglu_exact_bf16(g3[e0], u3[e0])
+                        y7 = self._swiglu_exact_bf16(g3[e1], u3[e1])
+                    else:
+                        y0 = self._swiglu_exact_bf16(
+                            g0[e0] * alpha_value, u0[e0] * alpha_value
+                        )
+                        y1 = self._swiglu_exact_bf16(
+                            g0[e1] * alpha_value, u0[e1] * alpha_value
+                        )
+                        y2 = self._swiglu_exact_bf16(
+                            g1[e0] * alpha_value, u1[e0] * alpha_value
+                        )
+                        y3 = self._swiglu_exact_bf16(
+                            g1[e1] * alpha_value, u1[e1] * alpha_value
+                        )
+                        y4 = self._swiglu_exact_bf16(
+                            g2[e0] * alpha_value, u2[e0] * alpha_value
+                        )
+                        y5 = self._swiglu_exact_bf16(
+                            g2[e1] * alpha_value, u2[e1] * alpha_value
+                        )
+                        y6 = self._swiglu_exact_bf16(
+                            g3[e0] * alpha_value, u3[e0] * alpha_value
+                        )
+                        y7 = self._swiglu_exact_bf16(
+                            g3[e1] * alpha_value, u3[e1] * alpha_value
+                        )
+                    qw0 = pack_f32x2_to_bfloat2(y0, y1)
+                    qw1 = pack_f32x2_to_bfloat2(y2, y3)
+                    qw2 = pack_f32x2_to_bfloat2(y4, y5)
+                    qw3 = pack_f32x2_to_bfloat2(y6, y7)
+
+                    qmax = bfloat2_hmax_to_f32(
+                        bfloat2_hmax2(
+                            bfloat2_hmax2(bfloat2_habs2(qw0), bfloat2_habs2(qw1)),
+                            bfloat2_hmax2(bfloat2_habs2(qw2), bfloat2_habs2(qw3)),
+                        )
+                    )
+                    qmax = fmax_f32(
+                        qmax, cute.arch.shuffle_sync_bfly(qmax, offset=1)
+                    )
+                    qmax = fmax_f32(
+                        qmax, cute.arch.shuffle_sync_bfly(qmax, offset=2)
+                    )
+                    _, sf_byte = pow2_ceil_ue8m0(
+                        qmax * Float32(1.0 / FLOAT8_E4M3_MAX)
+                    )
+                    if qmax == Float32(0.0):
+                        sf_byte = Uint32(127)
+                    inv_sf = ue8m0_to_output_scale(sf_byte)
+
+                    s0, s1 = bfloat2_to_float2_scaled(qw0, inv_sf)
+                    s2, s3 = bfloat2_to_float2_scaled(qw1, inv_sf)
+                    s4, s5 = bfloat2_to_float2_scaled(qw2, inv_sf)
+                    s6, s7 = bfloat2_to_float2_scaled(qw3, inv_sf)
+                    e_lo = cvt_f32x4_to_e4m3x4(s0, s1, s2, s3)
+                    e_hi = cvt_f32x4_to_e4m3x4(s4, s5, s6, s7)
+
+                    p_lo = cute.arch.shuffle_sync_bfly(e_lo, offset=1)
+                    p_hi = cute.arch.shuffle_sync_bfly(e_hi, offset=1)
+                    m_lo = byte_perm(e_lo, p_lo, Int32(0x5410))
+                    m_hi = byte_perm(e_hi, p_hi, Int32(0x5410))
+                    if k1:
+                        m_lo = byte_perm(p_lo, e_lo, Int32(0x7632))
+                        m_hi = byte_perm(p_hi, e_hi, Int32(0x7632))
+                    s_swap = m_hi
+                    if k2:
+                        s_swap = m_lo
+                    r_swap = cute.arch.shuffle_sync_bfly(s_swap, offset=2)
+                    v0 = m_lo
+                    v1 = r_swap
+                    if k2:
+                        v0 = r_swap
+                        v1 = m_hi
+
+                    grow = row0_base + Int32(_rh * 8)
+                    row_ok = grow < m_dim
+                    if row_ok:
+                        _st_global_cs_v2_u32(
+                            get_ptr_as_int64(
+                                quantC_values,
+                                Int64(grow) * Int64(total_n) + Int64(global_col),
+                            ),
+                            v0,
+                            v1,
+                        )
+                    if tid == Int32(0):
+                        sb_u8 = Uint8(sf_byte & Uint32(0xFF))
+                        if cutlass.const_expr(self.quantize_c_write_scale_rows):
+                            if row_ok:
+                                st_global_u8(
+                                    get_ptr_as_int64(
+                                        quantC_scale_rows,
+                                        Int64(grow) * Int64(total_quant_chunks)
+                                        + Int64(global_chunk),
+                                    ),
+                                    sb_u8,
+                                )
+                        mma_sb = Uint8(127)
+                        if row_ok:
+                            mma_sb = sb_u8
+                        mma_off = (
+                            Int64(grow >> Int32(7)) * Int64(quant_k_tiles * Int32(512))
+                            + Int64(n_pair) * Int64(512)
+                            + Int64(grow & Int32(31)) * Int64(16)
+                            + Int64((grow >> Int32(5)) & Int32(3)) * Int64(4)
+                            + Int64(global_chunk & Int32(3))
+                        )
+                        st_global_u8(
+                            get_ptr_as_int64(quantC_scale_mma, mma_off), mma_sb
+                        )
+
+    @cute.jit
     def __call__(
         self,
         a: cute.Tensor,
@@ -4457,6 +5310,10 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         self.b_layout = utils.LayoutEnum.from_tensor(b)
         self.c_layout = utils.LayoutEnum.ROW_MAJOR
 
+        self.reg_quant_epi = bool(self.reg_quant_epi_req)
+        self.use_grp32 = self.reg_quant_epi
+        self.use_zero_smem_epi = self.reg_quant_epi
+
         self._setup_attributes()
 
         # Dual 128-col TMA-B layout (half of sB's 256 rows -> exact same K_SW64 layout!).
@@ -4480,43 +5337,76 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
             b, b_half_smem_layout_staged, (128, self.TILE_K)
         )
 
-        @cute.struct
-        class SharedStorage:
-            mainloop_pipeline_array_ptr: cute.struct.MemRange[
-                cutlass.Int64, self.ab_stage * 2
-            ]
-            sA: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.a_dtype, cute.cosize(self.a_smem_layout_staged)
-                ],
-                self.buffer_align_bytes,
-            ]
-            sB: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.b_dtype, cute.cosize(self.b_smem_layout_staged)
-                ],
-                self.buffer_align_bytes,
-            ]
-            sSFA: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.sf_dtype, self.ab_stage * self.SFA_STAGE_STRIDE
-                ],
-                self.sf_align_bytes,
-            ]
-            sSFB: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.sf_dtype, self.ab_stage * self.SFB_STAGE_STRIDE
-                ],
-                self.sf_align_bytes,
-            ]
-            sC: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.c_dtype, cute.cosize(self.epi_smem_layout_staged)
-                ],
-                self.buffer_align_bytes,
-            ]
+        if cutlass.const_expr(self.use_zero_smem_epi):
+            @cute.struct
+            class SharedStorageNoSC:
+                mainloop_pipeline_array_ptr: cute.struct.MemRange[
+                    cutlass.Int64, self.ab_stage * 2
+                ]
+                sA: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.a_dtype, cute.cosize(self.a_smem_layout_staged)
+                    ],
+                    self.buffer_align_bytes,
+                ]
+                sB: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.b_dtype, cute.cosize(self.b_smem_layout_staged)
+                    ],
+                    self.buffer_align_bytes,
+                ]
+                sSFA: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.sf_dtype, self.ab_stage * self.SFA_STAGE_STRIDE
+                    ],
+                    self.sf_align_bytes,
+                ]
+                sSFB: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.sf_dtype, self.ab_stage * self.SFB_STAGE_STRIDE
+                    ],
+                    self.sf_align_bytes,
+                ]
 
-        self.shared_storage = SharedStorage
+            self.shared_storage = SharedStorageNoSC
+        else:
+            @cute.struct
+            class SharedStorage:
+                mainloop_pipeline_array_ptr: cute.struct.MemRange[
+                    cutlass.Int64, self.ab_stage * 2
+                ]
+                sA: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.a_dtype, cute.cosize(self.a_smem_layout_staged)
+                    ],
+                    self.buffer_align_bytes,
+                ]
+                sB: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.b_dtype, cute.cosize(self.b_smem_layout_staged)
+                    ],
+                    self.buffer_align_bytes,
+                ]
+                sSFA: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.sf_dtype, self.ab_stage * self.SFA_STAGE_STRIDE
+                    ],
+                    self.sf_align_bytes,
+                ]
+                sSFB: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.sf_dtype, self.ab_stage * self.SFB_STAGE_STRIDE
+                    ],
+                    self.sf_align_bytes,
+                ]
+                sC: cute.struct.Align[
+                    cute.struct.MemRange[
+                        self.c_dtype, cute.cosize(self.epi_smem_layout_staged)
+                    ],
+                    self.buffer_align_bytes,
+                ]
+
+            self.shared_storage = SharedStorage
 
         n_half_const = b.shape[0] // 2
         tiles_n_const = n_half_const // 128
@@ -4664,9 +5554,12 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         sB_up = cute.local_tile(sB, (128, self.TILE_K), (1, 0, None))
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
-        sC = storage.sC.get_tensor(
-            epi_smem_layout_staged.outer, swizzle=epi_smem_layout_staged.inner
-        )
+        if cutlass.const_expr(not self.use_zero_smem_epi):
+            sC = storage.sC.get_tensor(
+                epi_smem_layout_staged.outer, swizzle=epi_smem_layout_staged.inner
+            )
+        else:
+            sC = None
         ssfa_base_addr = shared_ptr_to_u32(storage.sSFA.data_ptr())
         ssfb_base_addr = shared_ptr_to_u32(storage.sSFB.data_ptr())
 
@@ -4710,21 +5603,36 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
             self.a_dtype,
         )
         tCrB_full_template = tiled_mma.make_fragment_B(tCsB[None, None, None, 0])
-        b_slots = 2 if self.b_pingpong else 1
-        tCrB_pp = cute.make_rmem_tensor(
-            cute.make_layout(
-                (tCrB_full_template.shape[0], (2, b_slots), 1),
-                stride=(
-                    tCrB_full_template.stride[0],
-                    (
+        if cutlass.const_expr(self.use_grp32):
+            tCrB_pp = cute.make_rmem_tensor(
+                cute.make_layout(
+                    (tCrB_full_template.shape[0], 4, 1),
+                    stride=(
+                        tCrB_full_template.stride[0],
                         cute.size(tCrB_full_template.shape[0]),
-                        cute.size(tCrB_full_template.shape[0]) * 2 if b_slots > 1 else 0,
+                        0,
                     ),
-                    0,
                 ),
-            ),
-            self.b_dtype,
-        )
+                self.b_dtype,
+            )
+        else:
+            b_slots = 2 if self.b_pingpong else 1
+            tCrB_pp = cute.make_rmem_tensor(
+                cute.make_layout(
+                    (tCrB_full_template.shape[0], (2, b_slots), 1),
+                    stride=(
+                        tCrB_full_template.stride[0],
+                        (
+                            cute.size(tCrB_full_template.shape[0]),
+                            cute.size(tCrB_full_template.shape[0]) * 2
+                            if b_slots > 1
+                            else 0,
+                        ),
+                        0,
+                    ),
+                ),
+                self.b_dtype,
+            )
 
         tCrSFA_full = sm120_utils.partition_fragment_SFA(
             sSFA[None, None, 0], thr_mma, tidx
@@ -4739,13 +5647,23 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         tCrSFB_full = sm120_utils.partition_fragment_SFB(
             sSFB[None, None, 0], thr_mma, tidx
         )
-        tCrSFB_pp = cute.make_rmem_tensor(
-            cute.make_layout(
-                (tCrSFB_full.shape[0], (2, b_slots), 1),
-                stride=(tCrSFB_full.stride[0], (1, 2 if b_slots > 1 else 0), 0),
-            ),
-            self.sf_dtype,
-        )
+        if cutlass.const_expr(self.use_grp32):
+            tCrSFB_pp = cute.make_rmem_tensor(
+                cute.make_layout(
+                    (tCrSFB_full.shape[0], 4, 1),
+                    stride=(tCrSFB_full.stride[0], 1, 0),
+                ),
+                self.sf_dtype,
+            )
+        else:
+            b_slots = 2 if self.b_pingpong else 1
+            tCrSFB_pp = cute.make_rmem_tensor(
+                cute.make_layout(
+                    (tCrSFB_full.shape[0], (2, b_slots), 1),
+                    stride=(tCrSFB_full.stride[0], (1, 2 if b_slots > 1 else 0), 0),
+                ),
+                self.sf_dtype,
+            )
 
         # Accumulators cover (128, 256): cols 0..127 = gate, cols 128..255 = up.
         acc_shape = thr_mma.partition_shape_C((self.TILE_M, self.TILE_N))
@@ -4763,6 +5681,1038 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         tiles_n = Int32((directB_nkl.shape[0] // 2) // 128)
         total_tiles = tiles_m * tiles_n
 
+        rem_tiles = Int32(0)
+        dp_tiles = total_tiles
+        if cutlass.const_expr(self.use_streamk_codegen):
+            if sk_active > Int32(0):
+                rem_tiles = sk_active
+                dp_tiles = total_tiles - rem_tiles
+
+        u_start = Int32(0)
+        u_end = Int32(0)
+        sk_base = Int32(0)
+        sk_extra = Int32(0)
+        sk_big_units = Int32(0)
+        if cutlass.const_expr(self.use_streamk_codegen):
+            if sk_active > Int32(0):
+                total_sk_units = rem_tiles * k_pair_cnt
+                sk_base = total_sk_units // grid_x
+                sk_extra = total_sk_units - sk_base * grid_x
+                sk_big_units = sk_extra * (sk_base + Int32(1))
+                if bid < sk_extra:
+                    u_start = bid * (sk_base + Int32(1))
+                    u_end = u_start + (sk_base + Int32(1))
+                else:
+                    u_start = sk_big_units + (bid - sk_extra) * sk_base
+                    u_end = u_start + sk_base
+
+        mainloop_producer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Producer, self.ab_stage
+        )
+        mainloop_consumer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.ab_stage
+        )
+
+        if warp_idx < Int32(self.num_mma_warps):
+            cute.arch.setmaxregister_increase(self.mma_register_requirement)
+
+            atom_copy_ldmatrix_A = cute.make_copy_atom(
+                cute.nvgpu.warp.LdMatrix8x8x16bOp(self.a_layout.is_m_major_a(), 4),
+                self.a_dtype,
+            )
+            atom_copy_ldmatrix_B = cute.make_copy_atom(
+                cute.nvgpu.warp.LdMatrix8x8x16bOp(self.b_layout.is_n_major_b(), 4),
+                self.b_dtype,
+            )
+            smem_tiled_copy_A = cute.make_tiled_copy_A(atom_copy_ldmatrix_A, tiled_mma)
+            smem_tiled_copy_B = cute.make_tiled_copy_B(atom_copy_ldmatrix_B, tiled_mma)
+            atom_copy_SF = cute.make_copy_atom(
+                cute.nvgpu.CopyUniversalOp(), self.sf_dtype
+            )
+            smem_tiled_copy_SFA = cute.make_tiled_copy(
+                atom_copy_SF,
+                sm120_utils.get_layoutSFA_TV(tiled_mma),
+                (
+                    cute.size(tiled_mma.permutation_mnk[0]),
+                    cute.size(tiled_mma.permutation_mnk[2]),
+                ),
+            )
+            smem_tiled_copy_SFB = cute.make_tiled_copy(
+                atom_copy_SF,
+                sm120_utils.get_layoutSFB_TV(tiled_mma),
+                (
+                    cute.size(tiled_mma.permutation_mnk[1]),
+                    cute.size(tiled_mma.permutation_mnk[2]),
+                ),
+            )
+
+            thr_copy_A = smem_tiled_copy_A.get_slice(tidx)
+            thr_copy_B = smem_tiled_copy_B.get_slice(tidx)
+            thr_copy_SFA = smem_tiled_copy_SFA.get_slice(tidx)
+            thr_copy_SFB = smem_tiled_copy_SFB.get_slice(tidx)
+
+            tCsA_cv = thr_copy_A.partition_S(sA)
+            tCrA_1k_cv = thr_copy_A.retile(tCrA_1k)
+            tCsB_cv = thr_copy_B.partition_S(sB)
+            tCrB_pp_cv = thr_copy_B.retile(tCrB_pp)
+            tCsSFA_cv = thr_copy_SFA.partition_S(sSFA)
+            tCrSFA_1k_cv = thr_copy_SFA.retile(tCrSFA_1k)
+            tCsSFB_cv = thr_copy_SFB.partition_S(sSFB)
+            tCrSFB_pp_cv = thr_copy_SFB.retile(tCrSFB_pp)
+
+            tiled_copy_r2s = None
+            tRS_sD = None
+            tRS_rAcc = None
+            tRS_rD_layout = None
+            if cutlass.const_expr(not self.use_zero_smem_epi):
+                copy_atom_r2s = cute.make_copy_atom(
+                    cute.nvgpu.CopyUniversalOp(), self.c_dtype
+                )
+                copy_atom_C = cute.make_copy_atom(
+                    cute.nvgpu.warp.StMatrix8x8x16bOp(self.c_layout.is_m_major_c(), 2),
+                    self.c_dtype,
+                )
+                tiled_copy_C_Atom = cute.make_tiled_copy_C_atom(copy_atom_C, tiled_mma)
+                tiled_copy_r2s = cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_C_Atom)
+                thr_copy_r2s = tiled_copy_r2s.get_slice(tidx)
+                tRS_sD = thr_copy_r2s.partition_D(sC)
+                tRS_rAcc = tiled_copy_r2s.retile(accumulators)
+                rD_shape = cute.shape(thr_copy_r2s.partition_S(sC))
+                tRS_rD_layout = cute.make_layout(rD_shape[:3])
+
+            safe_sk_base = sk_base
+            if safe_sk_base <= Int32(0):
+                safe_sk_base = Int32(1)
+            work_dp_idx = bid
+            work_sk_end = u_end
+            while (work_dp_idx < dp_tiles) or (work_sk_end > u_start):
+                is_sk_seg = work_dp_idx >= dp_tiles
+                linear_idx = Int32(0)
+                if cutlass.const_expr(
+                    self.fix_241_klen and self.atom_shape_241 and not self.use_streamk
+                ):
+                    # Wave 32.1 2A: sk_active is a runtime .param Int32 guaranteed == 0
+                    # when use_streamk=False; adding it prevents LLVM/ptxas from
+                    # constant-folding k_len in _consumer_k_segment_v2 (fixes 0.60x cliff).
+                    k_len = k_tile_cnt + sk_active
+                else:
+                    k_len = k_tile_cnt
+                sk_slot_r = Int32(0)
+                is_first = cutlass.Boolean(True)
+                is_last = cutlass.Boolean(True)
+                if not is_sk_seg:
+                    linear_idx = work_dp_idx
+                    work_dp_idx = work_dp_idx + grid_x
+                else:
+                    # Reverse segment order: execute head/turn-0 segments FIRST in parallel
+                    # across all 188 SMs so no CTA blocks on a downstream CTA's tail segment!
+                    sk_slot_r = (work_sk_end - Int32(1)) // k_pair_cnt
+                    tile_u_start = sk_slot_r * k_pair_cnt
+                    tile_u_end = tile_u_start + k_pair_cnt
+                    seg_u_start = u_start
+                    if tile_u_start > seg_u_start:
+                        seg_u_start = tile_u_start
+                    k_len = (work_sk_end - seg_u_start) << Int32(1)
+                    linear_idx = dp_tiles + sk_slot_r
+                    is_first = seg_u_start == tile_u_start
+                    is_last = work_sk_end == tile_u_end
+                    work_sk_end = seg_u_start
+
+                accumulators.fill(0.0)
+                if cutlass.const_expr(self.use_grp32):
+                    mainloop_consumer_state = self._consumer_k_segment_grp32(
+                        k_len,
+                        mainloop_pipeline,
+                        mainloop_consumer_state,
+                        tCsA_cv,
+                        tCrA_1k_cv,
+                        tCrA_1k,
+                        tCsB_cv,
+                        tCrB_pp_cv,
+                        tCrB_pp,
+                        tCsSFA_cv,
+                        tCrSFA_1k_cv,
+                        tCrSFA_1k,
+                        tCsSFB_cv,
+                        tCrSFB_pp_cv,
+                        tCrSFB_pp,
+                        smem_tiled_copy_A,
+                        smem_tiled_copy_B,
+                        smem_tiled_copy_SFA,
+                        smem_tiled_copy_SFB,
+                        mma_atom,
+                        accumulators,
+                    )
+                elif cutlass.const_expr(self.atom_shape_241):
+                    mainloop_consumer_state = self._consumer_k_segment_v2(
+                        k_len,
+                        mainloop_pipeline,
+                        mainloop_consumer_state,
+                        tCsA_cv,
+                        tCrA_1k_cv,
+                        tCrA_1k,
+                        tCsB_cv,
+                        tCrB_pp_cv,
+                        tCrB_pp,
+                        tCsSFA_cv,
+                        tCrSFA_1k_cv,
+                        tCrSFA_1k,
+                        tCsSFB_cv,
+                        tCrSFB_pp_cv,
+                        tCrSFB_pp,
+                        smem_tiled_copy_A,
+                        smem_tiled_copy_B,
+                        smem_tiled_copy_SFA,
+                        smem_tiled_copy_SFB,
+                        mma_atom,
+                        accumulators,
+                    )
+                else:
+                    mainloop_consumer_state = self._consumer_k_segment_v1(
+                        k_len,
+                        mainloop_pipeline,
+                        mainloop_consumer_state,
+                        tCsA_cv,
+                        tCrA_1k_cv,
+                        tCrA_1k,
+                        tCsB_cv,
+                        tCrB_pp_cv,
+                        tCrB_pp,
+                        tCsSFA_cv,
+                        tCrSFA_1k_cv,
+                        tCrSFA_1k,
+                        tCsSFB_cv,
+                        tCrSFB_pp_cv,
+                        tCrSFB_pp,
+                        smem_tiled_copy_A,
+                        smem_tiled_copy_B,
+                        smem_tiled_copy_SFA,
+                        smem_tiled_copy_SFB,
+                        mma_atom,
+                        accumulators,
+                    )
+
+                run_epilogue = cutlass.Boolean(True)
+                if cutlass.const_expr(self.use_streamk_codegen):
+                    if is_sk_seg:
+                        if not (is_first and is_last):
+                            tile_u_start_r = sk_slot_r * k_pair_cnt
+                            first_bid = Int32(0)
+                            if tile_u_start_r < sk_big_units:
+                                first_bid = tile_u_start_r // (sk_base + Int32(1))
+                            else:
+                                first_bid = (
+                                    sk_extra
+                                    + (tile_u_start_r - sk_big_units) // safe_sk_base
+                                )
+                            turn_idx = bid - first_bid
+                            self._streamk_reduce_acc(
+                                sk_slot_r,
+                                turn_idx,
+                                is_last,
+                                tidx,
+                                accumulators,
+                                sk_partials,
+                                sk_locks,
+                            )
+                            run_epilogue = is_last
+
+                if run_epilogue:
+                    tile_m, n_pair, _ = _decode_strip_tile(
+                        linear_idx, tiles_m, tiles_n, group_n
+                    )
+                    if cutlass.const_expr(self.reg_quant_epi):
+                        self._run_swiglu_reg_quant_epilogue(
+                            tile_m,
+                            n_pair,
+                            tidx,
+                            warp_idx,
+                            alpha_value,
+                            accumulators,
+                            quantC_values,
+                            quantC_scale_rows,
+                            quantC_scale_mma,
+                        )
+                    else:
+                        self._run_swiglu_quant_epilogue_tile(
+                            tile_m,
+                            n_pair,
+                            tidx,
+                            alpha_value,
+                            shared_ptr_to_u32(sC.iterator),
+                            epi_smem_layout_staged,
+                            tiled_copy_r2s,
+                            tRS_rAcc,
+                            tRS_rD_layout,
+                            tRS_sD,
+                            quantC_values,
+                            quantC_scale_rows,
+                            quantC_scale_mma,
+                        )
+
+        elif warp_idx == Int32(self.tma_load_warp_id):
+            cute.arch.setmaxregister_decrease(self.load_register_requirement)
+            lane = Int32(tidx % self.num_threads_per_warp)
+            sf_k_tiles = (k_tile_cnt + Int32(1)) // Int32(2)
+            sf_atom_stride = sf_k_tiles * Int32(512)
+
+            # Phase 1: Full-wave DP tiles
+            linear_idx = bid
+            while linear_idx < dp_tiles:
+                tile_m, n_pair, _ = _decode_strip_tile(
+                    linear_idx, tiles_m, tiles_n, group_n
+                )
+                tAgA_mkl = tAgA[(None, tile_m, None, Int32(0))]
+                tBgB_gate = tBgB128[(None, n_pair, None, Int32(0))]
+                tBgB_up = tBgB128[(None, n_pair + tiles_n, None, Int32(0))]
+                sfa_base_tile = tile_m * sf_atom_stride + lane * Int32(16)
+                sfb_base_gate = n_pair * sf_atom_stride + lane * Int32(16)
+                sfb_base_up = (n_pair + tiles_n) * sf_atom_stride + lane * Int32(16)
+                mainloop_producer_state = self._producer_k_segment_dual_b(
+                    Int32(0),
+                    k_tile_cnt,
+                    mainloop_pipeline,
+                    mainloop_producer_state,
+                    tma_atom_a,
+                    tAgA_mkl,
+                    tAsA,
+                    tma_atom_b128,
+                    tBgB_gate,
+                    tBgB_up,
+                    tBsB_gate,
+                    tBsB_up,
+                    directSFA_mkl,
+                    directSFB_nkl,
+                    sfa_base_tile,
+                    sfb_base_gate,
+                    sfb_base_up,
+                    ssfa_base_addr,
+                    ssfb_base_addr,
+                    lane,
+                )
+                linear_idx = linear_idx + grid_x
+
+            # Phase 2: Partial tail-wave Stream-K segments (reverse order matching consumer!)
+            if cutlass.const_expr(self.use_streamk_codegen):
+                cur_u_end = u_end
+                while cur_u_end > u_start:
+                    sk_slot = (cur_u_end - Int32(1)) // k_pair_cnt
+                    tile_u_start = sk_slot * k_pair_cnt
+                    seg_u_start = u_start
+                    if tile_u_start > seg_u_start:
+                        seg_u_start = tile_u_start
+                    k_start = (seg_u_start - tile_u_start) << Int32(1)
+                    k_end = (cur_u_end - tile_u_start) << Int32(1)
+
+                    tile_m, n_pair, _ = _decode_strip_tile(
+                        dp_tiles + sk_slot, tiles_m, tiles_n, group_n
+                    )
+                    tAgA_mkl = tAgA[(None, tile_m, None, Int32(0))]
+                    tBgB_gate = tBgB128[(None, n_pair, None, Int32(0))]
+                    tBgB_up = tBgB128[(None, n_pair + tiles_n, None, Int32(0))]
+                    sfa_base_tile = tile_m * sf_atom_stride + lane * Int32(16)
+                    sfb_base_gate = n_pair * sf_atom_stride + lane * Int32(16)
+                    sfb_base_up = (n_pair + tiles_n) * sf_atom_stride + lane * Int32(16)
+                    mainloop_producer_state = self._producer_k_segment_dual_b(
+                        k_start,
+                        k_end,
+                        mainloop_pipeline,
+                        mainloop_producer_state,
+                        tma_atom_a,
+                        tAgA_mkl,
+                        tAsA,
+                        tma_atom_b128,
+                        tBgB_gate,
+                        tBgB_up,
+                        tBsB_gate,
+                        tBsB_up,
+                        directSFA_mkl,
+                        directSFB_nkl,
+                        sfa_base_tile,
+                        sfb_base_gate,
+                        sfb_base_up,
+                        ssfa_base_addr,
+                        ssfb_base_addr,
+                        lane,
+                    )
+                    cur_u_end = seg_u_start
+
+            mainloop_pipeline.producer_tail(mainloop_producer_state)
+        return
+
+
+class Prefill256x128Mxfp8Kernel(Prefill128x256Mxfp8Kernel):
+    """Wave 32.2 4D: SM120 MXFP8 256x128x64 prefill GEMM kernel (atom=(4,2,1), direct-STG BF16).
+
+    Halves B-weight reloads on wide-N / small-K shapes (e.g. ``q_b`` 3072x32768x1280:
+    1.01 GB -> 503 MB B traffic) while keeping a square 64x64 warp tile (4 M-tiles x
+    8 N-tiles = 128 FP32 accumulators/thread), 3-stage AB pipeline (77 KiB SMEM, 0 sC),
+    and zero-SMEM warp-shuffle ``st.global.cs.v4.u32`` BF16 epilogue.
+    """
+
+    TILE_M = 256
+    TILE_N = 128
+    TILE_K = 64
+    MMA_K = 32
+    AB_STAGE = 3
+    SFA_STAGE_STRIDE = 1024
+    SFB_STAGE_STRIDE = 512
+
+    def __init__(
+        self,
+        sf_vec_size: int = 32,
+        large_m_unroll: bool = False,
+        preserve_raster: bool = False,
+        alpha_is_one: bool = False,
+        swizzle_cap: int = 16,
+        exact_swizzle: bool = True,
+        oob_tile_skip: bool = True,
+        use_streamk: bool = False,
+    ):
+        super().__init__(
+            sf_vec_size=sf_vec_size,
+            large_m_unroll=large_m_unroll,
+            preserve_raster=preserve_raster,
+            alpha_is_one=alpha_is_one,
+            swizzle_cap=swizzle_cap,
+            exact_swizzle=exact_swizzle,
+            oob_tile_skip=oob_tile_skip,
+            use_v2=False,
+            use_v15=True,
+            atom_shape_241=False,
+            use_streamk=use_streamk,
+            quantize_c=False,
+            quantize_c_write_scale_rows=False,
+            b_pingpong=False,
+        )
+        self.direct_stg = True
+        self.reg_quant_epi = False
+        self.use_grp32 = True
+        self.use_zero_smem_epi = True
+        self.use_streamk_codegen = bool(self.use_streamk)
+
+    @cute.jit
+    def _consumer_k_segment_256x128(
+        self,
+        k_len: Int32,
+        mainloop_pipeline,
+        mainloop_consumer_state,
+        tCsA_cv,
+        tCrA_mg_cv,
+        tCrA_mg,
+        tCsB_cv,
+        tCrB_4_cv,
+        tCrB_4,
+        tCsSFA_cv,
+        tCrSFA_mg_cv,
+        tCrSFA_mg,
+        tCsSFB_cv,
+        tCrSFB_4_cv,
+        tCrSFB_4,
+        smem_tiled_copy_A,
+        smem_tiled_copy_B,
+        smem_tiled_copy_SFA,
+        smem_tiled_copy_SFB,
+        mma_atom,
+        accumulators,
+    ):
+        """Square 64x64 warp-tile (256x128, atom=(4,2,1), grp32) consumer K-loop.
+
+        Keeps only 1 M-group of A (2 M-tiles = 8 regs) + 1 N-group of B (4 N-tiles =
+        8 regs) live simultaneously -> 144 regs/thread (STACK = 0 B).
+        """
+        for _k_tile in range(0, k_len, 1, unroll=1):
+            peek_full = mainloop_pipeline.consumer_try_wait(mainloop_consumer_state)
+            mainloop_pipeline.consumer_wait(mainloop_consumer_state, peek_full)
+            stage_c = mainloop_consumer_state.index
+            tCsA_p = tCsA_cv[None, None, None, stage_c]
+            tCsB_p = tCsB_cv[None, None, None, stage_c]
+            tCsSFA_p = tCsSFA_cv[None, None, None, stage_c]
+            tCsSFB_p = tCsSFB_cv[None, None, None, stage_c]
+
+            for _kb in cutlass.range_constexpr(self.num_k_blocks):
+                for _ng in cutlass.range_constexpr(2):
+                    cute.copy(
+                        smem_tiled_copy_B,
+                        tCsB_p[None, _ng, _kb],
+                        tCrB_4_cv[None, 0, 0],
+                    )
+                    cute.copy(
+                        smem_tiled_copy_SFB,
+                        cute.filter_zeros(tCsSFB_p[None, _ng, _kb]),
+                        cute.filter_zeros(tCrSFB_4_cv[None, 0, 0]),
+                    )
+                    for _mg in cutlass.range_constexpr(2):
+                        cute.copy(
+                            smem_tiled_copy_A,
+                            tCsA_p[None, _mg, _kb],
+                            tCrA_mg_cv[None, 0, 0],
+                        )
+                        cute.copy(
+                            smem_tiled_copy_SFA,
+                            cute.filter_zeros(tCsSFA_p[None, _mg, _kb]),
+                            cute.filter_zeros(tCrSFA_mg_cv[None, 0, 0]),
+                        )
+                        if cutlass.const_expr(
+                            _kb == self.num_k_blocks - 1 and _ng == 1 and _mg == 1
+                        ):
+                            mainloop_pipeline.consumer_release(mainloop_consumer_state)
+                            mainloop_consumer_state.advance()
+                        for _im in cutlass.range_constexpr(2):
+                            _mt = _mg * 2 + _im
+                            mma_atom.set(
+                                WarpField.SFA, tCrSFA_mg[None, _im, 0].iterator
+                            )
+                            for _ig in cutlass.range_constexpr(4):
+                                _nt = _ng * 4 + _ig
+                                mma_atom.set(
+                                    WarpField.SFB, tCrSFB_4[None, _ig, 0].iterator
+                                )
+                                cute.gemm(
+                                    mma_atom,
+                                    accumulators[None, _mt, _nt],
+                                    tCrA_mg[None, _im, 0],
+                                    tCrB_4[None, _ig, 0],
+                                    accumulators[None, _mt, _nt],
+                                )
+        return mainloop_consumer_state
+
+    @cute.jit
+    def _producer_issue_one_k_tile_256x128(
+        self,
+        k_tile_global: Int32,
+        shift: Uint32,
+        load_sf: cutlass.Constexpr,
+        a0: Uint32,
+        a1: Uint32,
+        a2: Uint32,
+        a3: Uint32,
+        a4: Uint32,
+        a5: Uint32,
+        a6: Uint32,
+        a7: Uint32,
+        b0: Uint32,
+        b1: Uint32,
+        b2: Uint32,
+        b3: Uint32,
+        mainloop_pipeline,
+        mainloop_producer_state,
+        tma_atom_a,
+        tAgA_mkl,
+        tAsA,
+        tma_atom_b,
+        tBgB_nkl,
+        tBsB,
+        directSFA_mkl,
+        directSFB_nkl,
+        sfa_base_tile0: Int32,
+        sfa_base_tile1: Int32,
+        sfa_atom1: Int32,
+        sfa_atoms_m: Int32,
+        sfb_base_tile: Int32,
+        ssfa_base_addr: Int32,
+        ssfb_base_addr: Int32,
+        lane: Int32,
+    ):
+        """Issue one 256x128x64 K-tile: 16 KB TMA-A + 8 KB TMA-B + 2x SFA + 1x SFB."""
+        mainloop_pipeline.producer_acquire(mainloop_producer_state)
+        cute.arch.fence_view_async_shared()
+
+        stage_idx = mainloop_producer_state.index
+        mbar_ptr = mainloop_pipeline.producer_get_barrier(mainloop_producer_state)
+
+        cute.copy(
+            tma_atom_a,
+            tAgA_mkl[(None, k_tile_global)],
+            tAsA[(None, stage_idx)],
+            tma_bar_ptr=mbar_ptr,
+        )
+        cute.copy(
+            tma_atom_b,
+            tBgB_nkl[(None, k_tile_global)],
+            tBsB[(None, stage_idx)],
+            tma_bar_ptr=mbar_ptr,
+        )
+
+        if cutlass.const_expr(load_sf):
+            sf_k_tile = k_tile_global >> Int32(1)
+            k_atom_off = sf_k_tile * Int32(512)
+            a0, a1, a2, a3 = ld_global_v4_u32(
+                get_ptr_as_int64(directSFA_mkl, sfa_base_tile0 + k_atom_off)
+            )
+            a4 = Uint32(0x7F7F7F7F)
+            a5 = Uint32(0x7F7F7F7F)
+            a6 = Uint32(0x7F7F7F7F)
+            a7 = Uint32(0x7F7F7F7F)
+            if sfa_atom1 < sfa_atoms_m:
+                a4, a5, a6, a7 = ld_global_v4_u32(
+                    get_ptr_as_int64(directSFA_mkl, sfa_base_tile1 + k_atom_off)
+                )
+            b0, b1, b2, b3 = ld_global_v4_u32(
+                get_ptr_as_int64(directSFB_nkl, sfb_base_tile + k_atom_off)
+            )
+
+        sfa_stage_addr = (
+            ssfa_base_addr + stage_idx * Int32(self.SFA_STAGE_STRIDE) + lane * Int32(16)
+        )
+        st_shared_v4_u32(
+            sfa_stage_addr,
+            a0 >> shift,
+            a1 >> shift,
+            a2 >> shift,
+            a3 >> shift,
+        )
+        st_shared_v4_u32(
+            sfa_stage_addr + Int32(512),
+            a4 >> shift,
+            a5 >> shift,
+            a6 >> shift,
+            a7 >> shift,
+        )
+        st_shared_v4_u32(
+            ssfb_base_addr + stage_idx * Int32(self.SFB_STAGE_STRIDE) + lane * Int32(16),
+            b0 >> shift,
+            b1 >> shift,
+            b2 >> shift,
+            b3 >> shift,
+        )
+
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.sync_warp()
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_arrive(mbar_ptr)
+        mainloop_producer_state.advance()
+        return mainloop_producer_state, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3
+
+    @cute.jit
+    def _producer_k_segment_256x128(
+        self,
+        k_start: Int32,
+        k_end: Int32,
+        mainloop_pipeline,
+        mainloop_producer_state,
+        tma_atom_a,
+        tAgA_mkl,
+        tAsA,
+        tma_atom_b,
+        tBgB_nkl,
+        tBsB,
+        directSFA_mkl,
+        directSFB_nkl,
+        sfa_base_tile0: Int32,
+        sfa_base_tile1: Int32,
+        sfa_atom1: Int32,
+        sfa_atoms_m: Int32,
+        sfb_base_tile: Int32,
+        ssfa_base_addr: Int32,
+        ssfb_base_addr: Int32,
+        lane: Int32,
+    ):
+        """Issue even-aligned K-tile pairs ``[k_start, k_end)`` with K=128 pair SF reuse."""
+        a0 = Uint32(0)
+        a1 = Uint32(0)
+        a2 = Uint32(0)
+        a3 = Uint32(0)
+        a4 = Uint32(0)
+        a5 = Uint32(0)
+        a6 = Uint32(0)
+        a7 = Uint32(0)
+        b0 = Uint32(0)
+        b1 = Uint32(0)
+        b2 = Uint32(0)
+        b3 = Uint32(0)
+        k_tile = k_start
+        while k_tile < k_end:
+            (
+                mainloop_producer_state,
+                a0,
+                a1,
+                a2,
+                a3,
+                a4,
+                a5,
+                a6,
+                a7,
+                b0,
+                b1,
+                b2,
+                b3,
+            ) = self._producer_issue_one_k_tile_256x128(
+                k_tile,
+                Uint32(0),
+                True,
+                a0,
+                a1,
+                a2,
+                a3,
+                a4,
+                a5,
+                a6,
+                a7,
+                b0,
+                b1,
+                b2,
+                b3,
+                mainloop_pipeline,
+                mainloop_producer_state,
+                tma_atom_a,
+                tAgA_mkl,
+                tAsA,
+                tma_atom_b,
+                tBgB_nkl,
+                tBsB,
+                directSFA_mkl,
+                directSFB_nkl,
+                sfa_base_tile0,
+                sfa_base_tile1,
+                sfa_atom1,
+                sfa_atoms_m,
+                sfb_base_tile,
+                ssfa_base_addr,
+                ssfb_base_addr,
+                lane,
+            )
+            (
+                mainloop_producer_state,
+                a0,
+                a1,
+                a2,
+                a3,
+                a4,
+                a5,
+                a6,
+                a7,
+                b0,
+                b1,
+                b2,
+                b3,
+            ) = self._producer_issue_one_k_tile_256x128(
+                k_tile + Int32(1),
+                Uint32(16),
+                False,
+                a0,
+                a1,
+                a2,
+                a3,
+                a4,
+                a5,
+                a6,
+                a7,
+                b0,
+                b1,
+                b2,
+                b3,
+                mainloop_pipeline,
+                mainloop_producer_state,
+                tma_atom_a,
+                tAgA_mkl,
+                tAsA,
+                tma_atom_b,
+                tBgB_nkl,
+                tBsB,
+                directSFA_mkl,
+                directSFB_nkl,
+                sfa_base_tile0,
+                sfa_base_tile1,
+                sfa_atom1,
+                sfa_atoms_m,
+                sfb_base_tile,
+                ssfa_base_addr,
+                ssfb_base_addr,
+                lane,
+            )
+            k_tile = k_tile + Int32(2)
+        return mainloop_producer_state
+
+    @cute.jit
+    def __call__(
+        self,
+        a: cute.Tensor,
+        b: cute.Tensor,
+        sfa: cute.Tensor,
+        sfb: cute.Tensor,
+        c: cute.Tensor,
+        alpha: cute.Tensor,
+        max_active_clusters: cutlass.Constexpr,
+        stream: cuda.CUstream,
+        quant_c_values: Optional[cute.Tensor] = None,
+        quant_c_scale_rows: Optional[cute.Tensor] = None,
+        quant_c_scale_mma: Optional[cute.Tensor] = None,
+        sk_partials: Optional[cute.Tensor] = None,
+        sk_locks: Optional[cute.Tensor] = None,
+        max_sk_slots: Int32 = Int32(0),
+    ):
+        del quant_c_values, quant_c_scale_rows, quant_c_scale_mma
+        self.a_dtype = a.element_type
+        self.b_dtype = b.element_type
+        self.c_dtype = c.element_type
+        self.sf_dtype = sfa.element_type
+
+        self.a_layout = utils.LayoutEnum.from_tensor(a)
+        self.b_layout = utils.LayoutEnum.from_tensor(b)
+        self.c_layout = utils.LayoutEnum.from_tensor(c)
+
+        self._setup_attributes()
+
+        tma_atom_a, tma_tensor_a = self._make_tma_atom_g2s(
+            a, self.a_smem_layout_staged, (self.TILE_M, self.TILE_K)
+        )
+        tma_atom_b, tma_tensor_b = self._make_tma_atom_g2s(
+            b, self.b_smem_layout_staged, (self.TILE_N, self.TILE_K)
+        )
+
+        if cutlass.const_expr(sk_partials is None):
+            sk_partials = alpha
+        if cutlass.const_expr(sk_locks is None):
+            sk_locks = alpha
+
+        @cute.struct
+        class SharedStorage256x128:
+            mainloop_pipeline_array_ptr: cute.struct.MemRange[
+                cutlass.Int64, self.ab_stage * 2
+            ]
+            sA: cute.struct.Align[
+                cute.struct.MemRange[
+                    self.a_dtype, cute.cosize(self.a_smem_layout_staged)
+                ],
+                self.buffer_align_bytes,
+            ]
+            sB: cute.struct.Align[
+                cute.struct.MemRange[
+                    self.b_dtype, cute.cosize(self.b_smem_layout_staged)
+                ],
+                self.buffer_align_bytes,
+            ]
+            sSFA: cute.struct.Align[
+                cute.struct.MemRange[
+                    self.sf_dtype, self.ab_stage * self.SFA_STAGE_STRIDE
+                ],
+                self.sf_align_bytes,
+            ]
+            sSFB: cute.struct.Align[
+                cute.struct.MemRange[
+                    self.sf_dtype, self.ab_stage * self.SFB_STAGE_STRIDE
+                ],
+                self.sf_align_bytes,
+            ]
+
+        self.shared_storage = SharedStorage256x128
+
+        tiles_m = (Int32(c.shape[0]) + Int32(self.TILE_M - 1)) // Int32(self.TILE_M)
+        tiles_n_const = (b.shape[0] + self.TILE_N - 1) // self.TILE_N
+        tiles_l_const = c.shape[2]
+        group_n_const = (
+            _choose_nonpow2_swizzle_n(tiles_n_const, self.swizzle_cap)
+            if (not self.large_m_unroll or self.preserve_raster)
+            else 1
+        )
+        total_tiles = tiles_m * Int32(tiles_n_const * tiles_l_const)
+        sm_i32 = Int32(max_active_clusters)
+        k_tiles_const = b.shape[1] // self.TILE_K
+        full_waves = total_tiles // sm_i32
+        rem_tiles = total_tiles % sm_i32
+        sk_tiles = Int32(0)
+        if cutlass.const_expr(
+            self.use_streamk
+            and k_tiles_const >= STREAMK_MIN_K_TILES
+            and (b.shape[1] % 128 == 0)
+        ):
+            if cutlass.const_expr(self.use_2wave_sk):
+                if (
+                    full_waves >= Int32(1)
+                    and rem_tiles > Int32(0)
+                    and rem_tiles <= Int32(STREAMK_2WAVE_MAX_REM)
+                    and (sm_i32 + rem_tiles) <= Int32(STREAMK_LOCKS_WORDS)
+                    and (sm_i32 + rem_tiles) <= max_sk_slots
+                ):
+                    sk_tiles = sm_i32 + rem_tiles
+            if sk_tiles == Int32(0):
+                if (
+                    rem_tiles > Int32(0)
+                    and rem_tiles <= Int32(self.sk_tail_max_tiles)
+                    and rem_tiles <= max_sk_slots
+                ):
+                    sk_tiles = rem_tiles
+        grid_x = sm_i32
+        if sk_tiles == Int32(0) and total_tiles < sm_i32:
+            grid_x = total_tiles
+        if grid_x < Int32(1):
+            grid_x = Int32(1)
+        self.kernel_256x128(
+            tma_atom_a,
+            tma_tensor_a,
+            tma_atom_b,
+            tma_tensor_b,
+            b,
+            sfa,
+            sfb,
+            c,
+            sk_partials,
+            sk_locks,
+            sk_tiles,
+            Int32(group_n_const),
+            self.tiled_mma,
+            self.mma_atom,
+            self.cta_layout_mnk,
+            self.a_smem_layout_staged,
+            self.b_smem_layout_staged,
+            self.sfa_smem_layout_staged,
+            self.sfb_smem_layout_staged,
+            alpha,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[self.threads_per_cta, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel_256x128(
+        self,
+        tma_atom_a: cute.CopyAtom,
+        mA_mkl: cute.Tensor,
+        tma_atom_b: cute.CopyAtom,
+        mB_nkl: cute.Tensor,
+        directB_nkl: cute.Tensor,
+        directSFA_mkl: cute.Tensor,
+        directSFB_nkl: cute.Tensor,
+        directC_mnl: cute.Tensor,
+        sk_partials: cute.Tensor,
+        sk_locks: cute.Tensor,
+        sk_active: Int32,
+        group_n: Int32,
+        tiled_mma: cute.TiledMma,
+        mma_atom: cute.MmaAtom,
+        cta_layout_mnk: cute.Layout,
+        a_smem_layout_staged: cute.ComposedLayout,
+        b_smem_layout_staged: cute.ComposedLayout,
+        sfa_smem_layout_staged: cute.Layout,
+        sfb_smem_layout_staged: cute.Layout,
+        alpha: cute.Tensor,
+    ):
+        alpha_value = alpha[0].to(cutlass.Float32)
+
+        tidx, _, _ = cute.arch.thread_idx()
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+
+        if warp_idx == Int32(0):
+            cpasync.prefetch_descriptor(tma_atom_a)
+            cpasync.prefetch_descriptor(tma_atom_b)
+
+        a_smem_layout = cute.slice_(a_smem_layout_staged, (None, None, 0))
+        b_smem_layout = cute.slice_(b_smem_layout_staged, (None, None, 0))
+        tma_copy_bytes = cute.size_in_bytes(
+            self.a_dtype, a_smem_layout
+        ) + cute.size_in_bytes(self.b_dtype, b_smem_layout)
+
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(self.shared_storage)
+
+        mainloop_pipeline_array_ptr = storage.mainloop_pipeline_array_ptr.data_ptr()
+        mainloop_pipeline_producer_group = pipeline.CooperativeGroup(
+            pipeline.Agent.Thread, 2
+        )
+        mainloop_pipeline_consumer_group = pipeline.CooperativeGroup(
+            pipeline.Agent.Thread, self.num_mma_warps
+        )
+        cta_layout_vmnk = cute.make_layout((1, *cta_layout_mnk.shape))
+        mainloop_pipeline = pipeline.PipelineTmaAsync.create(
+            num_stages=self.ab_stage,
+            producer_group=mainloop_pipeline_producer_group,
+            consumer_group=mainloop_pipeline_consumer_group,
+            tx_count=tma_copy_bytes,
+            barrier_storage=mainloop_pipeline_array_ptr,
+            cta_layout_vmnk=cta_layout_vmnk,
+        )
+
+        sA = storage.sA.get_tensor(
+            a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner
+        )
+        sB = storage.sB.get_tensor(
+            b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner
+        )
+        sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
+        sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
+        ssfa_base_addr = shared_ptr_to_u32(storage.sSFA.data_ptr())
+        ssfb_base_addr = shared_ptr_to_u32(storage.sSFB.data_ptr())
+
+        gA_mkl = cute.local_tile(mA_mkl, (self.TILE_M, self.TILE_K), (None, None, None))
+        gB_nkl = cute.local_tile(mB_nkl, (self.TILE_N, self.TILE_K), (None, None, None))
+
+        thr_mma = tiled_mma.get_slice(tidx)
+
+        a_cta_layout = cute.make_layout(cute.slice_(cta_layout_mnk, (0, None, 0)).shape)
+        b_cta_layout = cute.make_layout(cute.slice_(cta_layout_mnk, (None, 0, 0)).shape)
+        tAsA, tAgA = cpasync.tma_partition(
+            tma_atom_a,
+            Int32(0),
+            a_cta_layout,
+            cute.group_modes(sA, 0, 2),
+            cute.group_modes(gA_mkl, 0, 2),
+        )
+        tBsB, tBgB = cpasync.tma_partition(
+            tma_atom_b,
+            Int32(0),
+            b_cta_layout,
+            cute.group_modes(sB, 0, 2),
+            cute.group_modes(gB_nkl, 0, 2),
+        )
+
+        tCsA = thr_mma.partition_A(sA)
+        tCsB = thr_mma.partition_B(sB)
+        tCrA_tpl = tiled_mma.make_fragment_A(tCsA[None, None, None, 0])
+        tCrA_mg = cute.make_rmem_tensor(
+            cute.make_layout(
+                (tCrA_tpl.shape[0], 2, 1),
+                stride=(tCrA_tpl.stride[0], cute.size(tCrA_tpl.shape[0]), 0),
+            ),
+            self.a_dtype,
+        )
+        tCrB_tpl = tiled_mma.make_fragment_B(tCsB[None, None, None, 0])
+        tCrB_4 = cute.make_rmem_tensor(
+            cute.make_layout(
+                (tCrB_tpl.shape[0], 4, 1),
+                stride=(tCrB_tpl.stride[0], cute.size(tCrB_tpl.shape[0]), 0),
+            ),
+            self.b_dtype,
+        )
+
+        tCrSFA_full = sm120_utils.partition_fragment_SFA(
+            sSFA[None, None, 0], thr_mma, tidx
+        )
+        tCrSFA_mg = cute.make_rmem_tensor(
+            cute.make_layout(
+                (tCrSFA_full.shape[0], 2, 1),
+                stride=(tCrSFA_full.stride[0], 1, 0),
+            ),
+            self.sf_dtype,
+        )
+        tCrSFB_full = sm120_utils.partition_fragment_SFB(
+            sSFB[None, None, 0], thr_mma, tidx
+        )
+        tCrSFB_4 = cute.make_rmem_tensor(
+            cute.make_layout(
+                (tCrSFB_full.shape[0], 4, 1),
+                stride=(tCrSFB_full.stride[0], 1, 0),
+            ),
+            self.sf_dtype,
+        )
+
+        acc_shape = thr_mma.partition_shape_C((self.TILE_M, self.TILE_N))
+        accumulators = cute.make_rmem_tensor(acc_shape, self.acc_dtype)
+
+        cute.arch.sync_threads()
+
+        k_tile_cnt = Int32(cute.size(gA_mkl, mode=[3]))
+        k_pair_cnt = k_tile_cnt >> Int32(1)
+        bid, _, _ = cute.arch.block_idx()
+        grid_x, _, _ = cute.arch.grid_dim()
+        tiles_m = (Int32(directC_mnl.shape[0]) + Int32(self.TILE_M - 1)) // Int32(
+            self.TILE_M
+        )
+        tiles_n = Int32((directB_nkl.shape[0] + self.TILE_N - 1) // self.TILE_N)
+        tiles_l = Int32(directC_mnl.shape[2])
+        total_tiles = tiles_m * tiles_n * tiles_l
         rem_tiles = Int32(0)
         dp_tiles = total_tiles
         if cutlass.const_expr(self.use_streamk):
@@ -4834,28 +6784,13 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
             thr_copy_SFB = smem_tiled_copy_SFB.get_slice(tidx)
 
             tCsA_cv = thr_copy_A.partition_S(sA)
-            tCrA_1k_cv = thr_copy_A.retile(tCrA_1k)
+            tCrA_mg_cv = thr_copy_A.retile(tCrA_mg)
             tCsB_cv = thr_copy_B.partition_S(sB)
-            tCrB_pp_cv = thr_copy_B.retile(tCrB_pp)
+            tCrB_4_cv = thr_copy_B.retile(tCrB_4)
             tCsSFA_cv = thr_copy_SFA.partition_S(sSFA)
-            tCrSFA_1k_cv = thr_copy_SFA.retile(tCrSFA_1k)
+            tCrSFA_mg_cv = thr_copy_SFA.retile(tCrSFA_mg)
             tCsSFB_cv = thr_copy_SFB.partition_S(sSFB)
-            tCrSFB_pp_cv = thr_copy_SFB.retile(tCrSFB_pp)
-
-            copy_atom_r2s = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), self.c_dtype
-            )
-            copy_atom_C = cute.make_copy_atom(
-                cute.nvgpu.warp.StMatrix8x8x16bOp(self.c_layout.is_m_major_c(), 2),
-                self.c_dtype,
-            )
-            tiled_copy_C_Atom = cute.make_tiled_copy_C_atom(copy_atom_C, tiled_mma)
-            tiled_copy_r2s = cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_C_Atom)
-            thr_copy_r2s = tiled_copy_r2s.get_slice(tidx)
-            tRS_sD = thr_copy_r2s.partition_D(sC)
-            tRS_rAcc = tiled_copy_r2s.retile(accumulators)
-            rD_shape = cute.shape(thr_copy_r2s.partition_S(sC))
-            tRS_rD_layout = cute.make_layout(rD_shape[:3])
+            tCrSFB_4_cv = thr_copy_SFB.retile(tCrSFB_4)
 
             safe_sk_base = sk_base
             if safe_sk_base <= Int32(0):
@@ -4865,15 +6800,7 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
             while (work_dp_idx < dp_tiles) or (work_sk_end > u_start):
                 is_sk_seg = work_dp_idx >= dp_tiles
                 linear_idx = Int32(0)
-                if cutlass.const_expr(
-                    self.fix_241_klen and self.atom_shape_241 and not self.use_streamk
-                ):
-                    # Wave 32.1 2A: sk_active is a runtime .param Int32 guaranteed == 0
-                    # when use_streamk=False; adding it prevents LLVM/ptxas from
-                    # constant-folding k_len in _consumer_k_segment_v2 (fixes 0.60x cliff).
-                    k_len = k_tile_cnt + sk_active
-                else:
-                    k_len = k_tile_cnt
+                k_len = k_tile_cnt
                 sk_slot_r = Int32(0)
                 is_first = cutlass.Boolean(True)
                 is_last = cutlass.Boolean(True)
@@ -4881,8 +6808,6 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                     linear_idx = work_dp_idx
                     work_dp_idx = work_dp_idx + grid_x
                 else:
-                    # Reverse segment order: execute head/turn-0 segments FIRST in parallel
-                    # across all 188 SMs so no CTA blocks on a downstream CTA's tail segment!
                     sk_slot_r = (work_sk_end - Int32(1)) // k_pair_cnt
                     tile_u_start = sk_slot_r * k_pair_cnt
                     tile_u_end = tile_u_start + k_pair_cnt
@@ -4896,54 +6821,29 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                     work_sk_end = seg_u_start
 
                 accumulators.fill(0.0)
-                if cutlass.const_expr(self.atom_shape_241):
-                    mainloop_consumer_state = self._consumer_k_segment_v2(
-                        k_len,
-                        mainloop_pipeline,
-                        mainloop_consumer_state,
-                        tCsA_cv,
-                        tCrA_1k_cv,
-                        tCrA_1k,
-                        tCsB_cv,
-                        tCrB_pp_cv,
-                        tCrB_pp,
-                        tCsSFA_cv,
-                        tCrSFA_1k_cv,
-                        tCrSFA_1k,
-                        tCsSFB_cv,
-                        tCrSFB_pp_cv,
-                        tCrSFB_pp,
-                        smem_tiled_copy_A,
-                        smem_tiled_copy_B,
-                        smem_tiled_copy_SFA,
-                        smem_tiled_copy_SFB,
-                        mma_atom,
-                        accumulators,
-                    )
-                else:
-                    mainloop_consumer_state = self._consumer_k_segment_v1(
-                        k_len,
-                        mainloop_pipeline,
-                        mainloop_consumer_state,
-                        tCsA_cv,
-                        tCrA_1k_cv,
-                        tCrA_1k,
-                        tCsB_cv,
-                        tCrB_pp_cv,
-                        tCrB_pp,
-                        tCsSFA_cv,
-                        tCrSFA_1k_cv,
-                        tCrSFA_1k,
-                        tCsSFB_cv,
-                        tCrSFB_pp_cv,
-                        tCrSFB_pp,
-                        smem_tiled_copy_A,
-                        smem_tiled_copy_B,
-                        smem_tiled_copy_SFA,
-                        smem_tiled_copy_SFB,
-                        mma_atom,
-                        accumulators,
-                    )
+                mainloop_consumer_state = self._consumer_k_segment_256x128(
+                    k_len,
+                    mainloop_pipeline,
+                    mainloop_consumer_state,
+                    tCsA_cv,
+                    tCrA_mg_cv,
+                    tCrA_mg,
+                    tCsB_cv,
+                    tCrB_4_cv,
+                    tCrB_4,
+                    tCsSFA_cv,
+                    tCrSFA_mg_cv,
+                    tCrSFA_mg,
+                    tCsSFB_cv,
+                    tCrSFB_4_cv,
+                    tCrSFB_4,
+                    smem_tiled_copy_A,
+                    smem_tiled_copy_B,
+                    smem_tiled_copy_SFA,
+                    smem_tiled_copy_SFB,
+                    mma_atom,
+                    accumulators,
+                )
 
                 run_epilogue = cutlass.Boolean(True)
                 if cutlass.const_expr(self.use_streamk):
@@ -4971,44 +6871,51 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                             run_epilogue = is_last
 
                 if run_epilogue:
-                    tile_m, n_pair, _ = _decode_strip_tile(
+                    tile_m, tile_n, tile_l = _decode_strip_tile(
                         linear_idx, tiles_m, tiles_n, group_n
                     )
-                    self._run_swiglu_quant_epilogue_tile(
+                    self._run_direct_stg_bf16_epilogue(
                         tile_m,
-                        n_pair,
+                        tile_n,
+                        tile_l,
                         tidx,
+                        warp_idx,
                         alpha_value,
-                        shared_ptr_to_u32(sC.iterator),
-                        epi_smem_layout_staged,
-                        tiled_copy_r2s,
-                        tRS_rAcc,
-                        tRS_rD_layout,
-                        tRS_sD,
-                        quantC_values,
-                        quantC_scale_rows,
-                        quantC_scale_mma,
+                        directC_mnl,
+                        accumulators,
                     )
 
         elif warp_idx == Int32(self.tma_load_warp_id):
             cute.arch.setmaxregister_decrease(self.load_register_requirement)
             lane = Int32(tidx % self.num_threads_per_warp)
             sf_k_tiles = (k_tile_cnt + Int32(1)) // Int32(2)
-            sf_atom_stride = sf_k_tiles * Int32(512)
+            sfa_atoms_m = (Int32(directC_mnl.shape[0]) + Int32(127)) // Int32(128)
+            sfa_l_stride = sfa_atoms_m * sf_k_tiles * Int32(512)
+            sfb_atoms_n = Int32((directB_nkl.shape[0] + 127) // 128)
+            sfb_l_stride = sfb_atoms_n * sf_k_tiles * Int32(512)
 
             # Phase 1: Full-wave DP tiles
             linear_idx = bid
             while linear_idx < dp_tiles:
-                tile_m, n_pair, _ = _decode_strip_tile(
+                tile_m, tile_n, tile_l = _decode_strip_tile(
                     linear_idx, tiles_m, tiles_n, group_n
                 )
-                tAgA_mkl = tAgA[(None, tile_m, None, Int32(0))]
-                tBgB_gate = tBgB128[(None, n_pair, None, Int32(0))]
-                tBgB_up = tBgB128[(None, n_pair + tiles_n, None, Int32(0))]
-                sfa_base_tile = tile_m * sf_atom_stride + lane * Int32(16)
-                sfb_base_gate = n_pair * sf_atom_stride + lane * Int32(16)
-                sfb_base_up = (n_pair + tiles_n) * sf_atom_stride + lane * Int32(16)
-                mainloop_producer_state = self._producer_k_segment_dual_b(
+                tAgA_mkl = tAgA[(None, tile_m, None, tile_l)]
+                tBgB_nkl = tBgB[(None, tile_n, None, tile_l)]
+                sfa_atom0 = tile_m * Int32(2)
+                sfa_atom1 = sfa_atom0 + Int32(1)
+                sfa_base_tile0 = (
+                    tile_l * sfa_l_stride
+                    + sfa_atom0 * sf_k_tiles * Int32(512)
+                    + lane * Int32(16)
+                )
+                sfa_base_tile1 = sfa_base_tile0 + sf_k_tiles * Int32(512)
+                sfb_base_tile = (
+                    tile_l * sfb_l_stride
+                    + tile_n * sf_k_tiles * Int32(512)
+                    + lane * Int32(16)
+                )
+                mainloop_producer_state = self._producer_k_segment_256x128(
                     Int32(0),
                     k_tile_cnt,
                     mainloop_pipeline,
@@ -5016,23 +6923,23 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                     tma_atom_a,
                     tAgA_mkl,
                     tAsA,
-                    tma_atom_b128,
-                    tBgB_gate,
-                    tBgB_up,
-                    tBsB_gate,
-                    tBsB_up,
+                    tma_atom_b,
+                    tBgB_nkl,
+                    tBsB,
                     directSFA_mkl,
                     directSFB_nkl,
-                    sfa_base_tile,
-                    sfb_base_gate,
-                    sfb_base_up,
+                    sfa_base_tile0,
+                    sfa_base_tile1,
+                    sfa_atom1,
+                    sfa_atoms_m,
+                    sfb_base_tile,
                     ssfa_base_addr,
                     ssfb_base_addr,
                     lane,
                 )
                 linear_idx = linear_idx + grid_x
 
-            # Phase 2: Partial tail-wave Stream-K segments (reverse order matching consumer!)
+            # Phase 2: Partial tail-wave Stream-K segments
             if cutlass.const_expr(self.use_streamk):
                 cur_u_end = u_end
                 while cur_u_end > u_start:
@@ -5044,16 +6951,25 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                     k_start = (seg_u_start - tile_u_start) << Int32(1)
                     k_end = (cur_u_end - tile_u_start) << Int32(1)
 
-                    tile_m, n_pair, _ = _decode_strip_tile(
+                    tile_m, tile_n, tile_l = _decode_strip_tile(
                         dp_tiles + sk_slot, tiles_m, tiles_n, group_n
                     )
-                    tAgA_mkl = tAgA[(None, tile_m, None, Int32(0))]
-                    tBgB_gate = tBgB128[(None, n_pair, None, Int32(0))]
-                    tBgB_up = tBgB128[(None, n_pair + tiles_n, None, Int32(0))]
-                    sfa_base_tile = tile_m * sf_atom_stride + lane * Int32(16)
-                    sfb_base_gate = n_pair * sf_atom_stride + lane * Int32(16)
-                    sfb_base_up = (n_pair + tiles_n) * sf_atom_stride + lane * Int32(16)
-                    mainloop_producer_state = self._producer_k_segment_dual_b(
+                    tAgA_mkl = tAgA[(None, tile_m, None, tile_l)]
+                    tBgB_nkl = tBgB[(None, tile_n, None, tile_l)]
+                    sfa_atom0 = tile_m * Int32(2)
+                    sfa_atom1 = sfa_atom0 + Int32(1)
+                    sfa_base_tile0 = (
+                        tile_l * sfa_l_stride
+                        + sfa_atom0 * sf_k_tiles * Int32(512)
+                        + lane * Int32(16)
+                    )
+                    sfa_base_tile1 = sfa_base_tile0 + sf_k_tiles * Int32(512)
+                    sfb_base_tile = (
+                        tile_l * sfb_l_stride
+                        + tile_n * sf_k_tiles * Int32(512)
+                        + lane * Int32(16)
+                    )
+                    mainloop_producer_state = self._producer_k_segment_256x128(
                         k_start,
                         k_end,
                         mainloop_pipeline,
@@ -5061,16 +6977,16 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                         tma_atom_a,
                         tAgA_mkl,
                         tAsA,
-                        tma_atom_b128,
-                        tBgB_gate,
-                        tBgB_up,
-                        tBsB_gate,
-                        tBsB_up,
+                        tma_atom_b,
+                        tBgB_nkl,
+                        tBsB,
                         directSFA_mkl,
                         directSFB_nkl,
-                        sfa_base_tile,
-                        sfb_base_gate,
-                        sfb_base_up,
+                        sfa_base_tile0,
+                        sfa_base_tile1,
+                        sfa_atom1,
+                        sfa_atoms_m,
+                        sfb_base_tile,
                         ssfa_base_addr,
                         ssfb_base_addr,
                         lane,
@@ -5079,5 +6995,6 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
 
             mainloop_pipeline.producer_tail(mainloop_producer_state)
         return
+
 
 

@@ -344,7 +344,12 @@ def _validate(
         if (
             config.projection_tile_m not in (16, 32, 64)
             or config.projection_k_splits <= 0
-            or total_steps % config.projection_k_splits != 0
+            or not _fused_k_splits_legal(
+                total_steps,
+                config.projection_k_splits,
+                config.projection_tile_m,
+                query,
+            )
             or config
             != _fused_config(
                 query, config.projection_tile_m, config.projection_k_splits
@@ -434,10 +439,73 @@ def mhc_ksplits_8_mode(query: MhcQuery | None = None) -> str:
     raise ValueError(f"unrecognized B12X_MHC_KSPLITS_8 value: {raw!r}")
 
 
+def mhc_w322_ksplits15_mode(query: MhcQuery | None = None) -> str:
+    """Return W32.2-2A non-uniform k_splits=15 mode from ``B12X_MHC_W322_KSPLITS15``: ``'off'`` (default), ``'race'``, or ``'force'``."""
+    raw = None if query is None else query.controls.get("B12X_MHC_W322_KSPLITS15")
+    if raw is None:
+        raw = os.getenv("B12X_MHC_W322_KSPLITS15", "0")
+    norm = str(raw).strip().lower()
+    if norm in ("", "0", "false", "off", "no"):
+        return "off"
+    if norm in ("1", "true", "on", "yes", "race"):
+        return "race"
+    if norm in ("force", "only", "15"):
+        return "force"
+    raise ValueError(f"unrecognized B12X_MHC_W322_KSPLITS15 value: {raw!r}")
+
+
+def mhc_w322_2cta_tm32_mode(query: MhcQuery | None = None) -> str:
+    """Return W32.2-2A 2-CTA/SM tile_m=32 mode from ``B12X_MHC_W322_2CTA_TM32``: ``'off'`` (default), ``'race'``, ``'force_11'``, or ``'force_7'``."""
+    raw = None if query is None else query.controls.get("B12X_MHC_W322_2CTA_TM32")
+    if raw is None:
+        raw = os.getenv("B12X_MHC_W322_2CTA_TM32", "0")
+    norm = str(raw).strip().lower()
+    if norm in ("", "0", "false", "off", "no"):
+        return "off"
+    if norm in ("1", "true", "on", "yes", "race"):
+        return "race"
+    if norm in ("force", "force_11", "only", "11"):
+        return "force_11"
+    if norm in ("force_7", "7"):
+        return "force_7"
+    raise ValueError(f"unrecognized B12X_MHC_W322_2CTA_TM32 value: {raw!r}")
+
+
+def _fused_k_splits_legal(
+    total_steps: int,
+    k_splits: int,
+    tile_m: int,
+    query: MhcQuery | None = None,
+) -> bool:
+    del tile_m
+    if k_splits <= 0 or k_splits > total_steps:
+        return False
+    if total_steps % k_splits == 0:
+        return True
+    if k_splits == 15 and total_steps == 160 and mhc_w322_ksplits15_mode(query) != "off":
+        return True
+    if (
+        k_splits in (7, 11)
+        and total_steps == 160
+        and mhc_w322_2cta_tm32_mode(query) != "off"
+    ):
+        return True
+    return False
+
+
 def _fused_k_splits_candidates(query):
     total_steps = query.hidden_size // 32
     if query.max_tokens < 512:
         return (total_steps,)
+    ks15_mode = mhc_w322_ksplits15_mode(query)
+    tm32_mode = mhc_w322_2cta_tm32_mode(query)
+    if query.max_tokens >= 1024 and total_steps == 160:
+        if ks15_mode == "force":
+            return (15,)
+        if tm32_mode == "force_11":
+            return (11,)
+        if tm32_mode == "force_7":
+            return (7,)
     ks8_mode = mhc_ksplits_8_mode(query)
     if ks8_mode == "force" and total_steps % 8 == 0 and query.max_tokens >= 1024:
         return (8,)
@@ -449,6 +517,14 @@ def _fused_k_splits_candidates(query):
     else:
         pool = (8, 10, 16, 20, 40, 80) if ks8_mode != "off" else (10, 16, 20, 40, 80)
     cands = tuple(ks for ks in pool if total_steps % ks == 0)
+    if query.max_tokens >= 1024 and total_steps == 160:
+        extra: list[int] = []
+        if ks15_mode != "off":
+            extra.append(15)
+        if tm32_mode != "off":
+            extra.extend((7, 11))
+        if extra:
+            cands = tuple(sorted(set(cands).union(extra)))
     if query.max_tokens < 1024:
         return (*cands, total_steps) if cands else (total_steps,)
     return cands if cands else (total_steps,)
@@ -456,7 +532,15 @@ def _fused_k_splits_candidates(query):
 
 def _fused_config(query, tile_m=16, k_splits=None):
     total_steps = query.hidden_size // 32
-    if (
+    ks15_mode = mhc_w322_ksplits15_mode(query)
+    tm32_mode = mhc_w322_2cta_tm32_mode(query)
+    if query.max_tokens >= 1024 and total_steps == 160 and ks15_mode == "force":
+        default_ks = 15
+    elif query.max_tokens >= 1024 and total_steps == 160 and tm32_mode == "force_11":
+        default_ks = 11
+    elif query.max_tokens >= 1024 and total_steps == 160 and tm32_mode == "force_7":
+        default_ks = 7
+    elif (
         query.max_tokens >= 1024
         and mhc_ksplits_8_mode(query) == "force"
         and total_steps % 8 == 0
@@ -601,15 +685,22 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
     if gram_proj_mode == "force" and _gram_proj_eligible(query) and pin is not False:
         backends = ("tf32_gram_proj",)
     partials = query.controls.get("B12X_MHC_PARTIALS_PER_CTA")
+    tm32_mode = mhc_w322_2cta_tm32_mode(query)
+    if (
+        tm32_mode in ("force_11", "force_7")
+        and query.max_tokens >= 1024
+        and query.hidden_size == 5120
+    ):
+        fused_tile_m_vals = (32,)
+    elif query.max_tokens < 128:
+        fused_tile_m_vals = (16,)
+    elif query.max_tokens < 256:
+        fused_tile_m_vals = (16, 32)
+    else:
+        fused_tile_m_vals = (16, 32, 64)
     values = {
         "backend": backends,
-        "fused_tile_m": (
-            (16,)
-            if query.max_tokens < 128
-            else (16, 32)
-            if query.max_tokens < 256
-            else (16, 32, 64)
-        ),
+        "fused_tile_m": fused_tile_m_vals,
         "fused_k_splits": _fused_k_splits_candidates(query),
         "lagged_prepare": (False, True) if query.lagged_mix else (False,),
         "partials_per_cta": (int(partials),)

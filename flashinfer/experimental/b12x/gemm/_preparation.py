@@ -111,11 +111,12 @@ def _split_k_elements(p, *, allow_streamk_scratch: bool = False):
         return p.policy.split_k_slices * p.m * p.n
     if (
         allow_streamk_scratch
-        and p.mma_tiler_mn == (128, 256)
+        and p.mma_tiler_mn in ((128, 256), (256, 128))
         and not p.quantize_c
         and not p.plain_fp8
         and not p.block_fp8
         and not p.swap_ab
+        and p.prefill_streamk is not False
     ):
         from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
         from b12x._lib.dense_gemm.config import (
@@ -123,8 +124,18 @@ def _split_k_elements(p, *, allow_streamk_scratch: bool = False):
             _prefill_128x256_v15_enabled,
         )
 
-        if _prefill_128x256_v15_enabled() and _prefill_128x256_streamk_enabled():
-            sk_bytes = streamk_required_bytes(p.m, p.n, p.l, p.k, p.sm_count)
+        if _prefill_128x256_v15_enabled() and (
+            p.prefill_streamk is True or _prefill_128x256_streamk_enabled()
+        ):
+            sk_bytes = streamk_required_bytes(
+                p.m,
+                p.n,
+                p.l,
+                p.k,
+                p.sm_count,
+                tile_m=p.mma_tiler_mn[0],
+                tile_n=p.mma_tiler_mn[1],
+            )
             if sk_bytes > 0:
                 return (sk_bytes + 3) // 4
     return 0

@@ -1284,6 +1284,22 @@ def _program_carriers(
                 skip_zero_scatter=caps.skip_zero_scatter,
             )
             launches.append(launch)
+        if dynamic["external_route_plan"] and _impl.moe_smem_prequant_route_enabled():
+            smem_tile_m = int(dynamic["planned_tile_m"] or plan.execution.tile_m)
+            smem_store_pair = bool(plan.deterministic_output or dynamic["raw_routes"])
+            for ids_i32 in (True, False):
+                for frp in (True, False):
+                    launches.extend(
+                        _impl._compile_smem_prequant_route_programs(
+                            dev_idx=plan.device.index,
+                            num_experts=plan.weight_E,
+                            num_topk=plan.num_topk,
+                            tile_m=smem_tile_m,
+                            full_route_plan=frp,
+                            store_pair_idx=smem_store_pair,
+                            ids_is_i32=ids_i32,
+                        )
+                    )
         if caps.output_layout == "routes":
             from b12x.moe._shared.kernels.raw_route_sum import compile_raw_route_sum
 

@@ -81,6 +81,46 @@ def w4a8_ldsm_warp_fence_enabled() -> bool:
     )
 
 
+def _parse_break_mov_storm_env(env_name: str) -> int:
+    raw = os.getenv(env_name, "0").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return 0
+    if raw in ("1", "true", "yes", "on"):
+        return 1
+    if raw == "2":
+        return 2
+    try:
+        val = int(raw)
+    except ValueError:
+        return 0
+    return val if val in (0, 1, 2) else 0
+
+
+def w4a8_p1_break_mov_storm() -> int:
+    """Break the 79-MOV LDSM-hoisting storm on Phase 1 ``m_blocks == 8`` (W32.2-3A).
+
+    Guarded by ``B12X_W4A8_P1_BREAK_MOV_STORM`` (default ``"0"``):
+      - ``0``: disabled (baseline 8-block ping-pong).
+      - ``1``: single halfway ``w4a8_warp_sched_fence()`` after ``blk == 3``
+        (caps live hoisted A regs from 32 -> 16 so accumulators stay quad-aligned).
+      - ``2``: 2-iteration ``unroll=1`` loop over 4-M-block halves (0 ``WARPSYNC``,
+        caps live hoisted A regs <= 16 across the loop boundary, STACK == 0 B).
+    """
+    return _parse_break_mov_storm_env("B12X_W4A8_P1_BREAK_MOV_STORM")
+
+
+def w4a8_p2_break_mov_storm() -> int:
+    """Break the 104-MOV LDSM-hoisting storm on Phase 2 ``m_blocks == 8`` (W32.2-3A).
+
+    Guarded by ``B12X_W4A8_P2_BREAK_MOV_STORM`` (default ``"0"``):
+      - ``0``: disabled (baseline 8-block ping-pong).
+      - ``1``: single halfway ``w4a8_warp_sched_fence()`` after ``blk == 3``.
+      - ``2``: 2-iteration ``unroll=1`` loop over 4-M-block halves (0 ``WARPSYNC``,
+        STACK == 0 B).
+    """
+    return _parse_break_mov_storm_env("B12X_W4A8_P2_BREAK_MOV_STORM")
+
+
 @dsl_user_op
 def w4a8_warp_sched_fence(*, loc=None, ip=None) -> None:
     """Emit a PTX-level ``bar.warp.sync 0xffffffff;`` scheduling barrier (PF30.9-2A).
@@ -765,5 +805,7 @@ __all__ = [
     "w4a8_ldsm_warp_fence_enabled",
     "w4a8_mma_side_effects_enabled",
     "w4a8_mma_split2x_enabled",
+    "w4a8_p1_break_mov_storm",
+    "w4a8_p2_break_mov_storm",
     "w4a8_warp_sched_fence",
 ]

@@ -20,7 +20,12 @@ from b12x._lib.compiler import run_compiled
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.reduction import block_reduce, warp_reduce
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
-from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_v4_u32, u32_as_f32
+from b12x._lib.intrinsics.memory import (
+    ld_global_cs_v4_u32,
+    ld_global_v4_u32,
+    st_global_v4_u32,
+    u32_as_f32,
+)
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
@@ -37,6 +42,20 @@ def mhc_engram_mix_t320_enabled() -> bool:
     Strictly prefill-only (``rows >= 512``).
     """
     return os.getenv("B12X_MHC_ENGRAM_MIX_T320", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def mhc_engram_mix_cs_const_enabled() -> bool:
+    """Return True when _FusedPostEngramMixBlocks4 uses .cs loads on prev_res/K/V and compile-time blk_id folding (W32.2-2E).
+
+    Guarded by ``B12X_MHC_ENGRAM_MIX_CS_CONST`` (default ``"0"``).
+    """
+    return os.getenv("B12X_MHC_ENGRAM_MIX_CS_CONST", "0").strip().lower() not in (
         "",
         "0",
         "false",
@@ -751,6 +770,7 @@ class _FusedPostEngramMixBlocks4:
         streams: int = 4,
         threads: int = _THREADS,
         cs_store: bool = False,
+        cs_const: bool = False,
     ) -> None:
         self.streams = int(streams)
         if self.streams != self._STREAMS:
@@ -764,6 +784,7 @@ class _FusedPostEngramMixBlocks4:
             )
         self.warps = self.threads // 32
         self.cs_store = bool(cs_store)
+        self.cs_const = bool(cs_const)
         self.hidden_size = int(hidden_size)
         self.block_out = int(block_out)
         if 4 * self.block_out != (self.streams + 1) * self.hidden_size:
@@ -916,14 +937,24 @@ class _FusedPostEngramMixBlocks4:
                     p64 = pack.to(Int64)
                     p_off = p64 * Int64(16)
                     xw = ld_global_v4_u32(x_row_bytes + p_off)
-                    r0w = ld_global_v4_u32(res_tok_bytes + p_off)
-                    r1w = ld_global_v4_u32(res_tok_bytes + hidden_bytes + p_off)
-                    r2w = ld_global_v4_u32(
-                        res_tok_bytes + Int64(2) * hidden_bytes + p_off
-                    )
-                    r3w = ld_global_v4_u32(
-                        res_tok_bytes + Int64(3) * hidden_bytes + p_off
-                    )
+                    if cutlass.const_expr(self.cs_const):
+                        r0w = ld_global_cs_v4_u32(res_tok_bytes + p_off)
+                        r1w = ld_global_cs_v4_u32(res_tok_bytes + hidden_bytes + p_off)
+                        r2w = ld_global_cs_v4_u32(
+                            res_tok_bytes + Int64(2) * hidden_bytes + p_off
+                        )
+                        r3w = ld_global_cs_v4_u32(
+                            res_tok_bytes + Int64(3) * hidden_bytes + p_off
+                        )
+                    else:
+                        r0w = ld_global_v4_u32(res_tok_bytes + p_off)
+                        r1w = ld_global_v4_u32(res_tok_bytes + hidden_bytes + p_off)
+                        r2w = ld_global_v4_u32(
+                            res_tok_bytes + Int64(2) * hidden_bytes + p_off
+                        )
+                        r3w = ld_global_v4_u32(
+                            res_tok_bytes + Int64(3) * hidden_bytes + p_off
+                        )
                     for wd in cutlass.range_constexpr(4):
                         x_0, x_1 = bfloat2_to_float2_scaled(xw[wd], Float32(1.0))
                         r0_0, r0_1 = bfloat2_to_float2_scaled(r0w[wd], Float32(1.0))
@@ -948,19 +979,91 @@ class _FusedPostEngramMixBlocks4:
                         )
 
                     for s_id in cutlass.range_constexpr(4):
-                        g_pack = Int64(s_id * self.packs) + p64
-                        blk_id = g_pack // Int64(self.block_packs)
-                        blk_pack = g_pack - blk_id * Int64(self.block_packs)
-                        k_ptr = b0_addr
-                        if blk_id == Int64(1):
-                            k_ptr = b1_addr
-                        elif blk_id == Int64(2):
-                            k_ptr = b2_addr
-                        elif blk_id >= Int64(3):
-                            k_ptr = b3_addr
-                        kw = ld_global_v4_u32(
-                            k_ptr + blk_row_bytes + blk_pack * Int64(16)
-                        )
+                        if cutlass.const_expr(self.cs_const):
+                            pack_lo = item * self.threads
+                            pack_hi = min(self.packs, (item + 1) * self.threads) - 1
+                            g_lo = s_id * self.packs + pack_lo
+                            g_hi = s_id * self.packs + pack_hi
+                            blk_lo = g_lo // self.block_packs
+                            blk_hi = g_hi // self.block_packs
+                            if cutlass.const_expr(blk_lo == blk_hi):
+                                k_ptr = (
+                                    b0_addr
+                                    if cutlass.const_expr(blk_lo == 0)
+                                    else (
+                                        b1_addr
+                                        if cutlass.const_expr(blk_lo == 1)
+                                        else (
+                                            b2_addr
+                                            if cutlass.const_expr(blk_lo == 2)
+                                            else b3_addr
+                                        )
+                                    )
+                                )
+                                blk_pack = p64 + Int64(
+                                    s_id * self.packs - blk_lo * self.block_packs
+                                )
+                            elif cutlass.const_expr(blk_hi == blk_lo + 1):
+                                split_pack = blk_hi * self.block_packs - s_id * self.packs
+                                ptr_lo = (
+                                    b0_addr
+                                    if cutlass.const_expr(blk_lo == 0)
+                                    else (
+                                        b1_addr
+                                        if cutlass.const_expr(blk_lo == 1)
+                                        else b2_addr
+                                    )
+                                )
+                                ptr_hi = (
+                                    b1_addr
+                                    if cutlass.const_expr(blk_hi == 1)
+                                    else (
+                                        b2_addr
+                                        if cutlass.const_expr(blk_hi == 2)
+                                        else b3_addr
+                                    )
+                                )
+                                is_lo = pack < Int32(split_pack)
+                                k_ptr = ptr_lo if is_lo else ptr_hi
+                                blk_pack = (
+                                    p64
+                                    + Int64(
+                                        s_id * self.packs - blk_lo * self.block_packs
+                                    )
+                                    if is_lo
+                                    else p64
+                                    + Int64(
+                                        s_id * self.packs - blk_hi * self.block_packs
+                                    )
+                                )
+                            else:
+                                g_pack = Int64(s_id * self.packs) + p64
+                                blk_id = g_pack // Int64(self.block_packs)
+                                blk_pack = g_pack - blk_id * Int64(self.block_packs)
+                                k_ptr = b0_addr
+                                if blk_id == Int64(1):
+                                    k_ptr = b1_addr
+                                elif blk_id == Int64(2):
+                                    k_ptr = b2_addr
+                                elif blk_id >= Int64(3):
+                                    k_ptr = b3_addr
+                            kw = ld_global_cs_v4_u32(
+                                k_ptr + blk_row_bytes + blk_pack * Int64(16)
+                            )
+                        else:
+                            g_pack = Int64(s_id * self.packs) + p64
+                            blk_id = g_pack // Int64(self.block_packs)
+                            blk_pack = g_pack - blk_id * Int64(self.block_packs)
+                            k_ptr = b0_addr
+                            if blk_id == Int64(1):
+                                k_ptr = b1_addr
+                            elif blk_id == Int64(2):
+                                k_ptr = b2_addr
+                            elif blk_id >= Int64(3):
+                                k_ptr = b3_addr
+                            kw = ld_global_v4_u32(
+                                k_ptr + blk_row_bytes + blk_pack * Int64(16)
+                            )
                         w_base = (
                             weight_addr
                             + Int64(s_id) * weight_row_bytes
@@ -1071,19 +1174,58 @@ class _FusedPostEngramMixBlocks4:
                 if pack < Int32(self.packs):
                     p64 = pack.to(Int64)
                     p_off = p64 * Int64(16)
-                    v_pack = Int64(self.streams * self.packs) + p64
-                    v_blk_id = v_pack // Int64(self.block_packs)
-                    v_blk_pack = v_pack - v_blk_id * Int64(self.block_packs)
-                    v_ptr = b0_addr
-                    if v_blk_id == Int64(1):
-                        v_ptr = b1_addr
-                    elif v_blk_id == Int64(2):
-                        v_ptr = b2_addr
-                    elif v_blk_id >= Int64(3):
-                        v_ptr = b3_addr
-                    vw = ld_global_v4_u32(
-                        v_ptr + blk_row_bytes + v_blk_pack * Int64(16)
-                    )
+                    if cutlass.const_expr(self.cs_const):
+                        v_pack_lo = item * self.threads
+                        v_pack_hi = min(self.packs, (item + 1) * self.threads) - 1
+                        vg_lo = self.streams * self.packs + v_pack_lo
+                        vg_hi = self.streams * self.packs + v_pack_hi
+                        vblk_lo = vg_lo // self.block_packs
+                        vblk_hi = vg_hi // self.block_packs
+                        if cutlass.const_expr(vblk_lo == vblk_hi):
+                            v_ptr = (
+                                b0_addr
+                                if cutlass.const_expr(vblk_lo == 0)
+                                else (
+                                    b1_addr
+                                    if cutlass.const_expr(vblk_lo == 1)
+                                    else (
+                                        b2_addr
+                                        if cutlass.const_expr(vblk_lo == 2)
+                                        else b3_addr
+                                    )
+                                )
+                            )
+                            v_blk_pack = p64 + Int64(
+                                self.streams * self.packs - vblk_lo * self.block_packs
+                            )
+                        else:
+                            v_pack = Int64(self.streams * self.packs) + p64
+                            v_blk_id = v_pack // Int64(self.block_packs)
+                            v_blk_pack = v_pack - v_blk_id * Int64(self.block_packs)
+                            v_ptr = b0_addr
+                            if v_blk_id == Int64(1):
+                                v_ptr = b1_addr
+                            elif v_blk_id == Int64(2):
+                                v_ptr = b2_addr
+                            elif v_blk_id >= Int64(3):
+                                v_ptr = b3_addr
+                        vw = ld_global_cs_v4_u32(
+                            v_ptr + blk_row_bytes + v_blk_pack * Int64(16)
+                        )
+                    else:
+                        v_pack = Int64(self.streams * self.packs) + p64
+                        v_blk_id = v_pack // Int64(self.block_packs)
+                        v_blk_pack = v_pack - v_blk_id * Int64(self.block_packs)
+                        v_ptr = b0_addr
+                        if v_blk_id == Int64(1):
+                            v_ptr = b1_addr
+                        elif v_blk_id == Int64(2):
+                            v_ptr = b2_addr
+                        elif v_blk_id >= Int64(3):
+                            v_ptr = b3_addr
+                        vw = ld_global_v4_u32(
+                            v_ptr + blk_row_bytes + v_blk_pack * Int64(16)
+                        )
                     v0_0, v0_1 = bfloat2_to_float2_scaled(vw[0], Float32(1.0))
                     v1_0, v1_1 = bfloat2_to_float2_scaled(vw[1], Float32(1.0))
                     v2_0, v2_1 = bfloat2_to_float2_scaled(vw[2], Float32(1.0))
@@ -2292,6 +2434,7 @@ def _fused_post_engram_mix_blocks4_key(
     streams: int = 4,
     threads: int = _THREADS,
     cs_store: bool = False,
+    cs_const: bool = False,
 ) -> tuple[object, ...]:
     base = (
         "fused_post_engram_mix_blocks4",
@@ -2301,9 +2444,12 @@ def _fused_post_engram_mix_blocks4_key(
         bool(has_mask),
         bool(vectorized),
     )
-    if int(threads) == _THREADS and not bool(cs_store):
-        return base
-    return base + (("threads", int(threads)), ("cs_store", int(bool(cs_store))))
+    extra: tuple[object, ...] = ()
+    if int(threads) != _THREADS or bool(cs_store):
+        extra = extra + (("threads", int(threads)), ("cs_store", int(bool(cs_store))))
+    if bool(cs_const):
+        extra = extra + (("cs_const", 1),)
+    return base + extra
 
 
 def _fused_post_engram_mix_blocks4_pointer_dtypes(
@@ -2334,6 +2480,7 @@ def compile_fused_post_engram_mix_blocks4(
     vectorized: bool | None = None,
     threads: int | None = None,
     cs_store: bool | None = None,
+    cs_const: bool | None = None,
 ) -> Callable[..., None]:
     streams_i = int(streams)
     hidden_i = int(hidden_size)
@@ -2358,6 +2505,11 @@ def compile_fused_post_engram_mix_blocks4(
     )
     eff_threads = (320 if use_t320 else _THREADS) if threads is None else int(threads)
     eff_cs_store = use_t320 if cs_store is None else bool(cs_store)
+    eff_cs_const = (
+        bool(mhc_engram_mix_cs_const_enabled() and vec)
+        if cs_const is None
+        else bool(cs_const)
+    )
     key = _fused_post_engram_mix_blocks4_key(
         hidden_i,
         block_out_i,
@@ -2366,6 +2518,7 @@ def compile_fused_post_engram_mix_blocks4(
         streams=streams_i,
         threads=eff_threads,
         cs_store=eff_cs_store,
+        cs_const=eff_cs_const,
     )
     return _compile(
         key,
@@ -2377,6 +2530,7 @@ def compile_fused_post_engram_mix_blocks4(
             streams=streams_i,
             threads=eff_threads,
             cs_store=eff_cs_store,
+            cs_const=eff_cs_const,
         ),
         11,
         device,
@@ -2404,6 +2558,7 @@ def fused_post_engram_mix_blocks4(
     hidden_size: int | None = None,
     threads: int | None = None,
     cs_store: bool | None = None,
+    cs_const: bool | None = None,
 ) -> None:
     """Prefill-only fused ``MHCPost + EngramMixBlocks4`` execution (PF30.8-4C)."""
     streams_i = int(streams)
@@ -2466,6 +2621,11 @@ def fused_post_engram_mix_blocks4(
     )
     eff_threads = (320 if use_t320 else _THREADS) if threads is None else int(threads)
     eff_cs_store = use_t320 if cs_store is None else bool(cs_store)
+    eff_cs_const = (
+        bool(mhc_engram_mix_cs_const_enabled() and vectorized)
+        if cs_const is None
+        else bool(cs_const)
+    )
     key = _fused_post_engram_mix_blocks4_key(
         resolved_hidden,
         block_out,
@@ -2474,6 +2634,7 @@ def fused_post_engram_mix_blocks4(
         streams=streams_i,
         threads=eff_threads,
         cs_store=eff_cs_store,
+        cs_const=eff_cs_const,
     )
     _run(
         key,
@@ -2485,6 +2646,7 @@ def fused_post_engram_mix_blocks4(
             streams=streams_i,
             threads=eff_threads,
             cs_store=eff_cs_store,
+            cs_const=eff_cs_const,
         ),
         (
             x,

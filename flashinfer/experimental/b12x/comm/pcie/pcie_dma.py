@@ -69,6 +69,7 @@ PCIE_DMA_A2A_SUPPORTS_SM_LOCAL_COPY = True
 PCIE_DMA_A2A_SUPPORTS_DMA_COPY = True
 PCIE_DMA_SUPPORTS_HALF_SLOT_AR = True
 PCIE_DMA_RS_SUPPORTS_P2P_DONE_EVENT = True
+PCIE_DMA_SUPPORTS_SYM_AG_FAST = True
 _AG_SINGLE_PIECE_MAX_BYTES = 3 << 20
 
 
@@ -349,6 +350,31 @@ def _env_halfslot_direct_dst() -> bool:
     if raw in ("0", "false", "off", "no"):
         return False
     raise ValueError(f"unrecognized B12X_PCIE_HALFSLOT_DIRECT_DST value: {raw!r}")
+
+
+def _env_sym_ag_fast_mode() -> int:
+    """Return symmetric TP3 1-hop all_gather fast mode (W32.2 1G, default 0):
+
+    - ``0``: off (baseline SM CopyLaunch + TP3 phase-lock)
+    - ``1``: skip redundant TP3 phase-lock ONLY on symmetric TP3 (keep SM CopyLaunch)
+    - ``2``: zero-SM CE dma_copy ONLY on symmetric TP3 (keep TP3 phase-lock)
+    - ``3``: BOTH skip TP3 phase-lock AND zero-SM CE dma_copy on symmetric TP3
+    """
+    raw = os.getenv("B12X_PCIE_SYM_AG_FAST", "0").strip().lower()
+    if raw in ("", "0", "false", "off", "no"):
+        return 0
+    if raw in ("1", "true", "on", "yes"):
+        return 1
+    if raw == "2":
+        return 2
+    if raw == "3":
+        return 3
+    raise ValueError(f"unrecognized B12X_PCIE_SYM_AG_FAST value: {raw!r} (expected 0, 1, 2, or 3)")
+
+
+def _env_sym_ag_fast() -> bool:
+    """Return True when any symmetric TP3 1-hop all_gather fast mode (1, 2, or 3) is enabled."""
+    return _env_sym_ag_fast_mode() != 0
 
 
 def _normalize_piece_slice(
@@ -689,6 +715,7 @@ class PCIeDmaAllReduce:
         self._use_a2a_dma_copy = _env_a2a_dma_copy()
         self._use_rs_p2p_done = _env_rs_p2p_done_event()
         self._use_halfslot_direct_dst = _env_halfslot_direct_dst()
+        self._use_sym_ag_fast = _env_sym_ag_fast_mode()
         if not self.all_reduce_capable and not self._fp8 and _env_half_slot_ar():
             total_scratch_bytes = self._scratch_slots * self.shard_capacity
             half_slot_cap = (total_scratch_bytes // full_slots) & ~(SCRATCH_ALIGN - 1)
@@ -1803,17 +1830,22 @@ class PCIeDmaAllReduce:
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
         use_1hop = world == 3 and getattr(self, "_use_ag_1hop", _env_ag_1hop())
-        local_copy = kernels.dma_copy if zero_sm_copy else kernels.dma_sm_copy
+        sym_ag_mode = int(getattr(self, "_use_sym_ag_fast", _env_sym_ag_fast_mode()))
+        is_sym_tp3 = use_1hop and active_bytes[0] == active_bytes[1] == active_bytes[2]
+        sym_skip_phase_lock = is_sym_tp3 and sym_ag_mode in (1, 3)
+        sym_ce_copy = is_sym_tp3 and sym_ag_mode in (2, 3)
+        eff_zero_sm_copy = bool(zero_sm_copy or sym_ce_copy)
+        local_copy = kernels.dma_copy if eff_zero_sm_copy else kernels.dma_sm_copy
         self._input_ready.record(main)
         local_stream.wait_event(self._input_ready)
         # Copy local shard into output[rank] on local_stream via SM copy by default
-        # (or Copy-Engine dma_copy when zero_sm_copy=True to avoid SM starvation).
+        # (or Copy-Engine dma_copy when zero_sm_copy=True or B12X_PCIE_SYM_AG_FAST=1 to avoid SM starvation).
         if local_bytes > 0:
             with torch.cuda.stream(local_stream):
                 if src_segments is not None:
                     local_copy_fn = (
                         kernels.dma_copy
-                        if zero_sm_copy
+                        if eff_zero_sm_copy
                         else (
                             kernels.dma_sm_copy
                             if all(
@@ -1882,12 +1914,15 @@ class PCIeDmaAllReduce:
             # in piece-outer, step-inner order. With TP3 phase-lock enabled, each
             # sub-round waits for the destination's RX link to finish the previous
             # sub-round so asymmetric shards (e.g. shorter Rank-2 tail) or rank skew
-            # cannot trigger 2-to-1 PCIe RX incast.
-            use_phase_lock = (
-                _env_ag_phase_lock()
-                if getattr(self, "_use_ag_phase_lock", None) is None
-                else bool(self._use_ag_phase_lock)
-            )
+            # cannot trigger 2-to-1 PCIe RX incast. When B12X_PCIE_SYM_AG_FAST=1
+            # and all 3 ranks transfer identical active_bytes, the all-peer entry
+            # handshake already aligns symmetric sub-rounds without inter-step stalls.
+            if getattr(self, "_use_ag_phase_lock", None) is not None:
+                use_phase_lock = bool(self._use_ag_phase_lock)
+            elif sym_skip_phase_lock:
+                use_phase_lock = False
+            else:
+                use_phase_lock = _env_ag_phase_lock()
             local_events = getattr(self, "_ag_local_events", None)
             if use_phase_lock:
                 for p in range(pieces):
@@ -2244,11 +2279,21 @@ class PCIeDmaAllReduce:
             # Piece-outer, step-inner ordering with conflict-free TP3 sub-round
             # phase locking prevents asymmetric shards (e.g. shorter Rank-2 tail)
             # from jumping ahead into 2->1 while 0->1 is still in flight.
-            use_phase_lock = (
-                _env_ag_phase_lock()
-                if getattr(self, "_use_ag_phase_lock", None) is None
-                else bool(self._use_ag_phase_lock)
+            # When B12X_PCIE_SYM_AG_FAST=1 and active_bytes are identical across all
+            # 3 ranks, the all-peer entry barrier aligns symmetric transfers cleanly.
+            sym_ag_mode_scratch = int(
+                getattr(self, "_use_sym_ag_fast", _env_sym_ag_fast_mode())
             )
+            sym_skip_phase_lock_scratch = (
+                sym_ag_mode_scratch in (1, 3)
+                and active_bytes[0] == active_bytes[1] == active_bytes[2]
+            )
+            if getattr(self, "_use_ag_phase_lock", None) is not None:
+                use_phase_lock = bool(self._use_ag_phase_lock)
+            elif sym_skip_phase_lock_scratch:
+                use_phase_lock = False
+            else:
+                use_phase_lock = _env_ag_phase_lock()
             if use_phase_lock:
                 for p in range(pieces):
                     p_off, p_len = _piece_span(local_bytes, p, piece_bytes)

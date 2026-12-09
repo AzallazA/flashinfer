@@ -26,6 +26,7 @@ from ._mxfp4_tuning import (
     resolve_mxfp4_serial_merge,
     small_output_config,
 )
+from .mxfp4 import dsa_mq_w322_wide_qtile_enabled
 
 FUSED_MERGE_AUTO = "auto"
 FUSED_MERGE_COOPERATIVE = "cooperative"
@@ -479,7 +480,7 @@ def _parameters(query, device):
                     and query.num_q_heads <= 32
                     and not query.max_candidates
                     and width > 512
-                    and _race_wide_qtile_enabled()
+                    and (_race_wide_qtile_enabled() or dsa_mq_w322_wide_qtile_enabled())
                 ):
                     for qt in (12, 13, 14):
                         if eff_sms <= 0 or query.max_q_rows >= qt * eff_sms:
@@ -510,7 +511,7 @@ def _parameters(query, device):
                 and query.num_q_heads <= 32
                 and not query.max_candidates
                 and width > 512
-                and _race_wide_qtile_enabled()
+                and (_race_wide_qtile_enabled() or dsa_mq_w322_wide_qtile_enabled())
             ):
                 for qt in (12, 13, 14):
                     if eff_sms <= 0 or query.max_q_rows >= qt * eff_sms:

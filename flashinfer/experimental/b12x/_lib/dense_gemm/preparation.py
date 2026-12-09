@@ -546,7 +546,7 @@ def _lower_dense_gemm(
     if (
         is_mxfp8
         and _tile_k_override is None
-        and mma_tiler_mn[0] != 128
+        and mma_tiler_mn[0] not in (128, 256)
         and k % 128 == 0
     ):
         tile_k = 128
@@ -598,10 +598,36 @@ def _lower_dense_gemm(
                 f"dtype={rhs_values_tiled.dtype}, device={rhs_values_tiled.device}"
             )
         b_launch_torch = rhs_values_tiled
-    if is_mxfp8:
+    if is_mxfp8 and mma_tiler_mn != (256, 128):
         _validate_mxfp8_bk64_plan(
             tile_k, mma_tiler_mn, swap_ab, allow_short_m=(k % 128 != 0)
         )
+    if mma_tiler_mn == (256, 128):
+        from b12x._lib.dense_gemm._prefill_128x256 import _prefill_256x128_enabled
+
+        if (
+            not _prefill_256x128_enabled()
+            or not is_mxfp8
+            or block_fp8
+            or plain_fp8
+            or is_mxfp6
+            or c_dtype != "bfloat16"
+            or tile_k != 64
+            or k % 128 != 0
+            or load_path != "tma"
+            or swap_ab
+            or rhs_values_tiled is not None
+            or _quantized_c is not None
+            or sfb_k_replicated
+            or _programmatic_serialization
+            or _evict_first
+            or (_split_k_slices_override not in (None, 1))
+        ):
+            raise ValueError(
+                "dense_gemm (256, 128) tile requires B12X_PREFILL_256X128=1 and "
+                "unswapped MXFP8 BK64 TMA BF16 without quantize_c, split-K, "
+                "tiled RHS, PDL, or evict-first"
+            )
     if mma_tiler_mn == (128, 256):
         if (
             not is_mxfp8
@@ -815,7 +841,7 @@ def _lower_dense_gemm(
             and not is_mxfp6
             and tile_k == 64
             and not swap_ab
-            and mma_tiler_mn in ((128, 128), (128, 256))
+            and mma_tiler_mn in ((128, 128), (128, 256), (256, 128))
             and 1024 <= plan_m < 4096
             and (policy.preserve_raster or not policy.large_m_unroll)
         )
@@ -892,7 +918,7 @@ def resolve_prefill_128x256_flags(
     p: _DenseLowering,
 ) -> tuple[bool | None, bool | None]:
     """Resolve ``(prefill_streamk, prefill_atom_241)`` for a lowered dense GEMM."""
-    if p.mma_tiler_mn != (128, 256):
+    if p.mma_tiler_mn not in ((128, 256), (256, 128)):
         return None, None
     from b12x._lib.dense_gemm._prefill_128x256 import (
         _prefill_2wave_sk_enabled,
@@ -906,6 +932,7 @@ def resolve_prefill_128x256_flags(
         _prefill_128x256_v15_enabled,
     )
 
+    tile_m, tile_n = p.mma_tiler_mn
     qc_sk_allowed = (
         not p.quantize_c
         or _prefill_2wave_sk_enabled()
@@ -920,14 +947,19 @@ def resolve_prefill_128x256_flags(
         and not p.block_fp8
         and not p.swap_ab
         and p.policy.split_k_slices == 1
-        and streamk_required_bytes(p.m, p.n, p.l, p.k, p.sm_count) > 0
+        and streamk_required_bytes(
+            p.m, p.n, p.l, p.k, p.sm_count, tile_m=tile_m, tile_n=tile_n
+        )
+        > 0
     )
     if p.prefill_streamk is not None:
         use_sk = bool(p.prefill_streamk) and sk_feasible
     else:
         use_sk = sk_feasible and streamk_should_auto_enable(
-            p.m, p.n, p.l, p.k, p.sm_count
+            p.m, p.n, p.l, p.k, p.sm_count, tile_m=tile_m, tile_n=tile_n
         )
+    if p.mma_tiler_mn == (256, 128):
+        return use_sk, False
     if p.prefill_atom_241 is not None:
         use_241 = bool(p.prefill_atom_241) and _prefill_128x256_v15_enabled()
     else:
@@ -1185,7 +1217,7 @@ class _DenseExecutionState:
                 quant_c_scale_rows_gpu=rows if p.quantize_c_write_scale_rows else None,
                 quant_c_scale_mma_gpu=mma,
                 streamk_workspace_gpu=(
-                    split_k_workspace if p.mma_tiler_mn == (128, 256) else None
+                    split_k_workspace if p.mma_tiler_mn in ((128, 256), (256, 128)) else None
                 ),
             )
         split = p.policy.split_k_slices > 1
@@ -1206,7 +1238,7 @@ class _DenseExecutionState:
             alpha_tensor_gpu=alpha_value,
             stream_int=stream_int,
             streamk_workspace_gpu=(
-                split_k_workspace if p.mma_tiler_mn == (128, 256) else None
+                split_k_workspace if p.mma_tiler_mn in ((128, 256), (256, 128)) else None
             ),
         )
         if temporary is not None:

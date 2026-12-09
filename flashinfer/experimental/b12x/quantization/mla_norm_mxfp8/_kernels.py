@@ -208,3 +208,623 @@ def mla_norm_mxfp8_kernel(
                 tl.store(
                     KV_SWA_OUT + row * 528 + 512 + kv_g, (kv_exp + 127).to(tl.uint8)
                 )
+
+
+# =============================================================================
+# Wave 32.2-2D: Fused Single-Grid CuTeDSL MLA Norm + MXFP8 (1 CTA/token)
+# =============================================================================
+
+import os
+from threading import RLock
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+import cutlass.utils as utils
+import torch
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint8, const_expr
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
+
+from b12x._lib.compiler import (
+    KernelCompileSpec,
+    compile as compile_cute,
+    run_compiled,
+)
+from b12x._lib.intrinsics.conversion import cvt_f32x4_to_e4m3x4
+from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
+from b12x._lib.intrinsics.memory import (
+    ld_global_v4_f32,
+    ld_global_v4_u32,
+    st_global_u32,
+    st_global_v2_u32,
+    st_global_v4_u32,
+    u32_as_f32,
+)
+from b12x._lib.intrinsics.packed import f32_to_raw_bits
+from b12x._lib.intrinsics.reduction import warp_reduce
+from b12x._lib.program_cache import register_program_cache
+from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pointers import make_ptr
+
+_FUSED_MLA_NORM_LOCK = RLock()
+_FUSED_MLA_NORM_CACHE: dict[tuple[object, ...], object] = {}
+register_program_cache(_FUSED_MLA_NORM_CACHE, lock=_FUSED_MLA_NORM_LOCK)
+
+
+def mla_norm_fused_grid_enabled() -> bool:
+    """Return True when single-grid CuTeDSL MLA norm+MXFP8 is enabled (W32.2-2D).
+
+    Guarded by ``B12X_MLA_NORM_FUSED_GRID`` (default ``"0"``).
+    """
+    return os.getenv("B12X_MLA_NORM_FUSED_GRID", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _add_f32(a: Float32, b: Float32) -> Float32:
+    return a + b
+
+
+@dsl_user_op
+def _pack_bf16_pair_mla(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Float32(lo).ir_value(loc=loc, ip=ip), Float32(hi).ir_value(loc=loc, ip=ip)],
+            "cvt.rn.bf16x2.f32 $0, $2, $1;",
+            "=r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+class FusedMlaNormMxfp8Kernel:
+    """Single-grid 1-CTA/token warp-specialized MLA RMSNorm + MXFP8 kernel (W32.2-2D).
+
+    Fuses ``task=0`` (``q_features // 256`` warps, e.g. 6 warps for Q=1536 with
+    zero padding) and ``task=1`` (``kv_features // 256`` warps, e.g. 2 warps for
+    KV=512) into a single CTA (``grid=(rows, 1, 1)``, ``block=(256, 1, 1)`` for
+    1536+512) with one shared CTA barrier and bit-exact BF16/E4M3/UE8M0 parity.
+    """
+
+    def __init__(
+        self,
+        q_features: int,
+        kv_features: int,
+        epsilon: float,
+        min_amax: float,
+        *,
+        qw_is_bf16: bool = True,
+        kw_is_bf16: bool = True,
+        incoming_pdl: bool = False,
+        release_dependents: bool = False,
+        fuse_kv_rope: bool = False,
+        split_angles: bool = False,
+        write_qbf: bool = True,
+        write_scale_rows: bool = True,
+        kv_rope_dim: int = 0,
+        quantize_swa_kv: bool = False,
+        write_kv_bf16: bool = True,
+    ) -> None:
+        self.q_features = int(q_features)
+        self.kv_features = int(kv_features)
+        if self.q_features <= 0 or self.q_features % 256 != 0:
+            raise ValueError(
+                f"FusedMlaNormMxfp8Kernel requires q_features divisible by 256, got {self.q_features}"
+            )
+        if self.kv_features <= 0 or self.kv_features % 256 != 0:
+            raise ValueError(
+                f"FusedMlaNormMxfp8Kernel requires kv_features divisible by 256, got {self.kv_features}"
+            )
+        self.q_warps = self.q_features // 256
+        self.kv_warps = self.kv_features // 256
+        self.total_warps = self.q_warps + self.kv_warps
+        self.threads = self.total_warps * 32
+        self.q_groups = self.q_features // 32
+        self.q_k_tiles = self.q_features // 128
+        self.epsilon = float(epsilon)
+        self.min_amax = float(min_amax)
+        self.qw_is_bf16 = bool(qw_is_bf16)
+        self.kw_is_bf16 = bool(kw_is_bf16)
+        self.incoming_pdl = bool(incoming_pdl)
+        self.release_dependents = bool(release_dependents)
+        self.fuse_kv_rope = bool(fuse_kv_rope)
+        self.split_angles = bool(split_angles)
+        self.write_qbf = bool(write_qbf)
+        self.write_scale_rows = bool(write_scale_rows)
+        self.kv_rope_dim = int(kv_rope_dim)
+        if self.kv_rope_dim > 0 and (
+            self.kv_rope_dim % 8 != 0 or self.kv_rope_dim > self.kv_features
+        ):
+            raise ValueError(
+                f"kv_rope_dim must be a multiple of 8 <= kv_features, got {self.kv_rope_dim}"
+            )
+        self.quantize_swa_kv = bool(quantize_swa_kv)
+        self.write_kv_bf16 = bool(write_kv_bf16)
+
+    @cute.jit
+    def __call__(
+        self,
+        x_ptr: cute.Pointer,
+        qw_ptr: cute.Pointer,
+        kw_ptr: cute.Pointer,
+        qbf_ptr: cute.Pointer,
+        kv_ptr: cute.Pointer,
+        q8_ptr: cute.Pointer,
+        rows_ptr: cute.Pointer,
+        s_ptr: cute.Pointer,
+        angles_ptr: cute.Pointer,
+        cos_ptr: cute.Pointer,
+        sin_ptr: cute.Pointer,
+        kv_swa_ptr: cute.Pointer,
+        cos_stride: Int64,
+        sin_stride: Int64,
+        num_rows: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            x_ptr,
+            qw_ptr,
+            kw_ptr,
+            qbf_ptr,
+            kv_ptr,
+            q8_ptr,
+            rows_ptr,
+            s_ptr,
+            angles_ptr,
+            cos_ptr,
+            sin_ptr,
+            kv_swa_ptr,
+            cos_stride,
+            sin_stride,
+        ).launch(
+            grid=(num_rows, 1, 1),
+            block=(self.threads, 1, 1),
+            stream=stream,
+            use_pdl=(self.incoming_pdl or self.release_dependents),
+        )
+
+    @cute.jit
+    def _quantize_8_bf16(
+        self,
+        p0: Uint32,
+        p1: Uint32,
+        p2: Uint32,
+        p3: Uint32,
+        lane: Int32,
+    ):
+        """Exact bit-identical MXFP8 E4M3/UE8M0 quantization matching ``mla_norm_mxfp8_kernel``."""
+        qv0 = u32_as_f32(p0 << Uint32(16))
+        qv1 = u32_as_f32(p0 & Uint32(0xFFFF0000))
+        qv2 = u32_as_f32(p1 << Uint32(16))
+        qv3 = u32_as_f32(p1 & Uint32(0xFFFF0000))
+        qv4 = u32_as_f32(p2 << Uint32(16))
+        qv5 = u32_as_f32(p2 & Uint32(0xFFFF0000))
+        qv6 = u32_as_f32(p3 << Uint32(16))
+        qv7 = u32_as_f32(p3 & Uint32(0xFFFF0000))
+
+        amax = fabs_f32(qv0)
+        amax = fmax_f32(amax, fabs_f32(qv1))
+        amax = fmax_f32(amax, fabs_f32(qv2))
+        amax = fmax_f32(amax, fabs_f32(qv3))
+        amax = fmax_f32(amax, fabs_f32(qv4))
+        amax = fmax_f32(amax, fabs_f32(qv5))
+        amax = fmax_f32(amax, fabs_f32(qv6))
+        amax = fmax_f32(amax, fabs_f32(qv7))
+        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
+        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
+        amax = fmax_f32(amax, Float32(self.min_amax))
+
+        bits = f32_to_raw_bits(amax * Float32(1.0 / 448.0))
+        raw_exp = Int32((bits >> Uint32(23)) & Uint32(255)) - Int32(127)
+        has_mant = Int32(1) if (bits & Uint32(0x7FFFFF)) != Uint32(0) else Int32(0)
+        exp = raw_exp + has_mant
+        if exp < Int32(-127):
+            exp = Int32(-127)
+        if exp > Int32(127):
+            exp = Int32(127)
+        inv_scale_bits = (
+            Uint32(0x00400000)
+            if exp == Int32(127)
+            else (Uint32(127 - exp) << Uint32(23))
+        )
+        inv_scale = u32_as_f32(inv_scale_bits)
+        q0 = cvt_f32x4_to_e4m3x4(
+            qv0 * inv_scale,
+            qv1 * inv_scale,
+            qv2 * inv_scale,
+            qv3 * inv_scale,
+        )
+        q1 = cvt_f32x4_to_e4m3x4(
+            qv4 * inv_scale,
+            qv5 * inv_scale,
+            qv6 * inv_scale,
+            qv7 * inv_scale,
+        )
+        sb0 = Uint32(exp + Int32(127)) & Uint32(0xFF)
+        half_lane0 = (lane >> Int32(4)) << Int32(4)
+        sb1 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(4))
+        sb2 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(8))
+        sb3 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(12))
+        packed_sf = (
+            sb0
+            | (sb1 << Uint32(8))
+            | (sb2 << Uint32(16))
+            | (sb3 << Uint32(24))
+        )
+        return q0, q1, packed_sf
+
+    @cute.kernel
+    def kernel(
+        self,
+        x_ptr: cute.Pointer,
+        qw_ptr: cute.Pointer,
+        kw_ptr: cute.Pointer,
+        qbf_ptr: cute.Pointer,
+        kv_ptr: cute.Pointer,
+        q8_ptr: cute.Pointer,
+        rows_ptr: cute.Pointer,
+        s_ptr: cute.Pointer,
+        angles_ptr: cute.Pointer,
+        cos_ptr: cute.Pointer,
+        sin_ptr: cute.Pointer,
+        kv_swa_ptr: cute.Pointer,
+        cos_stride: Int64,
+        sin_stride: Int64,
+    ) -> None:
+        if const_expr(self.release_dependents):
+            cute.arch.griddepcontrol_launch_dependents()
+        row_i, _, _ = cute.arch.block_idx()
+        tid_i, _, _ = cute.arch.thread_idx()
+        row = Int64(row_i)
+        tid = Int32(tid_i)
+        warp = tid >> Int32(5)
+        lane = tid & Int32(31)
+
+        smem = utils.SmemAllocator()
+        red_smem = smem.allocate_tensor(
+            Float32, cute.make_layout((self.total_warps,), stride=(1,)), 16
+        )
+
+        x_base = Int64(x_ptr.toint())
+        qw_base = Int64(qw_ptr.toint())
+        kw_base = Int64(kw_ptr.toint())
+        row_x_base = x_base + row * Int64((self.q_features + self.kv_features) * 2)
+
+        is_q = warp < Int32(self.q_warps)
+        local_tid = tid if is_q else (tid - Int32(self.q_warps * 32))
+        elem_off = Int64(local_tid) * Int64(8)
+
+        # Load affine weights BEFORE griddepcontrol_wait (matching Triton PDL overlap).
+        w0 = Float32(0.0)
+        w1 = Float32(0.0)
+        w2 = Float32(0.0)
+        w3 = Float32(0.0)
+        w4 = Float32(0.0)
+        w5 = Float32(0.0)
+        w6 = Float32(0.0)
+        w7 = Float32(0.0)
+        if is_q:
+            if const_expr(self.qw_is_bf16):
+                ww = ld_global_v4_u32(qw_base + elem_off * Int64(2))
+                w0 = u32_as_f32(ww[0] << Uint32(16))
+                w1 = u32_as_f32(ww[0] & Uint32(0xFFFF0000))
+                w2 = u32_as_f32(ww[1] << Uint32(16))
+                w3 = u32_as_f32(ww[1] & Uint32(0xFFFF0000))
+                w4 = u32_as_f32(ww[2] << Uint32(16))
+                w5 = u32_as_f32(ww[2] & Uint32(0xFFFF0000))
+                w6 = u32_as_f32(ww[3] << Uint32(16))
+                w7 = u32_as_f32(ww[3] & Uint32(0xFFFF0000))
+            else:
+                w0, w1, w2, w3 = ld_global_v4_f32(qw_base + elem_off * Int64(4))
+                w4, w5, w6, w7 = ld_global_v4_f32(
+                    qw_base + elem_off * Int64(4) + Int64(16)
+                )
+        else:
+            if const_expr(self.kw_is_bf16):
+                ww = ld_global_v4_u32(kw_base + elem_off * Int64(2))
+                w0 = u32_as_f32(ww[0] << Uint32(16))
+                w1 = u32_as_f32(ww[0] & Uint32(0xFFFF0000))
+                w2 = u32_as_f32(ww[1] << Uint32(16))
+                w3 = u32_as_f32(ww[1] & Uint32(0xFFFF0000))
+                w4 = u32_as_f32(ww[2] << Uint32(16))
+                w5 = u32_as_f32(ww[2] & Uint32(0xFFFF0000))
+                w6 = u32_as_f32(ww[3] << Uint32(16))
+                w7 = u32_as_f32(ww[3] & Uint32(0xFFFF0000))
+            else:
+                w0, w1, w2, w3 = ld_global_v4_f32(kw_base + elem_off * Int64(4))
+                w4, w5, w6, w7 = ld_global_v4_f32(
+                    kw_base + elem_off * Int64(4) + Int64(16)
+                )
+
+        if const_expr(self.incoming_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        x_byte_off = (
+            elem_off * Int64(2)
+            if is_q
+            else (Int64(self.q_features * 2) + elem_off * Int64(2))
+        )
+        xw = ld_global_v4_u32(row_x_base + x_byte_off)
+        x0 = u32_as_f32(xw[0] << Uint32(16))
+        x1 = u32_as_f32(xw[0] & Uint32(0xFFFF0000))
+        x2 = u32_as_f32(xw[1] << Uint32(16))
+        x3 = u32_as_f32(xw[1] & Uint32(0xFFFF0000))
+        x4 = u32_as_f32(xw[2] << Uint32(16))
+        x5 = u32_as_f32(xw[2] & Uint32(0xFFFF0000))
+        x6 = u32_as_f32(xw[3] << Uint32(16))
+        x7 = u32_as_f32(xw[3] & Uint32(0xFFFF0000))
+
+        local_sq = (
+            x0 * x0
+            + x1 * x1
+            + x2 * x2
+            + x3 * x3
+            + x4 * x4
+            + x5 * x5
+            + x6 * x6
+            + x7 * x7
+        )
+        w_sq = warp_reduce(local_sq, _add_f32)
+        if lane == Int32(0):
+            red_smem[warp] = w_sq
+        cute.arch.sync_threads()
+
+        if is_q:
+            q_tot = Float32(0.0)
+            for w_idx in cutlass.range_constexpr(self.q_warps):
+                q_tot = q_tot + Float32(red_smem[Int32(w_idx)])
+            inv_rms = cute.math.rsqrt(
+                q_tot / Float32(self.q_features) + Float32(self.epsilon),
+                fastmath=False,
+            )
+            p0 = _pack_bf16_pair_mla(x0 * inv_rms * w0, x1 * inv_rms * w1)
+            p1 = _pack_bf16_pair_mla(x2 * inv_rms * w2, x3 * inv_rms * w3)
+            p2 = _pack_bf16_pair_mla(x4 * inv_rms * w4, x5 * inv_rms * w5)
+            p3 = _pack_bf16_pair_mla(x6 * inv_rms * w6, x7 * inv_rms * w7)
+            if const_expr(self.write_qbf):
+                qbf_base = Int64(qbf_ptr.toint())
+                st_global_v4_u32(
+                    qbf_base
+                    + row * Int64(self.q_features * 2)
+                    + elem_off * Int64(2),
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                )
+            q0, q1, packed_sf = self._quantize_8_bf16(p0, p1, p2, p3, lane)
+            q8_base = Int64(q8_ptr.toint())
+            st_global_v2_u32(
+                q8_base + row * Int64(self.q_features) + elem_off,
+                q0,
+                q1,
+            )
+            if (lane & Int32(15)) == Int32(0):
+                group0 = local_tid >> Int32(2)
+                if const_expr(self.write_scale_rows):
+                    rows_base = Int64(rows_ptr.toint())
+                    st_global_u32(
+                        rows_base + row * Int64(self.q_groups) + Int64(group0),
+                        packed_sf,
+                    )
+                s_base = Int64(s_ptr.toint())
+                row32 = Int32(row_i) & Int32(31)
+                row4 = (Int32(row_i) >> Int32(5)) & Int32(3)
+                tile_m = Int32(row_i) >> Int32(7)
+                tile_k = local_tid >> Int32(4)
+                s_off = (
+                    Int64(tile_m) * Int64(self.q_k_tiles * 512)
+                    + Int64(tile_k) * Int64(512)
+                    + Int64(row32 * 16 + row4 * 4)
+                )
+                st_global_u32(s_base + s_off, packed_sf)
+        else:
+            kv_tot = Float32(0.0)
+            for w_idx in cutlass.range_constexpr(self.kv_warps):
+                kv_tot = kv_tot + Float32(red_smem[Int32(self.q_warps + w_idx)])
+            inv_rms = cute.math.rsqrt(
+                kv_tot / Float32(self.kv_features) + Float32(self.epsilon),
+                fastmath=False,
+            )
+            kp0 = _pack_bf16_pair_mla(x0 * inv_rms * w0, x1 * inv_rms * w1)
+            kp1 = _pack_bf16_pair_mla(x2 * inv_rms * w2, x3 * inv_rms * w3)
+            kp2 = _pack_bf16_pair_mla(x4 * inv_rms * w4, x5 * inv_rms * w5)
+            kp3 = _pack_bf16_pair_mla(x6 * inv_rms * w6, x7 * inv_rms * w7)
+
+            if const_expr(self.kv_rope_dim > 0):
+                nope_dim = self.kv_features - self.kv_rope_dim
+                kcol0 = local_tid * Int32(8)
+                if kcol0 >= Int32(nope_dim):
+                    rp0 = (kcol0 - Int32(nope_dim)) >> Int32(1)
+                    cos_base = Int64(cos_ptr.toint())
+                    sin_base = Int64(sin_ptr.toint())
+                    c0, c1, c2, c3 = ld_global_v4_f32(
+                        cos_base + (row * cos_stride + Int64(rp0)) * Int64(4)
+                    )
+                    s0, s1, s2, s3 = ld_global_v4_f32(
+                        sin_base + (row * sin_stride + Int64(rp0)) * Int64(4)
+                    )
+                    a0 = u32_as_f32(kp0 << Uint32(16))
+                    b0 = u32_as_f32(kp0 & Uint32(0xFFFF0000))
+                    a1 = u32_as_f32(kp1 << Uint32(16))
+                    b1 = u32_as_f32(kp1 & Uint32(0xFFFF0000))
+                    a2 = u32_as_f32(kp2 << Uint32(16))
+                    b2 = u32_as_f32(kp2 & Uint32(0xFFFF0000))
+                    a3 = u32_as_f32(kp3 << Uint32(16))
+                    b3 = u32_as_f32(kp3 & Uint32(0xFFFF0000))
+                    kp0 = _pack_bf16_pair_mla(a0 * c0 - b0 * s0, a0 * s0 + b0 * c0)
+                    kp1 = _pack_bf16_pair_mla(a1 * c1 - b1 * s1, a1 * s1 + b1 * c1)
+                    kp2 = _pack_bf16_pair_mla(a2 * c2 - b2 * s2, a2 * s2 + b2 * c2)
+                    kp3 = _pack_bf16_pair_mla(a3 * c3 - b3 * s3, a3 * s3 + b3 * c3)
+            elif const_expr(self.fuse_kv_rope):
+                nope_dim = self.kv_features - 64
+                kcol0 = local_tid * Int32(8)
+                if kcol0 >= Int32(nope_dim):
+                    rp0 = (kcol0 - Int32(nope_dim)) >> Int32(1)
+                    ang_row_base = Int64(angles_ptr.toint()) + row * Int64(64 * 4)
+                    if const_expr(self.split_angles):
+                        c0, c1, c2, c3 = ld_global_v4_f32(
+                            ang_row_base + Int64(rp0) * Int64(4)
+                        )
+                        s0, s1, s2, s3 = ld_global_v4_f32(
+                            ang_row_base + Int64(32 + rp0) * Int64(4)
+                        )
+                    else:
+                        c0, s0, c1, s1 = ld_global_v4_f32(
+                            ang_row_base + Int64(rp0 * 2) * Int64(4)
+                        )
+                        c2, s2, c3, s3 = ld_global_v4_f32(
+                            ang_row_base + Int64(rp0 * 2 + 4) * Int64(4)
+                        )
+                    a0 = u32_as_f32(kp0 << Uint32(16))
+                    b0 = u32_as_f32(kp0 & Uint32(0xFFFF0000))
+                    a1 = u32_as_f32(kp1 << Uint32(16))
+                    b1 = u32_as_f32(kp1 & Uint32(0xFFFF0000))
+                    a2 = u32_as_f32(kp2 << Uint32(16))
+                    b2 = u32_as_f32(kp2 & Uint32(0xFFFF0000))
+                    a3 = u32_as_f32(kp3 << Uint32(16))
+                    b3 = u32_as_f32(kp3 & Uint32(0xFFFF0000))
+                    kp0 = _pack_bf16_pair_mla(a0 * c0 - b0 * s0, a0 * s0 + b0 * c0)
+                    kp1 = _pack_bf16_pair_mla(a1 * c1 - b1 * s1, a1 * s1 + b1 * c1)
+                    kp2 = _pack_bf16_pair_mla(a2 * c2 - b2 * s2, a2 * s2 + b2 * c2)
+                    kp3 = _pack_bf16_pair_mla(a3 * c3 - b3 * s3, a3 * s3 + b3 * c3)
+
+            if const_expr(self.write_kv_bf16):
+                kv_base = Int64(kv_ptr.toint())
+                st_global_v4_u32(
+                    kv_base
+                    + row * Int64(self.kv_features * 2)
+                    + elem_off * Int64(2),
+                    kp0,
+                    kp1,
+                    kp2,
+                    kp3,
+                )
+            if const_expr(self.quantize_swa_kv):
+                kq0, kq1, kv_packed_sf = self._quantize_8_bf16(kp0, kp1, kp2, kp3, lane)
+                swa_row_base = Int64(kv_swa_ptr.toint()) + row * Int64(528)
+                st_global_v2_u32(swa_row_base + elem_off, kq0, kq1)
+                if (lane & Int32(15)) == Int32(0):
+                    kv_g0 = local_tid >> Int32(2)
+                    st_global_u32(swa_row_base + Int64(512) + Int64(kv_g0), kv_packed_sf)
+
+
+def mla_norm_mxfp8_fused_grid(
+    projected: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    query: torch.Tensor | None,
+    kv: torch.Tensor | None,
+    values_base: torch.Tensor,
+    scale_rows_base: torch.Tensor | None,
+    scale_mma_base: torch.Tensor,
+    *,
+    q_features: int,
+    kv_features: int,
+    epsilon: float,
+    min_amax: float,
+    incoming_pdl: bool = False,
+    release_dependents: bool = False,
+    angles: torch.Tensor | None = None,
+    fuse_kv_rope: bool = False,
+    split_angles: bool = False,
+    write_qbf: bool = True,
+    write_scale_rows: bool = True,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
+    kv_rope_dim: int = 0,
+    kv_swa_out: torch.Tensor | None = None,
+    quantize_swa_kv: bool = False,
+    write_kv_bf16: bool = True,
+) -> None:
+    """Launch ``FusedMlaNormMxfp8Kernel`` (1 CTA/token, grid=(M, 1, 1), blk=256)."""
+    rows = int(projected.shape[0])
+    if rows == 0:
+        return
+    device_index = projected.device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    qw_is_bf16 = qw.dtype == torch.bfloat16
+    kw_is_bf16 = kw.dtype == torch.bfloat16
+    key = (
+        int(device_index),
+        int(q_features),
+        int(kv_features),
+        float(epsilon),
+        float(min_amax),
+        qw_is_bf16,
+        kw_is_bf16,
+        bool(incoming_pdl),
+        bool(release_dependents),
+        bool(fuse_kv_rope),
+        bool(split_angles),
+        bool(write_qbf),
+        bool(write_scale_rows),
+        int(kv_rope_dim),
+        bool(quantize_swa_kv),
+        bool(write_kv_bf16),
+    )
+
+    def _p(t: torch.Tensor | None, dtype, fallback: torch.Tensor, align: int = 16):
+        src = fallback if t is None else t
+        return make_ptr(dtype, src.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
+
+    qw_dt = BFloat16 if qw_is_bf16 else Float32
+    kw_dt = BFloat16 if kw_is_bf16 else Float32
+    cos_stride = int(cos.stride(0)) if (kv_rope_dim > 0 and cos is not None) else 0
+    sin_stride = int(sin.stride(0)) if (kv_rope_dim > 0 and sin is not None) else 0
+    args = (
+        _p(projected, BFloat16, projected, 16),
+        _p(qw, qw_dt, qw, 16),
+        _p(kw, kw_dt, kw, 16),
+        _p(query, BFloat16, projected, 16),
+        _p(kv, BFloat16, projected, 16),
+        _p(values_base, Uint8, values_base, 16),
+        _p(scale_rows_base, Uint8, scale_mma_base, 4),
+        _p(scale_mma_base, Uint8, scale_mma_base, 16),
+        _p(angles, Float32, projected, 16),
+        _p(cos, Float32, projected, 16),
+        _p(sin, Float32, projected, 16),
+        _p(kv_swa_out, Uint8, scale_mma_base, 16),
+        Int64(cos_stride),
+        Int64(sin_stride),
+        Int32(rows),
+        current_cuda_stream(),
+    )
+    with _FUSED_MLA_NORM_LOCK:
+        compiled = _FUSED_MLA_NORM_CACHE.get(key)
+    if compiled is None:
+        kernel = FusedMlaNormMxfp8Kernel(
+            q_features=q_features,
+            kv_features=kv_features,
+            epsilon=epsilon,
+            min_amax=min_amax,
+            qw_is_bf16=qw_is_bf16,
+            kw_is_bf16=kw_is_bf16,
+            incoming_pdl=incoming_pdl,
+            release_dependents=release_dependents,
+            fuse_kv_rope=fuse_kv_rope,
+            split_angles=split_angles,
+            write_qbf=write_qbf,
+            write_scale_rows=write_scale_rows,
+            kv_rope_dim=kv_rope_dim,
+            quantize_swa_kv=quantize_swa_kv,
+            write_kv_bf16=write_kv_bf16,
+        )
+        spec = KernelCompileSpec.from_key(
+            "quantization.mla_norm_mxfp8.fused_grid", 1, key
+        )
+        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with _FUSED_MLA_NORM_LOCK:
+            _FUSED_MLA_NORM_CACHE[key] = compiled
+    run_compiled(compiled, args)

@@ -67,6 +67,7 @@ mode, so the mode is server-static and joins the kernel compile identity.
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 from threading import RLock
 
 import cuda.bindings.driver as cuda
@@ -96,6 +97,7 @@ from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32, rcp_approx
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
+    ld_global_v2_u32,
     st_global_f32,
     st_global_u32,
     st_global_u64,
@@ -144,7 +146,53 @@ _GLM_NEXT_RECORD_BYTES = _GLM_NEXT_LATENT_DIM + _GLM_NEXT_NUM_GROUPS * 4
 _GLM_NEXT_NVFP4_RECORD_BYTES = 304
 _GLM_NEXT_E4M3_MAX_RCP = 1.0 / 448.0
 _GLM_NEXT_WRITER_LOCK = RLock()
-_GLM_NEXT_WRITER_COMPILED: dict[tuple[int, int, torch.dtype], object] = {}
+_GLM_NEXT_WRITER_COMPILED: dict[tuple[object, ...], object] = {}
+
+
+def mla_kv_cache_vec_st_enabled() -> bool:
+    """Return True when ConcatAndCacheGlmNextMlaKernel uses ld_global_v2_u32 + warp-packed .cs stores (W32.2-2D).
+
+    Guarded by ``B12X_MLA_KV_CACHE_VEC_ST`` (default ``"0"``).
+    """
+    return os.getenv("B12X_MLA_KV_CACHE_VEC_ST", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+@dsl_user_op
+def _st_global_cs_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> None:
+    """Streaming (.cs / evict-first) 32-bit global store."""
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(val).ir_value(loc=loc, ip=ip)],
+        "st.global.cs.u32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_global_cs_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
+    """Streaming (.cs / evict-first) 32-bit float global store."""
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Float32(val).ir_value(loc=loc, ip=ip)],
+        "st.global.cs.f32 [$0], $1;",
+        "l,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 _NVFP4_WRITER_COMPILED: dict[
     tuple[int, int, torch.dtype, torch.dtype, bool, bool], object
 ] = {}
@@ -603,9 +651,15 @@ class ConcatAndCacheGlmNextMlaKernel:
     per source token.
     """
 
-    def __init__(self, block_size: int, dsv41: bool = False):
+    def __init__(
+        self,
+        block_size: int,
+        dsv41: bool = False,
+        vec_st: bool | None = None,
+    ):
         self.block_size = int(block_size)
         self.dsv41 = bool(dsv41)
+        self.vec_st = mla_kv_cache_vec_st_enabled() if vec_st is None else bool(vec_st)
         self.snapshot_tokens = 0
         self.group_size = 32 if dsv41 else _GLM_NEXT_GROUP_SIZE
         self.lanes_per_group = self.group_size // 4
@@ -698,8 +752,18 @@ class ConcatAndCacheGlmNextMlaKernel:
                 + group.to(Int64) * Int64(self.group_size)
                 + lane.to(Int64) * Int64(4)
             )
-            pair01 = _ld_global_u32(get_ptr_as_int64(kv_c, src_elem))
-            pair23 = _ld_global_u32(get_ptr_as_int64(kv_c, src_elem + Int64(2)))
+            if cutlass.const_expr(self.vec_st):
+                src_addr = get_ptr_as_int64(kv_c, src_elem)
+                pair01 = Uint32(0)
+                pair23 = Uint32(0)
+                if (src_addr & Int64(7)) == Int64(0):
+                    pair01, pair23 = ld_global_v2_u32(src_addr)
+                else:
+                    pair01 = _ld_global_u32(src_addr)
+                    pair23 = _ld_global_u32(src_addr + Int64(4))
+            else:
+                pair01 = _ld_global_u32(get_ptr_as_int64(kv_c, src_elem))
+                pair23 = _ld_global_u32(get_ptr_as_int64(kv_c, src_elem + Int64(2)))
             v0, v1 = _bf16x2_to_f32x2(pair01)
             v2, v3 = _bf16x2_to_f32x2(pair23)
 
@@ -745,32 +809,72 @@ class ConcatAndCacheGlmNextMlaKernel:
                 v2 * inv_scale,
                 v3 * inv_scale,
             )
-            st_global_u32(
-                dst
-                + group.to(Int64) * Int64(self.group_size)
-                + lane.to(Int64) * Int64(4),
-                packed,
-            )
-            if lane == Int32(0):
+            if cutlass.const_expr(self.vec_st):
+                _st_global_cs_u32(
+                    dst
+                    + group.to(Int64) * Int64(self.group_size)
+                    + lane.to(Int64) * Int64(4),
+                    packed,
+                )
                 if cutlass.const_expr(self.dsv41):
-                    st_global_u8(
-                        dst + Int64(_GLM_NEXT_SCALE_OFFSET) + group.to(Int64),
-                        cutlass.Uint8(scale_byte & Uint32(0xFF)),
-                    )
+                    sb = scale_byte & Uint32(0xFF)
+                    sb0 = cute.arch.shuffle_sync(sb, Int32(0))
+                    sb1 = cute.arch.shuffle_sync(sb, Int32(8))
+                    sb2 = cute.arch.shuffle_sync(sb, Int32(16))
+                    sb3 = cute.arch.shuffle_sync(sb, Int32(24))
+                    if (tid & Int32(31)) == Int32(0):
+                        packed_sf = (
+                            sb0
+                            | (sb1 << Uint32(8))
+                            | (sb2 << Uint32(16))
+                            | (sb3 << Uint32(24))
+                        )
+                        _st_global_cs_u32(
+                            dst
+                            + Int64(_GLM_NEXT_SCALE_OFFSET)
+                            + (tid >> Int32(5)).to(Int64) * Int64(4),
+                            packed_sf,
+                        )
                 else:
-                    st_global_f32(
-                        dst
-                        + Int64(_GLM_NEXT_SCALE_OFFSET)
-                        + group.to(Int64) * Int64(4),
-                        scale,
-                    )
+                    if lane == Int32(0):
+                        _st_global_cs_f32(
+                            dst
+                            + Int64(_GLM_NEXT_SCALE_OFFSET)
+                            + group.to(Int64) * Int64(4),
+                            scale,
+                        )
+            else:
+                st_global_u32(
+                    dst
+                    + group.to(Int64) * Int64(self.group_size)
+                    + lane.to(Int64) * Int64(4),
+                    packed,
+                )
+                if lane == Int32(0):
+                    if cutlass.const_expr(self.dsv41):
+                        st_global_u8(
+                            dst + Int64(_GLM_NEXT_SCALE_OFFSET) + group.to(Int64),
+                            cutlass.Uint8(scale_byte & Uint32(0xFF)),
+                        )
+                    else:
+                        st_global_f32(
+                            dst
+                            + Int64(_GLM_NEXT_SCALE_OFFSET)
+                            + group.to(Int64) * Int64(4),
+                            scale,
+                        )
 
 
 class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
     """Copy immutable ring bytes and encode appended records into disjoint ranges."""
 
-    def __init__(self, block_size: int, snapshot_tokens: int):
-        super().__init__(block_size, dsv41=True)
+    def __init__(
+        self,
+        block_size: int,
+        snapshot_tokens: int,
+        vec_st: bool | None = None,
+    ):
+        super().__init__(block_size, dsv41=True, vec_st=vec_st)
         self.snapshot_tokens = snapshot_tokens
         total_bytes = snapshot_tokens * 528
         self.wide_copy = (total_bytes % 2048) == 0
@@ -897,8 +1001,9 @@ def clear_nvfp4_mla_fp8_rope_kv_cache_kernel_cache() -> None:
 @lru_cache(maxsize=None)
 def _build_concat_and_cache_glm_next_mla_kernel(
     block_size: int,
+    vec_st: bool = False,
 ) -> ConcatAndCacheGlmNextMlaKernel:
-    return ConcatAndCacheGlmNextMlaKernel(block_size)
+    return ConcatAndCacheGlmNextMlaKernel(block_size, vec_st=vec_st)
 
 
 def clear_glm_next_mla_kv_cache_kernel_cache() -> None:
@@ -968,11 +1073,14 @@ def _glm_next_cache_writer_signature(
     kv_c: torch.Tensor,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
-) -> tuple[int, int, torch.dtype]:
+) -> tuple[object, ...]:
     device_index = kv_c.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    return int(device_index), int(kv_cache.shape[1]), slot_mapping.dtype
+    base = (int(device_index), int(kv_cache.shape[1]), slot_mapping.dtype)
+    if mla_kv_cache_vec_st_enabled():
+        return base + ("vec_st",)
+    return base
 
 
 def _glm_next_cache_writer_launch(
@@ -983,7 +1091,8 @@ def _glm_next_cache_writer_launch(
     num_tokens = int(slot_mapping.shape[0])
     block_size = int(kv_cache.shape[1])
     slot_capacity = int(kv_cache.shape[0]) * block_size
-    kernel = _build_concat_and_cache_glm_next_mla_kernel(block_size)
+    vec_st = mla_kv_cache_vec_st_enabled()
+    kernel = _build_concat_and_cache_glm_next_mla_kernel(block_size, vec_st=vec_st)
     args = (
         _to_kernel_tensor(kv_c, assumed_align=4, leading_dim=1),
         _to_kernel_tensor(kv_cache, assumed_align=16, leading_dim=2),
@@ -999,7 +1108,7 @@ def _glm_next_cache_writer_launch(
         Int32(num_tokens),
         current_cuda_stream(),
     )
-    cache_key = (
+    cache_key: tuple[object, ...] = (
         tensor_compile_fact("kv_c", kv_c, dynamic_dims=(0,), dynamic_strides=(0,)),
         tensor_compile_fact(
             "kv_cache",
@@ -1010,11 +1119,15 @@ def _glm_next_cache_writer_launch(
         tensor_compile_fact("slot_mapping", slot_mapping, dynamic_dims=(0,)),
         block_size,
     )
+    labels: tuple[str, ...] = ("kv_c", "kv_cache", "slot_mapping", "block_size")
+    if vec_st:
+        cache_key = cache_key + (1,)
+        labels = labels + ("vec_st",)
     spec = KernelCompileSpec.from_key(
         "attention.mla.glm_next_kv_cache",
         1,
         cache_key,
-        labels=("kv_c", "kv_cache", "slot_mapping", "block_size"),
+        labels=labels,
     )
     return kernel, args, spec
 
@@ -1525,11 +1638,16 @@ def page_nbytes(
 
 
 @lru_cache(maxsize=None)
-def _build_compressed_cache_writer(page_size: int, cache_kind: str, cache_format: str):
+def _build_compressed_cache_writer(
+    page_size: int,
+    cache_kind: str,
+    cache_format: str,
+    vec_st: bool = False,
+):
     if cache_format == "deepseek_v4":
         return DeepSeekV4CacheWriter(page_size)
     if cache_kind == "swa":
-        return ConcatAndCacheGlmNextMlaKernel(page_size, dsv41=True)
+        return ConcatAndCacheGlmNextMlaKernel(page_size, dsv41=True, vec_st=vec_st)
     return ConcatAndCacheNvfp4MlaFp8RopeKernel(
         page_size, is_bf16=True, has_rope=False, dsv41=True
     )
@@ -1623,31 +1741,43 @@ def _compressed_cache_writer_args(
 def _compressed_cache_writer_launch(
     kv, cache, slot_mapping, page_size, cache_kind, cache_format
 ):
-    kernel = _build_compressed_cache_writer(page_size, cache_kind, cache_format)
+    vec_st = bool(
+        mla_kv_cache_vec_st_enabled()
+        and cache_format == "deepseek_v41"
+        and cache_kind == "swa"
+    )
+    kernel = _build_compressed_cache_writer(
+        page_size, cache_kind, cache_format, vec_st=vec_st
+    )
     args = _compressed_cache_writer_args(
         kv, cache, slot_mapping, page_size, cache_kind, cache_format
     )
+    key_items: tuple[object, ...] = (
+        tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
+        tensor_compile_fact(
+            "cache", cache, dynamic_dims=(0, 1), dynamic_strides=(0,)
+        ),
+        tensor_compile_fact("slot_mapping", slot_mapping, dynamic_dims=(0,)),
+        page_size,
+        cache_kind,
+        cache_format,
+    )
+    labels: tuple[str, ...] = (
+        "kv",
+        "cache",
+        "slot_mapping",
+        "page_size",
+        "cache_kind",
+        "cache_format",
+    )
+    if vec_st:
+        key_items = key_items + (1,)
+        labels = labels + ("vec_st",)
     spec = KernelCompileSpec.from_key(
         "attention.compressed_sparse_mla.kv_cache",
         1,
-        (
-            tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
-            tensor_compile_fact(
-                "cache", cache, dynamic_dims=(0, 1), dynamic_strides=(0,)
-            ),
-            tensor_compile_fact("slot_mapping", slot_mapping, dynamic_dims=(0,)),
-            page_size,
-            cache_kind,
-            cache_format,
-        ),
-        labels=(
-            "kv",
-            "cache",
-            "slot_mapping",
-            "page_size",
-            "cache_kind",
-            "cache_format",
-        ),
+        key_items,
+        labels=labels,
     )
     return kernel, args, spec
 
@@ -1711,8 +1841,8 @@ def _validate_cache_snapshot(
 
 
 @lru_cache(maxsize=None)
-def _build_snapshot_cache_writer(page_size, snapshot_tokens):
-    return SnapshotAndCacheDsv41SwaKernel(page_size, snapshot_tokens)
+def _build_snapshot_cache_writer(page_size, snapshot_tokens, vec_st: bool = False):
+    return SnapshotAndCacheDsv41SwaKernel(page_size, snapshot_tokens, vec_st=vec_st)
 
 
 def _snapshot_cache_writer_args(kv, cache, slots, history, history_rows, page_size):
@@ -1738,10 +1868,14 @@ def _snapshot_cache_writer_args(kv, cache, slots, history, history_rows, page_si
 def _snapshot_cache_writer_launch(
     kv, cache, slots, history, history_rows, page_size, snapshot_tokens
 ):
-    kernel = _build_snapshot_cache_writer(page_size, snapshot_tokens)
+    vec_st = mla_kv_cache_vec_st_enabled()
+    kernel = _build_snapshot_cache_writer(page_size, snapshot_tokens, vec_st=vec_st)
     args = _snapshot_cache_writer_args(
         kv, cache, slots, history, history_rows, page_size
     )
+    meta = {"page_size": page_size, "snapshot_tokens": snapshot_tokens}
+    if vec_st:
+        meta["vec_st"] = 1
     spec = KernelCompileSpec.from_facts(
         "attention.compressed_sparse_mla.snapshot_cache",
         2,
@@ -1752,6 +1886,6 @@ def _snapshot_cache_writer_launch(
             "history", history, dynamic_dims=(0, 1), dynamic_strides=(0,)
         ),
         tensor_compile_fact("history_rows", history_rows, dynamic_dims=(0,)),
-        {"page_size": page_size, "snapshot_tokens": snapshot_tokens},
+        meta,
     )
     return kernel, args, spec
