@@ -413,8 +413,19 @@ def _parameters(query, device):
         tiles = max(1, (width + 511) // 512)
         def_c = default_ctas(query.max_q_rows, width, eff_sms)
         requires_mq_dense = _requires_multiquery_dense(query)
+        from .mxfp4 import dsa_mq_cand_q_tile
+
+        requires_mq_cand = bool(
+            not query.candidate_topk_blocks
+            and int(query.max_candidates) > 512
+            and query.max_q_rows >= 2
+            and query.num_q_heads <= 32
+            and query.page_size >= 8
+            and (query.page_size & (query.page_size - 1)) == 0
+            and dsa_mq_cand_q_tile(query.max_q_rows) > 0
+        )
         all_cta_values = configuration_values(query, device, sms=eff_sms)
-        cta_values = all_cta_values
+        cta_values = (def_c,) if requires_mq_cand else all_cta_values
         if requires_mq_dense:
             from ._mxfp4_preparation import _query_num_requests, _query_request_aligned
 
@@ -473,7 +484,7 @@ def _parameters(query, device):
         configs = []
         for ctas in cta_values:
             base = default_fused_config(query, device, ctas_per_row=ctas, sms=eff_sms)
-            if query.candidate_topk_blocks or requires_mq_dense:
+            if query.candidate_topk_blocks or requires_mq_dense or requires_mq_cand:
                 configs.append(FrozenMapping(base.to_dict()))
                 if (
                     query.max_q_rows >= 3072
@@ -518,7 +529,7 @@ def _parameters(query, device):
                         configs.append(
                             FrozenMapping(replace(base, mxfp4_mq_q_tile=qt).to_dict())
                         )
-        if not query.candidate_topk_blocks and not requires_mq_dense:
+        if not query.candidate_topk_blocks and not requires_mq_dense and not requires_mq_cand:
             base = default_fused_config(query, device, sms=eff_sms)
             variants = [
                 replace(base, mxfp4_warp_weights=not base.mxfp4_warp_weights),

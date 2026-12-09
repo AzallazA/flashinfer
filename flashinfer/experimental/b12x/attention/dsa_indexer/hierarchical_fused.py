@@ -1233,8 +1233,10 @@ def dsa_hier_merge_p1_splits_m8() -> int:
     """Return parallel Phase-1 sub-merger CTA count per row for ``M <= 8`` hierarchical merge_expand.
 
     Guarded by ``B12X_DSA_HIER_MERGE_P1_SPLITS_M8`` (default ``"16"``, sweepable ``16`` / ``32``,
-    valid values ``1, 2, 4, 8, 16, 32``). Falls back to ``B12X_DSA_HIER_MERGE_P1_SPLITS`` if
-    explicitly set while ``B12X_DSA_HIER_MERGE_P1_SPLITS_M8`` is unset.
+    valid values ``1, 2, 4, 8, 16, 32``). Takes clean precedence over ``B12X_DSA_HIER_MERGE_P1_SPLITS``
+    so exporting ``B12X_DSA_HIER_MERGE_P1_SPLITS=4`` (for ``M > 8``) never clobbers ``M <= 8`` down
+    from 16 splits to 4 splits; only ``B12X_DSA_HIER_MERGE_P1_SPLITS=1`` (explicit disable) or an
+    explicit ``B12X_DSA_HIER_MERGE_P1_SPLITS_M8`` lowers ``M <= 8`` below 16.
     """
     raw_m8 = os.environ.get("B12X_DSA_HIER_MERGE_P1_SPLITS_M8", "").strip()
     if raw_m8:
@@ -1245,7 +1247,10 @@ def dsa_hier_merge_p1_splits_m8() -> int:
             )
         return val
     if os.environ.get("B12X_DSA_HIER_MERGE_P1_SPLITS", "").strip():
-        return dsa_hier_merge_p1_splits()
+        base = dsa_hier_merge_p1_splits()
+        if base == 1:
+            return 1
+        return max(16, base)
     return 16
 
 

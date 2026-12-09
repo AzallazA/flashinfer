@@ -331,6 +331,11 @@ class _GemvExecutionState:
                 if _tensors_overlap(workspace, out):
                     raise ValueError("projection workspace must not overlap output")
         _validate(x, weight, out, bias)
+        if flags is not None:
+            if flags.device != self.device:
+                raise ValueError(
+                    "projection flags must reside on the prepared device"
+                )
         if x.shape[0]:
             if self.required_workspace:
                 # Callers wired through ScratchArena pass a disjoint workspace;
@@ -590,6 +595,133 @@ def _bf16_gemv_small_n_out_workspace_fake(
     weight: torch.Tensor,
     out: torch.Tensor,
     workspace: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+) -> None:
+    return None
+
+
+@torch.library.custom_op("b12x::bf16_gemv_small_n_flags", mutates_args=("flags",))
+def bf16_gemv_small_n_flags(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    flags: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    state = require_prepared(plan_from_handle(plan_handle), "gemm.bf16_gemv", x.device)
+    if output_dtype is not None and output_dtype != getattr(
+        torch, state.query.output_dtype
+    ):
+        raise ValueError("output_dtype differs from preparation")
+    return state.run(x, weight, bias=bias, flags=flags)
+
+
+@bf16_gemv_small_n_flags.register_fake
+def _bf16_gemv_small_n_flags_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    flags: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    return x.new_empty(
+        (x.shape[0], weight.shape[0]),
+        dtype=x.dtype if output_dtype is None else output_dtype,
+    )
+
+
+@torch.library.custom_op(
+    "b12x::bf16_gemv_small_n_out_flags", mutates_args=("out", "flags")
+)
+def bf16_gemv_small_n_out_flags(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    flags: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+) -> None:
+    require_prepared(plan_from_handle(plan_handle), "gemm.bf16_gemv", x.device).run(
+        x, weight, out=out, bias=bias, flags=flags
+    )
+
+
+@bf16_gemv_small_n_out_flags.register_fake
+def _bf16_gemv_small_n_out_flags_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    flags: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+) -> None:
+    return None
+
+
+@torch.library.custom_op(
+    "b12x::bf16_gemv_small_n_workspace_flags", mutates_args=("workspace", "flags")
+)
+def bf16_gemv_small_n_workspace_flags(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    workspace: torch.Tensor,
+    flags: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    state = require_prepared(plan_from_handle(plan_handle), "gemm.bf16_gemv", x.device)
+    if output_dtype is not None and output_dtype != getattr(
+        torch, state.query.output_dtype
+    ):
+        raise ValueError("output_dtype differs from preparation")
+    return state.run(x, weight, bias=bias, workspace=workspace, flags=flags)
+
+
+@bf16_gemv_small_n_workspace_flags.register_fake
+def _bf16_gemv_small_n_workspace_flags_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    workspace: torch.Tensor,
+    flags: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    return x.new_empty(
+        (x.shape[0], weight.shape[0]),
+        dtype=x.dtype if output_dtype is None else output_dtype,
+    )
+
+
+@torch.library.custom_op(
+    "b12x::bf16_gemv_small_n_out_workspace_flags",
+    mutates_args=("out", "workspace", "flags"),
+)
+def bf16_gemv_small_n_out_workspace_flags(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    workspace: torch.Tensor,
+    flags: torch.Tensor,
+    plan_handle: int,
+    bias: torch.Tensor | None = None,
+) -> None:
+    require_prepared(plan_from_handle(plan_handle), "gemm.bf16_gemv", x.device).run(
+        x, weight, out=out, bias=bias, workspace=workspace, flags=flags
+    )
+
+
+@bf16_gemv_small_n_out_workspace_flags.register_fake
+def _bf16_gemv_small_n_out_workspace_flags_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    workspace: torch.Tensor,
+    flags: torch.Tensor,
     plan_handle: int,
     bias: torch.Tensor | None = None,
 ) -> None:

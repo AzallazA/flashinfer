@@ -33,6 +33,7 @@ class GemvQuery:
     output_aligned: bool = True
     bias_dtype: str | None = None
     alpha: float = 1.0
+    codegen: FrozenMapping | None = None
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self):
@@ -41,6 +42,13 @@ class GemvQuery:
         )
         if type(self.alpha) in (int, float):
             object.__setattr__(self, "alpha", float(self.alpha))
+        object.__setattr__(
+            self,
+            "codegen",
+            _codegen_snapshot()
+            if self.codegen is None
+            else FrozenMapping(self.codegen),
+        )
 
 
 _PREFILL_TK128_TILES = (
@@ -110,6 +118,10 @@ def validate_query(query):
             raise TypeError(f"projection {name} must be a boolean")
     if type(query.alpha) is not float or not math.isfinite(query.alpha):
         raise ValueError("projection alpha must be a finite float")
+    if query.codegen != _codegen_snapshot():
+        raise ValueError(
+            "projection declaration code-generation controls differ from the loaded environment"
+        )
 
 
 def _mma_eligible(query):
@@ -180,6 +192,27 @@ def _device_sm_count(device) -> int | None:
 _BF16_GEMV_LARGE_M_OPT_ENV = "B12X_BF16_GEMV_LARGE_M_OPT"
 _BF16_PREFILL_ROUTER_RACE_ENV = "B12X_BF16_PREFILL_ROUTER_RACE"
 _BF16_GEMV_SMALLN_PREFER_TC_M4_ENV = "B12X_BF16_GEMV_SMALLN_PREFER_TC_M4"
+_BF16_SMALLN_PREFER_TC_MAX_M_ENV = "B12X_BF16_SMALLN_PREFER_TC_MAX_M"
+
+
+def bf16_smalln_prefer_tc_max_m() -> int:
+    """Return max_rows threshold for small-N TC-GEMV preference (env B12X_BF16_SMALLN_PREFER_TC_MAX_M, default 4)."""
+    raw = os.environ.get(_BF16_SMALLN_PREFER_TC_MAX_M_ENV)
+    if raw is None or not raw.strip():
+        return 4
+    try:
+        value = int(raw.strip(), 0)
+    except ValueError:
+        return 4
+    return max(0, value)
+
+
+def _codegen_snapshot() -> FrozenMapping:
+    snap: dict[str, object] = {}
+    max_m = bf16_smalln_prefer_tc_max_m()
+    if max_m != 4:
+        snap["smalln_prefer_tc_max_m"] = max_m
+    return FrozenMapping(snap)
 
 
 def bf16_gemv_smalln_prefer_tc_m4_enabled() -> bool:
@@ -512,7 +545,7 @@ def _parameters(query, device):
     smalln_prefer_tc_m4 = (
         bf16_gemv_smalln_prefer_tc_m4_enabled()
         and _tc_eligible(query)
-        and query.max_rows == 4
+        and 4 <= query.max_rows <= bf16_smalln_prefer_tc_max_m()
         and query.in_features >= 4096
         and query.out_features <= 64
         and any(sk > 1 for sk in tc_splits)
@@ -620,13 +653,21 @@ def _parameters(query, device):
     )
 
 
+def _encode_query(query: GemvQuery) -> dict[str, object]:
+    payload: dict[str, object] = {}
+    for item in fields(query):
+        val = getattr(query, item.name)
+        payload[item.name] = dict(val) if isinstance(val, FrozenMapping) else val
+    return payload
+
+
 TUNING = TuningContract(
     component_id="gemm.bf16_gemv",
-    query_schema_version=24,
+    query_schema_version=25,
     config_schema_version=25,
     query_fields=frozenset(field.name for field in fields(GemvQuery)),
     config_fields=frozenset(field.name for field in fields(GemvConfig)),
-    encode_query=asdict,
+    encode_query=_encode_query,
     encode_config=asdict,
     decode_config=lambda payload: GemvConfig(**dict(payload)),
     validate_query=_validate_query,
@@ -650,7 +691,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=31,
+    candidate_contract_version=32,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

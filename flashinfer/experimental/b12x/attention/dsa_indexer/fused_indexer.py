@@ -3089,7 +3089,14 @@ class DSAFusedIndexerKernel:
         mxfp4_compact_smem_v2: bool | None = None,
         mxfp4_pool_vec_aligned: bool = False,
         self_reset: bool | None = None,
+        mxfp4_cand_fast_lookup: bool | None = None,
     ):
+        if mxfp4_cand_fast_lookup is None and mxfp4 and candidates:
+            from .mxfp4 import dsa_cand_fast_lookup_enabled
+
+            mxfp4_cand_fast_lookup = dsa_cand_fast_lookup_enabled()
+        else:
+            mxfp4_cand_fast_lookup = bool(mxfp4 and candidates and mxfp4_cand_fast_lookup)
         self_reset = bool(
             mxfp4
             and (
@@ -3191,7 +3198,10 @@ class DSAFusedIndexerKernel:
                 raise ValueError("fused MXFP4 requires paged logical top-512 output")
             self.vectorized_q_load = False
             self.mxfp4_scorer = _TensorCorePagedScore(
-                self.num_heads_static, self.candidates, self.page_size
+                self.num_heads_static,
+                self.candidates,
+                self.page_size,
+                cand_fast_lookup=mxfp4_cand_fast_lookup,
             )
         # dim-0 byte stride of k_quant_bytes for the PAGED wide load. Defaults to
         # the contiguous 8192 (64*128); the packed paged cache interleaves per-page
