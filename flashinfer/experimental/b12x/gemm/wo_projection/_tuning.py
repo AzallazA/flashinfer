@@ -66,10 +66,13 @@ class WoProjectionConfig:
     wo_b_large_m_unroll: bool | None = None
     wo_a_preserve_raster: bool | None = None
     wo_b_preserve_raster: bool | None = None
+    wo_a_prefill_variant: str | None = None
+    wo_b_prefill_variant: str | None = None
     programmatic_serialization: bool = False
 
 
 _WO_DENSE_CANDIDATE_TILES = ((128, 128), (128, 64), (64, 128))
+_WO_PREFILL_128X256_VARIANTS = ("v15_421_dp", "v15_241_dp", "v15_241_sk")
 
 
 def _ordered_first(first, items):
@@ -436,6 +439,8 @@ def _validate(query, config, device):
             or config.wo_b_large_m_unroll is not None
             or config.wo_a_preserve_raster is not None
             or config.wo_b_preserve_raster is not None
+            or config.wo_a_prefill_variant is not None
+            or config.wo_b_prefill_variant is not None
             or config.programmatic_serialization
         ):
             raise ValueError("invalid WO A16 TC-GEMV configuration")
@@ -466,6 +471,8 @@ def _validate(query, config, device):
         or config.wo_b_large_m_unroll is not None
         or config.wo_a_preserve_raster is not None
         or config.wo_b_preserve_raster is not None
+        or config.wo_a_prefill_variant is not None
+        or config.wo_b_prefill_variant is not None
         or config.programmatic_serialization
     )
     if (
@@ -608,6 +615,48 @@ def _validate(query, config, device):
             raise ValueError(
                 "wo_b_preserve_raster=True requires unswapped (128, 128/256) BK64 without large_m_unroll=False"
             )
+        for pv_name, pv_val, eff_tile, n_dim, k_dim, l_dim in (
+            (
+                "wo_a_prefill_variant",
+                config.wo_a_prefill_variant,
+                eff_a_tile,
+                query.rank,
+                query.group_width,
+                query.groups,
+            ),
+            (
+                "wo_b_prefill_variant",
+                config.wo_b_prefill_variant,
+                eff_b_tile,
+                query.hidden,
+                query.groups * query.rank,
+                1,
+            ),
+        ):
+            if pv_val is not None:
+                if pv_val not in _WO_PREFILL_128X256_VARIANTS:
+                    raise ValueError(f"invalid {pv_name}: {pv_val!r}")
+                if eff_tile != (128, 256):
+                    raise ValueError(f"{pv_name} requires (128, 256) tile")
+                if pv_val == "v15_241_sk":
+                    from b12x._lib.dense_gemm._prefill_128x256 import (
+                        streamk_required_bytes,
+                    )
+
+                    sm_count = (
+                        int(device.sm_count)
+                        if device is not None and getattr(device, "sm_count", None)
+                        else 188
+                    )
+                    if (
+                        streamk_required_bytes(
+                            query.max_tokens, n_dim, l_dim, k_dim, sm_count
+                        )
+                        <= 0
+                    ):
+                        raise ValueError(
+                            f"{pv_name}='v15_241_sk' requires Stream-K eligible geometry"
+                        )
 
 
 def _default(query, device):
@@ -674,6 +723,47 @@ def _parameters(query, device):
     backends = ("mxfp8", "a16_tc_gemv") if a16_ok else ("mxfp8",)
     all_tiles = tuple(dict.fromkeys((*mxfp8_tiles, *(a16_tiles if a16_ok else ()))))
 
+    from b12x._lib.dense_gemm._prefill_128x256 import (
+        _prefill_2wave_sk_enabled,
+        _prefill_fix_qb_and_241_enabled,
+        _prefill_qc_sk_enabled,
+        streamk_required_bytes,
+    )
+
+    race_wo_variants = _prefill_fix_qb_and_241_enabled() and dense_geo is not None
+    sm_c = (
+        int(device.sm_count)
+        if device is not None and getattr(device, "sm_count", None)
+        else 188
+    )
+    a_has_sk = (
+        race_wo_variants
+        and (128, 256) in dense_geo["a_tiles"]
+        and (_prefill_2wave_sk_enabled() or _prefill_qc_sk_enabled())
+        and streamk_required_bytes(
+            query.max_tokens, query.rank, query.groups, query.group_width, sm_c
+        )
+        > 0
+    )
+    b_has_sk = (
+        race_wo_variants
+        and (128, 256) in dense_geo["b_tiles"]
+        and streamk_required_bytes(
+            query.max_tokens, query.hidden, 1, query.groups * query.rank, sm_c
+        )
+        > 0
+    )
+    a_pv_active = (
+        ("v15_421_dp", "v15_241_dp", "v15_241_sk")
+        if a_has_sk
+        else ("v15_421_dp", "v15_241_dp")
+    )
+    b_pv_active = (
+        ("v15_421_dp", "v15_241_dp", "v15_241_sk")
+        if b_has_sk
+        else ("v15_421_dp", "v15_241_dp")
+    )
+
     def eligible(choice):
         if choice["backend"] == "mxfp8":
             base_ok = (
@@ -698,11 +788,23 @@ def _parameters(query, device):
                     and choice["wo_b_large_m_unroll"] is None
                     and choice["wo_a_preserve_raster"] is None
                     and choice["wo_b_preserve_raster"] is None
+                    and choice["wo_a_prefill_variant"] is None
+                    and choice["wo_b_prefill_variant"] is None
                     and not choice["programmatic_serialization"]
                 )
             a_tile = choice["wo_a_mma_tiler_mn"]
             b_tile = choice["wo_b_mma_tiler_mn"]
             if a_tile not in dense_geo["a_tiles"] or b_tile not in dense_geo["b_tiles"]:
+                return False
+            if race_wo_variants and a_tile == (128, 256):
+                if choice["wo_a_prefill_variant"] not in a_pv_active:
+                    return False
+            elif choice["wo_a_prefill_variant"] is not None:
+                return False
+            if race_wo_variants and b_tile == (128, 256):
+                if choice["wo_b_prefill_variant"] not in b_pv_active:
+                    return False
+            elif choice["wo_b_prefill_variant"] is not None:
                 return False
             if choice["wo_a_swap_ab"] and (
                 a_tile not in dense_geo["a_swap_tiles"]
@@ -776,6 +878,8 @@ def _parameters(query, device):
             and choice["wo_b_large_m_unroll"] is None
             and choice["wo_a_preserve_raster"] is None
             and choice["wo_b_preserve_raster"] is None
+            and choice["wo_a_prefill_variant"] is None
+            and choice["wo_b_prefill_variant"] is None
             and not choice["programmatic_serialization"]
         )
 
@@ -932,6 +1036,16 @@ def _parameters(query, device):
             "wo_b_large_m_unroll": b_unroll_vals,
             "wo_a_preserve_raster": a_pr_vals,
             "wo_b_preserve_raster": b_pr_vals,
+            "wo_a_prefill_variant": (
+                (None, *a_pv_active)
+                if (race_wo_variants and (128, 256) in dense_geo["a_tiles"])
+                else (None,)
+            ),
+            "wo_b_prefill_variant": (
+                (None, *b_pv_active)
+                if (race_wo_variants and (128, 256) in dense_geo["b_tiles"])
+                else (None,)
+            ),
             "programmatic_serialization": (
                 (False, True) if dense_geo is not None else (False,)
             ),
@@ -945,7 +1059,7 @@ def _parameters(query, device):
 TUNING = TuningContract(
     component_id="gemm.wo_projection",
     query_schema_version=23,
-    config_schema_version=25,
+    config_schema_version=26,
     query_fields=frozenset(WoProjectionQuery.__dataclass_fields__),
     config_fields=frozenset(WoProjectionConfig.__dataclass_fields__),
     encode_query=lambda query: {
@@ -1027,12 +1141,22 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
         Knob(
+            name="wo_a_prefill_variant",
+            values=(None, *_WO_PREFILL_128X256_VARIANTS),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="wo_b_prefill_variant",
+            values=(None, *_WO_PREFILL_128X256_VARIANTS),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
             name="programmatic_serialization",
             values=(False, True),
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=12,
+    candidate_contract_version=13,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
 )

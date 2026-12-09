@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import os
 from threading import RLock
 
 import cuda.bindings.driver as cuda
@@ -27,6 +28,52 @@ from b12x._lib.program_cache import register_program_cache
 
 _THREADS = 256
 _WARPS = _THREADS // 32
+
+
+def mhc_engram_mix_t320_enabled() -> bool:
+    """Return True when prefill _FusedPostEngramMixBlocks4 uses 320 threads (640/320=2 packs, 0% waste) + .cs output store (W32.1-4D).
+
+    Guarded by ``B12X_MHC_ENGRAM_MIX_T320`` (default ``"0"`` until Gate 2 validates).
+    Strictly prefill-only (``rows >= 512``).
+    """
+    return os.getenv("B12X_MHC_ENGRAM_MIX_T320", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v4_u32(
+    addr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Single-instruction 16-byte-aligned streaming (.cs / evict-first) 128-bit global store."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 _LOCK = RLock()
 _CACHE: dict[tuple[object, ...], Callable[..., None]] = {}
 _WARMED: dict[tuple[object, ...], Callable[..., None]] = {}
@@ -702,12 +749,21 @@ class _FusedPostEngramMixBlocks4:
         has_mask: bool,
         vectorized: bool = True,
         streams: int = 4,
+        threads: int = _THREADS,
+        cs_store: bool = False,
     ) -> None:
         self.streams = int(streams)
         if self.streams != self._STREAMS:
             raise ValueError(
                 f"_FusedPostEngramMixBlocks4 requires streams={self._STREAMS}, got {self.streams}"
             )
+        self.threads = int(threads)
+        if self.threads <= 0 or self.threads % 32 != 0:
+            raise ValueError(
+                f"_FusedPostEngramMixBlocks4 threads must be a positive multiple of 32, got {self.threads}"
+            )
+        self.warps = self.threads // 32
+        self.cs_store = bool(cs_store)
         self.hidden_size = int(hidden_size)
         self.block_out = int(block_out)
         if 4 * self.block_out != (self.streams + 1) * self.hidden_size:
@@ -723,8 +779,8 @@ class _FusedPostEngramMixBlocks4:
         )
         self.packs = self.hidden_size // self._PACK_ELEMENTS
         self.block_packs = self.block_out // self._PACK_ELEMENTS
-        self.pack_items = (self.packs + _THREADS - 1) // _THREADS
-        self.items = (self.hidden_size + _THREADS - 1) // _THREADS
+        self.pack_items = (self.packs + self.threads - 1) // self.threads
+        self.items = (self.hidden_size + self.threads - 1) // self.threads
 
     @cute.jit
     def __call__(
@@ -759,7 +815,7 @@ class _FusedPostEngramMixBlocks4:
             eps,
         ).launch(
             grid=(rows, 1, 1),
-            block=(_THREADS, 1, 1),
+            block=(self.threads, 1, 1),
             stream=stream,
         )
 
@@ -788,7 +844,7 @@ class _FusedPostEngramMixBlocks4:
 
         allocator = cutlass.utils.SmemAllocator()
         red_smem = allocator.allocate_tensor(
-            Float32, cute.make_layout((12, _WARPS)), byte_alignment=16
+            Float32, cute.make_layout((12, self.warps)), byte_alignment=16
         )
         gate_storage = allocator.allocate_tensor(
             Float32, cute.make_layout((4,)), byte_alignment=16
@@ -855,7 +911,7 @@ class _FusedPostEngramMixBlocks4:
             h3_words = cute.make_rmem_tensor((self.pack_items, 4), Uint32)
 
             for item in cutlass.range_constexpr(self.pack_items):
-                pack = thread + Int32(item * _THREADS)
+                pack = thread + Int32(item * self.threads)
                 if pack < Int32(self.packs):
                     p64 = pack.to(Int64)
                     p_off = p64 * Int64(16)
@@ -981,7 +1037,7 @@ class _FusedPostEngramMixBlocks4:
                 h_tot = Float32(0.0)
                 k_tot = Float32(0.0)
                 d_tot = Float32(0.0)
-                for w_idx in cutlass.range_constexpr(_WARPS):
+                for w_idx in cutlass.range_constexpr(self.warps):
                     h_tot += Float32(red_smem[thread, Int32(w_idx)])
                     k_tot += Float32(red_smem[thread + Int32(4), Int32(w_idx)])
                     d_tot += Float32(red_smem[thread + Int32(8), Int32(w_idx)])
@@ -1011,7 +1067,7 @@ class _FusedPostEngramMixBlocks4:
 
             # Pass 2: Read shared V ONCE per pack and write all 4 mixed streams.
             for item in cutlass.range_constexpr(self.pack_items):
-                pack = thread + Int32(item * _THREADS)
+                pack = thread + Int32(item * self.threads)
                 if pack < Int32(self.packs):
                     p64 = pack.to(Int64)
                     p_off = p64 * Int64(16)
@@ -1066,13 +1122,22 @@ class _FusedPostEngramMixBlocks4:
                         o2 = pack_f32x2_to_bfloat2(c0_ + gs * v2_0, c1_ + gs * v2_1)
                         d0_, d1_ = bfloat2_to_float2_scaled(w3, Float32(1.0))
                         o3 = pack_f32x2_to_bfloat2(d0_ + gs * v3_0, d1_ + gs * v3_1)
-                        st_global_v4_u32(
-                            out_tok_bytes + Int64(s_id) * hidden_bytes + p_off,
-                            o0,
-                            o1,
-                            o2,
-                            o3,
-                        )
+                        if cutlass.const_expr(self.cs_store):
+                            _st_global_cs_v4_u32(
+                                out_tok_bytes + Int64(s_id) * hidden_bytes + p_off,
+                                o0,
+                                o1,
+                                o2,
+                                o3,
+                            )
+                        else:
+                            st_global_v4_u32(
+                                out_tok_bytes + Int64(s_id) * hidden_bytes + p_off,
+                                o0,
+                                o1,
+                                o2,
+                                o3,
+                            )
         else:
             hidden64 = Int64(self.hidden_size)
             x_base = token * hidden64
@@ -1085,7 +1150,7 @@ class _FusedPostEngramMixBlocks4:
             h3_vals = cute.make_rmem_tensor((self.items,), Float32)
 
             for item in cutlass.range_constexpr(self.items):
-                column = thread + Int32(item * _THREADS)
+                column = thread + Int32(item * self.threads)
                 if column < Int32(self.hidden_size):
                     col64 = column.to(Int64)
                     xv = Float32(x[x_base + col64])
@@ -1172,7 +1237,7 @@ class _FusedPostEngramMixBlocks4:
                 h_tot = Float32(0.0)
                 k_tot = Float32(0.0)
                 d_tot = Float32(0.0)
-                for w_idx in cutlass.range_constexpr(_WARPS):
+                for w_idx in cutlass.range_constexpr(self.warps):
                     h_tot += Float32(red_smem[thread, Int32(w_idx)])
                     k_tot += Float32(red_smem[thread + Int32(4), Int32(w_idx)])
                     d_tot += Float32(red_smem[thread + Int32(8), Int32(w_idx)])
@@ -1201,7 +1266,7 @@ class _FusedPostEngramMixBlocks4:
             g3 = Float32(gate_storage[3])
 
             for item in cutlass.range_constexpr(self.items):
-                column = thread + Int32(item * _THREADS)
+                column = thread + Int32(item * self.threads)
                 if column < Int32(self.hidden_size):
                     col64 = column.to(Int64)
                     v_gcol = Int64(self.streams) * hidden64 + col64
@@ -2225,8 +2290,10 @@ def _fused_post_engram_mix_blocks4_key(
     has_mask: bool,
     vectorized: bool,
     streams: int = 4,
+    threads: int = _THREADS,
+    cs_store: bool = False,
 ) -> tuple[object, ...]:
-    return (
+    base = (
         "fused_post_engram_mix_blocks4",
         int(streams),
         int(hidden_size),
@@ -2234,6 +2301,9 @@ def _fused_post_engram_mix_blocks4_key(
         bool(has_mask),
         bool(vectorized),
     )
+    if int(threads) == _THREADS and not bool(cs_store):
+        return base
+    return base + (("threads", int(threads)), ("cs_store", int(bool(cs_store))))
 
 
 def _fused_post_engram_mix_blocks4_pointer_dtypes(
@@ -2262,6 +2332,8 @@ def compile_fused_post_engram_mix_blocks4(
     streams: int = 4,
     block_out: int | None = None,
     vectorized: bool | None = None,
+    threads: int | None = None,
+    cs_store: bool | None = None,
 ) -> Callable[..., None]:
     streams_i = int(streams)
     hidden_i = int(hidden_size)
@@ -2279,8 +2351,21 @@ def compile_fused_post_engram_mix_blocks4(
         if vectorized is None
         else bool(vectorized)
     )
+    use_t320 = bool(
+        mhc_engram_mix_t320_enabled()
+        and vec
+        and (hidden_i // _FusedPostEngramMixBlocks4._PACK_ELEMENTS) % 320 == 0
+    )
+    eff_threads = (320 if use_t320 else _THREADS) if threads is None else int(threads)
+    eff_cs_store = use_t320 if cs_store is None else bool(cs_store)
     key = _fused_post_engram_mix_blocks4_key(
-        hidden_i, block_out_i, bool(has_mask), vec, streams=streams_i
+        hidden_i,
+        block_out_i,
+        bool(has_mask),
+        vec,
+        streams=streams_i,
+        threads=eff_threads,
+        cs_store=eff_cs_store,
     )
     return _compile(
         key,
@@ -2290,6 +2375,8 @@ def compile_fused_post_engram_mix_blocks4(
             bool(has_mask),
             vectorized=vec,
             streams=streams_i,
+            threads=eff_threads,
+            cs_store=eff_cs_store,
         ),
         11,
         device,
@@ -2315,6 +2402,8 @@ def fused_post_engram_mix_blocks4(
     eps: float,
     streams: int = 4,
     hidden_size: int | None = None,
+    threads: int | None = None,
+    cs_store: bool | None = None,
 ) -> None:
     """Prefill-only fused ``MHCPost + EngramMixBlocks4`` execution (PF30.8-4C)."""
     streams_i = int(streams)
@@ -2369,8 +2458,22 @@ def fused_post_engram_mix_blocks4(
         and (resolved_hidden % _FusedPostEngramMixBlocks4._PACK_ELEMENTS == 0)
         and (block_out % _FusedPostEngramMixBlocks4._PACK_ELEMENTS == 0)
     )
+    use_t320 = bool(
+        mhc_engram_mix_t320_enabled()
+        and rows >= 512
+        and vectorized
+        and (resolved_hidden // _FusedPostEngramMixBlocks4._PACK_ELEMENTS) % 320 == 0
+    )
+    eff_threads = (320 if use_t320 else _THREADS) if threads is None else int(threads)
+    eff_cs_store = use_t320 if cs_store is None else bool(cs_store)
     key = _fused_post_engram_mix_blocks4_key(
-        resolved_hidden, block_out, token_mask is not None, vectorized, streams=streams_i
+        resolved_hidden,
+        block_out,
+        token_mask is not None,
+        vectorized,
+        streams=streams_i,
+        threads=eff_threads,
+        cs_store=eff_cs_store,
     )
     _run(
         key,
@@ -2380,6 +2483,8 @@ def fused_post_engram_mix_blocks4(
             token_mask is not None,
             vectorized=vectorized,
             streams=streams_i,
+            threads=eff_threads,
+            cs_store=eff_cs_store,
         ),
         (
             x,

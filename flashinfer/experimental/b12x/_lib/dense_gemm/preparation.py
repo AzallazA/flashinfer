@@ -42,6 +42,10 @@ from b12x._lib.utils.fp6_geometry import mxfp6_tile_k
 from b12x._lib.program_cache import program_cache
 import torch
 import triton
+from b12x._lib.dense_gemm._prefill_128x256 import (
+    _prefill_w321_env_context_key,
+    install_prefill_w321_cache_hooks,
+)
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one, _empty_dense_gemm_output
 from b12x._lib.dense_gemm.compile import (
     _cutlass_cos_sin_dtype,
@@ -75,6 +79,15 @@ from b12x._lib.dense_gemm.reductions import (
     _reduce_split_k5_bf16_kernel,
     _reduce_split_k8_bf16_kernel,
 )
+
+install_prefill_w321_cache_hooks()
+
+
+def _dense_prep_env_context_key(*args, **kwargs) -> tuple[object, ...]:
+    return (
+        _dense_gemm_env_context_key(*args, **kwargs),
+        _prefill_w321_env_context_key(),
+    )
 
 
 @dataclass(frozen=True)
@@ -124,6 +137,8 @@ class _DenseLowering:
     quantize_c_write_scale_rows: bool = True
     swizzle_cap: int = 16
     split_k_all_m: bool = False
+    prefill_atom_241: bool | None = None
+    prefill_streamk: bool | None = None
 
     def to_dict(self):
         from dataclasses import asdict
@@ -180,6 +195,8 @@ def _lower_dense_gemm(
     _programmatic_serialization: bool = False,
     _evict_first: bool = False,
     strided_a: bool = False,
+    _prefill_atom_241_override: Optional[bool] = None,
+    _prefill_streamk_override: Optional[bool] = None,
 ) -> _DenseLowering:
     """Lower the existing joint host rules without allocating or launching."""
     a_torch, sfa_torch = lhs
@@ -866,10 +883,59 @@ def _lower_dense_gemm(
         strided_a=strided_a,
         swizzle_cap=swizzle_cap,
         split_k_all_m=split_k_all_m,
+        prefill_atom_241=_prefill_atom_241_override,
+        prefill_streamk=_prefill_streamk_override,
     )
 
 
-@program_cache(scope="preparation", context_key=_dense_gemm_env_context_key)
+def resolve_prefill_128x256_flags(
+    p: _DenseLowering,
+) -> tuple[bool | None, bool | None]:
+    """Resolve ``(prefill_streamk, prefill_atom_241)`` for a lowered dense GEMM."""
+    if p.mma_tiler_mn != (128, 256):
+        return None, None
+    from b12x._lib.dense_gemm._prefill_128x256 import (
+        _prefill_2wave_sk_enabled,
+        _prefill_qc_sk_enabled,
+        streamk_required_bytes,
+        streamk_should_auto_enable,
+    )
+    from b12x._lib.dense_gemm.config import (
+        _prefill_128x256_atom241_race_enabled,
+        _prefill_128x256_streamk_enabled,
+        _prefill_128x256_v15_enabled,
+    )
+
+    qc_sk_allowed = (
+        not p.quantize_c
+        or _prefill_2wave_sk_enabled()
+        or _prefill_qc_sk_enabled()
+        or p.prefill_streamk is True
+    )
+    sk_feasible = (
+        _prefill_128x256_v15_enabled()
+        and _prefill_128x256_streamk_enabled()
+        and qc_sk_allowed
+        and not p.plain_fp8
+        and not p.block_fp8
+        and not p.swap_ab
+        and p.policy.split_k_slices == 1
+        and streamk_required_bytes(p.m, p.n, p.l, p.k, p.sm_count) > 0
+    )
+    if p.prefill_streamk is not None:
+        use_sk = bool(p.prefill_streamk) and sk_feasible
+    else:
+        use_sk = sk_feasible and streamk_should_auto_enable(
+            p.m, p.n, p.l, p.k, p.sm_count
+        )
+    if p.prefill_atom_241 is not None:
+        use_241 = bool(p.prefill_atom_241) and _prefill_128x256_v15_enabled()
+    else:
+        use_241 = use_sk and _prefill_128x256_atom241_race_enabled()
+    return use_sk, use_241
+
+
+@program_cache(scope="preparation", context_key=_dense_prep_env_context_key)
 def _compile_dense_lowering(payload, device_ordinal):
     """Compile exact production launchers from metadata, without tensor storage."""
     p = _DenseLowering.from_dict(payload)
@@ -911,24 +977,7 @@ def _compile_dense_lowering(payload, device_ordinal):
                 fused_quant=p.fused_quant,
             )
         else:
-            from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
-            from b12x._lib.dense_gemm.config import (
-                _prefill_128x256_atom241_race_enabled,
-                _prefill_128x256_streamk_enabled,
-                _prefill_128x256_v15_enabled,
-            )
-
-            sk_eligible = (
-                p.mma_tiler_mn == (128, 256)
-                and _prefill_128x256_v15_enabled()
-                and _prefill_128x256_streamk_enabled()
-                and not p.quantize_c
-                and not p.plain_fp8
-                and not p.block_fp8
-                and not p.swap_ab
-                and p.policy.split_k_slices == 1
-                and streamk_required_bytes(p.m, p.n, p.l, p.k, p.sm_count) > 0
-            )
+            use_sk, use_241 = resolve_prefill_128x256_flags(p)
             gemm = _get_compiled_dense_gemm(
                 **common,
                 load_path=p.load_path,
@@ -949,12 +998,8 @@ def _compile_dense_lowering(payload, device_ordinal):
                 strided_a=p.strided_a,
                 swizzle_cap=p.swizzle_cap,
                 split_k_all_m=p.split_k_all_m,
-                prefill_streamk=sk_eligible if p.mma_tiler_mn == (128, 256) else None,
-                prefill_atom_241=(
-                    (sk_eligible and _prefill_128x256_atom241_race_enabled())
-                    if p.mma_tiler_mn == (128, 256)
-                    else None
-                ),
+                prefill_streamk=use_sk,
+                prefill_atom_241=use_241,
             )
         programs = {"gemm": gemm}
         if split and not atomic:

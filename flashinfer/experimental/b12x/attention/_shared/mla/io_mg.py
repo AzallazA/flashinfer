@@ -183,6 +183,8 @@ def io_issue_gather_glm_mg(
     ratio_dst_addr: Int32 = Int32(0),
     ratio_stride: cutlass.Constexpr = 0,
     coherent_loads: cutlass.Constexpr = False,
+    valid_mask_dst_addr: Int32 = Int32(0),
+    use_u64_valid_mask: cutlass.Constexpr = False,
 ):
     """Gather one BI=64 GLM prefill tile into MG smem.
 
@@ -206,6 +208,7 @@ def io_issue_gather_glm_mg(
             io_iters = (bi + io_threads - 1) // io_threads
             cached_idx = cute.make_rmem_tensor((io_iters,), Int32)
             warp_valid = Int32(0)
+            warp_ballot = Uint32(0)
             for it in cutlass.range_constexpr(io_iters):
                 entry = Int32(it * io_threads) + io_lane
                 idx_raw = Int32(-1)
@@ -213,11 +216,10 @@ def io_issue_gather_glm_mg(
                     idx_raw = Int32(topk_indices[g_start + entry])
                 cached_idx[it] = idx_raw
                 is_valid = (entry < Int32(bi)) & (idx_raw >= Int32(0))
-                warp_valid += Int32(
-                    cute.arch.popc(cute.arch.vote_ballot_sync(Boolean(is_valid)))
-                )
+                warp_ballot = cute.arch.vote_ballot_sync(Boolean(is_valid))
+                warp_valid += Int32(cute.arch.popc(warp_ballot))
             # Register exact valid TMA bytes and launch bulk copies BEFORE
-            # source_tag SMEM writes so DRAM latency overlaps tag staging.
+            # tag/mask SMEM writes so DRAM latency overlaps staging.
             if (io_lane & Int32(31)) == Int32(0) and warp_valid > Int32(0):
                 cute.arch.mbarrier_expect_tx(full_mbar_ptr, warp_valid * _nope)
             cute.arch.sync_warp()
@@ -237,16 +239,31 @@ def io_issue_gather_glm_mg(
                         _nope,
                         full_mbar_u32,
                     )
-            for it in cutlass.range_constexpr(io_iters):
-                entry = Int32(it * io_threads) + io_lane
-                if entry < Int32(bi):
-                    source_tag = Uint32(2)
-                    if cached_idx[it] >= Int32(0):
-                        source_tag = Uint32(1 if dsv41_swa else 0)
+            if cutlass.const_expr(
+                use_u64_valid_mask
+                and not dsv41_swa
+                and bi == 64
+                and io_threads >= 64
+            ):
+                # Wave 32.1-3E: store the two 32-bit warp validity ballots
+                # directly into unused w_head_sc (8 B/slot * 3 slots = 24 B),
+                # replacing 64 per-row source_tag STS.32 writes with 2 STS.32.
+                if (io_lane & Int32(31)) == Int32(0):
                     st_shared_u32(
-                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + _tag_off,
-                        source_tag,
+                        valid_mask_dst_addr + (io_lane >> Int32(5)) * Int32(4),
+                        warp_ballot,
                     )
+            else:
+                for it in cutlass.range_constexpr(io_iters):
+                    entry = Int32(it * io_threads) + io_lane
+                    if entry < Int32(bi):
+                        source_tag = Uint32(2)
+                        if cached_idx[it] >= Int32(0):
+                            source_tag = Uint32(1 if dsv41_swa else 0)
+                        st_shared_u32(
+                            kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + _tag_off,
+                            source_tag,
+                        )
             # Fence all tag writes at CTA scope, sync warp so each warp's leader
             # observes its 32 lanes' fences, then emit only arrive_warps arrives.
             cute.arch.fence_acq_rel_cta()

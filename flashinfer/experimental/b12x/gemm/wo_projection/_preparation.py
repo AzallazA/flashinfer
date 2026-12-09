@@ -101,6 +101,15 @@ def _query(
             "inverse-RoPE WO requires int32/int64 positions and BF16/FP16/FP32 cos/sin"
         )
     from .._shared.wo_mxfp8 import _WO_QUANT_CHUNKS_PER_PROGRAM
+    from ..blockscaled._tuning import _prefill_w321_codegen_tag
+
+    codegen_map = {
+        "quant_chunks_per_program": _WO_QUANT_CHUNKS_PER_PROGRAM,
+        "wo_b_fused_tile": _fused_tile_override(),
+    }
+    w321_tag = _prefill_w321_codegen_tag()
+    if w321_tag:
+        codegen_map["prefill_w321"] = w321_tag
 
     return WoProjectionQuery(
         dtype=str(caps.dtype).removeprefix("torch."),
@@ -120,12 +129,7 @@ def _query(
         sfb_k_replicated=invocation.get("sfb_k_replicated", False),
         wo_a_tiled=invocation.get("wo_a_tiled", False),
         wo_b_tiled=invocation.get("wo_b_tiled", False),
-        codegen=FrozenMapping(
-            {
-                "quant_chunks_per_program": _WO_QUANT_CHUNKS_PER_PROGRAM,
-                "wo_b_fused_tile": _fused_tile_override(),
-            }
-        ),
+        codegen=FrozenMapping(codegen_map),
     )
 
 
@@ -257,6 +261,8 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             config.wo_b_large_m_unroll,
             config.wo_a_preserve_raster,
             config.wo_b_preserve_raster,
+            config.wo_a_prefill_variant,
+            config.wo_b_prefill_variant,
             config.programmatic_serialization,
         )
         if key not in ordinary:
@@ -325,6 +331,12 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 a_options["_evict_first"] = True
             if config.programmatic_serialization:
                 a_options["_programmatic_serialization"] = True
+            if config.wo_a_prefill_variant is not None:
+                from ..blockscaled._tuning import prefill_variant_flags
+
+                a_241, a_sk = prefill_variant_flags(config.wo_a_prefill_variant)
+                a_options["_prefill_atom_241_override"] = a_241
+                a_options["_prefill_streamk_override"] = a_sk
             a_lowering = _lower_query(a_query, device.identity, a_options)
             if (
                 not use_fused_b
@@ -383,6 +395,12 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 b_options["_evict_first"] = True
             if config.programmatic_serialization:
                 b_options["_programmatic_serialization"] = True
+            if config.wo_b_prefill_variant is not None:
+                from ..blockscaled._tuning import prefill_variant_flags
+
+                b_241, b_sk = prefill_variant_flags(config.wo_b_prefill_variant)
+                b_options["_prefill_atom_241_override"] = b_241
+                b_options["_prefill_streamk_override"] = b_sk
             b_lowering = (
                 _lower_query(b_query, device.identity, b_options)
                 if b_options
@@ -601,11 +619,16 @@ def _wo_streamk_bytes(
 ) -> int:
     """Return transient FP32 Stream-K partial + lock scratch bytes across WO-A and WO-B."""
     from b12x._lib.dense_gemm._prefill_128x256 import (
+        STREAMK_2WAVE_MAX_REM,
         STREAMK_LOCKS_BYTES,
+        STREAMK_LOCKS_WORDS,
         STREAMK_MIN_K_TILES,
         STREAMK_SLOT_BYTES,
-        STREAMK_TAIL_MAX_TILES,
+        _prefill_2wave_sk_enabled,
+        _prefill_qc_sk_enabled,
         streamk_required_bytes,
+        streamk_should_auto_enable,
+        streamk_tail_max_tiles,
     )
     from b12x._lib.dense_gemm.config import (
         _prefill_128x256_streamk_enabled,
@@ -618,14 +641,35 @@ def _wo_streamk_bytes(
     for p in (a_lowering, b_lowering):
         if p is None or p.mma_tiler_mn != (128, 256):
             continue
+        if p.prefill_streamk is False:
+            continue
+        if p.quantize_c and not (
+            _prefill_2wave_sk_enabled()
+            or _prefill_qc_sk_enabled()
+            or p.prefill_streamk is True
+        ):
+            continue
         if dynamic_tokens:
             if (p.k % 128) != 0 or (p.k // 64) < STREAMK_MIN_K_TILES:
                 continue
             max_tiles = ((p.m + 127) // 128) * ((p.n + 255) // 256) * p.l
-            max_tail = min(STREAMK_TAIL_MAX_TILES, max(p.sm_count - 1, 0), max_tiles)
-            if max_tail > 0:
-                needed = max(needed, max_tail * STREAMK_SLOT_BYTES + STREAMK_LOCKS_BYTES)
+            if _prefill_2wave_sk_enabled() and max_tiles > p.sm_count:
+                max_sk = min(
+                    STREAMK_LOCKS_WORDS,
+                    p.sm_count + STREAMK_2WAVE_MAX_REM,
+                    max_tiles,
+                )
+            else:
+                max_sk = min(
+                    streamk_tail_max_tiles(), max(p.sm_count - 1, 0), max_tiles
+                )
+            if max_sk > 0:
+                needed = max(needed, max_sk * STREAMK_SLOT_BYTES + STREAMK_LOCKS_BYTES)
         else:
+            if p.prefill_streamk is None and not streamk_should_auto_enable(
+                p.m, p.n, p.l, p.k, p.sm_count
+            ):
+                continue
             needed = max(
                 needed, streamk_required_bytes(p.m, p.n, p.l, p.k, p.sm_count)
             )

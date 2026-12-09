@@ -29,6 +29,53 @@ from b12x.gemm._tuning import _codegen_snapshot
 MXFP8_PREFILL_MIN_ROWS = 2048
 _MXFP8_TC_GEMV_LARGE_K_MAX_M_ENV = "B12X_MXFP8_TC_GEMV_LARGE_K_MAX_M"
 _MXFP8_TC_GEMV_LARGE_K_DEFAULT_MAX_M = 20
+_PREFILL_128X256_VARIANTS = ("v15_421_dp", "v15_241_dp", "v15_241_sk")
+
+
+def prefill_variant_flags(variant: str | None) -> tuple[bool | None, bool | None]:
+    """Map a Prefill128x256 autotune variant to ``(prefill_atom_241, prefill_streamk)``."""
+    if variant is None:
+        return None, None
+    if variant == "v15_421_dp":
+        return False, False
+    if variant == "v15_241_dp":
+        return True, False
+    if variant == "v15_241_sk":
+        return True, True
+    raise ValueError(f"unknown prefill_variant: {variant!r}")
+
+
+def _prefill_w321_codegen_tag() -> str:
+    from b12x._lib.dense_gemm._prefill_128x256 import (
+        STREAMK_TAIL_MAX_TILES_DEFAULT,
+        _prefill_w321_env_context_key,
+    )
+
+    flags = _prefill_w321_env_context_key()
+    if flags == (
+        False,
+        STREAMK_TAIL_MAX_TILES_DEFAULT,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+    ):
+        return ""
+    return (
+        f"fix={int(flags[0])},skmax={flags[1]},2w={int(flags[2])},"
+        f"qcsk={int(flags[3])},qcc={int(flags[4])},swb={int(flags[5])},"
+        f"ha={int(flags[6])},tf={int(flags[7])}"
+    )
+
+
+def _blockscaled_codegen_snapshot() -> FrozenMapping:
+    base = dict(_codegen_snapshot())
+    tag = _prefill_w321_codegen_tag()
+    if tag:
+        base["prefill_w321"] = tag
+    return FrozenMapping(base)
 
 
 def mxfp8_tc_gemv_large_k_max_m() -> int | None:
@@ -100,7 +147,7 @@ class BlockscaledQuery:
         object.__setattr__(
             self,
             "codegen",
-            _codegen_snapshot()
+            _blockscaled_codegen_snapshot()
             if self.codegen is None
             else FrozenMapping(self.codegen),
         )
@@ -126,6 +173,7 @@ class BlockscaledConfig:
     dense_config: FrozenMapping | None = None
     a16_backend: str = "auto"
     fuse_swiglu: bool = False
+    prefill_variant: str | None = None
 
     def __post_init__(self):
         if self.dense_config is not None:
@@ -133,7 +181,8 @@ class BlockscaledConfig:
 
     @classmethod
     def from_config(cls, payload):
-        if set(payload) != {
+        keys = set(payload)
+        base_keys = {
             "mode",
             "tile_m",
             "tile_n",
@@ -143,7 +192,8 @@ class BlockscaledConfig:
             "dense_config",
             "a16_backend",
             "fuse_swiglu",
-        }:
+        }
+        if keys != base_keys and keys != (base_keys | {"prefill_variant"}):
             raise ValueError(
                 "packed precision config requires mode, A16 backend/knobs, and dense_config"
             )
@@ -176,7 +226,7 @@ def quantized_query(query, *, expected_m):
         output_mode="functional" if functional else "provided",
         alpha_mode="unit" if functional else "tensor",
         expected_m=expected_m,
-        codegen=query.codegen,
+        codegen=_codegen_snapshot(),
         autotune_effort=query.autotune_effort,
     )
 
@@ -286,7 +336,7 @@ def _validate_query(query, device):
         type(query.workspace_nbytes) is not int or query.workspace_nbytes < 0
     ):
         raise ValueError("workspace limit must be nonnegative or None")
-    if query.codegen != _codegen_snapshot():
+    if query.codegen != _blockscaled_codegen_snapshot():
         raise ValueError("packed declaration code-generation snapshot changed")
 
 
@@ -761,6 +811,42 @@ def _validate_config(query, config, device):
         raise ValueError(
             "explicit compute warps require two- or four-warp MXFP8 A16 M16 execution"
         )
+    if config.prefill_variant is not None:
+        if config.prefill_variant not in _PREFILL_128X256_VARIANTS:
+            raise ValueError(f"invalid prefill_variant: {config.prefill_variant!r}")
+        if config.mode != "quantized" or query.recipe != "mxfp8":
+            raise ValueError("prefill_variant requires quantized MXFP8 execution")
+        if (
+            config.dense_config is None
+            or config.dense_config.get("tile_m") != 128
+            or config.dense_config.get("tile_n") != 256
+            or config.dense_config.get("swap_ab")
+            or (config.dense_config.get("split_k_slices") or 1) != 1
+        ):
+            raise ValueError(
+                "prefill_variant requires explicit unswapped (128, 256) dense_config"
+            )
+        if config.prefill_variant == "v15_241_sk":
+            from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+
+            sm_count = (
+                int(device.sm_count)
+                if device is not None and getattr(device, "sm_count", None)
+                else 188
+            )
+            if (
+                streamk_required_bytes(
+                    query.num_tokens,
+                    query.out_features,
+                    1,
+                    query.padded_in_features,
+                    sm_count,
+                )
+                <= 0
+            ):
+                raise ValueError(
+                    "prefill_variant='v15_241_sk' requires Stream-K eligible geometry"
+                )
     if config.mode == "a16":
         if query.recipe == "mxfp4":
             raise ValueError("MXFP4 does not support A16 execution")
@@ -925,6 +1011,48 @@ def _tuning_parameters(query, device):
         tc_splits_64 = ()
         tc_active_k = query.padded_in_features
 
+    from b12x._lib.dense_gemm._prefill_128x256 import (
+        _prefill_fix_qb_and_241_enabled,
+        streamk_required_bytes,
+    )
+
+    race_prefill_variants = (
+        _prefill_fix_qb_and_241_enabled()
+        and query.recipe == "mxfp8"
+        and query.activation_mode != "a16"
+        and query.num_tokens >= 512
+    )
+    sm_count_for_sk = (
+        int(device.sm_count)
+        if device is not None and getattr(device, "sm_count", None)
+        else 188
+    )
+    prefill_sk_eligible = (
+        race_prefill_variants
+        and streamk_required_bytes(
+            query.num_tokens,
+            query.out_features,
+            1,
+            query.padded_in_features,
+            sm_count_for_sk,
+        )
+        > 0
+    )
+    active_prefill_variants = (
+        ("v15_421_dp", "v15_241_dp", "v15_241_sk")
+        if prefill_sk_eligible
+        else ("v15_421_dp", "v15_241_dp")
+    )
+
+    def _is_128x256_dense(dense) -> bool:
+        return (
+            dense is not None
+            and dense.get("tile_m") == 128
+            and dense.get("tile_n") == 256
+            and not dense.get("swap_ab")
+            and (dense.get("split_k_slices") or 1) == 1
+        )
+
     def eligible(parameters):
         if (
             expanded
@@ -939,7 +1067,10 @@ def _tuning_parameters(query, device):
                 parameters["mma_warps"],
             ) == (16, 64, 64, 1, 4)
         if parameters["mode"] != "a16":
-            return True
+            pv = parameters["prefill_variant"]
+            if race_prefill_variants and _is_128x256_dense(parameters["dense_config"]):
+                return pv in active_prefill_variants
+            return pv is None
         if parameters["a16_backend"] == "tc_gemv":
             if not (
                 tc_gemv and parameters["tile_m"] == 16 and parameters["tile_k"] == 64
@@ -1119,6 +1250,9 @@ def _tuning_parameters(query, device):
             "fuse_swiglu": (False, True)
             if query.source_activation == "swiglu_bf16"
             else (False,),
+            "prefill_variant": (None, *active_prefill_variants)
+            if race_prefill_variants
+            else (None,),
             "a16_backend": a16_backends,
         },
         predicates=(
@@ -1150,10 +1284,43 @@ def _equivalence(query, device, config):
             dense = DENSE_TUNING.config_payload(
                 DENSE_TUNING.default_config(inner, device)
             )
+        pv = config.prefill_variant
+        if (
+            pv is None
+            and dense is not None
+            and query.recipe == "mxfp8"
+            and dense.get("tile_m") == 128
+            and dense.get("tile_n") == 256
+            and not dense.get("swap_ab")
+            and (dense.get("split_k_slices") or 1) == 1
+        ):
+            from b12x._lib.dense_gemm._prefill_128x256 import (
+                _prefill_fix_qb_and_241_enabled,
+                streamk_should_auto_enable,
+            )
+
+            if _prefill_fix_qb_and_241_enabled():
+                sm_c = (
+                    int(device.sm_count)
+                    if device is not None and getattr(device, "sm_count", None)
+                    else 188
+                )
+                pv = (
+                    "v15_241_sk"
+                    if streamk_should_auto_enable(
+                        query.num_tokens,
+                        query.out_features,
+                        1,
+                        query.padded_in_features,
+                        sm_c,
+                    )
+                    else "v15_421_dp"
+                )
         return {
             "mode": "quantized",
             "fuse_swiglu": config.fuse_swiglu,
             "dense_config": None if dense is None else dense.to_dict(),
+            "prefill_variant": pv,
         }
     if config.a16_backend == "tc_gemv":
         if query.recipe == "nvfp4":
@@ -1213,7 +1380,7 @@ def _equivalence(query, device, config):
 TUNING = TuningContract(
     component_id="gemm.blockscaled_precision",
     query_schema_version=26,
-    config_schema_version=27,
+    config_schema_version=28,
     query_fields=frozenset(BlockscaledQuery.__dataclass_fields__),
     config_fields=frozenset(BlockscaledConfig.__dataclass_fields__),
     encode_query=lambda query: {
@@ -1224,7 +1391,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=73,
+    candidate_contract_version=74,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
@@ -1267,6 +1434,13 @@ TUNING = TuningContract(
             name="dense_config",
             values=(None,),
             when=FrozenMapping({"mode": "quantized"}),
+        ),
+        Knob(
+            name="prefill_variant",
+            values=(None, *_PREFILL_128X256_VARIANTS),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"mode": "quantized"}),
+            otherwise=None,
         ),
     ),
     parameters=_tuning_parameters,

@@ -3062,3 +3062,6 @@ def _get_compiled_dense_gemm(
         return result_tensor
 
     return attach_programs(tensor_api, compiled_kernel)
+
+from ._prefill_128x256 import install_prefill_w321_cache_hooks as _install_prefill_w321_cache_hooks
+_install_prefill_w321_cache_hooks()

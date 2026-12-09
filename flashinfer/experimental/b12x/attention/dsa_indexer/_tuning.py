@@ -434,13 +434,35 @@ def _parameters(query, device):
                 mq_qt,
                 num_groups=num_req if req_aligned and mq_qt <= 6 else None,
             )
-            max_c = max(mq_cap, 4) if query.max_q_rows >= 512 else mq_cap
+            max_c = (
+                1
+                if mq_cap == 1
+                else (max(mq_cap, 4) if query.max_q_rows >= 512 else mq_cap)
+            )
             cta_values = tuple(c for c in cta_values if c == def_c or c <= max_c)
         elif query.max_q_rows >= 512 and not query.max_candidates:
-            prefill_splits = tuple(c for c in (1, 2, 4, 8) if c <= tiles)
-            cta_values = tuple(
-                sorted({def_c, *prefill_splits, *(c for c in cta_values if c <= 8)})
+            mq_qt = multiquery_q_tile(
+                query.max_q_rows,
+                query.num_q_heads,
+                width=width,
+                hierarchical=bool(query.candidate_topk_blocks),
+                sms=eff_sms,
             )
+            mq_cap = multiquery_ctas(
+                query.max_q_rows,
+                width,
+                eff_sms,
+                mq_qt,
+                hierarchical=bool(query.candidate_topk_blocks),
+            )
+            if mq_cap == 1:
+                prefill_splits = (1,)
+                cta_values = tuple(sorted({1, def_c}))
+            else:
+                prefill_splits = tuple(c for c in (1, 2, 4, 8) if c <= tiles)
+                cta_values = tuple(
+                    sorted({def_c, *prefill_splits, *(c for c in cta_values if c <= 8)})
+                )
         max_scratch_ctas = max(
             1, _MAX_PREFILL_PARTIAL_SCRATCH_BYTES // _partial_bytes_per_cta(query)
         )
@@ -633,7 +655,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=15,
+    candidate_contract_version=16,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

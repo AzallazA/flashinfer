@@ -971,7 +971,8 @@ def _compile_multiquery_dense(
         ),
         *(("exact_nwave",) if obj.exact_nwave else ()),
         *(("reverse_scan",) if obj.reverse_scan else ()),
-        *(("kload_opt",) if obj.kload_opt else ()),
+        *(("kload_opt",) if obj.k_prefetch else ()),
+        *(("kload_batch",) if obj.kload_batch else ()),
         *(("const_evict_false",) if obj.const_evict_false else ()),
         *(("nat_align",) if use_nat_align else ()),
         *(("fast_index",) if obj.fast_index else ()),
@@ -1216,6 +1217,7 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
         dsa_mq_fast_index_enabled,
         dsa_mq_fast_merge2_enabled,
         dsa_mq_hoist_qs_enabled,
+        dsa_mq_kload_batch_enabled,
         dsa_mq_kload_opt_enabled,
         dsa_mq_merge_split_enabled,
         dsa_mq_nat_align_enabled,
@@ -1278,6 +1280,10 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
                 dsa_mq_exact_nwave_enabled(),
                 dsa_mq_reverse_scan_enabled(),
                 dsa_mq_kload_opt_enabled(),
+            ),
+            (
+                "w321_mq",
+                dsa_mq_kload_batch_enabled(),
             ),
         )
         return base + extra

@@ -341,6 +341,16 @@ def _env_rs_p2p_done_event() -> bool:
     raise ValueError(f"unrecognized B12X_PCIE_RS_P2P_DONE_EVENT value: {raw!r}")
 
 
+def _env_halfslot_direct_dst() -> bool:
+    """Return True when ring all_reduce AG final hop copies directly via 0-SM CE dma_copy into out (W32.1-4E, default 0)."""
+    raw = os.getenv("B12X_PCIE_HALFSLOT_DIRECT_DST", "0").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"unrecognized B12X_PCIE_HALFSLOT_DIRECT_DST value: {raw!r}")
+
+
 def _normalize_piece_slice(
     piece_slice: Optional[tuple[int, int]],
     *,
@@ -678,6 +688,7 @@ class PCIeDmaAllReduce:
         self._use_rs_1hop = _env_rs_1hop()
         self._use_a2a_dma_copy = _env_a2a_dma_copy()
         self._use_rs_p2p_done = _env_rs_p2p_done_event()
+        self._use_halfslot_direct_dst = _env_halfslot_direct_dst()
         if not self.all_reduce_capable and not self._fp8 and _env_half_slot_ar():
             total_scratch_bytes = self._scratch_slots * self.shard_capacity
             half_slot_cap = (total_scratch_bytes // full_slots) & ~(SCRATCH_ALIGN - 1)
@@ -1676,13 +1687,26 @@ class PCIeDmaAllReduce:
                 else:
                     # Forwarding reads scratch_piece(rank, k, p) verbatim, so
                     # publish readiness right after dma_wait_flag to overlap the
-                    # next hop's CE copy with this rank's local SM copy into out.
-                    add_done[p].record(main)
-                    kernels.dma_sm_copy(
-                        piece_ptr(recv_chunk, p),
-                        scratch_piece(rank, k, p),
-                        piece_bytes,
-                    )
+                    # next hop's CE copy with this rank's local copy into out.
+                    # On the final AG hop (k == steps - 1) there is no next hop:
+                    # when B12X_PCIE_HALFSLOT_DIRECT_DST=1, skip the unused
+                    # add_done event record and transfer directly into out via
+                    # 0-SM Copy Engine dma_copy (eliminates 4x CopyLaunch/AR).
+                    if k == steps - 1 and getattr(
+                        self, "_use_halfslot_direct_dst", _env_halfslot_direct_dst()
+                    ):
+                        kernels.dma_copy(
+                            piece_ptr(recv_chunk, p),
+                            scratch_piece(rank, k, p),
+                            piece_bytes,
+                        )
+                    else:
+                        add_done[p].record(main)
+                        kernels.dma_sm_copy(
+                            piece_ptr(recv_chunk, p),
+                            scratch_piece(rank, k, p),
+                            piece_bytes,
+                        )
                 if reduce_phase:
                     add_done[p].record(main)
 

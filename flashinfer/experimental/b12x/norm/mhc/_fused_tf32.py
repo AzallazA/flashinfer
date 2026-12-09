@@ -118,11 +118,26 @@ def mhc_cs_store_enabled() -> bool:
     )
 
 
+def mhc_res_cs_load_enabled() -> bool:
+    """Return True when prefill _FusedPartial uses single-instruction aligned ld.global.cs.v4.b32 on residual_in (W32.1-4D).
+
+    Guarded by ``B12X_MHC_RES_CS_LOAD`` (default ``"0"`` until Gate 2 validates).
+    Never activates for decode (``steps_per_split == 1``).
+    """
+    return os.getenv("B12X_MHC_RES_CS_LOAD", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def mhc_persistent_188_ctas() -> int:
     """Return persistent CTA count for prefill _FusedPartial 1-wave scheduler (W32-4C).
 
-    Guarded by ``B12X_MHC_PERSISTENT_188`` (default ``"1"`` -> 188 CTAs on SM120,
-    ``"0"`` disables, or an explicit positive integer overrides CTA count).
+    Guarded by ``B12X_MHC_PERSISTENT_188`` (default ``"0"``; ``"1"`` -> 188 CTAs on SM120,
+    or an explicit positive integer overrides CTA count).
     Never activates for decode (steps_per_split == 1).
     """
     raw = os.getenv("B12X_MHC_PERSISTENT_188", "0").strip().lower()
@@ -249,6 +264,28 @@ def _ld_global_cs_v4_u32(addr: Int64, *, loc=None, ip=None):
         }
         """,
         "=&r,=&r,=&r,=&r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_v4_b32_aligned(addr: Int64, *, loc=None, ip=None):
+    """Single-instruction 16-byte-aligned streaming (.cs / evict-first) 128-bit global load."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -526,6 +563,7 @@ class _FusedPartial:
         g_steps=None,
         fast_mma=None,
         res_cs_store=None,
+        res_cs_load=None,
         persistent_ctas=None,
     ):
         self.hidden = int(hidden)
@@ -556,6 +594,11 @@ class _FusedPartial:
         self.res_cs_store = (
             self.steps_per_split == 1 if res_cs_store is None else bool(res_cs_store)
         )
+        eff_res_cs_load = (
+            mhc_res_cs_load_enabled() if res_cs_load is None else bool(res_cs_load)
+        )
+        # Prefill-only: single-instruction aligned ld.global.cs.v4.b32 on residual_in (W32.1-4D).
+        self.res_cs_load = bool(eff_res_cs_load and self.steps_per_split > 1)
         eff_persistent = (
             mhc_persistent_188_ctas() if persistent_ctas is None else int(persistent_ctas)
         )
@@ -876,12 +919,21 @@ class _FusedPartial:
                 sq_r_e.fill(0.0)
                 sq_y_e.fill(0.0)
             if in_bounds:
-                r0w = _ld_global_cs_v4_u32(res_base + row_res_off)
-                r1w = _ld_global_cs_v4_u32(res_base + row_res_off + h_bytes)
-                r2w = _ld_global_cs_v4_u32(res_base + row_res_off + Int64(2) * h_bytes)
-                r3w = _ld_global_cs_v4_u32(res_base + row_res_off + Int64(3) * h_bytes)
+                if const_expr(self.res_cs_load):
+                    r0w = _ld_global_cs_v4_b32_aligned(res_base + row_res_off)
+                    r1w = _ld_global_cs_v4_b32_aligned(res_base + row_res_off + h_bytes)
+                    r2w = _ld_global_cs_v4_b32_aligned(res_base + row_res_off + Int64(2) * h_bytes)
+                    r3w = _ld_global_cs_v4_b32_aligned(res_base + row_res_off + Int64(3) * h_bytes)
+                else:
+                    r0w = _ld_global_cs_v4_u32(res_base + row_res_off)
+                    r1w = _ld_global_cs_v4_u32(res_base + row_res_off + h_bytes)
+                    r2w = _ld_global_cs_v4_u32(res_base + row_res_off + Int64(2) * h_bytes)
+                    r3w = _ld_global_cs_v4_u32(res_base + row_res_off + Int64(3) * h_bytes)
                 if const_expr(not self.pre_only):
-                    xw = _ld_global_cs_v4_u32(x_base + row_y_off)
+                    if const_expr(self.res_cs_load):
+                        xw = _ld_global_cs_v4_b32_aligned(x_base + row_y_off)
+                    else:
+                        xw = _ld_global_cs_v4_u32(x_base + row_y_off)
                     for wd in cutlass.range_constexpr(4):
                         xv_lo = u32_as_f32(xw[wd] << Uint32(16))
                         xv_hi = u32_as_f32(xw[wd] & Uint32(0xFFFF0000))
@@ -1183,14 +1235,24 @@ class _FusedPartial:
                 h_bytes = Int64(self.hidden * 2)
                 h8_bytes = Int64(ms_hbase + qcol * Int32(8)) * Int64(2)
                 row_res_off = Int64(row) * Int64(4) * h_bytes + h8_bytes
-                v0 = _ld_global_cs_v4_u32(res_base + row_res_off)
-                v1 = _ld_global_cs_v4_u32(res_base + row_res_off + h_bytes)
-                v2 = _ld_global_cs_v4_u32(
-                    res_base + row_res_off + Int64(2) * h_bytes
-                )
-                v3 = _ld_global_cs_v4_u32(
-                    res_base + row_res_off + Int64(3) * h_bytes
-                )
+                if const_expr(self.res_cs_load):
+                    v0 = _ld_global_cs_v4_b32_aligned(res_base + row_res_off)
+                    v1 = _ld_global_cs_v4_b32_aligned(res_base + row_res_off + h_bytes)
+                    v2 = _ld_global_cs_v4_b32_aligned(
+                        res_base + row_res_off + Int64(2) * h_bytes
+                    )
+                    v3 = _ld_global_cs_v4_b32_aligned(
+                        res_base + row_res_off + Int64(3) * h_bytes
+                    )
+                else:
+                    v0 = _ld_global_cs_v4_u32(res_base + row_res_off)
+                    v1 = _ld_global_cs_v4_u32(res_base + row_res_off + h_bytes)
+                    v2 = _ld_global_cs_v4_u32(
+                        res_base + row_res_off + Int64(2) * h_bytes
+                    )
+                    v3 = _ld_global_cs_v4_u32(
+                        res_base + row_res_off + Int64(3) * h_bytes
+                    )
                 for wd in cutlass.range_constexpr(4):
                     r0w[wd] = v0[wd]
                     r1w[wd] = v1[wd]
@@ -1198,7 +1260,10 @@ class _FusedPartial:
                     r3w[wd] = v3[wd]
                 if const_expr(not self.pre_only):
                     row_y_off = Int64(row) * h_bytes + h8_bytes
-                    vx = _ld_global_cs_v4_u32(x_base + row_y_off)
+                    if const_expr(self.res_cs_load):
+                        vx = _ld_global_cs_v4_b32_aligned(x_base + row_y_off)
+                    else:
+                        vx = _ld_global_cs_v4_u32(x_base + row_y_off)
                     for wd in cutlass.range_constexpr(4):
                         xw[wd] = vx[wd]
 
@@ -1555,14 +1620,24 @@ class _FusedPartial:
                 h_bytes = Int64(self.hidden * 2)
                 h8_bytes = Int64(ms_hbase + qcol * Int32(8)) * Int64(2)
                 row_res_off = Int64(row) * Int64(4) * h_bytes + h8_bytes
-                v0 = _ld_global_cs_v4_u32(res_base + row_res_off)
-                v1 = _ld_global_cs_v4_u32(res_base + row_res_off + h_bytes)
-                v2 = _ld_global_cs_v4_u32(
-                    res_base + row_res_off + Int64(2) * h_bytes
-                )
-                v3 = _ld_global_cs_v4_u32(
-                    res_base + row_res_off + Int64(3) * h_bytes
-                )
+                if const_expr(self.res_cs_load):
+                    v0 = _ld_global_cs_v4_b32_aligned(res_base + row_res_off)
+                    v1 = _ld_global_cs_v4_b32_aligned(res_base + row_res_off + h_bytes)
+                    v2 = _ld_global_cs_v4_b32_aligned(
+                        res_base + row_res_off + Int64(2) * h_bytes
+                    )
+                    v3 = _ld_global_cs_v4_b32_aligned(
+                        res_base + row_res_off + Int64(3) * h_bytes
+                    )
+                else:
+                    v0 = _ld_global_cs_v4_u32(res_base + row_res_off)
+                    v1 = _ld_global_cs_v4_u32(res_base + row_res_off + h_bytes)
+                    v2 = _ld_global_cs_v4_u32(
+                        res_base + row_res_off + Int64(2) * h_bytes
+                    )
+                    v3 = _ld_global_cs_v4_u32(
+                        res_base + row_res_off + Int64(3) * h_bytes
+                    )
                 for wd in cutlass.range_constexpr(4):
                     r0w[wd] = v0[wd]
                     r1w[wd] = v1[wd]
@@ -1570,7 +1645,10 @@ class _FusedPartial:
                     r3w[wd] = v3[wd]
                 if const_expr(not self.pre_only):
                     row_y_off = Int64(row) * h_bytes + h8_bytes
-                    vx = _ld_global_cs_v4_u32(x_base + row_y_off)
+                    if const_expr(self.res_cs_load):
+                        vx = _ld_global_cs_v4_b32_aligned(x_base + row_y_off)
+                    else:
+                        vx = _ld_global_cs_v4_u32(x_base + row_y_off)
                     for wd in cutlass.range_constexpr(4):
                         xw[wd] = vx[wd]
 
@@ -3807,6 +3885,7 @@ def _partial(
     g_steps=None,
     fast_mma=None,
     res_cs_store=None,
+    res_cs_load=None,
     persistent_ctas=None,
 ):
     return _FusedPartial(
@@ -3819,6 +3898,7 @@ def _partial(
         g_steps=g_steps,
         fast_mma=fast_mma,
         res_cs_store=res_cs_store,
+        res_cs_load=res_cs_load,
         persistent_ctas=persistent_ctas,
     )
 
@@ -3944,6 +4024,7 @@ def partial(
     g_steps=None,
     fast_mma=None,
     res_cs_store=None,
+    res_cs_load=None,
     persistent_ctas=None,
     _prepared=None,
 ):
@@ -3961,6 +4042,9 @@ def partial(
         )
     else:
         eff_res_cs_store = bool(res_cs_store)
+    eff_res_cs_load = (
+        mhc_res_cs_load_enabled() if res_cs_load is None else bool(res_cs_load)
+    )
     eff_persistent_ctas = (
         mhc_persistent_188_ctas() if persistent_ctas is None else int(persistent_ctas)
     )
@@ -3998,6 +4082,7 @@ def partial(
         g_steps=g_steps,
         fast_mma=eff_fast_mma,
         res_cs_store=eff_res_cs_store,
+        res_cs_load=eff_res_cs_load,
         persistent_ctas=eff_persistent_ctas,
     )
     legacy_g_steps = (
@@ -4009,6 +4094,8 @@ def partial(
         constants = constants + (("fast_mma", 1),)
     if kernel.res_cs_store and kernel.steps_per_split > 1:
         constants = constants + (("res_cs_store", 1),)
+    if kernel.res_cs_load:
+        constants = constants + (("res_cs_load", 1),)
     if kernel.persistent_ctas > 0:
         constants = constants + (("persistent_ctas", int(kernel.persistent_ctas)),)
     return _launch(

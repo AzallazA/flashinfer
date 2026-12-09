@@ -11,6 +11,8 @@ from b12x._lib.intrinsics.packed import byte_perm
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
     cp_async4_shared_global_l2hint,
+    cp_async_bulk_g2s_mbar,
+    cp_async_bulk_g2s_mbar_l2hint,
     cp_async_u32_shared_global,
     cp_async_u32_shared_global_l2hint,
     create_l2_evict_first_policy,
@@ -38,6 +40,19 @@ def csf_inline_branchless_enabled() -> bool:
     skip, and eliminates redundant ``bounds_smem`` reloads.
     """
     return os.getenv("B12X_CSF_INLINE_BRANCHLESS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def w4a8_tma_csf_codes_enabled() -> bool:
+    """Load 16B-aligned 1-bit CSF codes via tid==0 1D TMA under existing mbarrier (W32.1-1C).
+
+    Guarded by ``B12X_W4A8_TMA_CSF_CODES`` (default ``"0"``).
+    """
+    return os.getenv("B12X_W4A8_TMA_CSF_CODES", "0").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -354,6 +369,71 @@ class CsfInlineReader:
                 packed = packed | (gb << Uint32(nt * 8)) | (ub << Uint32((nt + 2) * 8))
         return packed
 
+    @property
+    def can_tma_compact_1bit_codes(self) -> bool:
+        """True when 1-bit code slices are guaranteed 16B-aligned and 16B-multiple sized."""
+        return (
+            self.plane.destination in (2, 3)
+            and self.plane.storage.bits == 1
+            and self.plane.storage.rows % 128 == 0
+            and self.plane.columns % 4 == 0
+            and self.plane.storage.columns % 4 == 0
+            and self.plane.storage.codes % 16 == 0
+            and self.plane.storage.code_bytes % 16 == 0
+        )
+
+    @cute.jit
+    def compact_1bit_codes_base(self, storage, source_expert, row_group) -> Int64:
+        """Compute task-invariant 64-bit global base address for one (source_expert, row_group) code table."""
+        storage_u8 = cute.recast_ptr(storage, dtype=cutlass.Uint8)
+        offset = (
+            Int64(self.plane.storage.codes)
+            + source_expert.to(Int64) * Int64(self.plane.storage.code_bytes)
+            + row_group.to(Int64) * Int64(128 * self.plane.columns // 8)
+        )
+        return (storage_u8 + offset).toint().to(Int64)
+
+    @cute.jit
+    def stage_compact_1bit_codes_tma(
+        self,
+        storage,
+        expert,
+        target_addr,
+        coordinates,
+        mbar_u32,
+        *,
+        half_idx=None,
+        l2_policy=None,
+        codes_base=None,
+    ):
+        """Issue tid==0 1D TMA bulk copy for 16B-aligned 1-bit CSF codes under existing mbarrier (W32.1-1C)."""
+        assert self.can_tma_compact_1bit_codes
+        section, row_group, column_group = coordinates
+        if cutlass.const_expr(codes_base is not None):
+            codes_ptr = codes_base + (column_group.to(Int64) << Int64(6))
+        else:
+            storage_u8 = cute.recast_ptr(storage, dtype=cutlass.Uint8)
+            source_expert = expert * Int32(self.plane.sections) + section
+            codes = (
+                Int64(self.plane.storage.codes)
+                + source_expert.to(Int64) * Int64(self.plane.storage.code_bytes)
+                + row_group.to(Int64) * Int64(128 * self.plane.columns // 8)
+                + (column_group.to(Int64) << Int64(6))
+            )
+            codes_ptr = (storage_u8 + codes).toint().to(Int64)
+        if cutlass.const_expr(half_idx is not None):
+            src = codes_ptr + (half_idx << Int32(5)).to(Int64)
+            nbytes = Int32(32)
+        else:
+            src = codes_ptr
+            nbytes = Int32(64)
+        if cutlass.const_expr(l2_policy is not None):
+            cp_async_bulk_g2s_mbar_l2hint(
+                target_addr, src, nbytes, mbar_u32, l2_policy
+            )
+        else:
+            cp_async_bulk_g2s_mbar(target_addr, src, nbytes, mbar_u32)
+
     @cute.jit
     def stage_compact_1bit_codes(
         self,
@@ -365,6 +445,7 @@ class CsfInlineReader:
         *,
         half_idx=None,
         l2_policy=None,
+        codes_base=None,
     ):
         """Issue 1-bit code cp.async copies immediately with zero bounds dependency."""
         assert (
@@ -375,9 +456,7 @@ class CsfInlineReader:
                 or self.plane.storage.columns % 4 == 0
             )
         )
-        storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
         section, row_group, column_group = coordinates
-        source_expert = expert * Int32(self.plane.sections) + section
         if cutlass.const_expr(self.plane.storage.rows % 128 == 0):
             nr = Int32(128)
         else:
@@ -390,20 +469,29 @@ class CsfInlineReader:
             nc = cutlass.min(
                 Int32(4), Int32(self.plane.columns) - column_group * Int32(4)
             )
-        codes = (
-            Int64(self.plane.storage.codes)
-            + source_expert.to(Int64) * Int64(self.plane.storage.code_bytes)
-            + row_group.to(Int64) * Int64(128 * self.plane.columns // 8)
-            + ((column_group * nr).to(Int64) >> Int64(1))
-        )
+        if cutlass.const_expr(codes_base is not None):
+            if cutlass.const_expr(self.plane.storage.rows % 128 == 0):
+                col_off = column_group.to(Int64) << Int64(6)
+            else:
+                col_off = (column_group * nr).to(Int64) >> Int64(1)
+            codes_ptr = codes_base + col_off
+        else:
+            storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
+            source_expert = expert * Int32(self.plane.sections) + section
+            codes = (
+                Int64(self.plane.storage.codes)
+                + source_expert.to(Int64) * Int64(self.plane.storage.code_bytes)
+                + row_group.to(Int64) * Int64(128 * self.plane.columns // 8)
+                + ((column_group * nr).to(Int64) >> Int64(1))
+            )
+            codes_ptr = (storage + codes).toint().to(Int64)
         if cutlass.const_expr(half_idx is not None):
             if lane < Int32(2):
                 src = (
-                    storage
-                    + codes
+                    codes_ptr
                     + (half_idx << Int32(5)).to(Int64)
                     + (lane << Int32(4)).to(Int64)
-                ).toint()
+                )
                 dst = target_addr + (lane << Int32(4))
                 if cutlass.const_expr(l2_policy is not None):
                     cp_async4_shared_global_l2hint(dst, src, l2_policy)
@@ -415,7 +503,7 @@ class CsfInlineReader:
                 self.plane.storage.rows % 64 == 0 and self.plane.columns % 2 == 0
             ):
                 if lane < Int32(4) and (lane << Int32(4)) < code_bytes:
-                    src = (storage + codes + (lane << Int32(4)).to(Int64)).toint()
+                    src = codes_ptr + (lane << Int32(4)).to(Int64)
                     dst = target_addr + (lane << Int32(4))
                     if cutlass.const_expr(l2_policy is not None):
                         cp_async4_shared_global_l2hint(dst, src, l2_policy)
@@ -423,7 +511,7 @@ class CsfInlineReader:
                         cp_async4_shared_global(dst, src)
             else:
                 if lane < Int32(16) and (lane << Int32(2)) < code_bytes:
-                    src = (storage + codes + (lane << Int32(2)).to(Int64)).toint()
+                    src = codes_ptr + (lane << Int32(2)).to(Int64)
                     dst = target_addr + (lane << Int32(2))
                     if cutlass.const_expr(l2_policy is not None):
                         cp_async_u32_shared_global_l2hint(dst, src, l2_policy)
@@ -503,6 +591,7 @@ class CsfInlineReader:
         bounds_smem,
         half_idx=None,
         l2_policy=None,
+        codes_base=None,
     ):
         """Zero-STS staging of 1-bit codes and sparse exceptions into a 256-byte slot.
 
@@ -522,6 +611,7 @@ class CsfInlineReader:
             coordinates,
             half_idx=half_idx,
             l2_policy=l2_policy,
+            codes_base=codes_base,
         )
         self.stage_compact_1bit_exceptions(
             storage,
@@ -551,6 +641,7 @@ class CsfInlineReader:
         n_fragments: cutlass.Constexpr,
         branchless: cutlass.Constexpr = None,
         preloaded_vo_lo=None,
+        compact_patch: cutlass.Constexpr = False,
     ):
         """Patch register-held scale words with staged (<=32) and overflow (>32) exceptions."""
         use_branchless = (
@@ -558,7 +649,97 @@ class CsfInlineReader:
             if cutlass.const_expr(branchless is None)
             else bool(branchless)
         )
-        if cutlass.const_expr(use_branchless):
+        if cutlass.const_expr(compact_patch):
+            # W32.1-1B: Unified single-loop staged (idx < 32) + overflow (idx >= 32)
+            # patcher halves inline instruction bloat inside the hot K128 body.
+            if first < end:
+                vo_lo = (
+                    preloaded_vo_lo
+                    if cutlass.const_expr(preloaded_vo_lo is not None)
+                    else ld_shared_u32(
+                        vo_bounds_smem + Int32(self.compact_1bit_vo_offset)
+                    )
+                )
+                total_count = (end - first).to(Int32)
+                pos_align = (first & Uint32(1)).to(Int32)
+                val_align = ((vo_lo + first) & Uint32(3)).to(Int32)
+                match_mask = (n_fragments - 1) * row_stride
+                vo_hi = Uint32(0)
+                if total_count > Int32(32):
+                    vo_hi = ld_shared_u32(
+                        vo_bounds_smem + Int32(self.compact_1bit_vo_offset + 4)
+                    )
+                vo = (
+                    (vo_hi.to(Uint64) << Uint64(32)) | vo_lo.to(Uint64)
+                ).to(Int64)
+                for idx in cutlass.range(total_count, unroll=1):
+                    pos = Int32(0)
+                    val_ovf = Uint32(0)
+                    if idx < Int32(32):
+                        pos = ld_shared_u16_zx_ordered(
+                            slot + Int32(64) + ((pos_align + idx) << Int32(1))
+                        ).to(Int32)
+                    else:
+                        entry = first + idx.to(Uint32)
+                        pos_g, val_u8 = self.plane.load_group_record(
+                            storage, entry, vo, coherent=self.coherent
+                        )
+                        pos = pos_g
+                        val_ovf = val_u8.to(Uint32)
+                    if cutlass.const_expr(nc_always_4):
+                        erow = pos >> Int32(2)
+                        ecol = pos & Int32(3)
+                    elif cutlass.const_expr(nc_always_even):
+                        erow = _selp_i32_eq(
+                            nc, Int32(4), pos >> Int32(2), pos >> Int32(1)
+                        )
+                        ecol = _selp_i32_eq(
+                            nc, Int32(4), pos & Int32(3), pos & Int32(1)
+                        )
+                    else:
+                        erow = Int32(0)
+                        ecol = Int32(0)
+                        if nc == Int32(4):
+                            erow = pos >> Int32(2)
+                            ecol = pos & Int32(3)
+                        elif nc == Int32(2):
+                            erow = pos >> Int32(1)
+                            ecol = pos & Int32(1)
+                        elif nc > Int32(0):
+                            erow = pos // nc
+                            ecol = pos % nc
+                    diff = erow - r0
+                    if (diff & ~Int32(match_mask)) == Int32(0):
+                        val = val_ovf
+                        if idx < Int32(32):
+                            v = val_align + idx
+                            val = (
+                                ld_shared_u32(
+                                    slot + Int32(132) + ((v >> Int32(2)) << Int32(2))
+                                )
+                                >> ((v & Int32(3)) << Int32(3)).to(Uint32)
+                            ) & Uint32(255)
+                        sh = (ecol << Int32(3)).to(Uint32)
+                        clear_mask = ~(Uint32(0xFF) << sh)
+                        ins = val << sh
+                        if cutlass.const_expr(n_fragments == 1):
+                            dst_words[0] = (dst_words[0] & clear_mask) | ins
+                        elif cutlass.const_expr(use_branchless):
+                            for nt in cutlass.range_constexpr(n_fragments):
+                                dst_words[nt] = _selp_patch_word_eq(
+                                    dst_words[nt],
+                                    diff,
+                                    Int32(nt * row_stride),
+                                    clear_mask,
+                                    ins,
+                                )
+                        else:
+                            for nt in cutlass.range_constexpr(n_fragments):
+                                if diff == Int32(nt * row_stride):
+                                    dst_words[nt] = (
+                                        dst_words[nt] & clear_mask
+                                    ) | ins
+        elif cutlass.const_expr(use_branchless):
             if first < end:
                 vo_lo = (
                     preloaded_vo_lo
@@ -781,6 +962,7 @@ class CsfInlineReader:
         aligned_v2_codes: cutlass.Constexpr = False,
         hoist_bounds: cutlass.Constexpr = True,
         branchless: cutlass.Constexpr = None,
+        compact_patch: cutlass.Constexpr = False,
     ):
         """Reconstruct a lane's scale words directly in registers without SMEM scratch or sync."""
         assert (
@@ -963,6 +1145,7 @@ class CsfInlineReader:
                 row_stride=row_stride,
                 n_fragments=n_fragments,
                 branchless=branchless,
+                compact_patch=compact_patch,
             )
 
     @cute.jit
@@ -980,6 +1163,7 @@ class CsfInlineReader:
         up_words,
         *,
         branchless: cutlass.Constexpr = None,
+        compact_patch: cutlass.Constexpr = False,
     ):
         """Interleaved 1-bit decode for N64 Phase1 gate+up pair (2 rows each, stride 8)."""
         assert (
@@ -1030,40 +1214,77 @@ class CsfInlineReader:
                 shared_vo_lo = ld_shared_u32(
                     gate_bounds_smem + Int32(self.compact_1bit_vo_offset)
                 )
-            if gf < ge:
-                self._patch_compact_1bit_exceptions(
-                    storage,
-                    gate_slot,
-                    gate_bounds_smem,
-                    gf,
-                    ge,
-                    r0,
-                    gate_words,
-                    nc=Int32(4),
-                    nc_always_4=True,
-                    nc_always_even=True,
-                    row_stride=8,
-                    n_fragments=2,
-                    branchless=use_branchless,
-                    preloaded_vo_lo=shared_vo_lo,
-                )
-            if uf < ue:
-                self._patch_compact_1bit_exceptions(
-                    storage,
-                    up_slot,
-                    gate_bounds_smem,
-                    uf,
-                    ue,
-                    r0,
-                    up_words,
-                    nc=Int32(4),
-                    nc_always_4=True,
-                    nc_always_even=True,
-                    row_stride=8,
-                    n_fragments=2,
-                    branchless=use_branchless,
-                    preloaded_vo_lo=shared_vo_lo,
-                )
+            if cutlass.const_expr(compact_patch):
+                # W32.1-1B: Fold gate+up exception patching into a single
+                # non-unrolled 2-iteration loop so P1_CSF emits 1 compact
+                # patcher per compute_m rung instead of 2 duplicated copies.
+                cur_words = cute.make_rmem_tensor((2,), Uint32)
+                for p in cutlass.range(2, unroll=1):
+                    is_gate = p == Int32(0)
+                    cur_slot = gate_slot if is_gate else up_slot
+                    cur_f = gf if is_gate else uf
+                    cur_e = ge if is_gate else ue
+                    if cur_f < cur_e:
+                        cur_words[0] = gate_words[0] if is_gate else up_words[0]
+                        cur_words[1] = gate_words[1] if is_gate else up_words[1]
+                        self._patch_compact_1bit_exceptions(
+                            storage,
+                            cur_slot,
+                            gate_bounds_smem,
+                            cur_f,
+                            cur_e,
+                            r0,
+                            cur_words,
+                            nc=Int32(4),
+                            nc_always_4=True,
+                            nc_always_even=True,
+                            row_stride=8,
+                            n_fragments=2,
+                            branchless=use_branchless,
+                            preloaded_vo_lo=shared_vo_lo,
+                            compact_patch=True,
+                        )
+                        if is_gate:
+                            gate_words[0] = cur_words[0]
+                            gate_words[1] = cur_words[1]
+                        else:
+                            up_words[0] = cur_words[0]
+                            up_words[1] = cur_words[1]
+            else:
+                if gf < ge:
+                    self._patch_compact_1bit_exceptions(
+                        storage,
+                        gate_slot,
+                        gate_bounds_smem,
+                        gf,
+                        ge,
+                        r0,
+                        gate_words,
+                        nc=Int32(4),
+                        nc_always_4=True,
+                        nc_always_even=True,
+                        row_stride=8,
+                        n_fragments=2,
+                        branchless=use_branchless,
+                        preloaded_vo_lo=shared_vo_lo,
+                    )
+                if uf < ue:
+                    self._patch_compact_1bit_exceptions(
+                        storage,
+                        up_slot,
+                        gate_bounds_smem,
+                        uf,
+                        ue,
+                        r0,
+                        up_words,
+                        nc=Int32(4),
+                        nc_always_4=True,
+                        nc_always_even=True,
+                        row_stride=8,
+                        n_fragments=2,
+                        branchless=use_branchless,
+                        preloaded_vo_lo=shared_vo_lo,
+                    )
 
     @cute.jit
     def expand_warp_rows(self, storage, slot, rows, warp, lane, value_offset=None):
