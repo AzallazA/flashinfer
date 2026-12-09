@@ -4052,7 +4052,10 @@ class MultiQueryFusedMXFP4:
                 if kload_opt is None
                 else bool(kload_opt)
             )
-            and self.q_tile >= 8
+            and (
+                self.q_tile >= 10
+                or (self.q_tile >= 8 and self.ctas == 1 and not self.use_pdl)
+            )
         )
         self.const_evict_false = bool(
             (
