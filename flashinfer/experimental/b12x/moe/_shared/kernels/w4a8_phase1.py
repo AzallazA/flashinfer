@@ -102,7 +102,7 @@ _W4A8_K128_BID_DEFAULT_MIN_M = 16
 
 
 def w4a8_pdl_enabled(device=None) -> bool:
-    """Return whether SM120 PDL is enabled for split-materialized M128 W4A8 MoE."""
+    """Return whether SM120+ PDL is enabled for split-materialized M128 and packed-M32 W4A8 MoE."""
     try:
         return get_sm_version(device) >= 120
     except Exception:

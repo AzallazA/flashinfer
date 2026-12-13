@@ -1189,15 +1189,17 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
     }
 
 
-def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
-    """Return True when a prepared dynamic MoE plan uses split-materialized phases."""
+def _dynamic_plan_materializes_intermediate(plan, caps, dynamic) -> bool:
+    """Return True when a prepared dynamic MoE plan materializes intermediates.
+
+    Mirrors ``_impl._get_dynamic_kernel`` and ``_impl._launch_dynamic_flat`` so
+    preparation and runtime always agree (in particular, ``raw_routes`` forces
+    non-N64 plans onto the monolithic path).
+    """
     from . import _impl
 
-    if plan.implementation != "dynamic":
-        return False
-    dynamic = _dynamic_program_arguments(plan, caps)
     exact_m = plan.routed_rows // plan.num_topk
-    materialize = (
+    materialize = not dynamic["raw_routes"] and (
         _impl._w4a8_dynamic_materialized_enabled(
             quant_mode=plan.quant_mode,
             activation=plan.activation,
@@ -1215,8 +1217,18 @@ def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
             plan.quant_mode == "nvfp4"
             and plan.decode_config.nvfp4_materialize_intermediate
         )
-        or dynamic["w4a8_n64_repacked"]
     )
+    return bool(materialize or dynamic["w4a8_n64_repacked"])
+
+
+def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
+    """Return True when a prepared dynamic MoE plan uses split-materialized phases."""
+    from . import _impl
+
+    if plan.implementation != "dynamic":
+        return False
+    dynamic = _dynamic_program_arguments(plan, caps)
+    materialize = _dynamic_plan_materializes_intermediate(plan, caps, dynamic)
     selected_tile_m = _impl._select_dynamic_tile_mn(
         plan.routed_rows,
         dynamic["n"],
@@ -1599,6 +1611,7 @@ def _program_carriers(
                     activation=plan.activation,
                 ),
                 skip_zero_scatter=getattr(caps, "skip_zero_scatter", False),
+                device=plan.device,
                 **w4a8_dynamic_options,
                 **trellis_options,
             )
@@ -1608,24 +1621,22 @@ def _program_carriers(
             and dynamic["prequantized_input"]
             and _impl._smem_prequant_route_supported(plan.weight_E)
         ):
-            from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_pdl_enabled
-
             smem_tile_m = int(dynamic["planned_tile_m"] or plan.execution.tile_m)
             smem_store_pair = bool(plan.deterministic_output or dynamic["raw_routes"])
-            smem_pdl_ld = bool(
-                plan.quant_mode == "w4a8_mx"
-                and dynamic["w4a8_repacked"]
-                and (caps.weight_plan.trellis_bits or 0) == 0
-                and (
-                    smem_tile_m == 128
-                    or (
-                        smem_tile_m == 32
-                        and not dynamic["w4a8_n64_repacked"]
-                        and dynamic.get("packed_m32", False)
-                    )
-                )
-                and dynamic.get("split_phase_pdl", False)
-                and w4a8_pdl_enabled(plan.device)
+            smem_materialize = _dynamic_plan_materializes_intermediate(
+                plan, caps, dynamic
+            )
+            smem_pdl_ld = _impl._smem_prequant_route_pdl_ld_enabled(
+                quant_mode=plan.quant_mode,
+                w4a8_repacked=dynamic["w4a8_repacked"],
+                w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
+                trellis_bits=caps.weight_plan.trellis_bits or 0,
+                materialize_intermediate=smem_materialize,
+                tile_m=smem_tile_m,
+                activation=plan.activation,
+                packed_m32=bool(dynamic.get("packed_m32", False)),
+                split_phase_pdl=bool(dynamic.get("split_phase_pdl", False)),
+                device=plan.device,
             )
             smem_fused_tail = bool(
                 plan.quant_mode == "w4a8_mx"
@@ -2024,29 +2035,31 @@ def compile_fused_moe(
         torch, str(weight_args["params_dtype"]).removeprefix("torch.")
     )
     weight_plan = plan_b12x_fp4_moe_weights(**weight_args)
-    caps = _lower_caps(query, config, weight_plan, torch.device("cuda", ordinal))
-    trellismx = (
-        _precompile_trellismx_programs(query, weight_plan, ordinal)
-        if query.source_format == "trellismx"
-        else ()
-    )
-    scratch = plan_tp_moe_scratch(caps, prewarm_launches=True)
-    w4a16 = (
-        _w4a16_primary_launches(scratch, caps)
-        if scratch.launch_plan.implementation == "w4a16" and not scratch.full_rotation
-        else None
-    )
-    compact = _compact_launches(scratch.launch_plan, caps)
-    nvfp4_tc = _nvfp4_decode_tc_launches(scratch.launch_plan, caps)
-    launchers = _program_carriers(
-        scratch,
-        caps,
-        w4a16,
-        compact_launches=compact,
-        nvfp4_decode_tc_launches=nvfp4_tc,
-        input_scale_count=int(scale_counts[0]),
-        intermediate_scale_count=int(scale_counts[1]),
-    )
+    with torch.cuda.device(ordinal):
+        caps = _lower_caps(query, config, weight_plan, torch.device("cuda", ordinal))
+        trellismx = (
+            _precompile_trellismx_programs(query, weight_plan, ordinal)
+            if query.source_format == "trellismx"
+            else ()
+        )
+        scratch = plan_tp_moe_scratch(caps, prewarm_launches=True)
+        w4a16 = (
+            _w4a16_primary_launches(scratch, caps)
+            if scratch.launch_plan.implementation == "w4a16"
+            and not scratch.full_rotation
+            else None
+        )
+        compact = _compact_launches(scratch.launch_plan, caps)
+        nvfp4_tc = _nvfp4_decode_tc_launches(scratch.launch_plan, caps)
+        launchers = _program_carriers(
+            scratch,
+            caps,
+            w4a16,
+            compact_launches=compact,
+            nvfp4_decode_tc_launches=nvfp4_tc,
+            input_scale_count=int(scale_counts[0]),
+            intermediate_scale_count=int(scale_counts[1]),
+        )
     return attach_programs(
         _FusedMoePrograms(
             scratch._prewarmed_fused_launches,
