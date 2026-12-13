@@ -282,3 +282,61 @@ def test_prepared_compressor_high_state_id_uses_int64_offsets():
     finally:
         result.close()
         session.close()
+
+
+def test_strided_vg_capability_and_binding_cpu(monkeypatch):
+    """CPU-only contract check for SUPPORTS_STRIDED_VG and strided values/gates binding."""
+    import types
+
+    assert op.SUPPORTS_STRIDED_VG is True
+    assert op.supports_strided_vg() is True
+    assert _impl.SUPPORTS_STRIDED_VG is True
+    assert _impl.supports_strided_vg() is True
+
+    cpu = torch.device("cpu")
+    fused_vg = torch.empty((4, 1024), dtype=torch.float32, device=cpu)
+    values = fused_vg[:, :512]
+    gates = fused_vg[:, 512:]
+    assert not values.is_contiguous() and not gates.is_contiguous()
+    assert values.stride() == (1024, 1) and gates.stride() == (1024, 1)
+
+    _impl._need_2d_row_strided("values", values, (4, 512), torch.float32, cpu)
+    _impl._need_2d_row_strided("gates", gates, (4, 512), torch.float32, cpu)
+
+    # Reject non-unit inner stride or overlapping row stride.
+    with pytest.raises(ValueError, match="invalid values"):
+        _impl._need_2d_row_strided(
+            "values", values.transpose(0, 1), (512, 4), torch.float32, cpu
+        )
+    overlapping = torch.as_strided(fused_vg, (4, 512), (256, 1))
+    with pytest.raises(ValueError, match="invalid values"):
+        _impl._need_2d_row_strided("values", overlapping, (4, 512), torch.float32, cpu)
+
+    # Verify _bind_state captures strided row strides and rejects aliased mutable output.
+    fake_caps = types.SimpleNamespace(
+        device=cpu, max_tokens=4, max_requests=2, max_states=2, ratio=2, head_dim=512
+    )
+    fake_state = types.SimpleNamespace(caps=fake_caps, compiled=object())
+    monkeypatch.setattr(
+        "b12x.attention.mla_compress._cute.pointers",
+        lambda tensors: tuple(t.data_ptr() for t in tensors),
+    )
+    binding = _impl._bind_state(
+        fake_state,
+        values=values,
+        gates=gates,
+        weight=torch.ones(512, dtype=torch.float32, device=cpu),
+        query_start_loc=torch.zeros(3, dtype=torch.int32, device=cpu),
+        positions=torch.zeros(2, dtype=torch.int64, device=cpu),
+        state_ids=torch.zeros(2, dtype=torch.int64, device=cpu),
+        destination_slots=torch.zeros(4, dtype=torch.int64, device=cpu),
+        live_counts=torch.zeros(2, dtype=torch.int32, device=cpu),
+        pending_values=torch.zeros((2, 512), dtype=torch.float32, device=cpu),
+        pending_gates=torch.zeros((2, 512), dtype=torch.float32, device=cpu),
+        pending_position=torch.zeros(2, dtype=torch.int64, device=cpu),
+        out=torch.zeros((4, 512), dtype=torch.bfloat16, device=cpu),
+        emitted=torch.zeros(4, dtype=torch.bool, device=cpu),
+        emitted_slots=torch.zeros(4, dtype=torch.int64, device=cpu),
+    )
+    assert binding.val_row_stride == 1024
+    assert binding.gate_row_stride == 1024

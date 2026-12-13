@@ -112,12 +112,14 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 
 
-def _cache_writer_pdl_enabled(device) -> bool:
-    return bool(
-        sm120_consumer_pdl_enabled(
-            device, env_var="B12X_MLA_CACHE_WRITER_PDL", default=True
-        )
-    )
+_CACHE_WRITER_PDL_MAX_TOKENS = 256
+
+
+def _cache_writer_pdl_enabled(device, *, num_tokens: int | None = None) -> bool:
+    """Gate SM120 consumer PDL on small decode grids so large prefill grids avoid PDL overhead."""
+    if num_tokens is not None and int(num_tokens) > _CACHE_WRITER_PDL_MAX_TOKENS:
+        return False
+    return bool(sm120_consumer_pdl_enabled(device, default=True))
 
 
 def cache_writer_uses_pdl(
@@ -1018,7 +1020,7 @@ def _glm_next_cache_writer_signature(
         int(device_index),
         int(kv_cache.shape[1]),
         slot_mapping.dtype,
-        _cache_writer_pdl_enabled(kv_c.device),
+        _cache_writer_pdl_enabled(kv_c.device, num_tokens=int(slot_mapping.shape[0])),
     )
 
 
@@ -1030,7 +1032,7 @@ def _glm_next_cache_writer_launch(
     num_tokens = int(slot_mapping.shape[0])
     block_size = int(kv_cache.shape[1])
     slot_capacity = int(kv_cache.shape[0]) * block_size
-    use_pdl = _cache_writer_pdl_enabled(kv_c.device)
+    use_pdl = _cache_writer_pdl_enabled(kv_c.device, num_tokens=num_tokens)
     kernel = _build_concat_and_cache_glm_next_mla_kernel(block_size, use_pdl=use_pdl)
     args = (
         _to_kernel_tensor(kv_c, assumed_align=4, leading_dim=1),
@@ -1679,7 +1681,7 @@ def _compressed_cache_writer_launch(
     kv, cache, slot_mapping, page_size, cache_kind, cache_format
 ):
     use_pdl = (
-        _cache_writer_pdl_enabled(kv.device)
+        _cache_writer_pdl_enabled(kv.device, num_tokens=int(slot_mapping.shape[0]))
         if cache_writer_uses_pdl(cache_format=cache_format, cache_kind=cache_kind)
         else False
     )
@@ -1802,7 +1804,7 @@ def _snapshot_cache_writer_args(kv, cache, slots, history, history_rows, page_si
 def _snapshot_cache_writer_launch(
     kv, cache, slots, history, history_rows, page_size, snapshot_tokens
 ):
-    use_pdl = _cache_writer_pdl_enabled(kv.device)
+    use_pdl = _cache_writer_pdl_enabled(kv.device, num_tokens=int(slots.shape[0]))
     kernel = _build_snapshot_cache_writer(page_size, snapshot_tokens, use_pdl=use_pdl)
     args = _snapshot_cache_writer_args(
         kv, cache, slots, history, history_rows, page_size

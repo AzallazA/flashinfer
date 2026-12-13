@@ -156,7 +156,10 @@ def compile_dma_surface(query_payload, ordinal: int) -> DmaLaunchers:
     values = _require(query.call, "wire_mode")
     with torch.cuda.device(int(ordinal)):
         return compile_launchers(
-            world_size=query.world_size, wire_mode=str(values["wire_mode"])
+            world_size=query.world_size,
+            wire_mode=str(values["wire_mode"]),
+            add3_load_cs=bool(values.get("add3_load_cs", True)),
+            add3_store_cs=bool(values.get("add3_store_cs", True)),
         )
 
 
@@ -179,14 +182,33 @@ class _DmaExecutionState:
         return self.runtime._run_prepared(inp, out=out, state=self)
 
     def run_all_gather(
-        self, inp, *, out=None, shard_bytes_per_rank=None, segments=None
+        self,
+        inp,
+        *,
+        out=None,
+        shard_bytes_per_rank=None,
+        segments=None,
+        dst_targets=None,
+        shard_shape=None,
+        dtype=None,
+        data_done_event=None,
     ):
+        kwargs = {}
+        if dst_targets is not None:
+            kwargs["dst_targets"] = dst_targets
+        if shard_shape is not None:
+            kwargs["shard_shape"] = shard_shape
+        if dtype is not None:
+            kwargs["dtype"] = dtype
+        if data_done_event is not None:
+            kwargs["data_done_event"] = data_done_event
         return self.runtime._run_prepared_all_gather(
             inp,
             out=out,
             state=self,
             shard_bytes_per_rank=shard_bytes_per_rank,
             segments=segments,
+            **kwargs,
         )
 
     def run_all_gather_to_scratch(

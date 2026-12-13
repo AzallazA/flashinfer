@@ -193,3 +193,117 @@ def test_dma_sm_copy_dispatches_aligned_and_falls_back_unaligned(
     )
     fallback.dma_sm_copy(0x3000, 0x4000, 128)
     assert ce_calls[-1] == (0x3000, 0x4000, 128, 77)
+
+
+def test_add3_defaults_to_streaming_cs_without_env_vars(monkeypatch) -> None:
+    """Add3 uses streaming (.cs) loads and stores by default with zero env vars."""
+    import inspect
+
+    assert not hasattr(dma_kernels, "pcie_add3_load_cs_enabled")
+    assert not hasattr(dma_kernels, "pcie_add3_store_cs_enabled")
+
+    launch_default = dma_kernels._Add3Launch("bf16")
+    assert launch_default._load_cs is True
+    assert launch_default._store_cs is True
+    assert dma_kernels._add3_compile_key("bf16") == ("bf16", "load_cs", "store_cs")
+    assert dma_kernels._add3_compile_key("bf16", False, False) == ("bf16",)
+
+    compiled: list[tuple[str, tuple[object, ...], object]] = []
+
+    def fake_compile(kernel_id, key, launch, *_args):
+        compiled.append((kernel_id, key, launch))
+        return (kernel_id, key)
+
+    monkeypatch.setattr(dma_kernels, "_compile", fake_compile)
+    dma_kernels._compiled_add3.cache_clear()
+    try:
+        dma_kernels._compiled_add3("bf16")
+        dma_kernels._compiled_add3("fp32", False, False)
+    finally:
+        dma_kernels._compiled_add3.cache_clear()
+
+    assert compiled[0][0] == "comm.pcie_dma.add3"
+    assert compiled[0][1] == ("bf16", "load_cs", "store_cs")
+    assert compiled[0][2]._load_cs is True and compiled[0][2]._store_cs is True
+    assert compiled[1][1] == ("fp32",)
+    assert compiled[1][2]._load_cs is False and compiled[1][2]._store_cs is False
+
+    sig = inspect.signature(dma_kernels.compile_launchers)
+    assert sig.parameters["add3_load_cs"].default is True
+    assert sig.parameters["add3_store_cs"].default is True
+
+
+def test_pcie_dma_direct_dst_targets_and_data_done_event_contract() -> None:
+    """CPU-only verification of SUPPORTS_DIRECT_DST_TARGETS / SUPPORTS_DATA_DONE_EVENT and helpers."""
+    import inspect
+    import torch
+    from b12x.comm import pcie
+
+    assert pcie.SUPPORTS_DIRECT_DST_TARGETS is True
+    assert pcie.SUPPORTS_DATA_DONE_EVENT is True
+    assert pcie.DmaAllReduce.SUPPORTS_DIRECT_DST_TARGETS is True
+    assert pcie.DmaAllReduce.SUPPORTS_DATA_DONE_EVENT is True
+    assert pcie_dma.SUPPORTS_DIRECT_DST_TARGETS is True
+    assert pcie_dma.SUPPORTS_DATA_DONE_EVENT is True
+    assert pcie_dma.PCIE_DMA_AG_SUPPORTS_DIRECT_DST_TARGETS is True
+    assert pcie_dma.PCIE_DMA_AG_SUPPORTS_DATA_DONE_EVENT is True
+
+    # Preserve upstream constructor kwargs intact.
+    init_params = inspect.signature(pcie_dma.PCIeDmaAllReduce.__init__).parameters
+    assert {
+        "use_memop_sync",
+        "use_ag_1hop",
+        "use_rs_1hop",
+        "use_halfslot_direct_dst",
+        "sym_ag_fast_mode",
+    } <= init_params.keys()
+
+    ag_params = inspect.signature(pcie_dma.PCIeDmaAllReduce.all_gather).parameters
+    assert {"dst_targets", "data_done_event"} <= ag_params.keys()
+    assert "data_done_event" in inspect.signature(
+        pcie_dma.PCIeDmaAllReduce.all_gather_to_dst
+    ).parameters
+    assert {"dst_targets", "data_done_event"} <= inspect.signature(
+        pcie_dma.PCIeDmaAllReduce.all_gather_to_dst_targets
+    ).parameters.keys()
+
+    cpu = torch.device("cpu")
+    src = torch.empty(128, dtype=torch.uint8, device=cpu)
+    dst_vals = torch.empty(192, dtype=torch.uint8, device=cpu)
+    dst_scales = torch.empty(96, dtype=torch.uint8, device=cpu)
+    targets = pcie_dma._normalize_dst_targets(
+        (
+            (dst_vals, (0, 0, 0), (0, 64, 128), (64, 64, 64)),
+            (dst_scales, (64, 64, 64), (0, 32, 64), (32, 32, 32)),
+        ),
+        device=cpu,
+        world_size=3,
+        active_bytes=(96, 96, 96),
+        src_ranges=((int(src.data_ptr()), 128),),
+    )
+    assert len(targets) == 2
+
+    # Overlapping target and source must be rejected.
+    with pytest.raises(ValueError, match="overlaps source storage"):
+        pcie_dma._normalize_dst_targets(
+            ((src, (0, 0, 0), (0, 32, 64), (32, 32, 32)),),
+            device=cpu,
+            world_size=3,
+            active_bytes=(96, 96, 96),
+            src_ranges=((int(src.data_ptr()), 128),),
+        )
+
+    # Piece clipping splits a 48-byte piece straddling vals [0,64) and scales [64,96).
+    copies: list[tuple[int, int, int]] = []
+    pcie_dma._emit_piece_to_targets(
+        lambda dst_p, src_p, n: copies.append((dst_p, src_p, n)),
+        piece_scratch_ptr=0x5000,
+        piece_off=48,
+        piece_len=48,
+        rank_idx=1,
+        targets=targets,
+    )
+    assert copies == [
+        (int(dst_vals.data_ptr()) + 64 + 48, 0x5000, 16),
+        (int(dst_scales.data_ptr()) + 32, 0x5000 + 16, 32),
+    ]
