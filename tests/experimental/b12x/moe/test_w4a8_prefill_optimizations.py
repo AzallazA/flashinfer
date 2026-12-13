@@ -273,11 +273,69 @@ def test_dynamic_backend_pdl_split_and_packed_m32_wiring():
     assert b_m32.materialized_phase2_kernel.launch_cta_budget == 4
 
 
-def test_fused_router_hist_helpers_and_validation():
+def test_fused_router_hist_helpers_and_validation(monkeypatch):
     assert fused_router_hist_grid_x(1) == 1
     assert fused_router_hist_grid_x(256) == 32
     assert fused_router_hist_grid_x(512) == 64
     assert fused_router_hist_grid_x(8192) == 128
+
+    from b12x.moe._shared import routing as routing_mod
+    from b12x.moe._shared.routing import _CUTE_ROUTE_HIST_MAX_TOKENS
+    from b12x.moe.fused_moe import _impl as fused_impl
+
+    assert _CUTE_ROUTE_HIST_MAX_TOKENS == 1024
+    # _resolve_fused_router_cta_counts enables fused hist on [256, 1024) and gates off M >= 1024.
+    monkeypatch.setattr(routing_mod, "_can_use_cute_route_topk", lambda *a, **kw: True)
+
+    class _FakeCudaBuf:
+        is_cuda = True
+
+        def __init__(self, t: torch.Tensor):
+            self._t = t
+
+        def numel(self) -> int:
+            return self._t.numel()
+
+        def element_size(self) -> int:
+            return self._t.element_size()
+
+        def data_ptr(self) -> int:
+            return 16
+
+        def view(self, dtype):
+            return self._t.view(dtype)
+
+    mat_buf = _FakeCudaBuf(torch.empty((128 * 384 * 4,), dtype=torch.uint8))
+    ok_view = fused_impl._resolve_fused_router_cta_counts(
+        hidden_states=torch.empty((512, 16), dtype=torch.bfloat16),
+        router_logits=torch.empty((512, 384), dtype=torch.bfloat16),
+        gate_weight=None,
+        correction_bias=None,
+        image_correction_bias=None,
+        image_mask=None,
+        quant_mode="w4a8_mx",
+        num_experts=384,
+        top_k=6,
+        materialized_intermediate=mat_buf,
+    )
+    assert ok_view is not None and ok_view.shape == (64, 384)
+    for blocked_m in (128, 1024, 3072, 16896):
+        hidden = torch.empty((blocked_m, 16), dtype=torch.bfloat16)
+        assert (
+            fused_impl._resolve_fused_router_cta_counts(
+                hidden_states=hidden,
+                router_logits=torch.empty((blocked_m, 384), dtype=torch.bfloat16),
+                gate_weight=None,
+                correction_bias=None,
+                image_correction_bias=None,
+                image_mask=None,
+                quant_mode="w4a8_mx",
+                num_experts=384,
+                top_k=6,
+                materialized_intermediate=mat_buf,
+            )
+            is None
+        )
 
     hist_kernel = _WarpRouteTopK384K6HistKernel(
         is_bf16=True,
