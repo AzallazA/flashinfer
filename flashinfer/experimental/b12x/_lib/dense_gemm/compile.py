@@ -47,6 +47,7 @@ import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
 from b12x._lib.utils.device import get_num_sm
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -129,6 +130,7 @@ class _DenseGemmLaunch:
         prefill_v15: Optional[bool] = None,
         prefill_atom_241: Optional[bool] = None,
         prefill_streamk: Optional[bool] = None,
+        prefill_streamk_pdl: Optional[bool] = None,
     ):
         self._weight_only = weight_only
         self._mma_warps = mma_warps
@@ -211,6 +213,14 @@ class _DenseGemmLaunch:
             )
             and self._prefill_128x256_v15
             and (k >= STREAMK_MIN_K_TILES * 64)
+        )
+        resolved_streamk_pdl = (
+            sm120_consumer_pdl_enabled(default=True)
+            if prefill_streamk_pdl is None
+            else bool(prefill_streamk_pdl)
+        )
+        self._prefill_128x256_streamk_pdl = bool(
+            self._prefill_128x256_streamk and resolved_streamk_pdl
         )
         self._prefill_128x256_atom241 = (
             (_prefill_128x256_atom241_race_enabled() and self._prefill_128x256_streamk)
@@ -375,6 +385,7 @@ class _DenseGemmLaunch:
                     self._prefill_128x256_v15,
                     self._prefill_128x256_atom241,
                     self._prefill_128x256_streamk,
+                    self._prefill_128x256_streamk_pdl,
                     self._prefill_128x256_quantize_c,
                 ),
             )
@@ -890,6 +901,7 @@ class _Prefill128x256Launch(_DenseGemmLaunch):
             oob_tile_skip=self._oob_tile_skip,
             atom_shape_241=self._prefill_128x256_atom241,
             use_streamk=self._prefill_128x256_streamk,
+            use_pdl=self._prefill_128x256_streamk_pdl,
             quantize_c=self._quantize_c,
             quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
         )(
@@ -1004,6 +1016,7 @@ class _StridedAPrefill128x256Launch(_DenseGemmLaunch):
             oob_tile_skip=self._oob_tile_skip,
             atom_shape_241=self._prefill_128x256_atom241,
             use_streamk=self._prefill_128x256_streamk,
+            use_pdl=self._prefill_128x256_streamk_pdl,
             quantize_c=self._quantize_c,
             quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
         )(
@@ -1043,6 +1056,7 @@ class _Prefill128x256SwiGLUQuantLaunch:
         swizzle_cap: int = 16,
         atom_shape_241: bool = False,
         use_streamk: bool = True,
+        use_pdl: Optional[bool] = None,
     ):
         if n_half <= 0 or n_half % 128 != 0 or k <= 0 or k % 128 != 0:
             raise ValueError(
@@ -1061,6 +1075,12 @@ class _Prefill128x256SwiGLUQuantLaunch:
         self._swizzle_cap = int(swizzle_cap)
         self._atom_shape_241 = bool(atom_shape_241)
         self._use_streamk = bool(use_streamk)
+        resolved_pdl = (
+            sm120_consumer_pdl_enabled(default=True)
+            if use_pdl is None
+            else bool(use_pdl)
+        )
+        self._use_pdl = bool(self._use_streamk and resolved_pdl)
 
     def compile_key(self) -> tuple[object, ...]:
         return (
@@ -1078,6 +1098,7 @@ class _Prefill128x256SwiGLUQuantLaunch:
             self._swizzle_cap,
             self._atom_shape_241,
             self._use_streamk,
+            self._use_pdl,
         )
 
     @cute.jit
@@ -1139,6 +1160,7 @@ class _Prefill128x256SwiGLUQuantLaunch:
             swizzle_cap=self._swizzle_cap,
             atom_shape_241=self._atom_shape_241,
             use_streamk=self._use_streamk,
+            use_pdl=self._use_pdl,
             quantize_c_write_scale_rows=self._write_scale_rows,
             swiglu_limit=self._swiglu_limit,
             swiglu_alpha=self._swiglu_alpha,
@@ -1162,7 +1184,13 @@ class _Prefill128x256SwiGLUQuantLaunch:
         )
 
 
-@program_cache
+def _prefill_128x256_swiglu_pdl_context_key(*args, **kwargs):
+    del args
+    device_ordinal = kwargs.get("device_ordinal")
+    return (sm120_consumer_pdl_enabled(device_ordinal, default=True),)
+
+
+@program_cache(context_key=_prefill_128x256_swiglu_pdl_context_key)
 def _get_compiled_prefill_128x256_swiglu_quant(
     *,
     n_half: int,
@@ -1181,7 +1209,7 @@ def _get_compiled_prefill_128x256_swiglu_quant(
     device_ordinal: Optional[int] = None,
 ) -> Callable:
     """Compile and cache 288-thread fused ``sh_up + SwiGLU + MXFP8Quant`` launcher."""
-    del device_ordinal
+    use_pdl = sm120_consumer_pdl_enabled(device_ordinal, default=True)
     sk_enabled = (
         _prefill_128x256_streamk_enabled() if use_streamk is None else bool(use_streamk)
     ) and (k >= STREAMK_MIN_K_TILES * 64)
@@ -1206,6 +1234,7 @@ def _get_compiled_prefill_128x256_swiglu_quant(
         swizzle_cap=swizzle_cap,
         atom_shape_241=use_241,
         use_streamk=sk_enabled,
+        use_pdl=use_pdl,
     )
     compile_key = launch.compile_key()
     raise_if_kernel_resolution_frozen(
@@ -1297,7 +1326,7 @@ def _get_compiled_prefill_128x256_swiglu_quant(
         0,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "gemm.dense.p128x256_swiglu_quant", 4, compile_key
+            "gemm.dense.p128x256_swiglu_quant", 5, compile_key
         ),
     )
 
@@ -2570,7 +2599,19 @@ def _dense_gemm_target_occupancy(
     return 1
 
 
-@program_cache
+def _dense_gemm_pdl_context_key(*args, **kwargs):
+    mma_tiler_mn = kwargs.get("mma_tiler_mn")
+    if mma_tiler_mn is None and len(args) > 14:
+        mma_tiler_mn = args[14]
+    if mma_tiler_mn != (128, 256):
+        return ()
+    device_ordinal = kwargs.get("device_ordinal")
+    if device_ordinal is None and len(args) > 42:
+        device_ordinal = args[42]
+    return (sm120_consumer_pdl_enabled(device_ordinal, default=True),)
+
+
+@program_cache(context_key=_dense_gemm_pdl_context_key)
 def _get_compiled_dense_gemm(
     n: int,
     k: int,
@@ -2793,6 +2834,11 @@ def _get_compiled_dense_gemm(
         prefill_v15=prefill_v15,
         prefill_atom_241=prefill_atom_241,
         prefill_streamk=prefill_streamk,
+        prefill_streamk_pdl=(
+            sm120_consumer_pdl_enabled(device_ordinal, default=True)
+            if mma_tiler_mn == (128, 256)
+            else None
+        ),
     )
     if weight_only is not None and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("A16 dense GEMM must be prewarmed before CUDA graph capture")
@@ -2831,7 +2877,7 @@ def _get_compiled_dense_gemm(
                 0,
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "gemm.dense.p128x256", 8, compile_key
+                    "gemm.dense.p128x256", 9, compile_key
                 ),
             )
         else:
@@ -2842,7 +2888,7 @@ def _get_compiled_dense_gemm(
                 0,
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "gemm.dense.p128x256", 7, compile_key
+                    "gemm.dense.p128x256", 8, compile_key
                 ),
             )
     elif strided_a:
