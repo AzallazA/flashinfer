@@ -259,3 +259,78 @@ def test_direct_route_expansion_preserves_bytes_and_poisoned_graph(dtype, quanti
             for output in outputs:
                 torch.testing.assert_close(output, reference, rtol=0, atol=0)
         graph.reset()
+
+
+@pytest.mark.parametrize("quantization", ["nvfp4", "mxfp4"])
+@pytest.mark.parametrize("routes", [10, 64, 80])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_default_expansion_sm121_selection_and_graph_parity(
+    quantization, routes, dtype
+):
+    device = require_b12x()
+    experts = 128
+    sources, expected_cpu = planes_and_native(
+        128, 8, experts, dense=False, quantization=quantization
+    )
+    plane = Nvfp4CompactBlockPlane(
+        upload_csf_block_payload(
+            sources, device, native_codes=True, group_record_bytes=3
+        )
+    )
+    expected = expected_cpu.to(device)
+    outputs = tuple(torch.empty_like(expected) for _ in range(2))
+    pattern = [0, 3, 3, -1, 127, 64, 17, 17, 99, 5]
+    ids = torch.tensor(
+        (pattern * ((routes + len(pattern) - 1) // len(pattern)))[:routes],
+        dtype=dtype,
+        device=device,
+    )
+    active = torch.empty(experts, dtype=torch.int32, device=device)
+
+    plan = plan_csf_block_expansion(plane, plane, routes=routes, ids_dtype=dtype)
+
+    def prepare(state):
+        binding = state.bind(ids=ids, out13=outputs[0], out2=outputs[1], scratch=active)
+        return PreparedCall(run=binding.run, owners=(active, binding))
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare((plan.request(name="default-scales", prepare_call=prepare),))
+        selected = plan.selection.config
+        is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+        if is_sm121:
+            direct = 64 <= routes <= experts // 2
+            assert selected == CsfExpansionConfig(
+                groups_per_task=8,
+                shared_exceptions=(quantization == "nvfp4"),
+                bitmap_routes=(routes >= 64 and not direct),
+                direct_routes=direct,
+            )
+        else:
+            assert selected == CsfExpansionConfig(
+                groups_per_task=8,
+                shared_exceptions=False,
+                bitmap_routes=(routes >= 64),
+                direct_routes=False,
+            )
+        binding = plan.prepared.state.bind(
+            ids=ids, out13=outputs[0], out2=outputs[1], scratch=active
+        )
+        session.freeze()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            binding.run()
+        for output in outputs:
+            output.fill_(0xD3)
+        active.fill_(42)
+        allocated = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
+        reference = torch.full_like(expected, 0xD3)
+        for expert in sorted({int(x) for x in ids.tolist() if 0 <= int(x) < experts}):
+            reference[expert] = expected[expert]
+        for output in outputs:
+            torch.testing.assert_close(output, reference, rtol=0, atol=0)
+        graph.reset()

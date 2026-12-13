@@ -113,6 +113,57 @@ def _validate_config(query, config, device):
 
 
 _PREFILL_MIN_GROUPS_PER_TASK = 8
+_SM121_DIRECT_ROUTES_MAX = 192
+_SM121_SHARED_EXCEPTIONS_MAX_OUTPUT_BYTES = 24 * 1024 * 1024
+
+
+def _is_sm121(device) -> bool:
+    return device is not None and getattr(device, "compute_capability", None) == (12, 1)
+
+
+def _active_output_bytes(query: CsfExpansionQuery) -> int:
+    # Worst-case expanded scale output bytes (1 byte per expanded scale element).
+    # Compressed exception and prefix record pages are excluded from this
+    # empirical 24 MiB threshold.
+    experts = query.first[6]
+    active_experts = min(query.routes, experts)
+    bytes_per_expert = (
+        query.first[0] * query.first[1] + query.second[0] * query.second[1]
+    )
+    return active_experts * bytes_per_expert
+
+
+def _default_config(query: CsfExpansionQuery, device) -> CsfExpansionConfig:
+    uses_presence = _uses_presence(query)
+    if not _is_sm121(device):
+        return CsfExpansionConfig(
+            shared_exceptions=False,
+            bitmap_routes=uses_presence,
+        )
+    experts = query.first[6]
+    # On SM121 (48 SMs, 24 MiB L2), presence-routed batches up to half the
+    # expert count and at most 192 routes avoid the extra presence-marking
+    # kernel and empty-slot CTA drain by scanning routes directly. For packed
+    # W4A16 plans using expanded scales, direct_routes=True also enables fused
+    # route packing (csf_route_pack) inside the expansion launch.
+    direct_routes = (
+        uses_presence
+        and query.routes * 2 <= experts
+        and query.routes <= _SM121_DIRECT_ROUTES_MAX
+    )
+    # Four-bit (NVFP4) scale payloads whose active expanded footprint fits
+    # within L2 stage exception patches in shared memory to avoid scattered
+    # global byte writes.
+    shared_exceptions = (
+        query.first[2] == 4
+        and query.second[2] == 4
+        and _active_output_bytes(query) <= _SM121_SHARED_EXCEPTIONS_MAX_OUTPUT_BYTES
+    )
+    return CsfExpansionConfig(
+        shared_exceptions=shared_exceptions,
+        bitmap_routes=uses_presence and not direct_routes,
+        direct_routes=direct_routes,
+    )
 
 
 def _parameters(query, device):
@@ -150,10 +201,7 @@ TUNING = TuningContract(
     decode_config=CsfExpansionConfig.from_config,
     validate_query=_validate_query,
     validate_config=_validate_config,
-    default_config=lambda query, device: CsfExpansionConfig(
-        shared_exceptions=False,
-        bitmap_routes=_uses_presence(query),
-    ),
+    default_config=_default_config,
     knobs=(
         Knob(name="groups_per_task", values=(1, 2, 4, 8, 16, 32, 64)),
         Knob(name="shared_exceptions", values=(False, True)),

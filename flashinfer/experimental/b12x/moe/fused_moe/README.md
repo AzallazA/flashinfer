@@ -103,7 +103,14 @@ non-A4-prefill workloads (`routed_rows <= 16 * num_experts`, `num_tokens <= 32`,
 and `num_tokens >= 8` or `num_tokens >= 2` with `hidden_size >= 4096`), and to
 `w4a16_small_m_occupancy=2` for narrow experts (`intermediate_size <= 512`) at
 `num_tokens <= 2`; SM121 A4 prefill retains `w4a16_small_m_occupancy=1` and
-expanded scales.
+expanded scales. For untuned CSF scale expansion on SM121
+(`quantization.csf_block_expansion`), four-bit (NVFP4) scale plane pairs enable
+shared-memory exception staging (`shared_exceptions=True`) when the active
+expanded scale output footprint (`min(routes, num_experts)` experts) is at most
+24 MiB, and presence-routed capacities with
+`64 <= routes <= min(num_experts // 2, 192)` default to `direct_routes=True`
+(with `bitmap_routes=False`), which also enables fused route packing
+(`csf_route_pack`) on packed W4A16 plans with `csf_inline_scales=False`.
 
 M16/M32 inline candidates at routing densities above one tile per expert are
 searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.

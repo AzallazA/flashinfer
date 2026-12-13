@@ -307,3 +307,155 @@ def _check_csf_graphs(
                     assert torch.count_nonzero(bindings[1][1]).item() == 0
             for graph in graphs:
                 graph.reset()
+
+
+@pytest.mark.parametrize(
+    "tokens,topk,expected_cap,expected_rounded",
+    [
+        (16, 10, 160, 256),
+        (18, 10, 320, 512),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_untuned_w4a16_sm121_default_csf_route_pack_graph_parity(
+    tokens, topk, expected_cap, expected_rounded, dtype, monkeypatch
+):
+    device = require_b12x()
+    experts, hidden, intermediate = 384, 512, 192
+    routes = tokens * topk
+    (native, compressed), scales = _prepare_arms(
+        hidden,
+        intermediate,
+        "w31",
+        monkeypatch,
+        experts=experts,
+        activation_mode="a16",
+    )
+    expansion = moe.plan_scale_expansion(
+        compressed,
+        routes=routes,
+        ids_dtype=dtype,
+    )
+    plans = tuple(
+        moe.plan_execution(
+            experts=owner,
+            capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=topk),
+            invocation={"fast_math": False},
+            scale_expansion=expansion if owner is compressed else None,
+        )
+        for owner in (native, compressed)
+    )
+    source = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16) * 0.1
+    ids = (
+        torch.arange(routes, device=device, dtype=dtype).reshape(tokens, topk) % experts
+    )
+    weights = torch.full((tokens, topk), 1.0 / topk, device=device)
+
+    def bind(state):
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            for spec in state.scratch.scratch_specs()
+        )
+        output = torch.empty_like(source)
+        binding = state.bind(
+            a=source,
+            topk_ids=ids,
+            topk_weights=weights,
+            output=output,
+            scratch=scratch,
+            input_scales_static=True,
+        )
+        return binding, output, scratch
+
+    def prepare(state):
+        binding, output, scratch = bind(state)
+        return PreparedCall(run=binding.run, output=output, owners=(binding, scratch))
+
+    def prepare_scales(state):
+        active = torch.empty(experts, dtype=torch.int32, device=device)
+        binding = state.bind(
+            ids=ids.reshape(-1),
+            out13=compressed._impl.w1_blockscale,
+            out2=compressed._impl.w2_blockscale,
+            scratch=active,
+        )
+        return PreparedCall(run=binding.run, owners=(binding, active))
+
+    is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare(
+            (
+                expansion.request(name="default-scales", prepare_call=prepare_scales),
+                plans[0].request(name="native-w4a16", prepare_call=prepare),
+                plans[1].request(
+                    name="compressed-w4a16",
+                    prepare_call=prepare,
+                    dependencies=("default-scales",),
+                ),
+            )
+        )
+        exp_cfg = expansion.selection.config
+        moe_cfg = (
+            plans[1].selection.config
+            if plans[1].selection is not None
+            else plans[1].prepared.state.config
+        )
+        assert exp_cfg.direct_routes is is_sm121
+        assert exp_cfg.bitmap_routes is (not is_sm121)
+        assert moe_cfg.backend == "w4a16"
+        if is_sm121:
+            assert moe_cfg.csf_inline_scales is False
+        session.freeze()
+
+        bindings = tuple(bind(plan.prepared.state) for plan in plans)
+        csf_binding = bindings[1][0]
+        assert csf_binding.csf_route_pack is is_sm121
+        route_pack = csf_binding.route_pack_launches
+        assert route_pack is not None
+        assert route_pack.numel_capacity == expected_cap
+        assert (1 << (route_pack.numel_capacity - 1).bit_length()) == expected_rounded
+
+        graphs = []
+        for binding, _, _ in bindings:
+            moe.run(binding=binding)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                moe.run(binding=binding)
+            graphs.append(graph)
+
+        for pattern in (0, 1, 2):
+            ids.copy_(
+                torch.arange(routes, device=device, dtype=dtype).reshape(tokens, topk)
+                % experts
+            )
+            if pattern == 1:
+                ids[0, 0] = -1
+                ids[tokens - 1, -1] = experts
+            elif pattern == 2:
+                ids.fill_(-1)
+            source.neg_()
+            for scale in scales[0]:
+                scale.view(torch.uint8).fill_(0xFF)
+            for binding, output, _ in bindings:
+                output.fill_(float("nan"))
+                for buffer in (
+                    binding.packed_route_indices,
+                    binding.block_expert_ids,
+                    binding.packed_route_count,
+                ):
+                    buffer.fill_(-42)
+            before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            for graph in graphs:
+                graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before
+            torch.testing.assert_close(bindings[0][1], bindings[1][1], rtol=0, atol=0)
+            if pattern == 0:
+                assert torch.isfinite(bindings[1][1]).all()
+                assert torch.count_nonzero(bindings[1][1]).item() > 0
+            if pattern == 2:
+                assert torch.count_nonzero(bindings[1][1]).item() == 0
+        for graph in graphs:
+            graph.reset()

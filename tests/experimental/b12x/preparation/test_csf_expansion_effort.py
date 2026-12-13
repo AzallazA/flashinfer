@@ -121,3 +121,157 @@ def test_effort_captured_by_query_and_excluded_from_program_metadata(monkeypatch
         )
     assert len(calls) == 30
     assert calls[:10] == calls[10:20] == calls[20:]
+
+
+def _device(cc: tuple[int, int]):
+    from b12x.preparation import DeviceIdentity
+
+    sm_count = 48 if cc == (12, 1) else 188 if cc == (12, 0) else 148
+    return DeviceIdentity("nvidia", cc, sm_count, f"SM{cc[0]}{cc[1]}")
+
+
+def test_sm121_default_config_bounds_and_non_sm121_isolation():
+    sm121 = _device((12, 1))
+    sm120 = _device((12, 0))
+    sm103 = _device((10, 3))
+
+    # 4-bit (NVFP4) Qwen4-35B TP2-sized planes: 96 KiB/expert (24 MiB at E=256).
+    nv_small_first = (512, 128, 4, 9, 512, 128, 256, 0, 1)
+    nv_small_second = (2048, 16, 4, 9, 2048, 16, 256, 0, 1)
+    # 4-bit (NVFP4) DSV4.1 TP2-sized planes: 1080 KiB/expert (>24 MiB once routes >= 23).
+    nv_large_first = (2304, 320, 4, 9, 2304, 320, 384, 0, 1)
+    nv_large_second = (5120, 72, 4, 9, 5120, 72, 384, 0, 1)
+    # 1-bit (MXFP4) DSV4.1 TP2-sized planes.
+    mx_first = (2304, 160, 1, 9, 1152, 160, 384, 2, 2)
+    mx_second = (5120, 36, 1, 9, 5120, 36, 384, 2, 1)
+
+    cases = [
+        # (first, second, routes, want_sh, want_direct, want_bitmap)
+        # Small-footprint NVFP4 (<64 routes): shared_exceptions=True, direct=False, bitmap=False
+        (nv_small_first, nv_small_second, 8, True, False, False),
+        (nv_small_first, nv_small_second, 63, True, False, False),
+        # Presence-routed NVFP4 <= min(E//2, 192) and <= 24 MiB: shared=True, direct=True
+        (nv_small_first, nv_small_second, 64, True, True, False),
+        (nv_small_first, nv_small_second, 128, True, True, False),
+        # Above E//2 (=128): bitmap_routes=True, shared_exceptions still True (256 * 96 KiB == 24 MiB)
+        (nv_small_first, nv_small_second, 129, True, False, True),
+        (nv_small_first, nv_small_second, 4096, True, False, False),
+        # Large NVFP4: M=1 (6 routes = 6.3 MiB <= 24 MiB) uses shared_exceptions=True
+        (nv_large_first, nv_large_second, 6, True, False, False),
+        # Large NVFP4: 24 routes = 25.3 MiB > 24 MiB disables shared_exceptions
+        (nv_large_first, nv_large_second, 24, False, False, False),
+        # Large NVFP4: 64..192 routes (<= E//2=192) uses direct_routes=True, shared_exceptions=False
+        (nv_large_first, nv_large_second, 72, False, True, False),
+        (nv_large_first, nv_large_second, 192, False, True, False),
+        # Above 192 routes: reverts to bitmap_routes=True
+        (nv_large_first, nv_large_second, 193, False, False, True),
+        # MXFP4 (1-bit): never enables shared_exceptions; enables direct_routes in 64..min(E//2, 192)
+        (mx_first, mx_second, 6, False, False, False),
+        (mx_first, mx_second, 64, False, True, False),
+        (mx_first, mx_second, 192, False, True, False),
+        (mx_first, mx_second, 193, False, False, True),
+        (mx_first, mx_second, 6144, False, False, False),
+    ]
+    for first, second, routes, want_sh, want_direct, want_bitmap in cases:
+        q = expansion.CsfExpansionQuery(first, second, routes, "int32")
+        sm121_cfg = expansion.TUNING.default_config(q, sm121)
+        assert sm121_cfg == expansion.CsfExpansionConfig(
+            groups_per_task=8,
+            shared_exceptions=want_sh,
+            bitmap_routes=want_bitmap,
+            direct_routes=want_direct,
+        ), (routes, sm121_cfg)
+        baseline = expansion.CsfExpansionConfig(
+            groups_per_task=8,
+            shared_exceptions=False,
+            bitmap_routes=expansion._uses_presence(q),
+            direct_routes=False,
+        )
+        for non_sm121 in (None, sm120, sm103):
+            assert expansion.TUNING.default_config(q, non_sm121) == baseline
+
+    # Exact E=128 vs E=126 boundary at routes=64 and E=512 at routes=192 vs 193.
+    g128 = (512, 128, 4, 9, 512, 128, 128, 0, 1)
+    g126 = (512, 128, 4, 9, 512, 128, 126, 0, 1)
+    g512 = (1280, 160, 4, 9, 1280, 160, 512, 0, 1)
+    assert (
+        expansion.TUNING.default_config(
+            expansion.CsfExpansionQuery(g128, g128, 64, "int32"), sm121
+        ).direct_routes
+        is True
+    )
+    assert (
+        expansion.TUNING.default_config(
+            expansion.CsfExpansionQuery(g126, g126, 64, "int32"), sm121
+        ).direct_routes
+        is False
+    )
+    assert (
+        expansion.TUNING.default_config(
+            expansion.CsfExpansionQuery(g512, g512, 192, "int64"), sm121
+        ).direct_routes
+        is True
+    )
+    assert (
+        expansion.TUNING.default_config(
+            expansion.CsfExpansionQuery(g512, g512, 193, "int64"), sm121
+        ).direct_routes
+        is False
+    )
+
+    # Exact 24 MiB boundary: 24 MiB inclusive enables shared_exceptions; +4 KiB disables it.
+    exact_24m = (
+        128,
+        128,
+        4,
+        9,
+        128,
+        128,
+        1024,
+        0,
+        1,
+    )  # 16 KiB per plane -> 32 KiB/expert
+    assert (
+        expansion.TUNING.default_config(
+            expansion.CsfExpansionQuery(exact_24m, exact_24m, 768, "int32"), sm121
+        ).shared_exceptions
+        is True
+    )  # 768 * 32 KiB == 24 MiB
+    assert (
+        expansion.TUNING.default_config(
+            expansion.CsfExpansionQuery(exact_24m, exact_24m, 769, "int32"), sm121
+        ).shared_exceptions
+        is False
+    )  # 769 * 32 KiB > 24 MiB
+
+
+def test_default_config_valid_and_reachable_across_devices_and_efforts():
+    devices = (None, _device((10, 3)), _device((12, 0)), _device((12, 1)))
+    for dev in devices:
+        for bits, dest in ((4, 0), (4, 1), (1, 1), (1, 2)):
+            for experts in (8, 64, 128, 256, 384, 512):
+                first = (512, 128, bits, 9, 512, 128, experts, dest, 1)
+                second = (1024, 32, bits, 9, 1024, 32, experts, dest, 1)
+                for routes in (1, 8, 63, 64, 80, 128, 192, 193, 256, 16 * experts):
+                    for ids_dtype in ("int32", "int64"):
+                        for effort in ("off", "default", "audit"):
+                            q = expansion.CsfExpansionQuery(
+                                first,
+                                second,
+                                routes,
+                                ids_dtype,
+                                autotune_effort=effort,
+                            )
+                            configuration = expansion.TUNING.configure(q, device=dev)
+                            default = configuration.default
+                            expansion.TUNING.validate_config(q, default, dev)
+                            configuration.space.validate(
+                                expansion.TUNING.config_payload(default)
+                            )
+                            configs = {
+                                cfg
+                                for _, cfg in expansion.TUNING.iterate(configuration)
+                            }
+                            assert default in configs
+                            if effort == "off":
+                                assert configs == {default}
