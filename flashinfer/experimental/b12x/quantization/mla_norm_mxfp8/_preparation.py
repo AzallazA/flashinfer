@@ -11,7 +11,7 @@ from ._tuning import Query, Config, TUNING
 
 
 @program_cache(scope="preparation")
-def compile_norm(payload, pdl, ordinal, fused_grid: bool = True):
+def compile_norm(payload, pdl, ordinal, fused_grid: bool = False):
     from ._kernels import compile_fused_mla_norm_mxfp8, mla_norm_mxfp8_kernel
 
     query = Query(**dict(payload))
@@ -89,7 +89,7 @@ class State:
     device: torch.device
     programmatic_serialization: bool
     program: object
-    fused_grid: bool = True
+    fused_grid: bool = False
 
     def run(
         self,
@@ -296,7 +296,7 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
                 torch.device("cuda", device.ordinal),
                 selection.config.programmatic_serialization,
                 program,
-                fused_grid=True,
+                fused_grid=False,
             ),
             program,
         )

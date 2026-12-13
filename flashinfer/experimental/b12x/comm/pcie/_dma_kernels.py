@@ -42,7 +42,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
     u32_as_f32,
 )
-from b12x._lib.intrinsics.packed import pack_f32x2_to_half2
+from b12x._lib.intrinsics.packed import f32_to_raw_bits, pack_f32x2_to_half2
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
@@ -53,7 +53,7 @@ from ._dcp_cute_common import _fence_acquire_sys
 
 _THREADS = 256
 _MAX_GRID = 64
-DMA_COPY_MAX_GRID = 128
+DMA_COPY_MAX_GRID = 64
 _SM_COPY_MAX_GRID = DMA_COPY_MAX_GRID
 _ADD3_MAX_GRID = 188
 _QUANT_BLOCK = 128
@@ -148,37 +148,6 @@ def _st_global_f32(addr: Int64, value: Float32, *, loc=None, ip=None) -> None:
         ],
         "st.global.f32 [$0], $1;",
         "l,f",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _st_global_cs_v4_f32(
-    addr: Int64,
-    v0: Float32,
-    v1: Float32,
-    v2: Float32,
-    v3: Float32,
-    *,
-    loc=None,
-    ip=None,
-) -> None:
-    """Store 128 bits (4 x float32) to global memory with streaming (.cs / evict-first) hint."""
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Float32(v0).ir_value(loc=loc, ip=ip),
-            Float32(v1).ir_value(loc=loc, ip=ip),
-            Float32(v2).ir_value(loc=loc, ip=ip),
-            Float32(v3).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.cs.v4.f32 [$0], {$1, $2, $3, $4};",
-        "l,f,f,f,f",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -857,16 +826,15 @@ class _SmCopyLaunch:
 class _Add3Launch:
     """Fused 3-input elementwise reduction with FP32 accumulation and one final round.
 
-    Defaults to streaming (.cs / evict-first) global loads and stores so
-    single-use DMA scratch inputs and large reduction outputs do not pollute L2
-    during overlapped compute.
+    Supports opt-in streaming (.cs / evict-first) global loads and stores when
+    ``load_cs`` or ``store_cs`` is enabled.
     """
 
     def __init__(
         self,
         dtype_name: str,
-        load_cs: bool = True,
-        store_cs: bool = True,
+        load_cs: bool = False,
+        store_cs: bool = False,
     ) -> None:
         self._dtype_name = dtype_name
         self._load_cs = bool(load_cs)
@@ -925,12 +893,12 @@ class _Add3Launch:
                     bv = ld_global_v4_f32(get_ptr_as_int64(b_src, elem0))
                     cv = ld_global_v4_f32(get_ptr_as_int64(c_src, elem0))
                 if cutlass.const_expr(self._store_cs):
-                    _st_global_cs_v4_f32(
+                    _st_global_cs_v4_u32(
                         get_ptr_as_int64(dst, elem0),
-                        (av[0] + bv[0]) + cv[0],
-                        (av[1] + bv[1]) + cv[1],
-                        (av[2] + bv[2]) + cv[2],
-                        (av[3] + bv[3]) + cv[3],
+                        f32_to_raw_bits((av[0] + bv[0]) + cv[0]),
+                        f32_to_raw_bits((av[1] + bv[1]) + cv[1]),
+                        f32_to_raw_bits((av[2] + bv[2]) + cv[2]),
+                        f32_to_raw_bits((av[3] + bv[3]) + cv[3]),
                     )
                 else:
                     st_global_v4_f32(
@@ -1560,7 +1528,7 @@ def _compiled_sm_copy() -> Callable:
 
 
 def _add3_compile_key(
-    dtype_name: str, load_cs: bool = True, store_cs: bool = True
+    dtype_name: str, load_cs: bool = False, store_cs: bool = False
 ) -> tuple[object, ...]:
     key: list[object] = [dtype_name]
     if load_cs:
@@ -1572,7 +1540,7 @@ def _add3_compile_key(
 
 @program_cache
 def _compiled_add3(
-    dtype_name: str, load_cs: bool = True, store_cs: bool = True
+    dtype_name: str, load_cs: bool = False, store_cs: bool = False
 ) -> Callable:
     dtype = _dtype_type(dtype_name)
     load_cs_flag = bool(load_cs)
@@ -1722,8 +1690,8 @@ def compile_launchers(
     *,
     world_size: int,
     wire_mode: str,
-    add3_load_cs: bool = True,
-    add3_store_cs: bool = True,
+    add3_load_cs: bool = False,
+    add3_store_cs: bool = False,
 ) -> DmaLaunchers:
     """Resolve the primitive programs reachable by declaration metadata."""
 
@@ -1740,7 +1708,9 @@ def compile_launchers(
         wait_flag=_compiled_flag(True),
         add=tuple(_compiled_add(dtype) for dtype in _DTYPES),
         wait_add=tuple(_compiled_add(dtype, True) for dtype in _DTYPES),
-        add3=tuple(_compiled_add3(dtype, use_load_cs, use_store_cs) for dtype in _DTYPES),
+        add3=tuple(
+            _compiled_add3(dtype, use_load_cs, use_store_cs) for dtype in _DTYPES
+        ),
         sm_copy=_compiled_sm_copy(),
         quant=_compiled_quant(codec) if compressed else None,
         dequant_store=_compiled_dequant_store(codec) if compressed else None,

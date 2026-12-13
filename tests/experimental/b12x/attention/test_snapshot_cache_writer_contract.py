@@ -226,7 +226,26 @@ def test_cache_writer_pdl_gating_and_compile_spec_keys(monkeypatch):
     key_off = cw_mod._cache_writer_pdl_key(q_snap, 0)
     assert key_on == (True,)
     assert key_prefill == (False,)
-    assert key_off == (False,)
+    # 2b. Flat GLM_NEXT cache-writer signature stays constant across <=256 and >256 tokens
+    # (preventing CUDA-graph capture misses), while prepared max_tokens gates PDL on capacity.
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    sig_flat_dec = writer._glm_next_cache_writer_signature(
+        kv, kv_3d, slots, max_tokens=None
+    )
+    sig_flat_pre = writer._glm_next_cache_writer_signature(
+        kv_prefill, kv_3d, slots_prefill, max_tokens=None
+    )
+    assert sig_flat_dec == sig_flat_pre
+    assert sig_flat_dec[3] is True
+    sig_prep_dec = writer._glm_next_cache_writer_signature(
+        kv, kv_3d, slots, max_tokens=4
+    )
+    sig_prep_pre = writer._glm_next_cache_writer_signature(
+        kv_prefill, kv_3d, slots_prefill, max_tokens=257
+    )
+    assert sig_prep_dec[3] is True
+    assert sig_prep_pre[3] is False
 
 
 def test_h24_latent_scale_gating_and_mxfp8_inv_rope_query_validation():
@@ -821,6 +840,13 @@ def test_prepared_unified_decode_validates_h24_q_rope_and_split_swa_metadata() -
 
     io_mg_src = inspect.getsource(io_mg.io_issue_gather_glm_mg)
     assert "if io_lane < Int32(64) and (io_lane & Int32(31)) == Int32(0):" in io_mg_src
+    assert (
+        inspect.signature(io_mg.io_issue_gather_glm_mg)
+        .parameters["valid_mask_dst_addr"]
+        .default
+        is None
+    )
+    assert "io_iters == 1" in io_mg_src
     split_src = inspect.getsource(h24_prefill.H24PrefillSplitKernel._split_kernel_body)
     assert split_src.count("self.output_stride_row % 8 == 0") >= 2
     assert split_src.count("self.mid_out_stride_row % 8 == 0") >= 2
@@ -970,8 +996,8 @@ def test_pcie_dma_copy_max_grid_and_mla_cache_writer_pdl_decode_gate() -> None:
     from b12x.attention._shared.mla import kv_cache
     from b12x.comm.pcie import _dma_kernels
 
-    assert _dma_kernels.DMA_COPY_MAX_GRID == 128
-    assert _dma_kernels._SM_COPY_MAX_GRID == 128
+    assert _dma_kernels.DMA_COPY_MAX_GRID == 64
+    assert _dma_kernels._SM_COPY_MAX_GRID == 64
     assert kv_cache._CACHE_WRITER_PDL_MAX_TOKENS == 256
     assert "B12X_MLA_CACHE_WRITER_PDL" not in inspect.getsource(
         kv_cache._cache_writer_pdl_enabled

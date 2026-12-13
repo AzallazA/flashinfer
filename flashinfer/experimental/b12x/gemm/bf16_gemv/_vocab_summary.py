@@ -38,9 +38,12 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 from cutlass.cutlass_dsl import T, dsl_user_op
+
 try:
     from cutlass.tensor_utils import LayoutEnum
-except ModuleNotFoundError:
+except ModuleNotFoundError as error:
+    if error.name != "cutlass.tensor_utils":
+        raise
     from cutlass.utils import LayoutEnum
 
 from b12x._lib.compile_plan import attach_programs

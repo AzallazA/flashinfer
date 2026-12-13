@@ -506,6 +506,21 @@ def _normalize_dst_targets(
                     f"exceeds dst_nbytes={dst_nbytes}"
                 )
         resolved.append((dst_ptr, s_t, d_t, n_t))
+    written_intervals: list[tuple[int, int, int, int]] = []
+    for idx, (dst_ptr, _s_t, d_t, n_t) in enumerate(resolved):
+        for r in range(world_size):
+            if n_t[r] > 0:
+                written_intervals.append(
+                    (dst_ptr + d_t[r], dst_ptr + d_t[r] + n_t[r], idx, r)
+                )
+    written_intervals.sort(key=lambda item: (item[0], item[1]))
+    for prev, curr in zip(written_intervals, written_intervals[1:]):
+        if curr[0] < prev[1]:
+            raise ValueError(
+                f"dst_targets[{prev[2]}] rank {prev[3]} and dst_targets[{curr[2]}] "
+                f"rank {curr[3]} write overlapping destination slices "
+                f"[{prev[0]}, {prev[1]}) and [{curr[0]}, {curr[1]})"
+            )
     return tuple(resolved)
 
 
@@ -938,11 +953,14 @@ class PCIeDmaAllReduce:
         *,
         use_memop: bool,
         extra_streams: Sequence[torch.cuda.Stream] = (),
+        data_done_event: Optional[torch.cuda.Event] = None,
     ) -> None:
         """Drain auxiliary streams and complete the end-of-collective credit handshake."""
         main.wait_stream(self._copy_stream)
         for stream in extra_streams:
             main.wait_stream(stream)
+        if data_done_event is not None:
+            data_done_event.record(main)
         if use_memop:
             # Flush all local scratch reads and 1 -> 0 flag resets at system
             # scope on `main` before signaling peers that scratch is reusable.
@@ -1994,6 +2012,8 @@ class PCIeDmaAllReduce:
             in_shape = tuple(inp.shape)
             in_dtype = inp.dtype
         else:
+            if self._closed:
+                raise ValueError("PCIe DMA channel is closed")
             if (
                 dst_targets is None
                 or segments is None
@@ -2003,17 +2023,24 @@ class PCIeDmaAllReduce:
                 raise ValueError(
                     "inp=None requires dst_targets, segments, shard_shape, and dtype"
                 )
+            if dtype not in ALL_TO_ALL_DTYPES:
+                raise ValueError(f"unsupported DMA all_gather dtype={dtype}")
             in_shape = tuple(int(d) for d in shard_shape)
             in_dtype = dtype
-            elem = int(torch.empty((), dtype=dtype).element_size())
+            elem = int(dtype.itemsize)
             shard_elems = 1
             for d in in_shape:
                 if d < 0:
                     raise ValueError(f"invalid shard_shape={in_shape}")
                 shard_elems *= d
-            if shard_elems <= 0 or shard_elems % 8 != 0:
+            if (
+                shard_elems <= 0
+                or shard_elems % 8 != 0
+                or (shard_elems * elem) % 16 != 0
+            ):
                 raise ValueError(
-                    f"shard_shape={in_shape} numel={shard_elems} must be positive and divisible by 8"
+                    f"shard_shape={in_shape} numel={shard_elems} bytes={shard_elems * elem} "
+                    "must be positive, divisible by 8 elements, and 16-byte aligned"
                 )
             if shard_elems * elem > self.shard_capacity:
                 raise ValueError(
@@ -2479,12 +2506,11 @@ class PCIeDmaAllReduce:
                                 recv_len,
                             )
 
-        if data_done_event is not None:
-            main.wait_stream(copy_stream)
-            main.wait_stream(local_stream)
-            data_done_event.record(main)
         self._finish_done_barrier(
-            main, use_memop=use_memop, extra_streams=(local_stream,)
+            main,
+            use_memop=use_memop,
+            extra_streams=(local_stream,),
+            data_done_event=data_done_event,
         )
         return out
 

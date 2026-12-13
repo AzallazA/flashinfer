@@ -195,18 +195,23 @@ def test_dma_sm_copy_dispatches_aligned_and_falls_back_unaligned(
     assert ce_calls[-1] == (0x3000, 0x4000, 128, 77)
 
 
-def test_add3_defaults_to_streaming_cs_without_env_vars(monkeypatch) -> None:
-    """Add3 uses streaming (.cs) loads and stores by default with zero env vars."""
+def test_add3_opt_in_streaming_cs_and_grid_defaults(monkeypatch) -> None:
+    """Add3 keeps cached loads/stores and DMA_COPY_MAX_GRID=64 by default; .cs is opt-in."""
     import inspect
 
     assert not hasattr(dma_kernels, "pcie_add3_load_cs_enabled")
     assert not hasattr(dma_kernels, "pcie_add3_store_cs_enabled")
+    assert dma_kernels.DMA_COPY_MAX_GRID == 64
 
     launch_default = dma_kernels._Add3Launch("bf16")
-    assert launch_default._load_cs is True
-    assert launch_default._store_cs is True
-    assert dma_kernels._add3_compile_key("bf16") == ("bf16", "load_cs", "store_cs")
-    assert dma_kernels._add3_compile_key("bf16", False, False) == ("bf16",)
+    assert launch_default._load_cs is False
+    assert launch_default._store_cs is False
+    assert dma_kernels._add3_compile_key("bf16") == ("bf16",)
+    assert dma_kernels._add3_compile_key("bf16", True, True) == (
+        "bf16",
+        "load_cs",
+        "store_cs",
+    )
 
     compiled: list[tuple[str, tuple[object, ...], object]] = []
 
@@ -218,24 +223,25 @@ def test_add3_defaults_to_streaming_cs_without_env_vars(monkeypatch) -> None:
     dma_kernels._compiled_add3.cache_clear()
     try:
         dma_kernels._compiled_add3("bf16")
-        dma_kernels._compiled_add3("fp32", False, False)
+        dma_kernels._compiled_add3("fp32", True, True)
     finally:
         dma_kernels._compiled_add3.cache_clear()
 
     assert compiled[0][0] == "comm.pcie_dma.add3"
-    assert compiled[0][1] == ("bf16", "load_cs", "store_cs")
-    assert compiled[0][2]._load_cs is True and compiled[0][2]._store_cs is True
-    assert compiled[1][1] == ("fp32",)
-    assert compiled[1][2]._load_cs is False and compiled[1][2]._store_cs is False
+    assert compiled[0][1] == ("bf16",)
+    assert compiled[0][2]._load_cs is False and compiled[0][2]._store_cs is False
+    assert compiled[1][1] == ("fp32", "load_cs", "store_cs")
+    assert compiled[1][2]._load_cs is True and compiled[1][2]._store_cs is True
 
     sig = inspect.signature(dma_kernels.compile_launchers)
-    assert sig.parameters["add3_load_cs"].default is True
-    assert sig.parameters["add3_store_cs"].default is True
+    assert sig.parameters["add3_load_cs"].default is False
+    assert sig.parameters["add3_store_cs"].default is False
 
 
 def test_pcie_dma_direct_dst_targets_and_data_done_event_contract() -> None:
     """CPU-only verification of SUPPORTS_DIRECT_DST_TARGETS / SUPPORTS_DATA_DONE_EVENT and helpers."""
     import inspect
+    import types
     import torch
     from b12x.comm import pcie
 
@@ -260,9 +266,10 @@ def test_pcie_dma_direct_dst_targets_and_data_done_event_contract() -> None:
 
     ag_params = inspect.signature(pcie_dma.PCIeDmaAllReduce.all_gather).parameters
     assert {"dst_targets", "data_done_event"} <= ag_params.keys()
-    assert "data_done_event" in inspect.signature(
-        pcie_dma.PCIeDmaAllReduce.all_gather_to_dst
-    ).parameters
+    assert (
+        "data_done_event"
+        in inspect.signature(pcie_dma.PCIeDmaAllReduce.all_gather_to_dst).parameters
+    )
     assert {"dst_targets", "data_done_event"} <= inspect.signature(
         pcie_dma.PCIeDmaAllReduce.all_gather_to_dst_targets
     ).parameters.keys()
@@ -293,6 +300,78 @@ def test_pcie_dma_direct_dst_targets_and_data_done_event_contract() -> None:
             src_ranges=((int(src.data_ptr()), 128),),
         )
 
+    # Overlapping destination slices within one target across ranks must be rejected.
+    with pytest.raises(ValueError, match="overlapping destination slices"):
+        pcie_dma._normalize_dst_targets(
+            ((dst_vals, (0, 0, 0), (0, 0, 128), (64, 64, 64)),),
+            device=cpu,
+            world_size=3,
+            active_bytes=(96, 96, 96),
+            src_ranges=((int(src.data_ptr()), 128),),
+        )
+
+    # Overlapping destination slices across two distinct target entries must be rejected.
+    with pytest.raises(ValueError, match="overlapping destination slices"):
+        pcie_dma._normalize_dst_targets(
+            (
+                (dst_vals, (0, 0, 0), (0, 64, 128), (64, 64, 64)),
+                (dst_vals[:64], (64, 64, 64), (32, 0, 0), (32, 0, 0)),
+            ),
+            device=cpu,
+            world_size=3,
+            active_bytes=(96, 96, 96),
+            src_ranges=((int(src.data_ptr()), 128),),
+        )
+
+    # inp=None must reject closed channels, invalid dtypes, and unaligned byte sizes.
+    dummy_state = types.SimpleNamespace(require_runtime=lambda _self: None)
+    dummy_chan = types.SimpleNamespace(
+        device=cpu,
+        _closed=True,
+        shard_capacity=4096,
+        world_size=3,
+        rank=0,
+    )
+    orig_set_device = torch.cuda.set_device
+    torch.cuda.set_device = lambda _dev: None
+    try:
+        with pytest.raises(ValueError, match="closed"):
+            pcie_dma.PCIeDmaAllReduce._run_prepared_all_gather(
+                dummy_chan,
+                None,
+                out=None,
+                state=dummy_state,
+                segments=(src,),
+                dst_targets=((dst_vals, (0, 0, 0), (0, 64, 128), (64, 64, 64)),),
+                shard_shape=(64,),
+                dtype=torch.uint8,
+            )
+        dummy_chan._closed = False
+        with pytest.raises(ValueError, match="unsupported DMA all_gather dtype"):
+            pcie_dma.PCIeDmaAllReduce._run_prepared_all_gather(
+                dummy_chan,
+                None,
+                out=None,
+                state=dummy_state,
+                segments=(src,),
+                dst_targets=((dst_vals, (0, 0, 0), (0, 64, 128), (64, 64, 64)),),
+                shard_shape=(16,),
+                dtype=torch.int32,
+            )
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            pcie_dma.PCIeDmaAllReduce._run_prepared_all_gather(
+                dummy_chan,
+                None,
+                out=None,
+                state=dummy_state,
+                segments=(src,),
+                dst_targets=((dst_vals, (0, 0, 0), (0, 64, 128), (64, 64, 64)),),
+                shard_shape=(8,),
+                dtype=torch.uint8,
+            )
+    finally:
+        torch.cuda.set_device = orig_set_device
+
     # Piece clipping splits a 48-byte piece straddling vals [0,64) and scales [64,96).
     copies: list[tuple[int, int, int]] = []
     pcie_dma._emit_piece_to_targets(
@@ -307,3 +386,70 @@ def test_pcie_dma_direct_dst_targets_and_data_done_event_contract() -> None:
         (int(dst_vals.data_ptr()) + 64 + 48, 0x5000, 16),
         (int(dst_scales.data_ptr()) + 32, 0x5000 + 16, 32),
     ]
+
+
+@pytest.mark.parametrize(
+    ("dtype_name", "torch_dtype"),
+    [
+        ("bf16", None),
+        ("fp16", None),
+        ("fp32", None),
+    ],
+)
+def test_dma_add3_cs_and_wait_add_gpu_parity(dtype_name: str, torch_dtype) -> None:
+    """GPU parity for opt-in Add3 (.cs loads/stores) and wait_add system-scope fence/load."""
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    pytest.importorskip("cutlass")
+
+    dtype_map = {
+        "bf16": (torch.bfloat16, 0),
+        "fp16": (torch.float16, 1),
+        "fp32": (torch.float32, 2),
+    }
+    tdtype, dtype_code = dtype_map[dtype_name]
+    device = torch.device("cuda")
+    numel = 4096
+    gen = torch.Generator(device=device).manual_seed(4761 + dtype_code)
+    a = torch.randn((numel,), generator=gen, device=device, dtype=tdtype)
+    b = torch.randn((numel,), generator=gen, device=device, dtype=tdtype)
+    c = torch.randn((numel,), generator=gen, device=device, dtype=tdtype)
+
+    out_cached = torch.empty_like(a)
+    out_cs = torch.empty_like(a)
+    launchers_cached = dma_kernels.compile_launchers(
+        world_size=3, wire_mode="", add3_load_cs=False, add3_store_cs=False
+    )
+    launchers_cs = dma_kernels.compile_launchers(
+        world_size=3, wire_mode="", add3_load_cs=True, add3_store_cs=True
+    )
+    k_cached = dma_kernels.DmaKernels(device.index or 0, launchers_cached)
+    k_cs = dma_kernels.DmaKernels(device.index or 0, launchers_cs)
+
+    k_cached.dma_add3(
+        out_cached.data_ptr(),
+        a.data_ptr(),
+        b.data_ptr(),
+        c.data_ptr(),
+        numel,
+        dtype_code,
+    )
+    k_cs.dma_add3(
+        out_cs.data_ptr(), a.data_ptr(), b.data_ptr(), c.data_ptr(), numel, dtype_code
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_cs, out_cached)
+    ref3 = ((a.float() + b.float()) + c.float()).to(tdtype)
+    assert torch.equal(out_cs, ref3)
+
+    # Verify wait_add system-scope acquire + ld.relaxed.sys matches plain add.
+    out_wait = a.clone()
+    flag = torch.tensor([1], dtype=torch.int32, device=device)
+    k_cached.dma_wait_and_add(
+        out_wait.data_ptr(), b.data_ptr(), numel, dtype_code, flag.data_ptr(), 1
+    )
+    torch.cuda.synchronize(device)
+    ref2 = (a.float() + b.float()).to(tdtype)
+    assert torch.equal(out_wait, ref2)
