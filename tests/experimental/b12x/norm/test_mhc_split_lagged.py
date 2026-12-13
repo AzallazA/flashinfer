@@ -890,3 +890,47 @@ def test_readonly_fn_fused_m18_matches_reference_and_replays_graph(
         (pre_fused, post_fused, comb_fused), eager, strict=True
     ):
         assert torch.equal(actual, expected)
+
+
+def test_readonly_fn_wait_pdl_contract_cpu() -> None:
+    """Host-only contract check for wait_pdl plumbing on ReadOnlyFn kernels and cache key."""
+    import inspect
+
+    from b12x.norm.mhc import _split_lagged as sl
+
+    fused_default = sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20)
+    assert fused_default.use_pdl is True
+    assert fused_default.wait_pdl is True
+
+    fused_nowait = sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20, wait_pdl=False)
+    assert fused_nowait.use_pdl is True
+    assert fused_nowait.wait_pdl is False
+
+    partial_m8 = sl.ReadOnlyFnPartialM8(5120, wait_pdl=False)
+    assert partial_m8.use_pdl is True
+    assert partial_m8.wait_pdl is False
+
+    partial_wide = sl.ReadOnlyFnPartial(5120, wait_pdl=False)
+    assert partial_wide.use_pdl is True
+    assert partial_wide.wait_pdl is False
+
+    sig = inspect.signature(sl.compile_readonly_fn_sinkhorn)
+    assert "wait_pdl" in sig.parameters
+    assert sig.parameters["wait_pdl"].default is True
+
+    ctx_sig = inspect.signature(sl._readonly_fn_cache_context_key)
+    assert "wait_pdl" in ctx_sig.parameters
+    assert ctx_sig.parameters["wait_pdl"].default is True
+
+    for cls in (sl.ReadOnlyFnFusedM18, sl.ReadOnlyFnPartialM8, sl.ReadOnlyFnPartial):
+        src = inspect.getsource(cls.kernel)
+        # Both entry wait and exit launch_dependents must be gated on self.use_pdl and self.wait_pdl.
+        assert src.count("self.use_pdl and self.wait_pdl") == 2
+        assert "griddepcontrol_launch_dependents()" in src
+        # Non-wait_pdl path must bypass L1 via ld_global_cg_v4_u32 for res_ptr loads.
+        assert "ld_global_cg_v4_u32(" in src
+        assert "if cutlass.const_expr(self.wait_pdl):" in src
+        assert src.index("if cutlass.const_expr(self.wait_pdl):") < src.index(
+            "ld_global_cg_v4_u32("
+        )
+
