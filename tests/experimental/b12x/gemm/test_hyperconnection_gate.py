@@ -229,74 +229,295 @@ def test_compilation_does_not_copy_logit_workspace_capacity(implementation):
             assert "projection_gate" in kernels[0]
 
 
-def test_sm121_default_config_tunes_decode_and_prefill_and_preserves_sm120():
+@pytest.mark.parametrize(
+    ("query", "expected_cfg"),
+    [
+        # Decode M=1..2, rank 96..176 (M=1) / 128..176 (M=2), S>=2, S*H>=4096 -> SIMT r=2
+        (
+            gate.Query(max_rows=1, hidden_size=2560, streams=4, rank=96),
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=2,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        (
+            gate.Query(max_rows=1, hidden_size=4096, streams=4, rank=128),
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=2,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        (
+            gate.Query(max_rows=1, hidden_size=2048, streams=2, rank=128),
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=2,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        (
+            gate.Query(max_rows=2, hidden_size=4096, streams=4, rank=128),
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=2,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        (
+            gate.Query(max_rows=2, hidden_size=4096, streams=2, rank=128),
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=2,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        # Decode M=1..4, high-rank >= 192 -> SIMT r=4 (S>=4 S*H>=4096, or S=2 M<=2 S*H>=4096 / M<=4 S*H>=8192)
+        (
+            gate.Query(max_rows=1, hidden_size=2560, streams=4, rank=320),
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=4,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        (
+            gate.Query(max_rows=1, hidden_size=4096, streams=2, rank=256),
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=4,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        (
+            gate.Query(max_rows=2, hidden_size=2560, streams=8, rank=320),
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=4,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        (
+            gate.Query(max_rows=4, hidden_size=2560, streams=4, rank=192),
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=4,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        (
+            gate.Query(max_rows=4, hidden_size=4096, streams=2, rank=256),
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=4,
+                block_threads=128,
+                gate_block=256,
+            ),
+        ),
+        # Small-M low-rank multi-stream decode (M<=4, S>=4, H>=512, R<=64) -> fused 16x16x64 st=2
+        (
+            gate.Query(max_rows=1, hidden_size=512, streams=4, rank=32),
+            gate.Config(tile_m=16, tile_h=16, tile_k=64, num_stages=2),
+        ),
+        (
+            gate.Query(max_rows=1, hidden_size=4096, streams=4, rank=16),
+            gate.Config(tile_m=16, tile_h=16, tile_k=64, num_stages=2),
+        ),
+        (
+            gate.Query(max_rows=1, hidden_size=2560, streams=4, rank=64),
+            gate.Config(tile_m=16, tile_h=16, tile_k=64, num_stages=2),
+        ),
+        (
+            gate.Query(max_rows=1, hidden_size=2048, streams=8, rank=32),
+            gate.Config(tile_m=16, tile_h=16, tile_k=64, num_stages=2),
+        ),
+        (
+            gate.Query(max_rows=4, hidden_size=4096, streams=4, rank=32),
+            gate.Config(tile_m=16, tile_h=16, tile_k=64, num_stages=2),
+        ),
+        # M=8..64 wide high-rank (S>=4, S*H>=16384, R>=192, R%32==0) -> TC GEMV + gate mean
+        (
+            gate.Query(max_rows=8, hidden_size=4096, streams=4, rank=192),
+            gate.Config(implementation="tc", gate_block=256),
+        ),
+        (
+            gate.Query(max_rows=8, hidden_size=7168, streams=4, rank=256),
+            gate.Config(implementation="tc", gate_block=256),
+        ),
+        (
+            gate.Query(max_rows=16, hidden_size=2048, streams=8, rank=256),
+            gate.Config(implementation="tc", gate_block=256),
+        ),
+        (
+            gate.Query(max_rows=32, hidden_size=5120, streams=4, rank=256),
+            gate.Config(implementation="tc", gate_block=256),
+        ),
+        (
+            gate.Query(max_rows=64, hidden_size=4096, streams=4, rank=320),
+            gate.Config(implementation="tc", gate_block=256),
+        ),
+        # Large-M high-rank S<=2 prefill (M>=512, H>=1024, R>=256) -> fused 64x64x32 st=3
+        (
+            gate.Query(max_rows=512, hidden_size=4096, streams=1, rank=256),
+            gate.Config(tile_m=64, tile_h=64, tile_k=32, num_stages=3),
+        ),
+        (
+            gate.Query(max_rows=512, hidden_size=2048, streams=2, rank=256),
+            gate.Config(tile_m=64, tile_h=64, tile_k=32, num_stages=3),
+        ),
+        (
+            gate.Query(max_rows=1024, hidden_size=1024, streams=2, rank=256),
+            gate.Config(tile_m=64, tile_h=64, tile_k=32, num_stages=3),
+        ),
+        (
+            gate.Query(max_rows=1024, hidden_size=2560, streams=2, rank=320),
+            gate.Config(tile_m=64, tile_h=64, tile_k=32, num_stages=3),
+        ),
+        (
+            gate.Query(max_rows=2048, hidden_size=4096, streams=2, rank=256),
+            gate.Config(tile_m=64, tile_h=64, tile_k=32, num_stages=3),
+        ),
+        # Large-M high-rank S==4 prefill (M>=1024 or M>=512 & S*H>=16384) -> fused 64x32x32 st=3
+        (
+            gate.Query(max_rows=512, hidden_size=4096, streams=4, rank=256),
+            gate.Config(tile_m=64, tile_h=32, tile_k=32, num_stages=3),
+        ),
+        (
+            gate.Query(max_rows=1024, hidden_size=2560, streams=4, rank=256),
+            gate.Config(tile_m=64, tile_h=32, tile_k=32, num_stages=3),
+        ),
+        (
+            gate.Query(max_rows=2048, hidden_size=2560, streams=4, rank=320),
+            gate.Config(tile_m=64, tile_h=32, tile_k=32, num_stages=3),
+        ),
+        (
+            gate.Query(max_rows=1024, hidden_size=512, streams=2, rank=256),
+            gate.Config(tile_m=64, tile_h=32, tile_k=32, num_stages=3),
+        ),
+        # Large-M mid-rank prefill (M>=1024, S<=4, H>=2048, 128<=R<256) -> fused 32x64x32 st=2
+        (
+            gate.Query(max_rows=1024, hidden_size=2048, streams=4, rank=128),
+            gate.Config(tile_m=32, tile_h=64, tile_k=32, num_stages=2),
+        ),
+        (
+            gate.Query(max_rows=1024, hidden_size=2560, streams=4, rank=128),
+            gate.Config(tile_m=32, tile_h=64, tile_k=32, num_stages=2),
+        ),
+        (
+            gate.Query(max_rows=1024, hidden_size=4096, streams=4, rank=224),
+            gate.Config(tile_m=32, tile_h=64, tile_k=32, num_stages=2),
+        ),
+        (
+            gate.Query(max_rows=2048, hidden_size=4096, streams=4, rank=128),
+            gate.Config(tile_m=32, tile_h=64, tile_k=32, num_stages=2),
+        ),
+        # Unchanged boundaries retain fused 32x32x64 st=3
+        (gate.Query(max_rows=1, hidden_size=256, streams=4, rank=32), gate.Config()),
+        (gate.Query(max_rows=1, hidden_size=4096, streams=2, rank=64), gate.Config()),
+        (gate.Query(max_rows=1, hidden_size=512, streams=4, rank=320), gate.Config()),
+        (gate.Query(max_rows=4, hidden_size=2048, streams=2, rank=256), gate.Config()),
+        (gate.Query(max_rows=4, hidden_size=2560, streams=4, rank=128), gate.Config()),
+        (gate.Query(max_rows=8, hidden_size=2560, streams=4, rank=320), gate.Config()),
+        (gate.Query(max_rows=8, hidden_size=4096, streams=4, rank=208), gate.Config()),
+        (
+            gate.Query(max_rows=128, hidden_size=4096, streams=4, rank=256),
+            gate.Config(),
+        ),
+        (
+            gate.Query(max_rows=512, hidden_size=2560, streams=4, rank=320),
+            gate.Config(),
+        ),
+        (
+            gate.Query(max_rows=1024, hidden_size=2560, streams=8, rank=320),
+            gate.Config(),
+        ),
+        (
+            gate.Query(max_rows=1024, hidden_size=1024, streams=4, rank=128),
+            gate.Config(),
+        ),
+        (
+            gate.Query(max_rows=1024, hidden_size=4096, streams=4, rank=64),
+            gate.Config(),
+        ),
+    ],
+)
+def test_sm121_default_config_tunes_decode_and_prefill_and_preserves_non_sm121(
+    query, expected_cfg
+):
     from b12x.gemm.hyperconnection_gate._tuning import Config, TUNING
     from b12x.preparation import DeviceIdentity
 
     gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     rtx_5090 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
-    rtx_5080 = DeviceIdentity("nvidia", (12, 0), 84, "NVIDIA GeForce RTX 5080")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA SM103")
+    sm89 = DeviceIdentity("nvidia", (8, 9), 128, "NVIDIA SM89")
 
-    # Small-M high-rank decode on SM121 selects SIMT 4x128 + gate_block=256.
-    decode_queries = (
-        gate.Query(max_rows=1, hidden_size=2560, streams=4, rank=96),
-        gate.Query(max_rows=1, hidden_size=2560, streams=4, rank=320),
-        gate.Query(max_rows=4, hidden_size=2560, streams=4, rank=192),
-        gate.Query(max_rows=4, hidden_size=4096, streams=4, rank=320),
-        gate.Query(max_rows=2, hidden_size=2560, streams=8, rank=320),
-    )
-    expected_simt = Config(
-        implementation="simt", rows_per_tile=4, block_threads=128, gate_block=256
-    )
-    for q in decode_queries:
-        cfg = TUNING.default_config(q, gb10)
-        assert cfg == expected_simt
-        TUNING.validate_config(q, cfg, gb10)
-        assert cfg in {c for _, c in TUNING.choices(q, gb10)}
-        for other in (rtx_5090, rtx_5080, None):
-            assert TUNING.default_config(q, other) == Config()
+    cfg = TUNING.default_config(query, gb10)
+    assert cfg == expected_cfg
+    TUNING.validate_config(query, cfg, gb10)
+    plan = TUNING.eligible_plan(query, gb10)
+    choice_cfgs = {c for _, c in plan.candidates}
+    assert cfg in choice_cfgs
+    assert Config() in choice_cfgs
 
-    # Large-M high-rank prefill (streams <= 4) on SM121 selects fused 64x32x32 st=3.
-    prefill_queries = (
-        gate.Query(max_rows=1024, hidden_size=2560, streams=4, rank=256),
-        gate.Query(max_rows=2048, hidden_size=2560, streams=4, rank=320),
-        gate.Query(max_rows=4096, hidden_size=4096, streams=4, rank=320),
-        gate.Query(max_rows=1024, hidden_size=2560, streams=2, rank=320),
-    )
-    expected_prefill = Config(tile_m=64, tile_h=32, tile_k=32, num_stages=3)
-    for q in prefill_queries:
-        cfg = TUNING.default_config(q, gb10)
-        assert cfg == expected_prefill
-        TUNING.validate_config(q, cfg, gb10)
-        assert cfg in {c for _, c in TUNING.choices(q, gb10)}
-        for other in (rtx_5090, rtx_5080, None):
-            assert TUNING.default_config(q, other) == Config()
+    for other in (rtx_5090, None):
+        assert TUNING.default_config(query, other) == Config()
+    for non_fused in (sm103, sm89):
+        other_cfg = TUNING.default_config(query, non_fused)
+        assert other_cfg.implementation != "fused"
+        TUNING.validate_config(query, other_cfg, non_fused)
 
-    # Low-rank, mid-M, narrow-width, low-stream decode, and 8-stream prefill
-    # retain fused 32x32x64 st=3.
-    unchanged_queries = (
-        gate.Query(max_rows=1, hidden_size=2560, streams=4, rank=64),
-        gate.Query(max_rows=4, hidden_size=2560, streams=4, rank=128),
-        gate.Query(max_rows=1, hidden_size=512, streams=4, rank=320),
-        gate.Query(max_rows=4, hidden_size=512, streams=4, rank=320),
-        gate.Query(max_rows=1, hidden_size=2560, streams=2, rank=320),
-        gate.Query(max_rows=4, hidden_size=2560, streams=2, rank=320),
-        gate.Query(max_rows=8, hidden_size=2560, streams=4, rank=320),
-        gate.Query(max_rows=512, hidden_size=2560, streams=4, rank=320),
-        gate.Query(max_rows=1024, hidden_size=2560, streams=8, rank=320),
-        gate.Query(max_rows=1024, hidden_size=2560, streams=4, rank=128),
-    )
-    for q in unchanged_queries:
-        cfg = TUNING.default_config(q, gb10)
-        assert cfg == Config()
-        TUNING.validate_config(q, cfg, gb10)
+
+def test_sm121_hyperconnection_gate_tuning_fuzz_and_defensive_sm_count():
+    from b12x.gemm.hyperconnection_gate._tuning import Config, TUNING
+    from b12x.preparation import DeviceIdentity
+
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx_5090 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+    bad_sm = SimpleNamespace(compute_capability=(12, 1), sm_count=None)
+
+    for max_rows in (1, 2, 3, 4, 8, 16, 32, 64, 128, 512, 1024, 2048):
+        for hidden_size in (256, 512, 1024, 2048, 2560, 4096, 7168):
+            for streams in (1, 2, 4, 8):
+                for rank in (16, 32, 64, 96, 128, 176, 192, 208, 256, 320):
+                    q = gate.Query(
+                        max_rows=max_rows,
+                        hidden_size=hidden_size,
+                        streams=streams,
+                        rank=rank,
+                    )
+                    cfg = TUNING.default_config(q, gb10)
+                    TUNING.validate_config(q, cfg, gb10)
+                    assert cfg in {c for _, c in TUNING.choices(q, gb10)}
+                    assert TUNING.default_config(q, bad_sm) == Config()
+                    assert TUNING.default_config(q, rtx_5090) == Config()
+                    assert TUNING.default_config(q, None) == Config()
 
 
 @pytest.mark.parametrize(
-    ("rows", "expected_cfg"),
+    ("rows", "hidden", "streams", "rank", "expected_cfg", "legacy_cfg"),
     [
         (
             1,
+            4096,
+            4,
+            128,
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=2,
+                block_threads=128,
+                gate_block=256,
+            ),
             gate.Config(
                 implementation="simt",
                 rows_per_tile=4,
@@ -305,63 +526,170 @@ def test_sm121_default_config_tunes_decode_and_prefill_and_preserves_sm120():
             ),
         ),
         (
-            4,
+            1,
+            4096,
+            2,
+            256,
             gate.Config(
                 implementation="simt",
                 rows_per_tile=4,
                 block_threads=128,
                 gate_block=256,
             ),
+            gate.Config(),
+        ),
+        (
+            2,
+            4096,
+            4,
+            128,
+            gate.Config(
+                implementation="simt",
+                rows_per_tile=2,
+                block_threads=128,
+                gate_block=256,
+            ),
+            gate.Config(),
+        ),
+        (
+            1,
+            4096,
+            4,
+            32,
+            gate.Config(tile_m=16, tile_h=16, tile_k=64, num_stages=2),
+            gate.Config(),
+        ),
+        (
+            16,
+            4096,
+            4,
+            256,
+            gate.Config(implementation="tc", gate_block=256),
+            gate.Config(),
+        ),
+        (
+            512,
+            4096,
+            4,
+            256,
+            gate.Config(tile_m=64, tile_h=32, tile_k=32, num_stages=3),
+            gate.Config(),
         ),
         (
             1024,
+            4096,
+            2,
+            256,
+            gate.Config(tile_m=64, tile_h=64, tile_k=32, num_stages=3),
             gate.Config(tile_m=64, tile_h=32, tile_k=32, num_stages=3),
+        ),
+        (
+            1024,
+            4096,
+            4,
+            128,
+            gate.Config(tile_m=32, tile_h=64, tile_k=32, num_stages=2),
+            gate.Config(),
         ),
     ],
 )
-def test_sm121_promoted_defaults_match_reference(rows, expected_cfg):
+def test_sm121_promoted_defaults_match_reference_and_mutated_replay(
+    rows, hidden, streams, rank, expected_cfg, legacy_cfg
+):
     device = require_b12x()
-    streams, hidden, rank = 4, 2560, 320
-    torch.manual_seed(20261209 + rows)
+    is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+    torch.manual_seed(20261213 + rows + hidden + streams + rank)
     x = torch.randn((rows, rank), dtype=torch.bfloat16, device=device) * 0.125
     w = (
         torch.randn((streams * hidden, rank), dtype=torch.bfloat16, device=device)
         * 0.125
     )
     v = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device)
-    out = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
-    workspace = torch.empty(
-        (rows, streams * hidden), dtype=torch.bfloat16, device=device
+    x2 = torch.randn((rows, rank), dtype=torch.bfloat16, device=device) * 0.125
+    w2 = (
+        torch.randn((streams * hidden, rank), dtype=torch.bfloat16, device=device)
+        * 0.125
     )
-    query = gate.Query(
-        max_rows=rows, hidden_size=hidden, streams=streams, rank=rank
+    v2 = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device)
+    out = torch.full((rows, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    out_legacy = torch.full(
+        (rows, hidden), float("nan"), dtype=torch.bfloat16, device=device
     )
-    is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
-    plan = gate.plan(query, override=None if is_sm121 else expected_cfg)
+    workspace = torch.full(
+        (rows, streams * hidden), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    workspace_legacy = torch.full(
+        (rows, streams * hidden), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    query = gate.Query(max_rows=rows, hidden_size=hidden, streams=streams, rank=rank)
+    plan_default = gate.plan(query, override=None if is_sm121 else expected_cfg)
+    plan_legacy = gate.plan(query, override=legacy_cfg)
     with PreparationSession(
-        device=device, autotune=False, compile_workers=1
+        device=device, autotune=False, compile_workers=4
     ) as session:
         captured = {}
 
-        def prepare(state):
-            captured["run"] = lambda: state.run(x, w, v, out, workspace)
-            return PreparedCall(run=captured["run"])
+        def prep_def(state):
+            captured["def"] = lambda: state.run(x, w, v, out, workspace)
+            return PreparedCall(run=captured["def"])
 
-        with session.prepare((plan.request(name="hc_gate", prepare_call=prepare),)):
+        def prep_leg(state):
+            captured["leg"] = lambda: state.run(x, w, v, out_legacy, workspace_legacy)
+            return PreparedCall(run=captured["leg"])
+
+        with session.prepare(
+            (
+                plan_default.request(name="hc_def", prepare_call=prep_def),
+                plan_legacy.request(name="hc_leg", prepare_call=prep_leg),
+            )
+        ):
             if is_sm121:
-                assert plan.selection.config == expected_cfg
+                assert plan_default.selection.config == expected_cfg
+            assert plan_legacy.selection.config == legacy_cfg
             session.freeze()
-            graph = torch.cuda.CUDAGraph()
+            g_def = torch.cuda.CUDAGraph()
+            g_leg = torch.cuda.CUDAGraph()
             try:
-                with torch.cuda.graph(graph):
-                    captured["run"]()
-                graph.replay()
+                with torch.cuda.graph(g_def):
+                    captured["def"]()
+                with torch.cuda.graph(g_leg):
+                    captured["leg"]()
+
+                out.fill_(float("nan"))
+                out_legacy.fill_(float("nan"))
+                workspace.fill_(float("nan"))
+                workspace_legacy.fill_(float("nan"))
+                g_def.replay()
+                g_leg.replay()
                 torch.cuda.synchronize(device)
+                assert torch.isfinite(out).all()
+                torch.testing.assert_close(
+                    out,
+                    gate.reference(x, w, v, streams=streams),
+                    rtol=0.008,
+                    atol=0.002,
+                )
+                torch.testing.assert_close(out, out_legacy, rtol=0.008, atol=0.002)
+
+                # Mutate inputs in place and replay the frozen graphs.
+                x.copy_(x2)
+                w.copy_(w2)
+                v.copy_(v2)
+                out.fill_(float("nan"))
+                out_legacy.fill_(float("nan"))
+                workspace.fill_(float("nan"))
+                workspace_legacy.fill_(float("nan"))
+                g_def.replay()
+                g_leg.replay()
+                torch.cuda.synchronize(device)
+                assert torch.isfinite(out).all()
+                torch.testing.assert_close(
+                    out,
+                    gate.reference(x, w, v, streams=streams),
+                    rtol=0.008,
+                    atol=0.002,
+                )
+                torch.testing.assert_close(out, out_legacy, rtol=0.008, atol=0.002)
             finally:
-                graph.reset()
-    torch.testing.assert_close(
-        out,
-        gate.reference(x, w, v, streams=streams),
-        rtol=0.008,
-        atol=0.002,
-    )
+                g_def.reset()
+                g_leg.reset()

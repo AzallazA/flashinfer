@@ -135,19 +135,49 @@ def parameters(query, device):
     )
 
 
+def _device_sm_count(device) -> int | None:
+    sm_count = getattr(device, "sm_count", None)
+    if sm_count is None:
+        identity = getattr(device, "identity", None)
+        sm_count = getattr(identity, "sm_count", None)
+    if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
+        return None
+    return sm_count
+
+
 def default_config(query, device):
     if _fused_supported(device):
-        if getattr(device, "compute_capability", None) == (12, 1):
+        sm_count = _device_sm_count(device)
+        if (
+            getattr(device, "compute_capability", None) == (12, 1)
+            and sm_count is not None
+        ):
             out_features = query.streams * query.hidden_size
             # On SM121 (GB10), small-M high-rank decode wastes most of the fused
-            # tile_m=32 MMA tile; 4-row/CTA SIMT GEMV + gate mean reads the weight
-            # matrix with higher effective bandwidth while keeping logits in L2.
+            # tile_m=32 MMA tile; SIMT GEMV + gate mean reads the weight matrix
+            # with higher effective bandwidth while keeping logits in L2. For
+            # M <= 2 and 96..176 rank, 2-row/CTA doubles CTA parallelism across
+            # GB10's 48 SMs relative to 4-row/CTA.
             if (
-                query.streams >= 4
+                query.streams >= 2
                 and out_features >= 4096
                 and (
                     (query.max_rows == 1 and query.rank >= 96)
-                    or (query.max_rows <= 4 and query.rank >= 192)
+                    or (query.max_rows == 2 and query.rank >= 128)
+                )
+            ):
+                return Config(
+                    implementation="simt",
+                    rows_per_tile=2 if query.rank < 192 else 4,
+                    block_threads=128,
+                    gate_block=256,
+                )
+            if (
+                query.max_rows <= 4
+                and query.rank >= 192
+                and (
+                    (query.streams >= 4 and out_features >= 4096)
+                    or (query.streams == 2 and out_features >= 8192)
                 )
             ):
                 return Config(
@@ -156,11 +186,64 @@ def default_config(query, device):
                     block_threads=128,
                     gate_block=256,
                 )
+            # For small-M low-rank multi-stream decode (M <= 4, S >= 4, R <= 64),
+            # 16x16x64 2-stage fused tiles cut wasted M lanes and accumulator
+            # footprint while doubling hidden-dimension CTA parallelism.
+            if (
+                query.max_rows <= 4
+                and query.streams >= 4
+                and query.hidden_size >= 512
+                and query.rank <= 64
+            ):
+                return Config(tile_m=16, tile_h=16, tile_k=64, num_stages=2)
+            # For M=8..64 wide high-rank shapes (S >= 4, S*H >= 16384, R >= 192,
+            # R % 32 == 0), the separate BF16 TensorCore GEMV + gate mean path
+            # streams the >= 6 MiB weight matrix closer to LPDDR5X peak bandwidth
+            # than the fused Triton projection.
+            if (
+                8 <= query.max_rows <= 64
+                and query.streams >= 4
+                and out_features >= 16384
+                and query.rank >= 192
+                and query.rank % 32 == 0
+            ):
+                return Config(implementation="tc", gate_block=256)
+            # For large-M high-rank prefill with <= 2 streams, 64x64x32 fits the
+            # accumulator without spilling (64 * 64 * streams <= 8192) and halves
+            # redundant source loads across hidden tiles.
+            if (
+                query.max_rows >= 512
+                and query.streams <= 2
+                and query.hidden_size >= 1024
+                and query.rank >= 256
+            ):
+                return Config(tile_m=64, tile_h=64, tile_k=32, num_stages=3)
             # For large-M high-rank prefill with <= 4 streams, tile_m=64 doubles
             # weight reuse across rows while tile_k=32 keeps 3-stage SMEM compact
             # without spilling the accumulator (64 * 32 * streams <= 8192).
-            if query.max_rows >= 1024 and query.rank >= 256 and query.streams <= 4:
+            if (
+                query.streams <= 4
+                and query.rank >= 256
+                and (
+                    query.max_rows >= 1024
+                    or (
+                        query.streams == 4
+                        and query.max_rows >= 512
+                        and out_features >= 16384
+                    )
+                )
+            ):
                 return Config(tile_m=64, tile_h=32, tile_k=32, num_stages=3)
+            # For large-M mid-rank prefill (M >= 1024, 128 <= R < 256, S <= 4),
+            # 32x64x32 2-stage tiles halve hidden-tile count and source reloads
+            # while keeping SMEM compact (32 * 64 * streams <= 8192).
+            if (
+                query.max_rows >= 1024
+                and query.streams <= 4
+                and query.hidden_size >= 2048
+                and 128 <= query.rank < 256
+            ):
+                return Config(tile_m=32, tile_h=64, tile_k=32, num_stages=2)
         return Config()
     existing = GEMV_TUNING.default_config(projection_query(query), device)
     return Config(

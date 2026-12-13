@@ -67,23 +67,54 @@ class KdaPrefillConfig(PrefillConfig):
     """Launch configuration for lower-bounded KDA prefill."""
 
 
+_SM121_SMALL_STATE_BYTES_MAX = 1 << 20
+_SM121_SMALL_WINDOW_BYTES_BUDGET = 3 << 20
 _SM121_L2_STATE_BYTES_MAX = 4 << 20
 _SM121_LARGE_WINDOW_BYTES_BUDGET = 112 << 20
 
 
+def _device_sm_count(device) -> int | None:
+    sm_count = getattr(device, "sm_count", None)
+    if sm_count is None:
+        identity = getattr(device, "identity", None)
+        sm_count = getattr(identity, "sm_count", None)
+    if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
+        return None
+    return sm_count
+
+
 def _window_bytes_budget(query: KdaPrefillQuery, device) -> int:
-    if device is not None and device.compute_capability == (12, 1):
+    if getattr(device, "compute_capability", None) == (12, 1):
         # Each sequence head holds a 128x128 FP32 recurrent state (64 KiB).
-        # GB10 (SM121) has a 24 MiB L2 cache: when the recurrent state fits
-        # alongside two 9 MiB pipeline windows (state <= 4 MiB, i.e.,
-        # max_seqs * heads <= 64, total working set <= 22 MiB), the 9 MiB L2
-        # window budget wins under CUDAGraph replay for both single-sequence
-        # (H <= 64) and small multi-sequence (e.g. H=16 B=4, H=32 B=2) plans.
-        # Above 4 MiB of recurrent state (max_seqs * heads > 64), the state
-        # spills L2 across window boundaries; raising the window budget to
-        # 112 MiB (~224 MiB double-buffered scratch max) amortizes state DRAM
-        # traffic across 65-260 tiles on GB10's 273 GB/s LPDDR5X bus.
+        # GB10 (SM121, 48 SMs, 24 MiB L2) spans three window-budget regimes:
+        # 1. state <= 1 MiB (max_seqs * heads <= 16) with recurrence CTAs
+        #    (2 * max_seqs * heads) occupying at most two-thirds of the SMs and
+        #    a plan that already spans multiple windows under the 9 MiB budget:
+        #    a 3 MiB per-window budget (~6 MiB double-buffered ring) shrinks
+        #    pipeline fill/drain tails, overlaps prepare on the idle SMs, keeps
+        #    both ring slots plus active inputs and state L2-resident, and cuts
+        #    workspace scratch by ~3x without splitting single-window plans.
+        # 2. state <= 4 MiB (max_seqs * heads <= 64): two 9 MiB pipeline windows
+        #    fit alongside the recurrent state in L2 (total <= 22 MiB).
+        # 3. state > 4 MiB (max_seqs * heads > 64): recurrent state spills L2
+        #    across window boundaries; a 112 MiB window budget (~224 MiB
+        #    double-buffered scratch max) amortizes state DRAM traffic across
+        #    65-260 tiles on GB10's 273 GB/s LPDDR5X bus.
         state_bytes = query.max_seqs * query.heads * query.head_dim * query.head_dim * 4
+        sm_count = _device_sm_count(device)
+        if (
+            state_bytes <= _SM121_SMALL_STATE_BYTES_MAX
+            and sm_count is not None
+            and 2 * query.max_seqs * query.heads <= (sm_count * 2) // 3
+            and tiles_capacity(query.max_tokens, query.max_seqs)
+            > default_window_tiles(
+                query.heads,
+                query.max_tokens,
+                query.max_seqs,
+                window_bytes_budget=SM121_WINDOW_BYTES_BUDGET,
+            )
+        ):
+            return _SM121_SMALL_WINDOW_BYTES_BUDGET
         if state_bytes <= _SM121_L2_STATE_BYTES_MAX:
             return SM121_WINDOW_BYTES_BUDGET
         return _SM121_LARGE_WINDOW_BYTES_BUDGET
@@ -91,11 +122,12 @@ def _window_bytes_budget(query: KdaPrefillQuery, device) -> int:
 
 
 def _default_stages(query: KdaPrefillQuery, device) -> int:
+    sm_count = _device_sm_count(device)
     if (
-        device is not None
-        and device.compute_capability == (12, 1)
+        getattr(device, "compute_capability", None) == (12, 1)
+        and sm_count is not None
         and query.max_seqs == 1
-        and query.heads >= device.sm_count
+        and query.heads >= sm_count
     ):
         # KDA keeps a dedicated value staging buffer (reuse_value_buffer=False),
         # so stages=3 uses ~50.5 KiB SMEM (1 CTA/SM) while stages=2 uses ~34.3 KiB
@@ -179,7 +211,7 @@ def _tuning_parameters(query: KdaPrefillQuery, device):
             window_bytes_budget=_window_bytes_budget(query, device),
         ),
     }
-    if device is not None and device.compute_capability == (12, 1):
+    if getattr(device, "compute_capability", None) == (12, 1):
         windows |= {
             default_window_tiles(
                 query.heads,
