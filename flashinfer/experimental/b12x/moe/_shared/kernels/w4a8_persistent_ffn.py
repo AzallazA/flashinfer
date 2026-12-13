@@ -6518,18 +6518,7 @@ class W4A8PersistentFFNMegakernel:
             )
             total_pn = Int32(PUSH_V2_CHUNKS) * pn_tiles
             tid_pn = read_tid_x_barrier()
-            cute.arch.sync_threads()
-            if tid_pn == Int32(0):
-                pn_t0 = total_pn
-                if ld_relaxed_gpu_u32(
-                    ws_base + Int64(self._ws_off_pn_cursor)
-                ) < total_pn.to(Uint32):
-                    pn_t0 = atom_add_acq_rel_gpu_i32(
-                        ws_base + Int64(self._ws_off_pn_cursor), Int32(1)
-                    )
-                st_shared_i32(smem_task0, pn_t0)
-            cute.arch.sync_threads()
-            pn_idx = ld_shared_i32(smem_task0)
+            pn_idx = self._claim_pn_task(tid_pn, ws_base, smem_task0, total_pn)
             if pn_idx < total_pn:
                 if tid_pn == Int32(0):
                     spin_wait_ge_u32(
@@ -6566,18 +6555,30 @@ class W4A8PersistentFFNMegakernel:
                     if total_pn <= Int32(self.grid_ctas):
                         pn_idx = total_pn
                     else:
-                        cute.arch.sync_threads()
-                        if tid_pn == Int32(0):
-                            pn_next = total_pn
-                            if ld_relaxed_gpu_u32(
-                                ws_base + Int64(self._ws_off_pn_cursor)
-                            ) < total_pn.to(Uint32):
-                                pn_next = atom_add_acq_rel_gpu_i32(
-                                    ws_base + Int64(self._ws_off_pn_cursor), Int32(1)
-                                )
-                            st_shared_i32(smem_task0, pn_next)
-                        cute.arch.sync_threads()
-                        pn_idx = ld_shared_i32(smem_task0)
+                        pn_idx = self._claim_pn_task(
+                            tid_pn, ws_base, smem_task0, total_pn
+                        )
+
+    @cute.jit
+    def _claim_pn_task(
+        self,
+        tid_pn: Int32,
+        ws_base: Int64,
+        smem_task0: Int32,
+        total_pn: Int32,
+    ) -> Int32:
+        cute.arch.sync_threads()
+        if tid_pn == Int32(0):
+            pn_next = total_pn
+            if ld_relaxed_gpu_u32(
+                ws_base + Int64(self._ws_off_pn_cursor)
+            ) < total_pn.to(Uint32):
+                pn_next = atom_add_acq_rel_gpu_i32(
+                    ws_base + Int64(self._ws_off_pn_cursor), Int32(1)
+                )
+            st_shared_i32(smem_task0, pn_next)
+        cute.arch.sync_threads()
+        return ld_shared_i32(smem_task0)
 
     @cute.jit
     def _final_cta_reset(
@@ -6597,9 +6598,8 @@ class W4A8PersistentFFNMegakernel:
         # =====================================================================
         cute.arch.sync_threads()
         if tid == Int32(0):
-            # Fence all CTA output stores (combined_out, pm_next_*, resid1, y_norm)
-            # to GPU scope BEFORE cta_done_count elects the final CTA.
-            cute.arch.fence_acq_rel_gpu()
+            # atom.acq_rel.gpu releases all CTA output stores prior to sync_threads()
+            # at GPU scope as cta_done_count elects the final CTA.
             prev_cta = atom_add_acq_rel_gpu_i32(
                 ws_base + Int64(self._ws_off_cta_done_count), Int32(1)
             )
@@ -6608,7 +6608,7 @@ class W4A8PersistentFFNMegakernel:
                 Int32(1) if prev_cta == Int32(self.grid_ctas - 1) else Int32(0),
             )
         cute.arch.sync_threads()
-        # Every CTA has completed and fenced all output stores; fire PDL BEFORE
+        # Every CTA has completed and released all output stores; fire PDL BEFORE
         # the final CTA's internal workspace reset so the dependent grid's
         # prologue overlaps workspace counter/table zeroing. Non-last CTAs exit
         # immediately.
