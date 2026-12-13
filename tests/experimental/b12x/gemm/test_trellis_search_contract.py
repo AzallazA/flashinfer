@@ -207,8 +207,9 @@ SM103_DEVICE = DeviceIdentity("nvidia", (10, 3), 148, "SM103")
         (128, 24576, (64, 64, 256)),
         (1, 36864, (16, 64, 256)),
         (128, 36864, (64, 64, 256)),
-        # max_rows > 128 or multi-wave narrow N -> generic heuristic fallback.
-        (129, 1024, (64, 64, 256)),
+        # Narrow prefill (max_rows > 128 with M64 tasks < 48) fills one SM121 wave;
+        # already-saturated or non-overflowing prefill falls through to generic geometry.
+        (129, 1024, (64, 128, 64)),
         (129, 18432, (64, 64, 256)),
         (256, 4096, (48, 64, 128)),
         (512, 4096, (64, 64, 256)),
@@ -265,3 +266,263 @@ def test_non_sm121_defaults_preserved(non_sm121, out_features, rows):
     default = TUNING.default_config(q, non_sm121)
     assert (default.block_rows, default.tile_k, default.tile_n) == (64, 64, 256)
     assert TUNING.candidate_contract_version == 5
+
+
+SM89_DEVICE = DeviceIdentity("nvidia", (8, 9), 128, "SM89")
+
+
+@pytest.mark.parametrize(
+    ("max_rows", "in_features", "out_features", "bits", "expected"),
+    [
+        # Narrow prefill single-wave SM121 fill (base M64 tasks < 48).
+        (129, 4096, 128, 4, (16, 128, 64)),
+        (192, 5120, 128, 4, (16, 128, 64)),
+        (512, 5120, 128, 4, (32, 128, 64)),
+        (2048, 4096, 128, 4, (48, 128, 128)),
+        (129, 4096, 256, 4, (16, 128, 64)),
+        (192, 5120, 256, 4, (16, 128, 64)),
+        (256, 5120, 256, 4, (32, 128, 64)),
+        (512, 5120, 256, 4, (48, 128, 64)),
+        (1024, 5120, 256, 4, (48, 128, 128)),
+        (2048, 4096, 256, 4, (48, 64, 256)),
+        (129, 4096, 512, 4, (32, 128, 64)),
+        (192, 5120, 512, 4, (32, 128, 64)),
+        (256, 5120, 512, 4, (48, 128, 64)),
+        (512, 5120, 512, 4, (48, 128, 128)),
+        (1024, 5120, 512, 4, (48, 64, 256)),
+        (256, 5120, 640, 4, (64, 128, 64)),
+        (512, 5120, 640, 4, (64, 64, 128)),
+        (192, 5120, 1024, 4, (64, 128, 64)),
+        (256, 5120, 1024, 4, (48, 128, 128)),
+        (512, 5120, 1024, 4, (48, 64, 256)),
+        (192, 5120, 1408, 4, (48, 128, 128)),
+        (256, 5120, 1408, 4, (64, 64, 128)),
+        (160, 5120, 1536, 4, (48, 128, 128)),
+        (192, 5120, 1536, 4, (48, 128, 128)),
+        (192, 5120, 1536, 6, (48, 64, 128)),
+        (256, 5120, 1536, 3, (64, 128, 128)),
+        (256, 5120, 1536, 4, (64, 64, 128)),
+        (256, 5120, 1536, 6, (64, 64, 128)),
+        (384, 5120, 1536, 4, (48, 64, 256)),
+        (192, 4096, 2048, 3, (64, 128, 128)),
+        (192, 4096, 2048, 4, (64, 64, 128)),
+        (192, 4096, 2048, 6, (64, 64, 128)),
+        (160, 4096, 2560, 4, (48, 64, 256)),
+        (256, 4096, 2560, 4, (64, 64, 256)),
+        (160, 4096, 3072, 4, (48, 64, 256)),
+        (192, 4096, 3072, 4, (48, 64, 256)),
+        (256, 4096, 3072, 4, (64, 64, 256)),
+        # Multi-wave mid-batch N <= 12288 (N % 256 == 0).
+        (65, 4096, 8448, 4, (48, 64, 128)),
+        (96, 4096, 8448, 4, (48, 64, 128)),
+        (128, 4096, 8448, 4, (64, 64, 128)),
+        (65, 4096, 9216, 4, (48, 64, 128)),
+        (96, 4096, 9216, 4, (48, 64, 128)),
+        (96, 4096, 9216, 6, (48, 64, 128)),
+        (128, 4096, 9216, 4, (64, 64, 128)),
+        (128, 4096, 9216, 6, (64, 64, 128)),
+        (96, 4096, 9472, 4, (48, 64, 256)),
+        (128, 4096, 9472, 4, (64, 64, 256)),
+        (96, 5120, 10240, 4, (48, 64, 256)),
+        (128, 5120, 10240, 4, (64, 64, 256)),
+        (96, 4096, 12288, 4, (48, 64, 256)),
+        (128, 4096, 12288, 4, (64, 64, 256)),
+        # 2-CTA/SM shared-memory boundary at 97..128 rows, N <= 8192 (bits <= 5 vs bits == 6).
+        (128, 7168, 7168, 4, (48, 64, 128)),
+        (128, 7168, 7168, 5, (48, 64, 128)),
+        (128, 7168, 7168, 6, (64, 64, 128)),
+        (128, 4096, 8192, 4, (48, 64, 128)),
+        (128, 4096, 8192, 6, (64, 64, 128)),
+        # Multi-wave non-256-multiple N (N % 256 == 128, N <= 12288).
+        (1, 4096, 6272, 4, (16, 64, 128)),
+        (16, 4096, 6272, 4, (16, 64, 128)),
+        (32, 4096, 6272, 4, (32, 64, 128)),
+        (48, 4096, 6272, 4, (48, 64, 128)),
+        (64, 4096, 6272, 4, (64, 128, 64)),
+        (96, 4096, 6272, 4, (48, 64, 128)),
+        (128, 4096, 6272, 4, (48, 64, 128)),
+        (128, 4096, 6272, 6, (64, 64, 128)),
+        (16, 4096, 7296, 4, (16, 64, 128)),
+        (64, 4096, 7296, 4, (64, 128, 64)),
+        (128, 4096, 7296, 4, (48, 64, 128)),
+        (16, 4096, 8320, 4, (16, 64, 128)),
+        (64, 4096, 8320, 4, (64, 128, 64)),
+        (96, 4096, 8320, 4, (48, 64, 128)),
+        (128, 4096, 8320, 4, (64, 64, 128)),
+        (64, 4096, 9344, 4, (64, 64, 128)),
+        (96, 5120, 3200, 4, (48, 64, 128)),
+        (128, 5120, 3200, 4, (48, 64, 128)),
+        (96, 4096, 3968, 4, (48, 64, 128)),
+        (128, 4096, 3968, 4, (48, 64, 128)),
+        (128, 4096, 3968, 6, (64, 64, 128)),
+        (128, 4096, 5248, 4, (48, 64, 128)),
+        (128, 4096, 5248, 6, (64, 64, 128)),
+        (96, 4096, 10368, 4, (48, 64, 128)),
+        (128, 4096, 10368, 4, (64, 64, 128)),
+        # 3-wave spill overflow guard vs preserved 3-wave M48/N256 cases.
+        (256, 4096, 6400, 4, (64, 64, 256)),
+        (256, 4096, 6912, 4, (64, 64, 256)),
+        (256, 7168, 7168, 4, (64, 64, 256)),
+        (256, 7168, 7168, 6, (64, 64, 256)),
+        (512, 4096, 3584, 4, (64, 64, 256)),
+        (192, 4096, 9472, 4, (64, 64, 256)),
+        (129, 4096, 9472, 4, (48, 64, 256)),
+        (160, 4096, 9216, 4, (48, 64, 256)),
+        (192, 4096, 9216, 4, (48, 64, 256)),
+        (320, 5120, 5120, 4, (48, 64, 256)),
+        (384, 4096, 4608, 4, (48, 64, 256)),
+        (448, 4096, 3584, 4, (48, 64, 256)),
+    ],
+)
+def test_sm121_prefill_and_midbatch_defaults(
+    max_rows, in_features, out_features, bits, expected
+):
+    q = query(
+        max_rows=max_rows,
+        in_features=in_features,
+        out_features=out_features,
+        bits=bits,
+    )
+    default = TUNING.default_config(q, SM121_DEVICE)
+    assert (default.block_rows, default.tile_k, default.tile_n) == expected
+    TUNING.validate_config(q, default, SM121_DEVICE)
+    for effort in ("off", "default", "audit"):
+        active = replace(q, autotune_effort=effort)
+        plan = TUNING.eligible_plan(active, SM121_DEVICE)
+        configs = {cfg for _, cfg in plan.candidates}
+        assert default in configs
+        if effort == "off":
+            assert configs == {default}
+
+
+@pytest.mark.parametrize(
+    ("layout", "max_rows", "in_features", "out_features", "expected"),
+    [
+        ("p24_n", 160, 3584, 256, (16, 64, 256)),
+        ("p24_n", 256, 3584, 256, (16, 64, 256)),
+        ("p24_n", 512, 3584, 256, (16, 64, 256)),
+        ("p24_n", 1024, 3584, 256, (32, 64, 256)),
+        ("p33_n", 256, 3584, 256, (16, 64, 256)),
+        ("p24_k", 192, 256, 1536, (48, 128, 128)),
+        ("p24_k", 256, 256, 1536, (64, 64, 128)),
+        ("p33_k", 192, 256, 1536, (48, 128, 128)),
+    ],
+)
+def test_sm121_paired_layout_prefill_defaults(
+    layout, max_rows, in_features, out_features, expected
+):
+    q = query(
+        layout,
+        max_rows=max_rows,
+        in_features=in_features,
+        out_features=out_features,
+        bits=3,
+    )
+    default = TUNING.default_config(q, SM121_DEVICE)
+    assert (default.block_rows, default.tile_k, default.tile_n) == expected
+    TUNING.validate_config(q, default, SM121_DEVICE)
+    if layout.endswith("_n"):
+        assert default.tile_n == 256
+
+
+@pytest.mark.parametrize("bad_sm_count", (None, 0, -1, True))
+def test_sm121_defensive_sm_count_guard(bad_sm_count):
+    from b12x.gemm.trellis_linear._tuning import _sm121_wave_filling_default
+
+    q = query(max_rows=192, in_features=5120, out_features=1536, bits=4)
+    bad_device = SimpleNamespace(compute_capability=(12, 1), sm_count=bad_sm_count)
+    assert _sm121_wave_filling_default(q, bad_device) is None
+
+
+@pytest.mark.parametrize(
+    "non_sm121", (DEVICE, SM120_84_DEVICE, SM103_DEVICE, SM89_DEVICE)
+)
+@pytest.mark.parametrize(
+    ("max_rows", "in_features", "out_features", "bits", "expected"),
+    [
+        (192, 5120, 256, 4, (64, 64, 256)),
+        (192, 5120, 1536, 4, (64, 64, 256)),
+        (256, 7168, 7168, 4, (64, 64, 256)),
+        (96, 4096, 9216, 4, (64, 64, 256)),
+        (128, 4096, 9216, 4, (64, 64, 256)),
+        (16, 4096, 6272, 4, (64, 64, 128)),
+        (96, 4096, 3968, 4, (64, 64, 128)),
+        (128, 4096, 3968, 4, (64, 64, 128)),
+    ],
+)
+def test_non_sm121_prefill_and_midbatch_defaults_unchanged(
+    non_sm121, max_rows, in_features, out_features, bits, expected
+):
+    q = query(
+        max_rows=max_rows,
+        in_features=in_features,
+        out_features=out_features,
+        bits=bits,
+    )
+    default = TUNING.default_config(q, non_sm121)
+    assert (default.block_rows, default.tile_k, default.tile_n) == expected
+
+
+def test_sm121_and_non_sm121_fuzz_sweep_validity_and_reachability():
+    from b12x.moe._shared.kernels.w4a16.kernel.execution import (
+        _trellis256_dense_launch_geometry,
+    )
+
+    shapes = [
+        (1, 4096, 256),
+        (16, 4096, 6272),
+        (48, 4096, 7296),
+        (64, 4096, 8320),
+        (65, 4096, 9216),
+        (96, 4096, 3968),
+        (96, 4096, 9216),
+        (96, 5120, 10240),
+        (128, 4096, 3968),
+        (128, 4096, 7168),
+        (128, 4096, 9216),
+        (128, 4096, 12288),
+        (128, 7168, 18432),
+        (129, 4096, 256),
+        (160, 5120, 1536),
+        (192, 5120, 1536),
+        (192, 4096, 9472),
+        (256, 7168, 7168),
+        (256, 4096, 3968),
+        (512, 5120, 512),
+        (512, 4096, 3584),
+        (1024, 5120, 256),
+        (2048, 5120, 5120),
+    ]
+    for max_rows, in_features, out_features in shapes:
+        for bits, codebook in ((2, "mcg"), (3, "lut_e4m3"), (4, "mcg"), (6, "mcg")):
+            for dtype in ("float16", "bfloat16"):
+                q = query(
+                    max_rows=max_rows,
+                    in_features=in_features,
+                    out_features=out_features,
+                    bits=bits,
+                    codebook=codebook,
+                    input_dtype=dtype,
+                    compute_dtype=dtype,
+                    output_dtype=dtype,
+                )
+                sm121_default = TUNING.default_config(q, SM121_DEVICE)
+                TUNING.validate_config(q, sm121_default, SM121_DEVICE)
+                off_plan = TUNING.eligible_plan(
+                    replace(q, autotune_effort="off"), SM121_DEVICE
+                )
+                assert {cfg for _, cfg in off_plan.candidates} == {sm121_default}
+                default_plan = TUNING.eligible_plan(
+                    replace(q, autotune_effort="default"), SM121_DEVICE
+                )
+                assert sm121_default in {cfg for _, cfg in default_plan.candidates}
+                for non_sm121 in (DEVICE, SM103_DEVICE, SM89_DEVICE):
+                    br, (tk, tn) = _trellis256_dense_launch_geometry(
+                        size_m=max_rows,
+                        size_k=in_features,
+                        size_n=out_features,
+                        sms=non_sm121.sm_count,
+                    )
+                    assert TUNING.default_config(q, non_sm121) == TrellisConfig(
+                        backend="cutedsl", block_rows=br, tile_k=tk, tile_n=tn
+                    )

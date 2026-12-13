@@ -735,3 +735,309 @@ def test_sm121_wave_filling_defaults_match_baseline_and_graph_replay(
             torch.testing.assert_close(captured, baseline, rtol=1e-2, atol=1e-2)
         finally:
             graph.reset()
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
+@pytest.mark.parametrize(
+    ("bits", "m", "in_features", "out_features", "legacy_tile", "expected_tile"),
+    [
+        # Narrow prefill single-wave fill across bitrates (including K128/N128 and b6 fallback).
+        (4, 192, 512, 256, (64, 64, 256), (16, 128, 64)),
+        (4, 192, 512, 1536, (64, 64, 256), (48, 128, 128)),
+        (3, 256, 512, 1536, (64, 64, 256), (64, 128, 128)),
+        (6, 192, 512, 1536, (64, 64, 256), (48, 64, 128)),
+        # Mid-batch N <= 12288 gap (N % 256 == 0) and b6 1-CTA/SM guard.
+        (4, 96, 512, 9216, (64, 64, 256), (48, 64, 128)),
+        (4, 128, 512, 9216, (64, 64, 256), (64, 64, 128)),
+        (6, 128, 512, 7168, (48, 64, 128), (64, 64, 128)),
+        # Non-256-multiple N (N % 256 == 128) decode and mid-batch fill.
+        (4, 16, 512, 6272, (64, 64, 128), (16, 64, 128)),
+        (4, 64, 512, 6272, (64, 64, 128), (64, 128, 64)),
+        (4, 128, 512, 3968, (64, 64, 128), (48, 64, 128)),
+        # 3-wave spill overflow guard (M64/N256 vs legacy M48/N256).
+        (4, 256, 512, 7168, (48, 64, 256), (64, 64, 256)),
+    ],
+)
+def test_sm121_prefill_and_midbatch_defaults_match_legacy_and_graph_replay(
+    bits: int,
+    m: int,
+    in_features: int,
+    out_features: int,
+    legacy_tile: tuple[int, int, int],
+    expected_tile: tuple[int, int, int],
+) -> None:
+    """Verify live SM121 prefill/mid-batch defaults under NaN-poisoned capture and live input mutation."""
+    from b12x.gemm.trellis_linear._tuning import TUNING, TrellisConfig
+    from b12x.preparation import DeviceIdentity
+
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("SM121 default-path verification requires an SM121 GPU")
+
+    torch.manual_seed(0x82E11 + bits * 1000 + m + out_features)
+    device = torch.device("cuda", torch.cuda.current_device())
+    trellis = torch.randint(
+        -32768,
+        32767,
+        (in_features // 16, out_features // 16, 16 * bits),
+        dtype=torch.int16,
+        device=device,
+    )
+    suh = torch.ones((in_features,), dtype=torch.float16, device=device)
+    svh = torch.ones((out_features,), dtype=torch.float16, device=device)
+    weight = trellis_linear.prepare_weight(
+        trellis,
+        suh,
+        svh,
+        codebook="mcg",
+        params_dtype=torch.float16,
+    )
+    x = (torch.randn((m, in_features), device=device) * 1.0e-2).to(torch.float16)
+    x_mutated = (torch.randn((m, in_features), device=device) * 1.0e-2).to(
+        torch.float16
+    )
+
+    def identity_hadamard(
+        source: torch.Tensor,
+        destination: torch.Tensor,
+        _left_scale,
+        _right_scale,
+        _scale: float,
+    ) -> None:
+        destination.copy_(source)
+
+    output = torch.empty((m, out_features), dtype=torch.float16, device=device)
+    gemm_output = torch.empty_like(output)
+    rotated_f16 = torch.empty_like(x)
+    c_tmp = torch.empty((1 << 23,), dtype=torch.float32, device=device)
+    kwargs = {
+        "output": output,
+        "gemm_output": gemm_output,
+        "rotated_f16": rotated_f16,
+    }
+    query = trellis_linear.query_from_weight(
+        weight,
+        max_rows=m,
+        input_dtype=torch.float16,
+        output_mode="provided",
+        c_tmp_mode="provided",
+        hadamard_128=identity_hadamard,
+        rotated_f16_provided=True,
+        gemm_output_provided=True,
+    )
+    props = torch.cuda.get_device_properties(device)
+    sm121_id = DeviceIdentity("nvidia", (12, 1), props.multi_processor_count, "SM121")
+    selected_default = TUNING.default_config(query, sm121_id)
+    assert (
+        selected_default.block_rows,
+        selected_default.tile_k,
+        selected_default.tile_n,
+    ) == expected_tile
+
+    legacy_cfg = TrellisConfig(
+        backend="cutedsl",
+        block_rows=legacy_tile[0],
+        tile_k=legacy_tile[1],
+        tile_n=legacy_tile[2],
+    )
+    legacy_plan = trellis_linear.plan(
+        query,
+        weight=weight,
+        c_tmp=c_tmp,
+        hadamard_128=identity_hadamard,
+        override=legacy_cfg,
+    )
+    legacy_req = legacy_plan.request(
+        name="trellis_legacy",
+        prepare_call=lambda state: PreparedCall(run=lambda: state.run(x, **kwargs)),
+    )
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        sess.prepare((legacy_req,))
+        assert legacy_plan.selection.config == legacy_cfg
+        output.fill_(float("nan"))
+        c_tmp.fill_(float("nan"))
+        legacy_first = trellis_linear.run(x, plan=legacy_plan, **kwargs).clone()
+        output.fill_(float("nan"))
+        c_tmp.fill_(float("nan"))
+        legacy_second = trellis_linear.run(
+            x_mutated, plan=legacy_plan, **kwargs
+        ).clone()
+        torch.cuda.synchronize(device)
+
+    default_plan = trellis_linear.plan(
+        query,
+        weight=weight,
+        c_tmp=c_tmp,
+        hadamard_128=identity_hadamard,
+    )
+    default_req = default_plan.request(
+        name="trellis_default",
+        prepare_call=lambda state: PreparedCall(run=lambda: state.run(x, **kwargs)),
+    )
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        sess.prepare((default_req,))
+        assert default_plan.selection.config == selected_default
+        output.fill_(float("nan"))
+        c_tmp.fill_(float("nan"))
+        eager = trellis_linear.run(x, plan=default_plan, **kwargs).clone()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with sess.capture(), torch.cuda.graph(graph):
+                captured = trellis_linear.run(x, plan=default_plan, **kwargs)
+            output.fill_(float("nan"))
+            c_tmp.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(captured).all()
+            assert torch.equal(captured, eager)
+            torch.testing.assert_close(captured, legacy_first, rtol=1e-2, atol=1e-2)
+
+            # Mutate input in place and replay the frozen graph to verify live execution.
+            x.copy_(x_mutated)
+            output.fill_(float("nan"))
+            c_tmp.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(captured).all()
+            assert not torch.equal(captured, eager)
+            torch.testing.assert_close(captured, legacy_second, rtol=1e-2, atol=1e-2)
+        finally:
+            graph.reset()
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
+def test_sm121_p24_n_prefill_default_matches_legacy_and_graph_replay() -> None:
+    """Verify paired p24_n prefill default on SM121 matches M64/K64/N256 under frozen capture."""
+    from b12x.gemm.trellis_linear._tuning import TUNING, TrellisConfig
+    from b12x.preparation import DeviceIdentity
+
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("SM121 default-path verification requires an SM121 GPU")
+
+    m, in_features, out_features = 256, 512, 256
+    torch.manual_seed(0x92E11)
+    device = torch.device("cuda", torch.cuda.current_device())
+    payload = torch.randint(
+        -32768,
+        32767,
+        (in_features * out_features * 3 // 16,),
+        dtype=torch.int16,
+        device=device,
+    )
+    suh = torch.ones((in_features,), dtype=torch.float16, device=device)
+    svh = torch.ones((out_features,), dtype=torch.float16, device=device)
+    weight = trellis_linear.prepare_pair_weight(
+        payload,
+        suh,
+        svh,
+        pair_kind="P24",
+        rate_axis="n",
+        codebook="mcg",
+        params_dtype=torch.float16,
+    )
+    x = (torch.randn((m, in_features), device=device) * 1.0e-2).to(torch.float16)
+    x_mutated = (torch.randn((m, in_features), device=device) * 1.0e-2).to(
+        torch.float16
+    )
+
+    def identity_hadamard(
+        source: torch.Tensor,
+        destination: torch.Tensor,
+        _left_scale,
+        _right_scale,
+        _scale: float,
+    ) -> None:
+        destination.copy_(source)
+
+    output = torch.empty((m, out_features), dtype=torch.float16, device=device)
+    gemm_output = torch.empty_like(output)
+    rotated_f16 = torch.empty_like(x)
+    c_tmp = torch.empty((1 << 22,), dtype=torch.float32, device=device)
+    kwargs = {
+        "output": output,
+        "gemm_output": gemm_output,
+        "rotated_f16": rotated_f16,
+    }
+    query = trellis_linear.query_from_weight(
+        weight,
+        max_rows=m,
+        input_dtype=torch.float16,
+        output_mode="provided",
+        c_tmp_mode="provided",
+        hadamard_128=identity_hadamard,
+        rotated_f16_provided=True,
+        gemm_output_provided=True,
+    )
+    props = torch.cuda.get_device_properties(device)
+    sm121_id = DeviceIdentity("nvidia", (12, 1), props.multi_processor_count, "SM121")
+    selected_default = TUNING.default_config(query, sm121_id)
+    assert (
+        selected_default.block_rows,
+        selected_default.tile_k,
+        selected_default.tile_n,
+    ) == (16, 64, 256)
+
+    legacy_cfg = TrellisConfig(backend="cutedsl", block_rows=64, tile_k=64, tile_n=256)
+    legacy_plan = trellis_linear.plan(
+        query,
+        weight=weight,
+        c_tmp=c_tmp,
+        hadamard_128=identity_hadamard,
+        override=legacy_cfg,
+    )
+    legacy_req = legacy_plan.request(
+        name="p24_n_legacy",
+        prepare_call=lambda state: PreparedCall(run=lambda: state.run(x, **kwargs)),
+    )
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        sess.prepare((legacy_req,))
+        assert legacy_plan.selection.config == legacy_cfg
+        output.fill_(float("nan"))
+        c_tmp.fill_(float("nan"))
+        legacy_first = trellis_linear.run(x, plan=legacy_plan, **kwargs).clone()
+        output.fill_(float("nan"))
+        c_tmp.fill_(float("nan"))
+        legacy_second = trellis_linear.run(
+            x_mutated, plan=legacy_plan, **kwargs
+        ).clone()
+        torch.cuda.synchronize(device)
+
+    default_plan = trellis_linear.plan(
+        query,
+        weight=weight,
+        c_tmp=c_tmp,
+        hadamard_128=identity_hadamard,
+    )
+    default_req = default_plan.request(
+        name="p24_n_default",
+        prepare_call=lambda state: PreparedCall(run=lambda: state.run(x, **kwargs)),
+    )
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        sess.prepare((default_req,))
+        assert default_plan.selection.config == selected_default
+        output.fill_(float("nan"))
+        c_tmp.fill_(float("nan"))
+        eager = trellis_linear.run(x, plan=default_plan, **kwargs).clone()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with sess.capture(), torch.cuda.graph(graph):
+                captured = trellis_linear.run(x, plan=default_plan, **kwargs)
+            output.fill_(float("nan"))
+            c_tmp.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(captured).all()
+            assert torch.equal(captured, eager)
+            torch.testing.assert_close(captured, legacy_first, rtol=1e-2, atol=1e-2)
+
+            x.copy_(x_mutated)
+            output.fill_(float("nan"))
+            c_tmp.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(captured).all()
+            assert not torch.equal(captured, eager)
+            torch.testing.assert_close(captured, legacy_second, rtol=1e-2, atol=1e-2)
+        finally:
+            graph.reset()
