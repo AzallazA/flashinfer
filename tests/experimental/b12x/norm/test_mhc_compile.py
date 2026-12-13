@@ -427,6 +427,8 @@ def test_bound_mxfp8_op_gpu_parity_and_cuda_graph(
 
         residual.normal_()
         x.normal_()
+        for t in watched:
+            t.zero_()
         _impl._b12x_mhc_pre_impl(
             *pre_args,
             **options,
