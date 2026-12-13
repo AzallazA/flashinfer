@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import math
 
 from b12x.preparation._efficiency import (
     capture_autotune_effort,
@@ -106,6 +107,7 @@ _SM121_L2_OVERFLOW_BYTES = 16 * 1024 * 1024
 _SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES = 20 * 1024 * 1024
 _SM121_L2_SMALL_GRID_OVERFLOW_BYTES = 8 * 1024 * 1024
 _SM121_L2_SPLIT_BYTES = 12 * 1024 * 1024
+_SM121_L2_VERIFY_UNALIGNED_SPLIT_BYTES = 6 * 1024 * 1024
 _SM121_L2_EXTEND_SPLIT_BYTES = 9 * 1024 * 1024
 _SM121_L2_SMALL_GRID_SPLIT_BYTES = 3 * 1024 * 1024
 _SM121_L2_MEDIUM_GRID_BOOST_CAP = 12
@@ -113,6 +115,24 @@ _SM121_L2_TARGET_WAVES = 8
 _SM121_L2_EXTEND_BATCH_MAX_Q_PER_REQ = 64
 _SM121_L2_SCRATCH_CAP_BYTES = 512 * 1024 * 1024
 _SM121_MAX_L2_SPLITS = 24
+_SM121_WAVE_ALIGN_MIN_REQ_KV_BYTES = 1 * 1024 * 1024
+_SM121_WAVE_ALIGN_DEEP_REQ_KV_BYTES = 2 * 1024 * 1024
+_SM121_WAVE_ALIGN_MAX_FACTOR = 6
+
+
+def _sm121_wave_align_factor(
+    independent_tiles: int,
+    sm_count: int,
+    req_kv_bytes: int,
+) -> int:
+    """Return SM wave-alignment split factor when eligible, else 1."""
+    wave_align = sm_count // math.gcd(independent_tiles, sm_count)
+    if (
+        2 <= wave_align <= _SM121_WAVE_ALIGN_MAX_FACTOR
+        and req_kv_bytes >= _SM121_WAVE_ALIGN_MIN_REQ_KV_BYTES
+    ):
+        return wave_align
+    return 1
 
 
 def _sm121_l2_min_splits(
@@ -121,7 +141,7 @@ def _sm121_l2_min_splits(
     max_attended_tokens: int,
     device: DeviceIdentity | None,
 ) -> int:
-    """Keep each split-K wave resident in SM121 L2 across query and head tiles.
+    """Keep each split-K wave resident in SM121 L2 and wave-aligned on 48 SMs.
 
     The dense MLA forward grid launches `(query_tiles, head_tiles, splits)`, so
     all query and head tiles of a split iterate over the active KV slice before
@@ -135,19 +155,37 @@ def _sm121_l2_min_splits(
       within its own waves and targets <= 12 MiB per split.
     - For `decode` and `verify`, grids whose `independent_tiles` divides or is
       a multiple of `sm_count` align cleanly with SM waves and split above
-      20 MiB at <= 12 MiB per split. Unaligned grids overlap adjacent splits
-      across wave boundaries; splitting above 16 MiB (with a merge-cost guard
-      on borderline 16-20 MiB shapes), targeting <= 3 MiB per split on grids
-      smaller than `2 * sm_count` (capped at 12 splits above `sm_count`), and
-      holding at least `8 * sm_count // independent_tiles` splits above 8 MiB
-      eliminates cross-wave L2 eviction and wave-tail stalls.
+      20 MiB at <= 12 MiB per split.
+    - For unaligned `decode` and `verify` grids:
+      - Above 16 MiB active KV (with a merge-cost guard on borderline 16-20 MiB
+        shapes), `verify` with `independent_tiles <= 3 * sm_count` targets
+        <= 6 MiB per split so two overlapping splits stay within 24 MiB L2,
+        while `decode` and larger grids target <= 12 MiB per split (or <= 3 MiB
+        below `2 * sm_count`, capped at 12 above `sm_count`) with an
+        `8 * sm_count // independent_tiles` wave floor.
+      - At or below 16 MiB active KV, single-request `verify` with
+        `query_tile >= 4` (FP8 `Q >= 3`) aligns to
+        `sm_count // gcd(independent_tiles, sm_count)` once per-request KV
+        reaches 1 MiB without forcing deep small-grid split counts, preserving
+        full L2-overflow splitting above 16 MiB. Remaining unaligned grids with
+        `2 <= wave_align <= 6` and per-request KV >= 1 MiB align to
+        `wave_align` (or `2 * wave_align` at per-request KV >= 2 MiB for
+        `independent_tiles <= 3 * sm_count`; larger grids require
+        `bytes_per_split * wave_align <= active_kv_bytes`), combined with the
+        `8 * sm_count // independent_tiles` floor above 8 MiB when
+        `independent_tiles < 2 * sm_count`.
 
     Default partial-output scratch is capped at 512 MiB, and caller budgets and
     cache chunk counts always clamp the returned split count.
     """
-    if getattr(device, "compute_capability", None) != (12, 1) or device.sm_count <= 0:
+    sm_count = getattr(device, "sm_count", 0)
+    if (
+        getattr(device, "compute_capability", None) != (12, 1)
+        or not isinstance(sm_count, int)
+        or isinstance(sm_count, bool)
+        or sm_count <= 0
+    ):
         return 1
-    sm_count = device.sm_count
     kv_elem_bytes = 1 if query.kv_dtype == "float8_e4m3fn" else 2
     query_tile = _query_tile(query)
     query_tiles = (max(query.query_rows, 1) + query_tile - 1) // query_tile
@@ -156,6 +194,8 @@ def _sm121_l2_min_splits(
     pool_tokens = query.num_cache_pages * query.page_size
     effective_kv_tokens = min(query.max_batch * max_attended_tokens, pool_tokens)
     active_kv_bytes = effective_kv_tokens * query.physical_record_width * kv_elem_bytes
+    req_kv_tokens = min(max_attended_tokens, pool_tokens)
+    req_kv_bytes = req_kv_tokens * query.physical_record_width * kv_elem_bytes
     partial_elem_bytes = 4 if query.partial_dtype == "float32" else 2
     bytes_per_split = max(
         1,
@@ -178,8 +218,6 @@ def _sm121_l2_min_splits(
                 active_kv_bytes + _SM121_L2_EXTEND_SPLIT_BYTES - 1
             ) // _SM121_L2_EXTEND_SPLIT_BYTES
         elif query_tile <= 2 or avg_q_per_req <= _SM121_L2_EXTEND_BATCH_MAX_Q_PER_REQ:
-            req_kv_tokens = min(max_attended_tokens, pool_tokens)
-            req_kv_bytes = req_kv_tokens * query.physical_record_width * kv_elem_bytes
             if req_kv_bytes <= _SM121_L2_OVERFLOW_BYTES:
                 return 1
             l2_splits = (
@@ -210,9 +248,12 @@ def _sm121_l2_min_splits(
                 and bytes_per_split * 8 > active_kv_bytes * 3
             ):
                 return 1
-            base_l2_splits = (
-                active_kv_bytes + _SM121_L2_SPLIT_BYTES - 1
-            ) // _SM121_L2_SPLIT_BYTES
+            split_bytes = (
+                _SM121_L2_VERIFY_UNALIGNED_SPLIT_BYTES
+                if query.mode == "verify" and independent_tiles <= 3 * sm_count
+                else _SM121_L2_SPLIT_BYTES
+            )
+            base_l2_splits = (active_kv_bytes + split_bytes - 1) // split_bytes
             if independent_tiles < sm_count:
                 l2_splits = (
                     active_kv_bytes + _SM121_L2_SMALL_GRID_SPLIT_BYTES - 1
@@ -229,13 +270,35 @@ def _sm121_l2_min_splits(
                 l2_splits = base_l2_splits
             wave_floor = (_SM121_L2_TARGET_WAVES * sm_count) // independent_tiles
             l2_splits = max(l2_splits, wave_floor)
-        elif (
-            active_kv_bytes > _SM121_L2_SMALL_GRID_OVERFLOW_BYTES
-            and independent_tiles < 2 * sm_count
-        ):
-            l2_splits = (_SM121_L2_TARGET_WAVES * sm_count) // independent_tiles
         else:
-            return 1
+            wave_align = _sm121_wave_align_factor(
+                independent_tiles, sm_count, req_kv_bytes
+            )
+            if query.max_batch < 2 and query_tile >= 4:
+                if wave_align <= 1:
+                    return 1
+                l2_splits = wave_align
+            else:
+                l2_splits = 1
+                if (
+                    active_kv_bytes > _SM121_L2_SMALL_GRID_OVERFLOW_BYTES
+                    and independent_tiles < 2 * sm_count
+                ):
+                    l2_splits = (_SM121_L2_TARGET_WAVES * sm_count) // independent_tiles
+                if wave_align > 1:
+                    if independent_tiles <= 3 * sm_count:
+                        align_splits = (
+                            2 * wave_align
+                            if req_kv_bytes >= _SM121_WAVE_ALIGN_DEEP_REQ_KV_BYTES
+                            else wave_align
+                        )
+                    elif bytes_per_split * wave_align <= active_kv_bytes:
+                        align_splits = wave_align
+                    else:
+                        align_splits = 1
+                    l2_splits = max(l2_splits, align_splits)
+                if l2_splits <= 1:
+                    return 1
 
     scratch_limited = max(1, _SM121_L2_SCRATCH_CAP_BYTES // bytes_per_split)
     max_attended_chunks = max(1, (max_attended_tokens + 63) // 64)
