@@ -344,6 +344,23 @@ def _tc_gemv_default_config(query, device=None):
         and 2 in splits
         and active_k >= 2048
         and n_blocks >= 64
+        # On SM121 small-N/moderate-K decode (M <= 16), split_k=1 avoids the
+        # split-K reduction launch and either retains warps=8 (K=2048,
+        # N <= 2048) or preserves even 256-bit paired v8 weight loads across
+        # 4 warps (K in {2560, 3584}, N <= 3072, where split_k=2 leaves an odd
+        # chunks_per_warp v4 tail).
+        and not (
+            query.num_tokens <= 16
+            and (
+                (active_k == 2048 and query.out_features <= 2048)
+                or (
+                    2560 <= active_k <= 3584
+                    and active_k % 512 == 0
+                    and active_k % 1024 != 0
+                    and query.out_features <= 3072
+                )
+            )
+        )
         and (
             query.num_tokens <= 16
             or (query.num_tokens <= 24 and query.out_features > 2560)
@@ -384,7 +401,25 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
     k = query.padded_in_features
     m = query.num_tokens
     sm121 = device is not None and device.compute_capability == (12, 1)
-    if sm121 and n >= 24576 and k % 256 == 0 and m <= 16:
+    # On SM121, K-warp split tiles (tile_n in (16, 32)) require
+    # K % (256 * split_k * mma_warps) == 0 to keep chunk_k=256 weight loads;
+    # non-1024-multiple K values drop to chunk_k=128 or 64. The N-warp split
+    # tile_n=64 kernel checks only K % (256 * split_k) == 0 and preserves
+    # chunk_k=256 across 1024 <= N <= 65536 (512 <= K <= 7680, M <= 16).
+    # Short K=1024 wide projections (3072 <= N <= 16384, M <= 8) also favor
+    # tile_n=64 to amortize activation reads and CTA launch overhead.
+    sm121_n64 = False
+    if sm121 and 1024 <= n <= 65536 and 512 <= k <= 7680 and k % 256 == 0 and m <= 16:
+        sk64 = nvfp4_a16_tc_gemv_splits(query, 64)[0]
+        if (
+            k % 1024 != 0
+            and k % (256 * sk64) == 0
+            and ((sk64 == 1 and n >= 3072) or k >= 1536)
+        ) or (k == 1024 and 3072 <= n <= 16384 and m <= 8):
+            sm121_n64 = True
+    if sm121_n64:
+        n_per_cta = 64
+    elif sm121 and n >= 24576 and k % 256 == 0 and m <= 16:
         n_per_cta = 32
     elif (
         (m >= 9 and n >= 1024)
@@ -423,6 +458,28 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
             and (m <= 12 or k >= 4096)
         ):
             warps = 8
+        elif (
+            sm121
+            and n_per_cta == 16
+            and m <= 16
+            and n <= 2048
+            and 1280 <= k <= 3584
+            and chunks_per_split > 8
+        ):
+            from ._nvfp4_tc_gemv import (
+                effective_nvfp4_tc_gemv_chunk_k,
+                effective_nvfp4_tc_gemv_warps,
+            )
+
+            # When tile_n=16 falls to chunk_k=64 under 4 warps, requesting 8
+            # warps activates 5-7 K-warps per CTA without shrinking chunk_k.
+            if (
+                effective_nvfp4_tc_gemv_chunk_k(k, sk, 4, 16, max_rows=m) == 64
+                and effective_nvfp4_tc_gemv_warps(k, sk, 8, 16, max_rows=m) > 4
+            ):
+                warps = 8
+            else:
+                warps = 2 if chunks_per_split <= 4 else 4
         else:
             warps = 2 if chunks_per_split <= 4 else 4
     return BlockscaledConfig(
