@@ -87,9 +87,9 @@ def test_sm121_wide_lm_head_defaults_and_boundaries():
         {"max_rows": 16},
         {"max_rows": 257},
         {"max_rows": 512},
-        {"out_features": 16384},
+        {"out_features": 512},
         {"in_features": 512},
-        {"in_features": 1088},  # K % 128 != 0
+        {"in_features": 1088},  # K % 128 != 0 with weight >= 32 MiB
         {"bias_dtype": "bfloat16"},
     ):
         q = _lm_query(**overrides)

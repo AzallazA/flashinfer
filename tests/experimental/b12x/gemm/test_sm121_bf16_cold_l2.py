@@ -150,21 +150,22 @@ def test_sm121_unmeasured_bands_remain_unchanged() -> None:
 
 
 @pytest.mark.parametrize(
-    "n,k,rows",
+    "n,k,rows,expected_cfg",
     [
-        (1024, 4096, 12),
-        (1024, 4096, 16),
-        (2048, 4096, 16),
-        (4096, 1536, 12),
-        (4096, 4096, 16),
+        (1024, 4096, 12, GemvConfig(backend="tc", split_k=1)),
+        (1024, 4096, 16, GemvConfig(backend="tc", split_k=1)),
+        (2048, 4096, 16, GemvConfig(backend="tc", split_k=2)),
+        (4096, 1536, 12, GemvConfig(backend="tc", split_k=2)),
+        (4096, 4096, 16, GemvConfig(backend="tc", split_k=2)),
+        (4096, 7168, 16, GemvConfig(backend="torch")),
     ],
 )
-def test_sm121_m9_to_m16_wide_n_unprunes_and_defaults_to_torch(
-    n: int, k: int, rows: int
+def test_sm121_m9_to_m16_wide_n_unprunes_torch_and_selects_tc_or_torch(
+    n: int, k: int, rows: int, expected_cfg: GemvConfig
 ) -> None:
     q = _q(max_rows=rows, in_features=k, out_features=n)
     cfg = _assert_default_valid_and_reachable(q, SM121)
-    assert cfg == GemvConfig(backend="torch")
+    assert cfg == expected_cfg
     choices = {c for _, c in TUNING.choices(q, SM121)}
     assert GemvConfig(backend="torch") in choices
     assert any(c.backend == "tc" for c in choices)
@@ -196,7 +197,7 @@ def test_sm121_m9_to_m16_keeps_small_or_fp32_on_tc() -> None:
     [
         (4, 16384, 512, GemvConfig(backend="simt", rows_per_tile=8, block_threads=128)),
         (8, 4096, 1536, GemvConfig(backend="simt", rows_per_tile=8, block_threads=256)),
-        (16, 4096, 4096, GemvConfig(backend="torch")),
+        (16, 4096, 4096, GemvConfig(backend="tc", split_k=2)),
     ],
 )
 def test_sm121_cold_l2_defaults_frozen_cuda_graph_parity(

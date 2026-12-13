@@ -222,8 +222,8 @@ def _weight_bytes(query) -> int:
 
 
 def _sm121_medium_m_torch_preferred(query, sm121: bool, weight_bytes: int) -> bool:
-    """On SM121, wide-N (1024..4096, >=8 MiB) M=9..16 BF16 projections stream
-    faster through cuBLAS than TC-GEMV in cold DRAM."""
+    """Keep cuBLAS reachable on SM121 for wide-N (1024..4096, >=8 MiB) M=9..16
+    BF16 projections, and default K>5120 shapes to cuBLAS."""
     return (
         sm121
         and _torch_eligible(query)
@@ -231,6 +231,84 @@ def _sm121_medium_m_torch_preferred(query, sm121: bool, weight_bytes: int) -> bo
         and 9 <= query.max_rows <= 16
         and 1024 <= query.out_features <= 4096
         and weight_bytes >= (8 << 20)
+    )
+
+
+def _sm121_medium_m_wide_tc_split2(query, sm121: bool) -> bool:
+    """On SM121, 2-CTA DSMEM split-K TC-GEMV beats cuBLAS and split_k=1 across
+    M=9..16, N=2048..8192, K=1024..5120 (K % 128 == 0) in cold DRAM."""
+    return (
+        sm121
+        and _tc_eligible(query)
+        and 9 <= query.max_rows <= 16
+        and 2048 <= query.out_features <= 8192
+        and 1024 <= query.in_features <= 5120
+        and query.in_features % 128 == 0
+    )
+
+
+def _sm121_dense_prefill_default(
+    query, sm121: bool, weight_bytes: int
+) -> GemvConfig | None:
+    """On SM121 (48 SMs, 24 MiB L2, LPDDR5X), DRAM-bound M=17..256 BF16
+    projections beat cuBLAS through Bf16PrefillKernel:
+    - weight_bytes >= 32 MiB (N >= 4096, K >= 1024, K % 128 == 0, M=17..256):
+      explicit tk=128 TMA tiles enable evict-first weight streaming.
+    - 8 MiB <= weight_bytes < 32 MiB (1024 <= N <= 8192, K >= 1024, M=17..192):
+      default prefill_tile=None enables evict-first streaming below the 32 MiB
+      explicit-tile threshold."""
+    if not (sm121 and _prefill_eligible(query) and query.in_features >= 1024):
+        return None
+    if (
+        weight_bytes >= (32 << 20)
+        and query.out_features >= 4096
+        and 17 <= query.max_rows <= 256
+        and query.in_features % 128 == 0
+    ):
+        opt_tile = (
+            (48, 64, 128, 3, 2)
+            if query.max_rows <= 48
+            else (
+                (64, 64, 128, 4, 2) if query.max_rows <= 128 else (128, 64, 128, 4, 2)
+            )
+        )
+        return GemvConfig(backend="prefill", prefill_tile=opt_tile)
+    if (
+        (8 << 20) <= weight_bytes < (32 << 20)
+        and 1024 <= query.out_features <= 8192
+        and 17 <= query.max_rows <= 192
+    ):
+        return GemvConfig(backend="prefill", prefill_tile=None)
+    return None
+
+
+def _sm121_mixed_vector_default(
+    query, sm121: bool, weight_bytes: int
+) -> GemvConfig | None:
+    """On SM121, BF16-source x FP32-weight projections vectorize 128-bit weight
+    and 64-bit source loads through MixedVectorGemvKernel when K % 8 == 0.
+    Weights above 16 MiB keep rows_per_tile=8 to avoid extra L2-cold passes."""
+    if not (
+        sm121
+        and query.source_dtype == "bfloat16"
+        and query.weight_dtype == "float32"
+        and query.source_contiguous
+        and query.source_aligned
+        and query.weight_contiguous
+        and query.weight_aligned
+        and query.in_features % 8 == 0
+        and (
+            query.in_features >= 1024
+            or (query.max_rows >= 2 and query.in_features >= 512)
+        )
+    ):
+        return None
+    if weight_bytes > (16 << 20):
+        return GemvConfig(backend="mixed_vector", rows_per_tile=8, block_threads=256)
+    return GemvConfig(
+        backend="mixed_vector",
+        rows_per_tile=4,
+        block_threads=256 if query.max_rows <= 4 else 128,
     )
 
 
@@ -281,6 +359,19 @@ def default_config(query, device):
         )
         or small_n_no_torch
     )
+    mixed_vector_cfg = _sm121_mixed_vector_default(query, sm121, weight_bytes)
+    if mixed_vector_cfg is not None:
+        return mixed_vector_cfg
+    if _sm121_medium_m_wide_tc_split2(query, sm121):
+        return GemvConfig(backend="tc", split_k=2)
+    if (
+        sm121
+        and _tc_eligible(query)
+        and 9 <= query.max_rows <= 16
+        and 1024 <= query.out_features < 2048
+        and 1024 <= query.in_features <= 5120
+    ):
+        return GemvConfig(backend="tc", split_k=1)
     if tc_excludes_torch:
         n_blocks = (query.out_features + 15) // 16
         tc_splits = _tc_split_k_candidates(query, device)
@@ -365,25 +456,9 @@ def default_config(query, device):
             )
             return GemvConfig(backend="prefill", prefill_tile=opt_tile)
         return GemvConfig(backend="prefill", prefill_tile=None)
-    # On SM121 (48 SMs, 24 MiB L2, LPDDR5x), wide LM heads up to M=256 remain
-    # DRAM-bandwidth-bound and benefit from Bf16PrefillKernel tk=128 TMA with
-    # evict-first weight streaming while keeping backend="torch" unpruned.
-    if (
-        sm121
-        and _prefill_eligible(query)
-        and query.out_features >= 32768
-        and 17 <= query.max_rows <= 256
-        and query.in_features >= 1024
-        and query.in_features % 128 == 0
-    ):
-        opt_tile = (
-            (48, 64, 128, 3, 2)
-            if query.max_rows <= 48
-            else (
-                (64, 64, 128, 4, 2) if query.max_rows <= 128 else (128, 64, 128, 4, 2)
-            )
-        )
-        return GemvConfig(backend="prefill", prefill_tile=opt_tile)
+    sm121_prefill_cfg = _sm121_dense_prefill_default(query, sm121, weight_bytes)
+    if sm121_prefill_cfg is not None:
+        return sm121_prefill_cfg
     # On SM121 (48 SMs), single-launch TC-GEMV beats 2-kernel cuBLASLt on
     # narrow router-width projections (32..256 outputs, M=17..48) while keeping
     # backend="torch" unpruned in TUNING.choices.
@@ -433,7 +508,7 @@ def default_config(query, device):
         and query.weight_aligned
         and (
             query.out_features <= 16
-            or (17 <= query.out_features <= 128 and query.max_rows <= 2)
+            or (17 <= query.out_features <= 128 and query.max_rows <= 3)
         )
     ):
         rows_per_tile = 1
@@ -483,6 +558,14 @@ def _tc_split_k_candidates(query, device=None):
                 continue
             if chunks % sk == 0 and min_ctas <= n_blocks * sk <= max_ctas:
                 cands.append(sk)
+    if (
+        _sm121_medium_m_wide_tc_split2(
+            query, _device_compute_capability(device) == (12, 1)
+        )
+        and chunks % 2 == 0
+        and 2 not in cands
+    ):
+        cands.append(2)
     if not cands:
         cands.append(1)
     return tuple(cands)
@@ -630,9 +713,10 @@ def _parameters(query, device):
         and query.out_features <= 64
         and any(sk > 1 for sk in tc_splits)
     )
+    sm121_wide_tc_split2 = _sm121_medium_m_wide_tc_split2(query, sm121)
     prefill_large = (
         query.max_rows >= 17
-        and query.out_features >= 8192
+        and query.out_features >= (1024 if sm121 else 8192)
         and query.in_features >= 1024
     )
     prefill_tiles = (
@@ -657,9 +741,16 @@ def _parameters(query, device):
                     or (
                         prefill_large
                         and (
-                            choice["prefill_tile"] is not None
-                            if query.in_features % 128 == 0
-                            else choice["prefill_tile"] is None
+                            (
+                                choice["prefill_tile"] is not None
+                                or weight_bytes < (32 << 20)
+                            )
+                            if (sm121 and query.in_features % 128 == 0)
+                            else (
+                                choice["prefill_tile"] is not None
+                                if query.in_features % 128 == 0
+                                else choice["prefill_tile"] is None
+                            )
                         )
                     )
                 )
@@ -683,6 +774,7 @@ def _parameters(query, device):
                     choice["backend"] == "tc"
                     and n_blocks >= 96
                     and choice["split_k"] > 1
+                    and not (sm121_wide_tc_split2 and choice["split_k"] == 2)
                 )
                 and not (
                     choice["backend"] == "tc"
@@ -694,6 +786,7 @@ def _parameters(query, device):
                     choice["backend"] == "tc"
                     and sparse_wave2_max_ctas > 0
                     and sm_count < n_blocks * choice["split_k"] < sparse_wave2_max_ctas
+                    and not (sm121_wide_tc_split2 and choice["split_k"] == 2)
                 )
             ),
         ),
@@ -731,7 +824,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=35,
+    candidate_contract_version=36,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

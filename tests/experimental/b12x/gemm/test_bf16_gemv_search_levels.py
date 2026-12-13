@@ -579,16 +579,46 @@ def test_low_sm_and_none_default_membership_across_tc_pruned_regime():
                         tc_splits = _tc_split_k_candidates(q, device)
                         assert default == GemvConfig(backend="tc", split_k=tc_splits[0])
                 elif rows > 8 and _torch_eligible(q):
+                    is_sm121 = _device_compute_capability(device) == (12, 1)
                     sm121_narrow_router = (
-                        _device_compute_capability(device) == (12, 1)
+                        is_sm121
                         and _tc_eligible(q)
                         and 32 <= n <= 256
                         and k >= 2048
                         and (n >= 128 or k >= 4096)
                         and 17 <= rows <= 48
                     )
-                    if sm121_narrow_router:
+                    sm121_wide_m9_16_tc = (
+                        is_sm121
+                        and _tc_eligible(q)
+                        and 9 <= rows <= 16
+                        and 1024 <= n <= 8192
+                        and 1024 <= k <= 5120
+                        and (n < 2048 or k % 128 == 0)
+                    )
+                    sm121_dense_prefill = (
+                        is_sm121
+                        and k >= 1024
+                        and k % 64 == 0
+                        and (
+                            (
+                                _weight_bytes(q) >= (32 << 20)
+                                and n >= 4096
+                                and 17 <= rows <= 256
+                                and k % 128 == 0
+                            )
+                            or (
+                                (8 << 20) <= _weight_bytes(q) < (32 << 20)
+                                and 1024 <= n <= 8192
+                                and 17 <= rows <= 192
+                            )
+                        )
+                    )
+                    if sm121_narrow_router or sm121_wide_m9_16_tc:
                         assert default.backend == "tc"
+                        assert GemvConfig(backend="torch") in selected
+                    elif sm121_dense_prefill:
+                        assert default.backend == "prefill"
                         assert GemvConfig(backend="torch") in selected
                     else:
                         assert default == GemvConfig(backend="torch")
@@ -666,14 +696,31 @@ def test_low_sm_and_none_default_membership_fp32_output_and_unaligned_output():
                             _device_compute_capability(device) == (12, 1),
                             _weight_bytes(q),
                         )
+                        is_sm121 = _device_compute_capability(device) == (12, 1)
+                        sm121_wide_split2 = (
+                            is_sm121
+                            and 2048 <= n <= 8192
+                            and 1024 <= k <= 5120
+                            and k % 128 == 0
+                        )
                         if sm121_torch:
-                            assert default == GemvConfig(backend="torch")
                             assert GemvConfig(backend="torch") in selected
+                            if sm121_wide_split2:
+                                assert default == GemvConfig(backend="tc", split_k=2)
+                            elif 1024 <= n < 2048 and 1024 <= k <= 5120:
+                                assert default == GemvConfig(backend="tc", split_k=1)
+                            else:
+                                assert default == GemvConfig(backend="torch")
                         else:
                             assert default.backend == "tc"
+                            expected_sk = (
+                                2
+                                if sm121_wide_split2
+                                else _tc_split_k_candidates(q, device)[0]
+                            )
                             assert default == GemvConfig(
                                 backend="tc",
-                                split_k=_tc_split_k_candidates(q, device)[0],
+                                split_k=expected_sk,
                             )
                             assert GemvConfig(backend="torch") not in selected
                         assert default in selected
@@ -892,7 +939,10 @@ def test_biased_tc_default_membership_across_devices():
                         if rows <= 16 and not sm121_torch:
                             assert GemvConfig(backend="torch") not in selected
                         if 9 <= rows <= 16:
-                            assert default.backend == ("torch" if sm121_torch else "tc")
+                            if sm121_torch and k > 5120:
+                                assert default.backend == "torch"
+                            else:
+                                assert default.backend == "tc"
 
 
 def test_small_k16_default_membership_across_devices():
@@ -1254,8 +1304,17 @@ def test_multi_device_default_membership_across_l2_and_n_blocks_guards(
     assert selected <= audit_selected
 
     n_blocks = (n + 15) // 16
+    sm121_wide_split2 = (
+        _device_compute_capability(device) == (12, 1)
+        and _tc_eligible(q)
+        and 9 <= rows <= 16
+        and 2048 <= n <= 8192
+        and 1024 <= k <= 5120
+        and k % 128 == 0
+    )
     if n_blocks >= 96:
-        assert all(c.split_k == 1 for c in selected if c.backend == "tc")
+        allowed_splits = {1, 2} if sm121_wide_split2 else {1}
+        assert all(c.split_k in allowed_splits for c in selected if c.backend == "tc")
     sm_count = _device_sm_count(device)
     sm121 = _device_compute_capability(device) == (12, 1)
     weight_bytes = _weight_bytes(q)
