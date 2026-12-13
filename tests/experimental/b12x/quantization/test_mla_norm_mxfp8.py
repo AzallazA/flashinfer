@@ -534,7 +534,7 @@ def test_fused_mla_norm_mxfp8_prepared_1280_512_gpu_parity(
     from b12x.quantization import mxfp8
     from b12x.quantization.mla_norm_mxfp8 import _preparation
 
-    device = torch.device("cuda")
+    device = torch.device("cuda", torch.cuda.current_device())
     ordinal = device.index or 0
     q = replace(
         query(rows=rows),
@@ -550,10 +550,23 @@ def test_fused_mla_norm_mxfp8_prepared_1280_512_gpu_parity(
 
     gen = torch.Generator(device=device).manual_seed(4760 + rows + kv_rope_dim)
     projected = torch.randn(
-        (rows, 1792), generator=gen, device=device, dtype=torch.bfloat16
+        (rows, q.query_features + q.kv_features),
+        generator=gen,
+        device=device,
+        dtype=torch.bfloat16,
     )
-    qw = torch.randn((1280,), generator=gen, device=device, dtype=torch.bfloat16)
-    kw = torch.randn((512,), generator=gen, device=device, dtype=torch.bfloat16)
+    qw = torch.randn(
+        (q.query_features,),
+        generator=gen,
+        device=device,
+        dtype=getattr(torch, q.query_weight_dtype),
+    )
+    kw = torch.randn(
+        (q.kv_features,),
+        generator=gen,
+        device=device,
+        dtype=getattr(torch, q.kv_weight_dtype),
+    )
     cos = sin = None
     if kv_rope_dim > 0:
         ang = torch.randn(
