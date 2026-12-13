@@ -733,6 +733,10 @@ def _w4a8_repacked_and_materialized(query: MoeDecodeQuery) -> tuple[bool, bool]:
     )
     if not repacked:
         return False, False
+    if query.output_layout == "routes" or query.split_fc1_scales:
+        # Route outputs and split FC1 gains require the monolithic dynamic
+        # backend (runtime forces materialize_intermediate=False).
+        return True, False
     n64_repacked = _compact_n64_w4a8_query(query)
     share_input = _w4a8_control_enabled(
         query,
@@ -887,6 +891,8 @@ def _packed_m32_eligible(query, config) -> bool:
     if (
         query.quant_mode != "w4a8_mx"
         or query.source_format != "fp4_e8m0_k32"
+        or query.output_layout == "routes"
+        or query.split_fc1_scales
         or config.backend != "dynamic"
         or config.dynamic_tile_m != 32
         or config.dynamic_route_mode != "grouped"
@@ -911,6 +917,8 @@ def _split_phase_pdl_eligible(query, config, device=None) -> bool:
     if (
         query.quant_mode != "w4a8_mx"
         or query.source_format != "fp4_e8m0_k32"
+        or query.output_layout == "routes"
+        or query.split_fc1_scales
         or config.backend != "dynamic"
         or config.route_planner != "triton"
         or config.dynamic_route_mode != "grouped"
@@ -1059,7 +1067,10 @@ def validate_moe_decode_config(
 ) -> None:
     """Reject a decode config the query's recipe cannot execute."""
     if (query.output_layout == "routes" or query.split_fc1_scales) and (
-        config.backend != "dynamic" or config.nvfp4_materialize_intermediate
+        config.backend != "dynamic"
+        or config.nvfp4_materialize_intermediate
+        or config.packed_m32
+        or config.split_phase_pdl
     ):
         raise ValueError(
             "route outputs and split FC1 gains require the monolithic dynamic backend"

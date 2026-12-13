@@ -3013,7 +3013,9 @@ class _SmemPrequantRoutePrefixScatterKernel:
                 i = i + Int32(_SMEM_PREQUANT_THREADS)
 
         if cutlass.const_expr(self.emit_pdl_launch_dependents):
-            cute.arch.griddepcontrol_launch_dependents()
+            cute.arch.sync_threads()
+            if tid == Int32(0):
+                cute.arch.griddepcontrol_launch_dependents()
 
 
 def _launch_smem_prequant_route(
@@ -13790,6 +13792,7 @@ def _resolve_dynamic_launch_cluster_args(
     trellis_codebook: str = LUT_E4M3,
     w4a8_packed_m32: bool = False,
     reserve_sms: int = 0,
+    split_phase_launch: int = 0,
 ) -> tuple[int, int]:
     """Resolve ``(launch_mac, launch_reserve_sms)`` passed to ``compiled(...)``.
 
@@ -13797,14 +13800,18 @@ def _resolve_dynamic_launch_cluster_args(
     lets ``MoEDynamicKernelBackend.__call__`` honor ``reserve_sms`` once on
     cooperative-frontend, Phase-1, and fused Phase-2 launches without
     double-subtracting the cooperative ``-8`` fallback, while launching solo
-    Phase-2 (``split_phase_launch == 2``) at full SM width.
+    Phase-2 (``split_phase_launch == 2``) at full ``unreserved_mac`` width even
+    when host-side reservation clamped or produced a non-multiple cluster delta.
 
-    When ``reserve_sms > 0`` was explicitly requested (or host reservation was
-    already applied) and ``unreserved_mac`` was clamped or ``cluster_delta`` is
-    not an exact multiple of ``ctas_per_sm``, returns ``(effective_mac, -1)``
-    so the kernel uses ``effective_mac`` directly without falling into the
-    cooperative ``-8`` double-subtraction branch.
+    When ``split_phase_launch != 2`` and ``reserve_sms > 0`` was explicitly
+    requested (or host reservation was already applied) and ``unreserved_mac``
+    was clamped or ``cluster_delta`` is not an exact multiple of
+    ``ctas_per_sm``, returns ``(effective_mac, -1)`` so the kernel uses
+    ``effective_mac`` directly without falling into the cooperative ``-8``
+    double-subtraction branch.
     """
+    if int(split_phase_launch) == 2:
+        return int(unreserved_mac), 0
     from b12x.moe._shared.kernels.dynamic.kernel import _dynamic_reserve_ctas_per_sm
 
     ctas_per_sm = _dynamic_reserve_ctas_per_sm(
@@ -13820,6 +13827,72 @@ def _resolve_dynamic_launch_cluster_args(
     if int(reserve_sms) > 0 or cluster_delta > 0:
         return int(effective_mac), -1
     return int(effective_mac), 0
+
+
+def _w4a8_packed_m32_enabled(
+    *,
+    quant_mode: str,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool,
+    trellis_bits: int,
+    materialize_intermediate: bool,
+    tile_m: int,
+    activation: str,
+    packed_m32: bool,
+) -> bool:
+    """Return True when the compact packed-M32 split-materialized W4A8 path is active."""
+    return bool(
+        _is_w4a8_quant_mode(quant_mode)
+        and w4a8_repacked
+        and not w4a8_n64_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(tile_m) == 32
+        and normalize_moe_activation(activation) in ("silu", SITU)
+        and packed_m32
+    )
+
+
+def _smem_prequant_route_pdl_ld_enabled(
+    *,
+    quant_mode: str,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool,
+    trellis_bits: int,
+    materialize_intermediate: bool,
+    tile_m: int,
+    activation: str,
+    packed_m32: bool,
+    split_phase_pdl: bool,
+    device: torch.device | int | None,
+) -> bool:
+    """Return True when SMEM prequant scatter should emit PDL ``launch_dependents``.
+
+    Shared by preparation precompilation and runtime dispatch so frozen kernel
+    resolution always agrees on the ``emit_pdl_launch_dependents`` compile key.
+    """
+    from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_pdl_enabled
+
+    w4a8_packed_m32 = _w4a8_packed_m32_enabled(
+        quant_mode=quant_mode,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        trellis_bits=trellis_bits,
+        materialize_intermediate=materialize_intermediate,
+        tile_m=tile_m,
+        activation=activation,
+        packed_m32=packed_m32,
+    )
+    return bool(
+        _is_w4a8_quant_mode(quant_mode)
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and (int(tile_m) == 128 or w4a8_packed_m32)
+        and normalize_moe_activation(activation) in ("silu", SITU)
+        and split_phase_pdl
+        and w4a8_pdl_enabled(device)
+    )
 
 
 def _get_impl_mac(
@@ -14949,15 +15022,15 @@ def _get_dynamic_kernel(
     from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_pdl_enabled
 
     w4a8_n64_tail = bool(w4a8_n64_repacked and int(n) % 128)
-    w4a8_packed_m32 = bool(
-        is_w4a8
-        and w4a8_repacked
-        and not w4a8_n64_repacked
-        and int(trellis_bits) == 0
-        and materialize_intermediate
-        and int(mma_tiler_mn[0]) == 32
-        and activation_spec.activation in ("silu", SITU)
-        and packed_m32
+    w4a8_packed_m32 = _w4a8_packed_m32_enabled(
+        quant_mode=quant_mode,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        trellis_bits=trellis_bits,
+        materialize_intermediate=materialize_intermediate,
+        tile_m=int(mma_tiler_mn[0]),
+        activation=activation_spec.activation,
+        packed_m32=packed_m32,
     )
     w4a8_m128_fast = bool(
         is_w4a8
@@ -15710,15 +15783,15 @@ def _launch_dynamic_flat(
                 f"n={n}, routed_rows={routed_rows}, m={m}, num_topk={num_topk}"
             )
     num_sm = get_active_sm_count(a.device)
-    w4a8_packed_m32 = bool(
-        _is_w4a8_quant_mode(quant_mode)
-        and w4a8_repacked
-        and not w4a8_n64_repacked
-        and not w4a8_trellis
-        and materialize_intermediate
-        and selected_tile_m == 32
-        and normalize_moe_activation(activation) in ("silu", SITU)
-        and packed_m32
+    w4a8_packed_m32 = _w4a8_packed_m32_enabled(
+        quant_mode=quant_mode,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        trellis_bits=trellis_bits,
+        materialize_intermediate=materialize_intermediate,
+        tile_m=selected_tile_m,
+        activation=activation,
+        packed_m32=packed_m32,
     )
     blocks_per_sm = 1
     if not multicta_enabled:
@@ -15812,6 +15885,7 @@ def _launch_dynamic_flat(
         trellis_codebook=trellis_codebook,
         w4a8_packed_m32=w4a8_packed_m32,
         reserve_sms=reserve_sms,
+        split_phase_launch=split_phase_launch,
     )
     use_pdl = _dynamic_pdl_enabled(
         a.device,
@@ -15903,7 +15977,6 @@ def _launch_dynamic_flat(
                 and topk_ids_are_i32
             )
             if _smem_prequant_route_supported(E) or use_precomputed_cta_counts:
-                from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_pdl_enabled
                 from b12x.moe._shared.routing import fused_router_hist_grid_x
 
                 gate_tile_cnt = (
@@ -15911,22 +15984,17 @@ def _launch_dynamic_flat(
                     if full_route_plan
                     else 1
                 )
-                emit_pdl_ld = bool(
-                    _is_w4a8_quant_mode(quant_mode)
-                    and w4a8_repacked
-                    and int(trellis_bits) == 0
-                    and materialize_intermediate
-                    and (
-                        int(selected_tile_m) == 128
-                        or (
-                            int(selected_tile_m) == 32
-                            and not w4a8_n64_repacked
-                            and packed_m32
-                        )
-                    )
-                    and activation in ("silu", SITU)
-                    and split_phase_pdl
-                    and w4a8_pdl_enabled(a.device)
+                emit_pdl_ld = _smem_prequant_route_pdl_ld_enabled(
+                    quant_mode=quant_mode,
+                    w4a8_repacked=w4a8_repacked,
+                    w4a8_n64_repacked=w4a8_n64_repacked,
+                    trellis_bits=trellis_bits,
+                    materialize_intermediate=materialize_intermediate,
+                    tile_m=selected_tile_m,
+                    activation=activation,
+                    packed_m32=packed_m32,
+                    split_phase_pdl=split_phase_pdl,
+                    device=a.device,
                 )
                 _launch_smem_prequant_route(
                     flat_ids=flat_ids,

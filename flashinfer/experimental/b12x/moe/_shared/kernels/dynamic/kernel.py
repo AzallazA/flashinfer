@@ -208,42 +208,6 @@ def _compute_dynamic_frontend_clusters(
     return int(max_active_clusters)
 
 
-def _compute_dynamic_phase_clusters(
-    max_active_clusters: int,
-    reserve_sms: int | None,
-    *,
-    w4a8_repacked: bool = False,
-    w4a8_n64_repacked: bool = False,
-    tile_m: int = 128,
-    trellis_codebook: str = LUT_E4M3,
-    w4a8_packed_m32: bool = False,
-    split_phase_launch: int = 0,
-) -> tuple[int, int]:
-    """Host-side mirror of ``MoEDynamicKernelBackend.__call__`` materialized phase grids.
-
-    External materialized phase kernels are non-cooperative persistent work-stealing
-    grids and never need the cooperative-frontend ``-8`` SM deadlock guard. Phase 1
-    (and fused Phase 2 when ``split_phase_launch == 0``) honors explicit ``reserve_sms``
-    once for concurrent shared-expert / DMA overlap; solo Phase 2
-    (``split_phase_launch == 2``) runs after stream join at full ``max_active_clusters``.
-    """
-    ctas_per_sm = _dynamic_reserve_ctas_per_sm(
-        w4a8_repacked=w4a8_repacked,
-        w4a8_n64_repacked=w4a8_n64_repacked,
-        tile_m=tile_m,
-        trellis_codebook=trellis_codebook,
-        w4a8_packed_m32=w4a8_packed_m32,
-    )
-    scaled_reserve = (0 if reserve_sms is None else int(reserve_sms)) * ctas_per_sm
-    full_clusters = max(1, int(max_active_clusters))
-    if scaled_reserve > 0:
-        phase1_clusters = max(1, full_clusters - scaled_reserve)
-    else:
-        phase1_clusters = full_clusters
-    phase2_clusters = full_clusters if int(split_phase_launch) == 2 else phase1_clusters
-    return phase1_clusters, phase2_clusters
-
-
 class MoEDynamicKernelBackend:
     """Fused route/pack + expert-compute kernel with a pluggable work source."""
 

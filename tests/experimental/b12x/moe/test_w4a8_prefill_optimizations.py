@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from pathlib import Path
 
 import pytest
@@ -59,6 +58,8 @@ def _make_w4a8_query(
     csf_inline_scales: bool = False,
     prequantized_input: bool = True,
     autotune_effort: str = "default",
+    output_layout: str = "token",
+    split_fc1_scales: bool = False,
 ) -> MoeDecodeQuery:
     return MoeDecodeQuery(
         quant_mode="w4a8_mx",
@@ -95,6 +96,8 @@ def _make_w4a8_query(
             else str(autotune_effort)
         ),
         prequantized_input=prequantized_input,
+        output_layout=output_layout,
+        split_fc1_scales=split_fc1_scales,
     )
 
 
@@ -553,9 +556,7 @@ def test_weight_neutral_and_zero_env_var_hygiene():
 
 def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
     from b12x.moe._shared.kernels.dynamic.kernel import (
-        MoEDynamicKernelBackend,
         _compute_dynamic_frontend_clusters,
-        _compute_dynamic_phase_clusters,
         _dynamic_reserve_ctas_per_sm,
     )
     from b12x.moe._shared.kernels.w4a8_phase1 import W4A8MaterializedPhase1Kernel
@@ -567,9 +568,9 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
     assert p1.launch_cta_budget == 2
     assert p2.launch_cta_budget == 2
 
-    # SM120 (188 SMs) with reserve_sms=2: Phase1 honors reserve once (372 CTAs),
-    # fused Phase2 (split_phase_launch=0) also honors reserve (372 CTAs), while
-    # solo Phase2 (split_phase_launch=2) runs full SM width (376 CTAs).
+    # SM120 (188 SMs) with reserve_sms=2: Phase1 (split_phase_launch=1) and
+    # fused (split_phase_launch=0) honor reserve once (186 * 2 = 372 CTAs),
+    # while solo Phase2 (split_phase_launch=2) launches at full SM width (188 * 2 = 376 CTAs).
     eff_mac_r2 = _impl._apply_dynamic_reserve_sms(
         188, num_sm=188, blocks_per_sm=1, reserve_sms=2
     )
@@ -581,26 +582,21 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
         w4a8_n64_repacked=False,
         tile_m=128,
         reserve_sms=2,
+        split_phase_launch=1,
     )
     assert (launch_mac_r2, launch_res_r2) == (188, 2)
-    p1_fused_r2, p2_fused_r2 = _compute_dynamic_phase_clusters(
-        launch_mac_r2,
-        launch_res_r2,
+    assert (launch_mac_r2 - launch_res_r2) * p1.launch_cta_budget == 372
+    solo_p2_mac_r2, solo_p2_res_r2 = _impl._resolve_dynamic_launch_cluster_args(
+        188,
+        eff_mac_r2,
         w4a8_repacked=True,
+        w4a8_n64_repacked=False,
         tile_m=128,
-        split_phase_launch=0,
-    )
-    assert p1_fused_r2 * p1.launch_cta_budget == 372
-    assert p2_fused_r2 * p2.launch_cta_budget == 372
-    p1_solo_r2, p2_solo_r2 = _compute_dynamic_phase_clusters(
-        launch_mac_r2,
-        launch_res_r2,
-        w4a8_repacked=True,
-        tile_m=128,
+        reserve_sms=2,
         split_phase_launch=2,
     )
-    assert p1_solo_r2 * p1.launch_cta_budget == 372
-    assert p2_solo_r2 * p2.launch_cta_budget == 376
+    assert (solo_p2_mac_r2, solo_p2_res_r2) == (188, 0)
+    assert solo_p2_mac_r2 * p2.launch_cta_budget == 376
     assert (
         _compute_dynamic_frontend_clusters(
             launch_mac_r2,
@@ -621,17 +617,9 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
         w4a8_n64_repacked=False,
         tile_m=128,
         reserve_sms=0,
+        split_phase_launch=0,
     )
     assert (launch_mac_r0, launch_res_r0) == (188, 0)
-    p1_c_r0, p2_c_r0 = _compute_dynamic_phase_clusters(
-        launch_mac_r0,
-        launch_res_r0,
-        w4a8_repacked=True,
-        tile_m=128,
-        split_phase_launch=2,
-    )
-    assert p1_c_r0 * p1.launch_cta_budget == 376
-    assert p2_c_r0 * p2.launch_cta_budget == 376
     assert (
         _compute_dynamic_frontend_clusters(
             188,
@@ -657,7 +645,8 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
     )
 
     # Explicit reserve_sms > 0 with clamped unreserved_mac or odd cluster_delta
-    # returns sentinel -1 and NEVER enters the cooperative -8 fallback.
+    # returns sentinel -1 for split_phase_launch in (0, 1) (avoiding cooperative -8)
+    # while solo Phase 2 (split_phase_launch=2) still preserves full unreserved_mac!
     clamped_mac, clamped_res = _impl._resolve_dynamic_launch_cluster_args(
         120,
         120,
@@ -665,6 +654,7 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
         w4a8_n64_repacked=False,
         tile_m=128,
         reserve_sms=2,
+        split_phase_launch=1,
     )
     assert (clamped_mac, clamped_res) == (120, -1)
     assert (
@@ -678,6 +668,16 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
         )
         == 120
     )
+    assert _impl._resolve_dynamic_launch_cluster_args(
+        120,
+        120,
+        w4a8_repacked=True,
+        w4a8_n64_repacked=False,
+        tile_m=128,
+        reserve_sms=2,
+        split_phase_launch=2,
+    ) == (120, 0)
+
     odd_mac, odd_res = _impl._resolve_dynamic_launch_cluster_args(
         375,
         372,
@@ -685,6 +685,7 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
         w4a8_n64_repacked=False,
         tile_m=32,
         reserve_sms=2,
+        split_phase_launch=1,
     )
     assert (odd_mac, odd_res) == (372, -1)
     assert (
@@ -698,6 +699,16 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
         )
         == 372
     )
+    # Solo Phase 2 preserves unreserved_mac=375 even when cluster_delta=3 is odd.
+    assert _impl._resolve_dynamic_launch_cluster_args(
+        375,
+        372,
+        w4a8_repacked=True,
+        w4a8_n64_repacked=False,
+        tile_m=32,
+        reserve_sms=2,
+        split_phase_launch=2,
+    ) == (375, 0)
 
     # 2-CTA/SM decode reservation scales cleanly without double-subtracting.
     eff_mac_dec = _impl._apply_dynamic_reserve_sms(
@@ -769,36 +780,19 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
         tile_m=32,
         w4a8_packed_m32=True,
         reserve_sms=2,
-    )
-    assert (pm32_mac, pm32_res) == (188, 2)
-    pm32_p1, pm32_p2 = _compute_dynamic_phase_clusters(
-        pm32_mac,
-        pm32_res,
-        w4a8_repacked=True,
-        tile_m=32,
-        w4a8_packed_m32=True,
         split_phase_launch=0,
     )
-    assert (pm32_p1, pm32_p2) == (186, 186)
-
-    call_src = inspect.getsource(MoEDynamicKernelBackend.__call__)
-    assert (
-        "self.external_materialized_fc1 and not self.external_full_route_plan"
-        in call_src
-    )
-    assert "if scaled_reserve == Int32(0):" in call_src
-    assert "self.split_phase_launch == 2" in call_src
-    assert "trellis_codebook=self.trellis_codebook" in call_src
-    assert "w4a8_packed_m32=self.w4a8_m32_materialized" in call_src
-
-    flat_src = inspect.getsource(_impl._launch_dynamic_flat)
-    assert "elif w4a8_packed_m32:" in flat_src
-    assert flat_src.index("elif w4a8_packed_m32:") < flat_src.index(
-        "elif w4a8_repacked and selected_tile_m <= 32:"
-    )
-    # Blocker 1 regression: precomputed_cta_counts with materialize_intermediate=False
-    # must still forward materialized_intermediate to _launch_smem_prequant_route.
-    assert "if (materialize_intermediate or use_precomputed_cta_counts)" in flat_src
+    assert (pm32_mac, pm32_res) == (188, 2)
+    assert _impl._resolve_dynamic_launch_cluster_args(
+        188,
+        186,
+        w4a8_repacked=True,
+        w4a8_n64_repacked=False,
+        tile_m=32,
+        w4a8_packed_m32=True,
+        reserve_sms=2,
+        split_phase_launch=2,
+    ) == (188, 0)
 
 
 def test_sm121_preserves_monolithic_m32_and_unpruned_default_choices():
@@ -830,15 +824,16 @@ def test_sm121_preserves_monolithic_m32_and_unpruned_default_choices():
 def test_smem_prequant_route_token_chunked_divisibility_and_explicit_ps_key(
     monkeypatch,
 ):
-    """precomputed_cta_counts rejects live_routes % num_topk != 0 and encodes reset flags explicitly."""
-    import inspect
+    """precomputed_cta_counts rejects live_routes % num_topk != 0 and shares spec-v3 keys."""
+    from contextlib import nullcontext
     import torch
+    from b12x._lib import compiler as b12x_compiler
     from b12x.moe.fused_moe import _impl
 
     cpu = torch.device("cpu")
     dummy_i32 = torch.zeros(32, dtype=torch.int32, device=cpu)
     dummy_f32 = torch.zeros(32, dtype=torch.float32, device=cpu)
-    buf = torch.zeros(32 * 384, dtype=torch.int32, device=cpu)
+    buf = torch.zeros(2 * 384, dtype=torch.int32, device=cpu)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     with pytest.raises(ValueError, match="divisible by num_topk"):
         _impl._launch_smem_prequant_route(
@@ -868,9 +863,551 @@ def test_smem_prequant_route_token_chunked_divisibility_and_explicit_ps_key(
             precomputed_hist_grid_x=2,
         )
 
-    launch_src = inspect.getsource(_impl._launch_smem_prequant_route)
-    compile_src = inspect.getsource(_impl._compile_smem_prequant_route_programs)
-    for src in (launch_src, compile_src):
-        assert '"reset_counters"' in src
-        assert '"reset_barrier"' in src
-        assert '"moe.smem_prequant_route_prefix_scatter", 3,' in src
+    # Exercise both _compile_smem_prequant_route_programs and _launch_smem_prequant_route
+    # live on CPU and assert their prefix-scatter compile specs match identically (spec v3
+    # with explicit reset_counters/reset_barrier fields).
+    compiled_specs: list[tuple[str, object, object]] = []
+    monkeypatch.setattr(_impl, "_SMEM_PREQUANT_CACHE", {})
+    monkeypatch.setattr(_impl, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _idx: nullcontext())
+    monkeypatch.setattr(b12x_compiler, "run_compiled", lambda _fn, _args: None)
+
+    def _fake_compile(kernel, *args, compile_spec=None, **kwargs):
+        compiled_specs.append((type(kernel).__name__, kernel, compile_spec))
+        return object()
+
+    monkeypatch.setattr(_impl, "b12x_compile", _fake_compile)
+
+    for full_route_plan in (True, False):
+        compiled_specs.clear()
+        _impl._SMEM_PREQUANT_CACHE.clear()
+        _impl._compile_smem_prequant_route_programs(
+            dev_idx=0,
+            num_experts=384,
+            num_topk=6,
+            tile_m=32,
+            full_route_plan=full_route_plan,
+            store_pair_idx=False,
+            ids_is_i32=True,
+            reset_counters=True,
+            token_chunked=True,
+            emit_pdl_launch_dependents=True,
+        )
+        pre_ps = [
+            item
+            for item in compiled_specs
+            if item[0] == "_SmemPrequantRoutePrefixScatterKernel"
+        ]
+        assert len(pre_ps) == 1
+        _, pre_kernel, pre_spec = pre_ps[0]
+
+        compiled_specs.clear()
+        _impl._SMEM_PREQUANT_CACHE.clear()
+        _impl._launch_smem_prequant_route(
+            flat_ids=dummy_i32,
+            flat_weights=dummy_f32,
+            row_counts=dummy_i32,
+            expert_write_rows=dummy_i32,
+            expert_tile_base=dummy_i32,
+            token_map=dummy_i32,
+            token_weights=dummy_f32,
+            task_expert=dummy_i32,
+            task_valid_rows=dummy_i32,
+            barrier_count=dummy_i32,
+            barrier_epoch=dummy_i32,
+            task_head=dummy_i32,
+            p2_task_head=dummy_i32,
+            live_routes=12,
+            gate_tile_cnt=1,
+            num_experts=384,
+            num_topk=6,
+            tile_m=32,
+            full_route_plan=full_route_plan,
+            store_pair_idx=False,
+            ids_is_i32=True,
+            cta_counts_buffer=buf,
+            precomputed_cta_counts=True,
+            precomputed_hist_grid_x=2,
+            emit_pdl_launch_dependents=True,
+        )
+        run_ps = [
+            item
+            for item in compiled_specs
+            if item[0] == "_SmemPrequantRoutePrefixScatterKernel"
+        ]
+        assert len(run_ps) == 1
+        _, run_kernel, run_spec = run_ps[0]
+
+        assert pre_spec == run_spec
+        assert pre_spec.kernel_id == "moe.smem_prequant_route_prefix_scatter"
+        assert pre_spec.version == 3
+        assert pre_kernel.reset_counters is True
+        assert pre_kernel.reset_barrier is (not full_route_plan)
+        assert run_kernel.reset_counters is True
+        assert run_kernel.reset_barrier is (not full_route_plan)
+        assert '"reset_counters"' in pre_spec.json_key
+        assert '"reset_barrier"' in pre_spec.json_key
+
+
+def _call_launch_dynamic_flat_cpu(
+    monkeypatch,
+    *,
+    num_tokens: int = 512,
+    num_experts: int = 384,
+    k: int = 5120,
+    n: int = 512,
+    num_topk: int = 6,
+    planned_tile_m: int = 32,
+    raw_routes: bool = False,
+    packed_m32: bool = False,
+    split_phase_pdl: bool = False,
+    precomputed_cta_counts: bool = False,
+    pdl_enabled: bool = True,
+    num_sm: int = 188,
+):
+    """Drive ``_impl._launch_dynamic_flat`` on CPU and capture kernel/route calls."""
+    import torch
+    from b12x.moe._shared.kernels import w4a8_phase1
+    from b12x.moe.fused_moe import _impl
+
+    cpu = torch.device("cpu")
+    routed_rows = num_tokens * num_topk
+    phys_tiles = max(1, routed_rows // planned_tile_m + num_experts)
+    captured: dict[str, object] = {}
+
+    def _fake_get_dynamic_kernel(*args, **kwargs):
+        captured["dynamic_kwargs"] = dict(kwargs)
+        mac = int(kwargs.get("mac_override") or num_sm)
+
+        def _fake_compiled(*c_args):
+            captured["compiled_args"] = c_args
+
+        return _fake_compiled, mac
+
+    def _fake_launch_smem_prequant_route(**kwargs):
+        captured["smem_route_kwargs"] = dict(kwargs)
+
+    monkeypatch.setattr(_impl, "_get_dynamic_kernel", _fake_get_dynamic_kernel)
+    monkeypatch.setattr(
+        _impl, "_launch_smem_prequant_route", _fake_launch_smem_prequant_route
+    )
+    monkeypatch.setattr(_impl, "get_active_sm_count", lambda _dev: num_sm)
+    monkeypatch.setattr(
+        _impl, "_get_impl_mac", lambda _backend, routed_rows=None: num_sm
+    )
+    monkeypatch.setattr(_impl, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(w4a8_phase1, "w4a8_pdl_enabled", lambda _dev=None: pdl_enabled)
+
+    a = torch.zeros((num_tokens, k), dtype=torch.float8_e4m3fn, device=cpu)
+    flat_ids = torch.zeros(routed_rows, dtype=torch.int32, device=cpu)
+    flat_weights = torch.ones(routed_rows, dtype=torch.float32, device=cpu)
+    packed_a_flat = torch.zeros(16, dtype=torch.uint8, device=cpu)
+    packed_a_view = packed_a_flat
+    scale_flat = torch.zeros((num_tokens, k // 32), dtype=torch.uint8, device=cpu)
+    # 16B-aligned buffer large enough for both materialized intermediate and cta_counts.
+    mat_bytes = max(
+        _impl._dynamic_materialized_intermediate_bytes(
+            quant_mode="w4a8_mx",
+            rows_padded=phys_tiles * planned_tile_m,
+            n=n,
+        ),
+        128 * num_experts * 4,
+    )
+    materialized_intermediate = torch.zeros(
+        (mat_bytes + 3) // 4, dtype=torch.int32, device=cpu
+    )
+    ctrl_i32 = torch.zeros(4, dtype=torch.int32, device=cpu)
+    vec_e = torch.zeros(num_experts + 1, dtype=torch.int32, device=cpu)
+    vec_r = torch.zeros(max(routed_rows, phys_tiles), dtype=torch.int32, device=cpu)
+    vec_f = torch.zeros(max(routed_rows, num_experts), dtype=torch.float32, device=cpu)
+    dummy_u8 = torch.zeros(64, dtype=torch.uint8, device=cpu)
+    dummy_u32 = torch.zeros(64, dtype=torch.int32, device=cpu)
+    scatter_rows = routed_rows if raw_routes else num_tokens
+    scatter_output = torch.zeros(
+        (scatter_rows, k),
+        dtype=torch.float32 if raw_routes else torch.bfloat16,
+        device=cpu,
+    )
+
+    _impl._launch_dynamic_flat(
+        a=a,
+        flat_ids=flat_ids,
+        flat_weights=flat_weights,
+        packed_a_flat=packed_a_flat,
+        packed_a_view=packed_a_view,
+        scale_flat=scale_flat,
+        materialized_intermediate=materialized_intermediate,
+        barrier_count=ctrl_i32,
+        barrier_epoch=ctrl_i32,
+        pair_head=ctrl_i32,
+        producers_done_count=ctrl_i32,
+        all_work_published=ctrl_i32,
+        task_head=ctrl_i32,
+        task_tail=ctrl_i32,
+        task_ready=vec_r,
+        task_expert=vec_r,
+        task_m_tile=vec_r,
+        task_slice_begin=vec_r,
+        task_slice_count=vec_r,
+        task_valid_rows=vec_r,
+        tile_write_count=vec_r,
+        w13_fp4=dummy_u8,
+        w13_sf=dummy_u8,
+        down_fp4=dummy_u8,
+        down_sf=dummy_u8,
+        sfb_w13_mx=dummy_u8,
+        sfb_down_mx=dummy_u8,
+        w13_residual=dummy_u8,
+        down_residual=dummy_u8,
+        w13_rp=dummy_u32,
+        w13_sfb_rp=dummy_u32,
+        down_rp=dummy_u32,
+        down_sfb_rp=dummy_u32,
+        row_counts=vec_e,
+        expert_write_rows=vec_e,
+        expert_tile_base=vec_e,
+        input_gs=vec_f[:1],
+        w1_alpha=vec_f[:num_experts],
+        w2_alpha=vec_f[:num_experts],
+        down_input_scale=vec_f[:1],
+        scatter_output=scatter_output,
+        token_map=vec_r,
+        token_weights=vec_f,
+        E=num_experts,
+        m=num_tokens,
+        k=k,
+        n=n,
+        num_topk=num_topk,
+        routed_rows=routed_rows,
+        max_rows=routed_rows,
+        task_capacity=phys_tiles,
+        physical_tiles_capacity=phys_tiles,
+        topk_ids_are_i32=True,
+        fast_math=False,
+        activation="silu",
+        quant_mode="w4a8_mx",
+        w4a8_repacked=True,
+        w4a8_n64_repacked=False,
+        nvfp4_materialize_intermediate=False,
+        csf_inline_scales=False,
+        share_input_across_experts=True,
+        prequantized_input=True,
+        deterministic_output=False,
+        raw_routes=raw_routes,
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        external_route_plan_requested=True,
+        policy_max_active_clusters=0,
+        volatile_launch_state=False,
+        planned_tile_m=planned_tile_m,
+        planned_direct_routing=False,
+        planned_num_tokens=num_tokens,
+        precomputed_cta_counts=precomputed_cta_counts,
+        split_phase_pdl=split_phase_pdl,
+        packed_m32=packed_m32,
+    )
+    captured["materialized_intermediate"] = materialized_intermediate
+    return captured
+
+
+def test_sm120_w4a8_routes_output_layout_smem_pdl_ld_parity(monkeypatch):
+    """Precompile and runtime agree on smem_pdl_ld for BOTH output_layout='token' and 'routes'."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import torch
+    from b12x.moe._shared.kernels import raw_route_sum, w4a8_phase1
+    from b12x.moe.fused_moe import _impl, _preparation
+    from b12x.moe.fused_moe._tuning import (
+        MoeDecodeConfig,
+        validate_moe_decode_config,
+    )
+
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "Synthetic SM120")
+
+    # 1. Tuning / validation: token layout enables packed_m32 & split_phase_pdl;
+    #    routes and split_fc1_scales forbid both and never prune split_phase_pdl=False.
+    q_token = _make_w4a8_query(
+        num_tokens=512,
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=512,
+        top_k=6,
+        prequantized_input=True,
+        output_layout="token",
+    )
+    q_routes = _make_w4a8_query(
+        num_tokens=512,
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=512,
+        top_k=6,
+        prequantized_input=True,
+        output_layout="routes",
+    )
+    q_split_fc1 = _make_w4a8_query(
+        num_tokens=512,
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=512,
+        top_k=6,
+        prequantized_input=True,
+        split_fc1_scales=True,
+    )
+
+    cfg_token = TUNING.default_config(q_token, sm120)
+    assert cfg_token.dynamic_tile_m == 32
+    assert cfg_token.packed_m32 is True
+    assert cfg_token.split_phase_pdl is True
+
+    for q_mono in (q_routes, q_split_fc1):
+        cfg_mono = TUNING.default_config(q_mono, sm120)
+        assert cfg_mono.backend == "dynamic"
+        assert cfg_mono.packed_m32 is False
+        assert cfg_mono.split_phase_pdl is False
+        mono_choices = [c for _, c in TUNING.choices(q_mono, sm120)]
+        assert cfg_mono in mono_choices
+        assert all(not c.packed_m32 and not c.split_phase_pdl for c in mono_choices)
+        for bad_cfg in (
+            MoeDecodeConfig(
+                backend="dynamic",
+                route_planner="triton",
+                max_active_clusters=None,
+                dynamic_tile_m=32,
+                dynamic_route_mode="grouped",
+                packed_m32=True,
+            ),
+            MoeDecodeConfig(
+                backend="dynamic",
+                route_planner="triton",
+                max_active_clusters=None,
+                dynamic_tile_m=128,
+                dynamic_route_mode="grouped",
+                split_phase_pdl=True,
+            ),
+        ):
+            with pytest.raises(ValueError, match="monolithic dynamic backend"):
+                validate_moe_decode_config(q_mono, bad_cfg, sm120)
+
+    # 2. Preparation (_program_carriers + _plan_uses_split_materialized_dynamic) vs
+    #    runtime (_launch_dynamic_flat) agree on emit_pdl_launch_dependents for BOTH
+    #    output_layout="token" and output_layout="routes" (even when split_phase_pdl
+    #    or packed_m32 is forced in decode_config).
+    monkeypatch.setattr(w4a8_phase1, "w4a8_pdl_enabled", lambda _dev=None: True)
+    monkeypatch.setattr(
+        raw_route_sum, "compile_raw_route_sum", lambda *_a, **_kw: object()
+    )
+
+    for output_layout, tile_m, force_packed, force_pdl, expected_pdl_ld in (
+        ("token", 32, True, True, True),
+        ("token", 128, False, True, True),
+        ("routes", 32, False, False, False),
+        ("routes", 32, True, True, False),
+        ("routes", 128, False, True, False),
+    ):
+        prep_smem_pdl_lds: list[bool] = []
+        prep_dynamic_devices: list[object] = []
+
+        monkeypatch.setattr(
+            _impl,
+            "_get_dynamic_kernel",
+            lambda *a, **kw: (
+                prep_dynamic_devices.append(kw.get("device")),
+                (object(), 188),
+            )[1],
+        )
+        monkeypatch.setattr(
+            _impl,
+            "_compile_smem_prequant_route_programs",
+            lambda **kw: (
+                prep_smem_pdl_lds.append(bool(kw["emit_pdl_launch_dependents"])),
+                (object(),),
+            )[1],
+        )
+
+        decode_cfg = MoeDecodeConfig(
+            backend="dynamic",
+            route_planner="triton",
+            max_active_clusters=None,
+            dynamic_tile_m=tile_m,
+            dynamic_route_mode="grouped",
+            packed_m32=force_packed,
+            split_phase_pdl=force_pdl,
+        )
+        weight_plan = SimpleNamespace(
+            source_format="fp4_e8m0_k32",
+            csf_inline_scales=False,
+            trellis_bits=0,
+            intermediate_hadamard=False,
+            required_weight_layout=lambda _qm: "qmma_repacked",
+        )
+        caps = SimpleNamespace(
+            output_layout=output_layout,
+            weight_plan=weight_plan,
+            prequantized_input=True,
+            w4a16_fast_math=False,
+            split_fc1_scales=False,
+            skip_zero_scatter=False,
+        )
+        dev = torch.device("cuda", 1)
+        plan = SimpleNamespace(
+            implementation="dynamic",
+            quant_mode="w4a8_mx",
+            activation="silu",
+            weight_E=384,
+            k=5120,
+            n=512,
+            num_topk=6,
+            routed_rows=512 * 6,
+            max_rows=512 * 6,
+            deterministic_output=False,
+            swiglu_limit=None,
+            swiglu_clamp_after_silu=False,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            decode_config=decode_cfg,
+            execution=SimpleNamespace(tile_m=tile_m, tile_n=128),
+            device=dev,
+        )
+        scratch = SimpleNamespace(
+            launch_plan=plan,
+            full_rotation=False,
+            _prewarmed_fused_launches=(),
+            _prewarmed_topk_sum_launches=(),
+            _mixed_trellis_launches=(),
+            _exl3_roofline_launches=None,
+            _prewarmed_route_pack_launches=None,
+        )
+
+        assert _preparation._plan_uses_split_materialized_dynamic(plan, caps) is (
+            output_layout == "token"
+        )
+        _preparation._program_carriers(
+            scratch,
+            caps,
+            None,
+            compact_launches=None,
+            nvfp4_decode_tc_launches=None,
+            input_scale_count=1,
+            intermediate_scale_count=1,
+        )
+        assert prep_dynamic_devices == [dev, dev]
+        assert prep_smem_pdl_lds
+        assert set(prep_smem_pdl_lds) == {expected_pdl_ld}
+
+        runtime_cap = _call_launch_dynamic_flat_cpu(
+            monkeypatch,
+            num_tokens=512,
+            num_experts=384,
+            k=5120,
+            n=512,
+            num_topk=6,
+            planned_tile_m=tile_m,
+            raw_routes=(output_layout == "routes"),
+            packed_m32=force_packed,
+            split_phase_pdl=force_pdl,
+            pdl_enabled=True,
+        )
+        run_pdl_ld = bool(
+            runtime_cap["smem_route_kwargs"]["emit_pdl_launch_dependents"]
+        )
+        assert run_pdl_ld is expected_pdl_ld
+        assert set(prep_smem_pdl_lds) == {run_pdl_ld}
+
+    # 3. compile_fused_moe must enter torch.cuda.device(ordinal).
+    entered_ordinals: list[int] = []
+
+    def _track_device(ordinal):
+        entered_ordinals.append(int(ordinal))
+        return nullcontext()
+
+    monkeypatch.setattr(torch.cuda, "device", _track_device)
+    monkeypatch.setattr(
+        _preparation,
+        "_decode_query",
+        lambda _p: SimpleNamespace(source_format="fp4_e8m0_k32"),
+    )
+    monkeypatch.setattr(
+        _preparation,
+        "plan_b12x_fp4_moe_weights",
+        lambda **_kw: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        _preparation,
+        "_lower_caps",
+        lambda *_a: SimpleNamespace(),
+    )
+    fake_scratch = SimpleNamespace(
+        launch_plan=SimpleNamespace(implementation="dynamic"),
+        full_rotation=False,
+        _prewarmed_fused_launches=(),
+        _prewarmed_topk_sum_launches=(),
+        _mixed_trellis_launches=(),
+        _exl3_roofline_launches=(),
+        _prewarmed_route_pack_launches=(),
+    )
+    monkeypatch.setattr(
+        _preparation, "plan_tp_moe_scratch", lambda *_a, **_kw: fake_scratch
+    )
+    monkeypatch.setattr(_preparation, "_compact_launches", lambda *_a: None)
+    monkeypatch.setattr(_preparation, "_nvfp4_decode_tc_launches", lambda *_a: None)
+    monkeypatch.setattr(_preparation, "_program_carriers", lambda *_a, **_kw: ())
+    monkeypatch.setattr(_preparation, "attach_programs", lambda obj, *_a: obj)
+
+    _preparation.compile_fused_moe.__wrapped__(
+        query_payload={},
+        config_payload=TUNING.config_payload(
+            MoeDecodeConfig(
+                backend="dynamic",
+                route_planner="triton",
+                max_active_clusters=None,
+                dynamic_tile_m=32,
+                dynamic_route_mode="grouped",
+            )
+        ),
+        weight_payload={"params_dtype": "torch.bfloat16"},
+        scale_counts=(1, 1),
+        ordinal=2,
+    )
+    assert entered_ordinals == [2]
+
+
+def test_launch_dynamic_flat_packed_m32_and_precomputed_cta_counts_behavior(
+    monkeypatch,
+):
+    """Exercise live _launch_dynamic_flat for packed_m32 blocks_per_sm and precomputed buffer forwarding."""
+    # packed_m32 keeps blocks_per_sm=1 (mac_override == num_sm == 188);
+    # monolithic M32 (packed_m32=False) uses blocks_per_sm=2 (mac_override == 376).
+    cap_packed = _call_launch_dynamic_flat_cpu(
+        monkeypatch,
+        planned_tile_m=32,
+        raw_routes=False,
+        packed_m32=True,
+        num_sm=188,
+    )
+    assert cap_packed["dynamic_kwargs"]["mac_override"] == 188
+
+    cap_mono = _call_launch_dynamic_flat_cpu(
+        monkeypatch,
+        planned_tile_m=32,
+        raw_routes=False,
+        packed_m32=False,
+        num_sm=188,
+    )
+    assert cap_mono["dynamic_kwargs"]["mac_override"] == 376
+
+    # precomputed_cta_counts=True with materialize_intermediate=False (raw_routes=True)
+    # MUST still forward materialized_intermediate as cta_counts_buffer.
+    cap_precomp = _call_launch_dynamic_flat_cpu(
+        monkeypatch,
+        planned_tile_m=32,
+        raw_routes=True,
+        packed_m32=False,
+        precomputed_cta_counts=True,
+        num_sm=188,
+    )
+    smem_kw = cap_precomp["smem_route_kwargs"]
+    assert smem_kw["precomputed_cta_counts"] is True
+    assert smem_kw["cta_counts_buffer"] is cap_precomp["materialized_intermediate"]
+    assert smem_kw["emit_pdl_launch_dependents"] is False
