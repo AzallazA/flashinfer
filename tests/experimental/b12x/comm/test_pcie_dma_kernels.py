@@ -425,8 +425,10 @@ def test_dma_add3_cs_and_wait_add_gpu_parity(dtype_name: str, torch_dtype) -> No
     launchers_cs = dma_kernels.compile_launchers(
         world_size=3, wire_mode="", add3_load_cs=True, add3_store_cs=True
     )
-    k_cached = dma_kernels.DmaKernels(device.index or 0, launchers_cached)
-    k_cs = dma_kernels.DmaKernels(device.index or 0, launchers_cs)
+    k_cached = dma_kernels.DmaKernels(ipc=None)
+    k_cached.install(launchers_cached)
+    k_cs = dma_kernels.DmaKernels(ipc=None)
+    k_cs.install(launchers_cs)
 
     k_cached.dma_add3(
         out_cached.data_ptr(),
