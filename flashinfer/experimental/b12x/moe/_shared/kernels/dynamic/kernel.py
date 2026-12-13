@@ -45,7 +45,16 @@ import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.intrinsics.conversion import e2m1x8_mul_residual_to_e4m3x8
-from b12x._lib.intrinsics.mma import e2m1x8_to_qmma_e2m1x8
+from b12x._lib.intrinsics.mma import (
+    e2m1x8_to_qmma_e2m1x8,
+    e2m1x8_to_qmma_e2m1x8_presplit,
+)
+from b12x.moe._shared.kernels.w4a8.weights import (
+    W4A8_DEFAULT_WEIGHT_PACK,
+    W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+    normalize_w4a8_weight_pack,
+    require_matching_w4a8_weight_pack,
+)
 from b12x._lib.intrinsics.math import fabs_f32
 from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.conversion import fp8_e4m3_to_f32
@@ -160,11 +169,15 @@ def _dynamic_reserve_ctas_per_sm(
     w4a8_repacked: bool,
     w4a8_n64_repacked: bool,
     tile_m: int,
+    trellis_codebook: str = LUT_E4M3,
+    w4a8_packed_m32: bool = False,
 ) -> int:
     """Return resident CTAs/SM for dynamic reserve_sms scaling."""
     if (
         w4a8_repacked
         and not (w4a8_n64_repacked and int(tile_m) == 16)
+        and not (w4a8_packed_m32 and int(tile_m) == 32)
+        and str(trellis_codebook).lower() != PROCEDURAL_NPK
         and int(tile_m) <= 32
     ):
         return 2
@@ -178,20 +191,68 @@ def _compute_dynamic_frontend_clusters(
     w4a8_repacked: bool = False,
     w4a8_n64_repacked: bool = False,
     tile_m: int = 128,
+    trellis_codebook: str = LUT_E4M3,
+    w4a8_packed_m32: bool = False,
     external_materialized_fc1: bool = False,
+    external_full_route_plan: bool = False,
 ) -> int:
-    """Host-side mirror of ``MoEDynamicKernelBackend.__call__`` reserve clamping."""
+    """Host-side mirror of ``MoEDynamicKernelBackend.__call__`` cooperative-frontend clamping."""
     ctas_per_sm = _dynamic_reserve_ctas_per_sm(
         w4a8_repacked=w4a8_repacked,
         w4a8_n64_repacked=w4a8_n64_repacked,
         tile_m=tile_m,
+        trellis_codebook=trellis_codebook,
+        w4a8_packed_m32=w4a8_packed_m32,
     )
     scaled_reserve = (0 if reserve_sms is None else int(reserve_sms)) * ctas_per_sm
     if scaled_reserve > 0:
         return max(1, int(max_active_clusters) - scaled_reserve)
-    if external_materialized_fc1 and int(max_active_clusters) > 8:
+    if (
+        scaled_reserve == 0
+        and external_materialized_fc1
+        and not external_full_route_plan
+        and int(max_active_clusters) > 8
+    ):
         return int(max_active_clusters) - 8
     return int(max_active_clusters)
+
+
+def _compute_dynamic_phase_clusters(
+    max_active_clusters: int,
+    reserve_sms: int | None,
+    *,
+    w4a8_repacked: bool = False,
+    w4a8_n64_repacked: bool = False,
+    tile_m: int = 128,
+    trellis_codebook: str = LUT_E4M3,
+    w4a8_packed_m32: bool = False,
+    split_phase_launch: int = 0,
+) -> tuple[int, int]:
+    """Host-side mirror of ``MoEDynamicKernelBackend.__call__`` materialized phase grids.
+
+    External materialized phase kernels are non-cooperative persistent work-stealing
+    grids and never need the cooperative-frontend ``-8`` SM deadlock guard. Phase 1
+    (and fused Phase 2 when ``split_phase_launch == 0``) honors explicit ``reserve_sms``
+    once for concurrent shared-expert / DMA overlap; solo Phase 2
+    (``split_phase_launch == 2``) runs after stream join at full ``max_active_clusters``.
+    """
+    ctas_per_sm = _dynamic_reserve_ctas_per_sm(
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        tile_m=tile_m,
+        trellis_codebook=trellis_codebook,
+        w4a8_packed_m32=w4a8_packed_m32,
+    )
+    scaled_reserve = (0 if reserve_sms is None else int(reserve_sms)) * ctas_per_sm
+    full_clusters = max(1, int(max_active_clusters))
+    if scaled_reserve > 0:
+        phase1_clusters = max(1, full_clusters - scaled_reserve)
+    else:
+        phase1_clusters = full_clusters
+    phase2_clusters = (
+        full_clusters if int(split_phase_launch) == 2 else phase1_clusters
+    )
+    return phase1_clusters, phase2_clusters
 
 
 class MoEDynamicKernelBackend:
@@ -225,6 +286,9 @@ class MoEDynamicKernelBackend:
         w4a8_p1_group_n: int = 12,
         w4a8_p2_group_n: int = 8,
         w4a8_pdl: bool = False,
+        w4a8_pdl_split: bool = False,
+        w4a8_packed_m32: bool = False,
+        w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
         skip_zero_scatter: bool = False,
         materialized_fc1_cta_budget: int = 2,
         split_phase_launch: int = 0,
@@ -674,6 +738,14 @@ class MoEDynamicKernelBackend:
             and self.materialize_intermediate
             and mma_tiler_mn == (16, 128)
         )
+        self.w4a8_m32_materialized = bool(
+            w4a8_packed_m32
+            and self.w4a8_repacked
+            and not self.w4a8_n64_repacked
+            and not self.w4a8_trellis
+            and self.materialize_intermediate
+            and mma_tiler_mn == (32, 128)
+        )
         self.w4a8_m128_materialized = bool(
             self.w4a8_repacked
             and self.materialize_intermediate
@@ -686,6 +758,7 @@ class MoEDynamicKernelBackend:
         )
         self.w4a8_split_materialized = bool(
             self.w4a8_m16_materialized
+            or self.w4a8_m32_materialized
             or self.w4a8_m64_materialized
             or self.w4a8_m128_materialized
             or self.p8_grouped_m32
@@ -813,16 +886,25 @@ class MoEDynamicKernelBackend:
             raise ValueError(f"num_topk must be positive, got {num_topk}")
         self.num_topk = int(num_topk)
         self.skip_zero_scatter = bool(skip_zero_scatter)
+        self.w4a8_pdl_split = bool(w4a8_pdl_split)
         self.w4a8_pdl = bool(
             w4a8_pdl
             and self.w4a8_split_materialized
-            and mma_tiler_mn[0] == 128
+            and (mma_tiler_mn[0] == 128 or self.w4a8_m32_materialized)
             and not self.w4a8_trellis
             and external_route_plan
             and prequantized_input
             and not direct_routing
-            and self.split_phase_launch == 0
-            and not self.skip_zero_scatter
+            and (
+                (self.split_phase_launch == 0 and not self.skip_zero_scatter)
+                or self.w4a8_pdl_split
+            )
+        )
+        self.w4a8_weight_pack = normalize_w4a8_weight_pack(w4a8_weight_pack)
+        self.w4a8_canonical_presplit = bool(
+            self.w4a8_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+            and self.w4a8_repacked
+            and not self.w4a8_trellis
         )
         materialized_source_tile_m = (
             mma_tiler_mn[0]
@@ -884,7 +966,9 @@ class MoEDynamicKernelBackend:
         else:
             self.materialized_phase1_kernel = W4A8MaterializedPhase1Kernel(
                 fast_math=self.fast_math,
-                cta_budget=materialized_fc1_cta_budget,
+                cta_budget=(
+                    4 if self.w4a8_m32_materialized else materialized_fc1_cta_budget
+                ),
                 swiglu_limit=swiglu_limit,
                 source_tile_m=materialized_source_tile_m,
                 deterministic_output=bool(deterministic_output),
@@ -895,6 +979,10 @@ class MoEDynamicKernelBackend:
                 l2_multitile=self.w4a8_l2_multitile,
                 p1_group_n=self.w4a8_p1_group_n,
                 use_pdl=self.w4a8_pdl,
+                pdl_consumer_only=bool(
+                    self.w4a8_pdl and self.split_phase_launch != 0
+                ),
+                weight_pack=self.w4a8_weight_pack,
                 trellis_bits=(
                     trellis_bits if self.w4a8_trellis and _p1_shared else None
                 ),
@@ -922,6 +1010,7 @@ class MoEDynamicKernelBackend:
                 n256_tma_b=self.w4a8_n256_tma,
                 p2_group_n=self.w4a8_p2_group_n,
                 use_pdl=self.w4a8_pdl,
+                weight_pack=self.w4a8_weight_pack,
                 trellis_bits=(
                     trellis_bits if self.w4a8_trellis and _p2_shared else None
                 ),
@@ -1271,6 +1360,14 @@ class MoEDynamicKernelBackend:
             64 if (self.csf_inline_scales or self.csf_inline_phase2) else 32
         )
         self.mma_register_requirement = 232
+
+    def validate_weight_pack(self, actual_weight_pack: str) -> str:
+        """Fail fast when weight storage disagrees with this compiled kernel."""
+        return require_matching_w4a8_weight_pack(
+            self.w4a8_weight_pack,
+            actual_weight_pack,
+            context=type(self).__name__,
+        )
 
     def _owner_phase_kernels(
         self,
@@ -2190,16 +2287,35 @@ class MoEDynamicKernelBackend:
                     u_phys = (Int32(kb * 2) + (c >> Int32(1))) ^ q
                     a_frag = cute.make_rmem_tensor((m_blocks, 4), Uint32)
                     for blk in cutlass.range_constexpr(m_blocks):
-                        a_lo = (
-                            sa_base
-                            + warp_m_base * Int32(128)
-                            + Int32(blk * 16 * 128)
-                            + (q << Int32(7))
-                            + (u_phys << Int32(4))
-                            + ((c & Int32(1)) << Int32(3))
-                        )
-                        a0, a2 = ld_shared_v2_u32(a_lo)
-                        a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 128))
+                        if cutlass.const_expr(self.w4a8_canonical_presplit):
+                            u_phys0 = Int32(kb * 2) ^ q
+                            u_phys1 = Int32(kb * 2 + 1) ^ q
+                            a_row = (
+                                sa_base
+                                + warp_m_base * Int32(128)
+                                + Int32(blk * 16 * 128)
+                                + (q << Int32(7))
+                                + (c << Int32(2))
+                            )
+                            a0 = ld_shared_u32(a_row + (u_phys0 << Int32(4)))
+                            a2 = ld_shared_u32(a_row + (u_phys1 << Int32(4)))
+                            a1 = ld_shared_u32(
+                                a_row + Int32(8 * 128) + (u_phys0 << Int32(4))
+                            )
+                            a3 = ld_shared_u32(
+                                a_row + Int32(8 * 128) + (u_phys1 << Int32(4))
+                            )
+                        else:
+                            a_lo = (
+                                sa_base
+                                + warp_m_base * Int32(128)
+                                + Int32(blk * 16 * 128)
+                                + (q << Int32(7))
+                                + (u_phys << Int32(4))
+                                + ((c & Int32(1)) << Int32(3))
+                            )
+                            a0, a2 = ld_shared_v2_u32(a_lo)
+                            a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 128))
                         a_frag[blk, 0] = a0
                         a_frag[blk, 1] = a1
                         a_frag[blk, 2] = a2
@@ -2229,7 +2345,10 @@ class MoEDynamicKernelBackend:
                         for i in cutlass.range_constexpr(4):
                             nt = ch * 4 + i
                             n8 = warp_n_group * Int32(n_fragments) + Int32(nt)
-                            b0, b1 = e2m1x8_to_qmma_e2m1x8(words[i])
+                            if cutlass.const_expr(self.w4a8_canonical_presplit):
+                                b0, b1 = e2m1x8_to_qmma_e2m1x8_presplit(words[i])
+                            else:
+                                b0, b1 = e2m1x8_to_qmma_e2m1x8(words[i])
                             sfb_word = ld_shared_u32(
                                 sfb_base + ((n8 * Int32(8) + q) << Int32(2))
                             )
@@ -2831,11 +2950,12 @@ class MoEDynamicKernelBackend:
                 and down_rp is not None
                 and down_sfb_rp is not None
             ), "repacked w4a8_mx requires all four prepared weight tensors"
-        frontend_clusters = max_active_clusters
         reserve_ctas_per_sm = _dynamic_reserve_ctas_per_sm(
             w4a8_repacked=self.w4a8_repacked,
             w4a8_n64_repacked=self.w4a8_n64_repacked,
             tile_m=self.tile_shape_mnk[0],
+            trellis_codebook=self.trellis_codebook,
+            w4a8_packed_m32=self.w4a8_m32_materialized,
         )
         scaled_reserve = Int32(0)
         if cutlass.const_expr(reserve_sms is not None):
@@ -2844,18 +2964,30 @@ class MoEDynamicKernelBackend:
                 if cutlass.const_expr(reserve_ctas_per_sm > 1)
                 else reserve_sms
             )
+        phase1_clusters = max_active_clusters
         if scaled_reserve > Int32(0):
             if max_active_clusters > scaled_reserve:
-                frontend_clusters = max_active_clusters - scaled_reserve
+                phase1_clusters = max_active_clusters - scaled_reserve
             else:
-                frontend_clusters = Int32(1)
-        else:
-            if cutlass.const_expr(self.external_materialized_fc1):
+                phase1_clusters = Int32(1)
+        frontend_clusters = phase1_clusters
+        if scaled_reserve == Int32(0):
+            if cutlass.const_expr(
+                self.external_materialized_fc1 and not self.external_full_route_plan
+            ):
                 # Reserve 8 SMs for concurrent streams (e.g., high-priority shared-expert
                 # GEMM or prefill DMA wait_flag) so a full-device cooperative resident-grid
                 # frontend cannot deadlock them when no explicit reserve_sms was supplied.
+                # Non-cooperative materialized Phase1/Phase2 kernels never use this fallback.
+                # Negative reserve_sms indicates an explicit host-side reservation was already
+                # applied to max_active_clusters and must not trigger the -8 fallback.
                 if max_active_clusters > Int32(8):
                     frontend_clusters = max_active_clusters - Int32(8)
+        phase2_clusters = (
+            max_active_clusters
+            if cutlass.const_expr(self.split_phase_launch == 2)
+            else phase1_clusters
+        )
         if cutlass.const_expr(
             not self.external_full_route_plan and self.split_phase_launch != 2
         ):
@@ -2999,7 +3131,7 @@ class MoEDynamicKernelBackend:
                     Int32(a_input.shape[1]) // Int32(128),
                     gate_tile_cnt,
                     Int32(b_w13.shape[0]) // Int32(128),
-                    frontend_clusters,
+                    phase1_clusters,
                     stream,
                 )
             else:
@@ -3035,7 +3167,7 @@ class MoEDynamicKernelBackend:
                         Int32(a_input.shape[1]) // Int32(128),
                         gate_tile_cnt,
                         Int32(b_w13.shape[0]) // Int32(256),
-                        frontend_clusters,
+                        phase1_clusters,
                         stream,
                     )
                 elif cutlass.const_expr(self.p8_small_m or self.p8_full_coupled):
@@ -3057,7 +3189,7 @@ class MoEDynamicKernelBackend:
                         Int32(a_input.shape[1]) // Int32(128),
                         gate_tile_cnt,
                         Int32(b_w13.shape[0]) // Int32(256),
-                        frontend_clusters,
+                        phase1_clusters,
                         stream,
                     )
                 else:
@@ -3079,7 +3211,7 @@ class MoEDynamicKernelBackend:
                         Int32(a_input.shape[1]) // Int32(128),
                         gate_tile_cnt,
                         Int32(b_w13.shape[0]) // Int32(256),
-                        frontend_clusters,
+                        phase1_clusters,
                         stream,
                         task_head=task_head,
                         p2_task_head=producers_done_count,
@@ -3103,7 +3235,7 @@ class MoEDynamicKernelBackend:
                     down_alpha,
                     gate_tile_cnt,
                     Int32(b_down.shape[0]) // Int32(128),
-                    frontend_clusters,
+                    phase2_clusters,
                     stream,
                 )
             else:
@@ -3137,7 +3269,7 @@ class MoEDynamicKernelBackend:
                             trellis_rotations,
                             gate_tile_cnt,
                             Int32(b_down.shape[0]) // Int32(256),
-                            frontend_clusters,
+                            phase2_clusters,
                             stream,
                         )
                     else:
@@ -3157,7 +3289,7 @@ class MoEDynamicKernelBackend:
                             trellis_rotations,
                             gate_tile_cnt,
                             Int32(b_down.shape[0]) // Int32(256),
-                            frontend_clusters,
+                            phase2_clusters,
                             stream,
                         )
                 else:
@@ -3176,7 +3308,7 @@ class MoEDynamicKernelBackend:
                         trellis_lut,
                         gate_tile_cnt,
                         Int32(b_down.shape[0]) // Int32(256),
-                        frontend_clusters,
+                        phase2_clusters,
                         # The shared phase-2 launch takes the fused-route pair
                         # count; this arm publishes grouped task metadata
                         # instead.
@@ -6515,9 +6647,18 @@ class MoEDynamicKernelBackend:
                                                 )
                                                 * Int32(4)
                                             )
-                                            blo, bhi = e2m1x8_to_qmma_e2m1x8(
-                                                packed_word
-                                            )
+                                            if cutlass.const_expr(
+                                                self.w4a8_canonical_presplit
+                                            ):
+                                                blo, bhi = (
+                                                    e2m1x8_to_qmma_e2m1x8_presplit(
+                                                        packed_word
+                                                    )
+                                                )
+                                            else:
+                                                blo, bhi = e2m1x8_to_qmma_e2m1x8(
+                                                    packed_word
+                                                )
                                             b_lo[_nt] = blo
                                             b_hi[_nt] = bhi
                                             if cutlass.const_expr(self.w4a8_fused):
@@ -6535,9 +6676,20 @@ class MoEDynamicKernelBackend:
                                                     )
                                                     * Int32(4)
                                                 )
-                                                blo_u, bhi_u = e2m1x8_to_qmma_e2m1x8(
-                                                    packed_word_u
-                                                )
+                                                if cutlass.const_expr(
+                                                    self.w4a8_canonical_presplit
+                                                ):
+                                                    blo_u, bhi_u = (
+                                                        e2m1x8_to_qmma_e2m1x8_presplit(
+                                                            packed_word_u
+                                                        )
+                                                    )
+                                                else:
+                                                    blo_u, bhi_u = (
+                                                        e2m1x8_to_qmma_e2m1x8(
+                                                            packed_word_u
+                                                        )
+                                                    )
                                                 b_lo_u[_nt] = blo_u
                                                 b_hi_u[_nt] = bhi_u
                                     else:
@@ -6629,20 +6781,40 @@ class MoEDynamicKernelBackend:
                                     for _mt in cutlass.range_constexpr(fc1_m_tiles):
                                         row_lo = row_lo_arr[_mt]
                                         row_hi = row_lo + Int32(8)
-                                        a_addr_lo = (
-                                            sa_buf
-                                            + (row_lo << Int32(7))
-                                            + Int32(_kb * 32)
-                                            + (lane_c << Int32(3))
-                                        )
-                                        a_addr_hi = (
-                                            sa_buf
-                                            + (row_hi << Int32(7))
-                                            + Int32(_kb * 32)
-                                            + (lane_c << Int32(3))
-                                        )
-                                        a0, a2 = ld_shared_v2_u32(a_addr_lo)
-                                        a1, a3 = ld_shared_v2_u32(a_addr_hi)
+                                        if cutlass.const_expr(
+                                            self.w4a8_canonical_presplit
+                                        ):
+                                            a_addr_lo = (
+                                                sa_buf
+                                                + (row_lo << Int32(7))
+                                                + Int32(_kb * 32)
+                                                + (lane_c << Int32(2))
+                                            )
+                                            a_addr_hi = (
+                                                sa_buf
+                                                + (row_hi << Int32(7))
+                                                + Int32(_kb * 32)
+                                                + (lane_c << Int32(2))
+                                            )
+                                            a0 = ld_shared_u32(a_addr_lo)
+                                            a2 = ld_shared_u32(a_addr_lo + Int32(16))
+                                            a1 = ld_shared_u32(a_addr_hi)
+                                            a3 = ld_shared_u32(a_addr_hi + Int32(16))
+                                        else:
+                                            a_addr_lo = (
+                                                sa_buf
+                                                + (row_lo << Int32(7))
+                                                + Int32(_kb * 32)
+                                                + (lane_c << Int32(3))
+                                            )
+                                            a_addr_hi = (
+                                                sa_buf
+                                                + (row_hi << Int32(7))
+                                                + Int32(_kb * 32)
+                                                + (lane_c << Int32(3))
+                                            )
+                                            a0, a2 = ld_shared_v2_u32(a_addr_lo)
+                                            a1, a3 = ld_shared_v2_u32(a_addr_hi)
                                         # Keep the four UE8M0 bytes packed.
                                         # QMMA's compile-time byte-id operands
                                         # select the K32 byte directly, avoiding
@@ -8321,20 +8493,40 @@ class MoEDynamicKernelBackend:
                                 row_lo = lane_g + Int32(_mt * 16)
                                 row_hi = row_lo + Int32(8)
                                 for _kb in cutlass.range_constexpr(n_k32_per_tile):
-                                    a_addr_lo = (
-                                        sa_flat_addr
-                                        + row_lo * Int32(self.tile_shape_mnk[2])
-                                        + Int32(_kb * 32)
-                                        + Int32(8) * lane_c
-                                    )
-                                    a_addr_hi = (
-                                        sa_flat_addr
-                                        + row_hi * Int32(self.tile_shape_mnk[2])
-                                        + Int32(_kb * 32)
-                                        + Int32(8) * lane_c
-                                    )
-                                    a0, a2 = ld_shared_v2_u32(a_addr_lo)
-                                    a1, a3 = ld_shared_v2_u32(a_addr_hi)
+                                    if cutlass.const_expr(
+                                        self.w4a8_canonical_presplit
+                                    ):
+                                        a_addr_lo = (
+                                            sa_flat_addr
+                                            + row_lo * Int32(self.tile_shape_mnk[2])
+                                            + Int32(_kb * 32)
+                                            + (lane_c << Int32(2))
+                                        )
+                                        a_addr_hi = (
+                                            sa_flat_addr
+                                            + row_hi * Int32(self.tile_shape_mnk[2])
+                                            + Int32(_kb * 32)
+                                            + (lane_c << Int32(2))
+                                        )
+                                        a0 = ld_shared_u32(a_addr_lo)
+                                        a2 = ld_shared_u32(a_addr_lo + Int32(16))
+                                        a1 = ld_shared_u32(a_addr_hi)
+                                        a3 = ld_shared_u32(a_addr_hi + Int32(16))
+                                    else:
+                                        a_addr_lo = (
+                                            sa_flat_addr
+                                            + row_lo * Int32(self.tile_shape_mnk[2])
+                                            + Int32(_kb * 32)
+                                            + Int32(8) * lane_c
+                                        )
+                                        a_addr_hi = (
+                                            sa_flat_addr
+                                            + row_hi * Int32(self.tile_shape_mnk[2])
+                                            + Int32(_kb * 32)
+                                            + Int32(8) * lane_c
+                                        )
+                                        a0, a2 = ld_shared_v2_u32(a_addr_lo)
+                                        a1, a3 = ld_shared_v2_u32(a_addr_hi)
                                     w4a8_a2_regs[_mt, _kb, 0] = a0
                                     w4a8_a2_regs[_mt, _kb, 1] = a1
                                     w4a8_a2_regs[_mt, _kb, 2] = a2
@@ -8599,9 +8791,18 @@ class MoEDynamicKernelBackend:
                                                 )
                                                 * Int32(4)
                                             )
-                                            blo, bhi = e2m1x8_to_qmma_e2m1x8(
-                                                packed_word2
-                                            )
+                                            if cutlass.const_expr(
+                                                self.w4a8_canonical_presplit
+                                            ):
+                                                blo, bhi = (
+                                                    e2m1x8_to_qmma_e2m1x8_presplit(
+                                                        packed_word2
+                                                    )
+                                                )
+                                            else:
+                                                blo, bhi = e2m1x8_to_qmma_e2m1x8(
+                                                    packed_word2
+                                                )
                                             b_lo[_ot, _nt] = blo
                                             b_hi[_ot, _nt] = bhi
                                 else:
@@ -8669,18 +8870,46 @@ class MoEDynamicKernelBackend:
                                                 + Int32(_mt) * w4a8_m_block_stride
                                             )
                                             row_hi = row_lo + Int32(8)
-                                            a0, a2 = ld_shared_v2_u32(
-                                                sa_flat_addr
-                                                + row_lo * Int32(self.tile_shape_mnk[2])
-                                                + Int32(_kb * 32)
-                                                + Int32(8) * lane_c
-                                            )
-                                            a1, a3 = ld_shared_v2_u32(
-                                                sa_flat_addr
-                                                + row_hi * Int32(self.tile_shape_mnk[2])
-                                                + Int32(_kb * 32)
-                                                + Int32(8) * lane_c
-                                            )
+                                            if cutlass.const_expr(
+                                                self.w4a8_canonical_presplit
+                                            ):
+                                                a_addr_lo2 = (
+                                                    sa_flat_addr
+                                                    + row_lo
+                                                    * Int32(self.tile_shape_mnk[2])
+                                                    + Int32(_kb * 32)
+                                                    + (lane_c << Int32(2))
+                                                )
+                                                a_addr_hi2 = (
+                                                    sa_flat_addr
+                                                    + row_hi
+                                                    * Int32(self.tile_shape_mnk[2])
+                                                    + Int32(_kb * 32)
+                                                    + (lane_c << Int32(2))
+                                                )
+                                                a0 = ld_shared_u32(a_addr_lo2)
+                                                a2 = ld_shared_u32(
+                                                    a_addr_lo2 + Int32(16)
+                                                )
+                                                a1 = ld_shared_u32(a_addr_hi2)
+                                                a3 = ld_shared_u32(
+                                                    a_addr_hi2 + Int32(16)
+                                                )
+                                            else:
+                                                a0, a2 = ld_shared_v2_u32(
+                                                    sa_flat_addr
+                                                    + row_lo
+                                                    * Int32(self.tile_shape_mnk[2])
+                                                    + Int32(_kb * 32)
+                                                    + Int32(8) * lane_c
+                                                )
+                                                a1, a3 = ld_shared_v2_u32(
+                                                    sa_flat_addr
+                                                    + row_hi
+                                                    * Int32(self.tile_shape_mnk[2])
+                                                    + Int32(_kb * 32)
+                                                    + Int32(8) * lane_c
+                                                )
                                             sfa_w = Uint32(0)
                                             if lane_c < Int32(2):
                                                 sfa_w = ld_shared_u32(
