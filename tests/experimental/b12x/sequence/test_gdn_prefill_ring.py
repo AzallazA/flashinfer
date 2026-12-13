@@ -13,9 +13,12 @@ from b12x.sequence._shared.delta_prefill.workspace import (
     CHUNK_TOKENS,
     SM121_WINDOW_BYTES_BUDGET,
     WINDOW_BYTES_BUDGET,
+    WORKSPACE_RECORD_BYTES,
     default_window_tiles,
 )
+from b12x.sequence.gdn_prefill._impl import _materialize_layout
 from b12x.sequence.gdn_prefill._tuning import (
+    _SM121_LARGE_WINDOW_BYTES_BUDGET,
     TUNING,
     GdnPrefillConfig,
     GdnPrefillQuery,
@@ -33,7 +36,7 @@ from tests.experimental.b12x.conftest import require_b12x
         (16, 32, 2, True),
         (8, 16, 4, True),
         (16, 48, 1, True),
-        # Active FP32 recurrent state > 4 MiB overflows SM121 L2; amortize with 36 MiB.
+        # Active FP32 recurrent state > 4 MiB overflows SM121 L2; amortize with 112 MiB.
         (16, 32, 3, False),
         (16, 32, 4, False),
         (16, 32, 16, False),
@@ -77,16 +80,113 @@ def test_sm121_window_budget_tracks_recurrent_state_l2_fit_and_preserves_other_t
         query.max_seqs,
         window_bytes_budget=SM121_WINDOW_BYTES_BUDGET,
     )
-    expected_sm121 = expected_9m if expect_sm121_small else expected_36m
+    expected_112m = default_window_tiles(
+        query.heads,
+        query.max_tokens,
+        query.max_seqs,
+        window_bytes_budget=_SM121_LARGE_WINDOW_BYTES_BUDGET,
+    )
+    expected_sm121 = expected_9m if expect_sm121_small else expected_112m
 
     for target in (None, sm103, sm120):
         cfg = TUNING.default_config(query, target)
         assert cfg.window_tiles == expected_36m
+        assert (cfg.v_split, cfg.k_split, cfg.stages) == (64, 1, 3)
         TUNING.validate_config(query, cfg, target)
 
     cfg_121 = TUNING.default_config(query, sm121)
     assert cfg_121.window_tiles == expected_sm121
     TUNING.validate_config(query, cfg_121, sm121)
+
+
+@pytest.mark.parametrize(
+    ("key_heads", "value_heads", "max_seqs", "max_tokens", "expected_v", "expected_st"),
+    [
+        # 4 * max_seqs * value_heads <= 48 (<= 1 CTA/SM at v_split=32):
+        # stages=4 once max_tokens >= 2048 * max_seqs, stages=3 at 1024..2047, default below 1024.
+        (4, 8, 1, 512, 64, 3),
+        (4, 8, 1, 1024, 32, 3),
+        (4, 8, 1, 2048, 32, 4),
+        (4, 12, 1, 512, 64, 3),
+        (4, 12, 1, 1024, 32, 3),
+        (4, 12, 1, 2048, 32, 4),
+        (4, 12, 1, 8192, 32, 4),
+        # 48 < 4 * max_seqs * value_heads <= 96 (2 CTAs/SM at v_split=32, stages=3):
+        (4, 8, 2, 1024, 64, 3),
+        (4, 8, 2, 2048, 32, 3),
+        (4, 12, 2, 1024, 64, 3),
+        (4, 12, 2, 2048, 32, 3),
+        (8, 16, 1, 512, 64, 3),
+        (8, 16, 1, 1024, 32, 3),
+        (8, 16, 1, 4096, 32, 3),
+        (8, 24, 1, 512, 64, 3),
+        (8, 24, 1, 1024, 32, 3),
+        (8, 24, 1, 4096, 32, 3),
+        # 2 * max_seqs * value_heads > 48: already > 1 CTA/SM at v_split=64, keep (64, 3).
+        (8, 16, 2, 4096, 64, 3),
+        (8, 24, 2, 4096, 64, 3),
+        (16, 32, 1, 4096, 64, 3),
+        (16, 48, 1, 4096, 64, 3),
+        (16, 48, 4, 4096, 64, 3),
+    ],
+)
+def test_sm121_low_occupancy_v_split_and_stages_defaults(
+    key_heads: int,
+    value_heads: int,
+    max_seqs: int,
+    max_tokens: int,
+    expected_v: int,
+    expected_st: int,
+):
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "synthetic SM103")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 148, "synthetic SM120")
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "synthetic SM121")
+
+    for policy in ("auto", "sequential_k1"):
+        query = GdnPrefillQuery(
+            key_heads=key_heads,
+            value_heads=value_heads,
+            head_dim=128,
+            model_dtype="bfloat16",
+            state_dtype="float32",
+            intermediate_dtype="bfloat16",
+            recurrence_policy=policy,
+            qk_l2norm=True,
+            checkpoint_export=True,
+            max_tokens=max_tokens,
+            max_seqs=max_seqs,
+            max_state_slots=64,
+            null_state_index=0,
+        )
+        cfg_121 = TUNING.default_config(query, sm121)
+        assert (cfg_121.v_split, cfg_121.k_split, cfg_121.stages) == (
+            expected_v,
+            1,
+            expected_st,
+        )
+        TUNING.validate_config(query, cfg_121, sm121)
+
+        for target in (None, sm103, sm120):
+            cfg = TUNING.default_config(query, target)
+            assert (cfg.v_split, cfg.k_split, cfg.stages) == (64, 1, 3)
+
+    fp32_query = GdnPrefillQuery(
+        key_heads=key_heads,
+        value_heads=value_heads,
+        head_dim=128,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        intermediate_dtype="float32",
+        qk_l2norm=True,
+        checkpoint_export=True,
+        max_tokens=max_tokens,
+        max_seqs=max_seqs,
+        max_state_slots=64,
+        null_state_index=0,
+    )
+    cfg_fp32 = TUNING.default_config(fp32_query, sm121)
+    assert (cfg_fp32.v_split, cfg_fp32.k_split, cfg_fp32.stages) == (64, 1, 3)
+    TUNING.validate_config(fp32_query, cfg_fp32, sm121)
 
 
 @pytest.mark.parametrize("max_seqs", [1, 16])
@@ -104,7 +204,7 @@ def test_sm121_parameter_space_keeps_both_l2_and_amortized_windows_reachable(
         intermediate_dtype="bfloat16",
         qk_l2norm=True,
         checkpoint_export=True,
-        max_tokens=4096,
+        max_tokens=8192,
         max_seqs=max_seqs,
         max_state_slots=64,
         null_state_index=0,
@@ -125,20 +225,32 @@ def test_sm121_parameter_space_keeps_both_l2_and_amortized_windows_reachable(
         query.max_seqs,
         window_bytes_budget=WINDOW_BYTES_BUDGET,
     )
+    wt_112m = default_window_tiles(
+        query.heads,
+        query.max_tokens,
+        query.max_seqs,
+        window_bytes_budget=_SM121_LARGE_WINDOW_BYTES_BUDGET,
+    )
 
     default_121 = TUNING.default_config(query, sm121)
     TUNING.validate_config(query, default_121, sm121)
+    choices_121 = {cfg for _, cfg in TUNING.choices(query, sm121)}
+    assert default_121 in choices_121
 
     space_121 = TUNING.parameter_space(query, sm121)
     if autotune_effort != "off":
-        windows_121 = {
-            cfg["window_tiles"]
+        seq_121 = [
+            cfg
             for cfg in space_121.configurations()
             if cfg["algorithm"] == "sequential"
-        }
+        ]
+        windows_121 = {cfg["window_tiles"] for cfg in seq_121}
         assert wt_9m in windows_121
         assert wt_36m in windows_121
+        assert wt_112m in windows_121
         assert default_121.window_tiles in windows_121
+        assert {32, 64}.issubset({cfg["v_split"] for cfg in seq_121})
+        assert {2, 3, 4}.issubset({cfg["stages"] for cfg in seq_121})
 
     space_120 = TUNING.parameter_space(query, sm120)
     if autotune_effort == "default":
@@ -149,6 +261,201 @@ def test_sm121_parameter_space_keeps_both_l2_and_amortized_windows_reachable(
         }
         assert wt_36m in windows_120
         assert wt_9m not in windows_120
+        assert wt_112m not in windows_120
+
+
+def test_sm121_workspace_windows_single_vs_multi_window_and_zero_modes():
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "synthetic SM121")
+
+    # Single-window plans created by the 112 MiB budget allocate one workspace
+    # ring slot instead of two, avoiding 56.7-111.7 MiB of unused scratch per
+    # plan; multi-window plans retain double-buffered workspace windows.
+    for key_heads, value_heads, max_seqs, max_tokens, expected_ws_windows in (
+        (8, 24, 8, 4096, 1),
+        (16, 32, 4, 2048, 1),
+        (16, 32, 4, 4096, 1),
+        (16, 48, 4, 2048, 1),
+        (16, 32, 4, 8192, 2),
+        (16, 48, 4, 4096, 2),
+        (16, 32, 1, 4096, 2),
+    ):
+        caps = gdn_prefill.Caps(
+            device="cuda:0",
+            max_tokens=max_tokens,
+            max_seqs=max_seqs,
+            max_state_slots=2 * max_seqs + 1,
+            key_heads=key_heads,
+            value_heads=value_heads,
+            checkpoint_export=False,
+            null_state_index=0,
+        )
+        query = GdnPrefillQuery(
+            key_heads=key_heads,
+            value_heads=value_heads,
+            head_dim=128,
+            model_dtype="bfloat16",
+            state_dtype="float32",
+            intermediate_dtype="bfloat16",
+            qk_l2norm=True,
+            checkpoint_export=False,
+            max_tokens=max_tokens,
+            max_seqs=max_seqs,
+            max_state_slots=2 * max_seqs + 1,
+            null_state_index=0,
+        )
+        cfg = TUNING.default_config(query, sm121)
+        layout = _materialize_layout(caps, cfg)
+        assert layout.workspace_windows == expected_ws_windows
+        assert (layout.max_windows == 1) == (expected_ws_windows == 1)
+        (spec,) = layout.scratch_specs()
+        one_window_bytes = layout.window_tiles * value_heads * WORKSPACE_RECORD_BYTES
+        if expected_ws_windows == 1:
+            assert one_window_bytes <= spec.nbytes < 2 * one_window_bytes
+        else:
+            assert spec.nbytes >= 2 * one_window_bytes
+
+    # FP32-intermediate and chunk-parallel layouts keep workspace_windows=0.
+    caps_fp32 = gdn_prefill.Caps(
+        device="cuda:0",
+        max_tokens=2048,
+        max_seqs=4,
+        max_state_slots=9,
+        key_heads=16,
+        value_heads=32,
+        intermediate_dtype=torch.float32,
+        checkpoint_export=False,
+        null_state_index=0,
+    )
+    query_fp32 = GdnPrefillQuery(
+        key_heads=16,
+        value_heads=32,
+        head_dim=128,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        intermediate_dtype="float32",
+        qk_l2norm=True,
+        checkpoint_export=False,
+        max_tokens=2048,
+        max_seqs=4,
+        max_state_slots=9,
+        null_state_index=0,
+    )
+    assert (
+        _materialize_layout(
+            caps_fp32, TUNING.default_config(query_fp32, sm121)
+        ).workspace_windows
+        == 0
+    )
+
+    caps_cp = gdn_prefill.Caps(
+        device="cuda:0",
+        max_tokens=2048,
+        max_seqs=4,
+        max_state_slots=9,
+        key_heads=16,
+        value_heads=32,
+        checkpoint_export=False,
+        null_state_index=0,
+    )
+    cp_cfg = GdnPrefillConfig(
+        backend="cutedsl",
+        v_split=64,
+        k_split=1,
+        stages=3,
+        window_tiles=caps_cp.tiles_capacity,
+        algorithm="chunk_parallel",
+        segment_tokens=256,
+    )
+    assert _materialize_layout(caps_cp, cp_cfg).workspace_windows == 0
+
+
+def test_sm121_default_config_valid_and_reachable_across_geometries():
+    targets = (
+        None,
+        DeviceIdentity("nvidia", (10, 3), 148, "synthetic SM103"),
+        DeviceIdentity("nvidia", (12, 0), 148, "synthetic SM120"),
+        DeviceIdentity("nvidia", (12, 1), 48, "synthetic SM121"),
+    )
+    for kh, vh in ((1, 2), (2, 4), (4, 12), (8, 16), (8, 24), (16, 32), (16, 48)):
+        for max_seqs in (1, 2, 4, 16, 4096):
+            for max_tokens in (16, 512, 1024, 2048, 8192, 65536):
+                for intermediate_dtype in ("bfloat16", "float32"):
+                    for policy in ("auto", "sequential_k1"):
+                        is_extreme = max_seqs == 4096 or max_tokens == 65536
+                        validate_space = not is_extreme or (
+                            (kh, vh) in ((4, 12), (16, 32), (16, 48))
+                            and (max_seqs, max_tokens)
+                            in ((4096, 16), (1, 65536), (4096, 65536))
+                        )
+                        efforts = ("off", "default") if validate_space else ("default",)
+                        for effort in efforts:
+                            query = GdnPrefillQuery(
+                                key_heads=kh,
+                                value_heads=vh,
+                                head_dim=128,
+                                model_dtype="bfloat16",
+                                state_dtype="float32",
+                                intermediate_dtype=intermediate_dtype,
+                                recurrence_policy=policy,
+                                qk_l2norm=True,
+                                checkpoint_export=False,
+                                max_tokens=max_tokens,
+                                max_seqs=max_seqs,
+                                max_state_slots=max_seqs + 1,
+                                null_state_index=0,
+                                autotune_effort=effort,
+                            )
+                            for target in targets:
+                                cfg = TUNING.default_config(query, target)
+                                TUNING.validate_config(query, cfg, target)
+                                if validate_space:
+                                    TUNING.parameter_space(query, target).validate(
+                                        TUNING.encode_config(cfg)
+                                    )
+
+    # Exhaustively enumerate TUNING.choices under autotune_effort="off" on
+    # representative boundary geometries spanning v_split=32/stages=4,
+    # v_split=32/stages=3, v_split=64/stages=3, 9 MiB, 36 MiB (non-SM121),
+    # 112 MiB (single- and multi-window), and FP32 intermediates.
+    representative_geometries = (
+        (4, 12, 1, 2048, "bfloat16", "auto"),
+        (8, 16, 1, 1024, "bfloat16", "auto"),
+        (4, 12, 2, 2048, "bfloat16", "sequential_k1"),
+        (16, 32, 2, 2048, "bfloat16", "auto"),
+        (16, 32, 4, 4096, "bfloat16", "auto"),
+        (8, 24, 8, 4096, "bfloat16", "auto"),
+        (16, 48, 4, 4096, "bfloat16", "auto"),
+        (4, 12, 1, 2048, "float32", "auto"),
+        (16, 32, 4, 2048, "float32", "auto"),
+    )
+    for (
+        kh,
+        vh,
+        max_seqs,
+        max_tokens,
+        intermediate_dtype,
+        policy,
+    ) in representative_geometries:
+        query = GdnPrefillQuery(
+            key_heads=kh,
+            value_heads=vh,
+            head_dim=128,
+            model_dtype="bfloat16",
+            state_dtype="float32",
+            intermediate_dtype=intermediate_dtype,
+            recurrence_policy=policy,
+            qk_l2norm=True,
+            checkpoint_export=False,
+            max_tokens=max_tokens,
+            max_seqs=max_seqs,
+            max_state_slots=max_seqs + 1,
+            null_state_index=0,
+            autotune_effort="off",
+        )
+        for target in targets:
+            cfg = TUNING.default_config(query, target)
+            choices = [c for _, c in TUNING.choices(query, target)]
+            assert choices == [cfg]
 
 
 def test_side_resources_canonicalizes_cuda_device_and_isolates_ordinals(monkeypatch):
@@ -394,10 +701,10 @@ def test_ring_qkv_and_ring_out_match_linear_prefill_bit_exact():
 
     torch.manual_seed(7)
     # Ragged multi-sequence lengths with partial tails (<16 tokens) and >=3
-    # windows on both SM120 (36 MiB budget -> 83 tiles/window) and SM121.
+    # windows on both SM120 (36 MiB -> 83 tiles/window) and SM121 (112 MiB -> 260).
     case = PrefillCase(
         recipe="gdn",
-        lengths=(907, 1341, 525, 419),
+        lengths=(2907, 3341, 1525, 1419),
         key_heads=16,
         value_heads=32,
     )
@@ -592,15 +899,27 @@ def test_ring_qkv_and_ring_out_match_linear_prefill_bit_exact():
             graph.reset()
 
 
-def test_multiseq_default_window_matches_small_window_bit_exact():
+@pytest.mark.parametrize(
+    ("key_heads", "value_heads", "lengths"),
+    [
+        (16, 32, (512, 512, 512, 512)),
+        (16, 32, (1024, 1024, 1024, 1024)),
+        (8, 24, (512,) * 8),
+    ],
+)
+def test_multiseq_default_window_matches_small_window_bit_exact(
+    key_heads: int,
+    value_heads: int,
+    lengths: tuple[int, ...],
+):
     device = require_b12x()
 
-    torch.manual_seed(11)
+    torch.manual_seed(11 + value_heads + len(lengths))
     case = PrefillCase(
         recipe="gdn",
-        lengths=(512, 512, 512, 512),
-        key_heads=16,
-        value_heads=32,
+        lengths=lengths,
+        key_heads=key_heads,
+        value_heads=value_heads,
     )
     values = make_inputs(case, device=device)
     args = dict(values)
@@ -622,11 +941,16 @@ def test_multiseq_default_window_matches_small_window_bit_exact():
         null_state_index=0,
     )
 
-    expected_36m = default_window_tiles(
+    props = torch.cuda.get_device_properties(device)
+    is_sm121 = (props.major, props.minor) == (12, 1)
+    expected_budget = (
+        _SM121_LARGE_WINDOW_BYTES_BUDGET if is_sm121 else WINDOW_BYTES_BUDGET
+    )
+    expected_default_wt = default_window_tiles(
         caps.value_heads,
         caps.max_tokens,
         caps.max_seqs,
-        window_bytes_budget=WINDOW_BYTES_BUDGET,
+        window_bytes_budget=expected_budget,
     )
     wt_9m = default_window_tiles(
         caps.value_heads,
@@ -645,12 +969,12 @@ def test_multiseq_default_window_matches_small_window_bit_exact():
     args_default = dict(
         args,
         recurrent_state=args["recurrent_state"].clone(),
-        output=torch.zeros_like(args["output"]),
+        output=torch.full_like(args["output"], float("nan")),
     )
     args_small = dict(
         args,
         recurrent_state=args["recurrent_state"].clone(),
-        output=torch.zeros_like(args["output"]),
+        output=torch.full_like(args["output"], float("nan")),
     )
     plan_default = gdn_prefill.plan(
         caps, invocation=gdn_prefill.invocation_from_tensors(**args_default)
@@ -687,19 +1011,176 @@ def test_multiseq_default_window_matches_small_window_bit_exact():
                 ),
             )
         )
-        assert int(plan_default.prepared.state.layout.window_tiles) == expected_36m
+        expected_default_ws_windows = (
+            1 if expected_default_wt >= caps.tiles_capacity else 2
+        )
+        expected_small_ws_windows = 1 if wt_9m >= caps.tiles_capacity else 2
+        if is_sm121:
+            assert expected_default_ws_windows == 1
+        assert (
+            int(plan_default.prepared.state.layout.window_tiles) == expected_default_wt
+        )
+        assert (
+            int(plan_default.prepared.state.layout.workspace_windows)
+            == expected_default_ws_windows
+        )
         assert int(plan_small.prepared.state.layout.window_tiles) == wt_9m
+        assert (
+            int(plan_small.prepared.state.layout.workspace_windows)
+            == expected_small_ws_windows
+        )
         for tag in ("default", "small"):
             state, binding, _ = saved[tag]
             state.run(binding)
         torch.cuda.synchronize(device)
 
+    assert torch.isfinite(args_default["output"]).all()
     torch.testing.assert_close(
         args_default["output"], args_small["output"], atol=0.0, rtol=0.0
     )
     torch.testing.assert_close(
         args_default["recurrent_state"],
         args_small["recurrent_state"],
+        atol=0.0,
+        rtol=0.0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("key_heads", "value_heads", "lengths"),
+    [
+        (4, 12, (2048,)),
+        (8, 16, (2048,)),
+    ],
+)
+def test_sm121_low_occupancy_default_matches_v64_s3_bit_exact(
+    key_heads: int,
+    value_heads: int,
+    lengths: tuple[int, ...],
+):
+    device = require_b12x()
+    props = torch.cuda.get_device_properties(device)
+    is_sm121 = (props.major, props.minor) == (12, 1)
+
+    torch.manual_seed(17 + value_heads)
+    case = PrefillCase(
+        recipe="gdn",
+        lengths=lengths,
+        key_heads=key_heads,
+        value_heads=value_heads,
+    )
+    values = make_inputs(case, device=device)
+    args = dict(values)
+    args["a"], args["b"] = args.pop("raw_g"), args.pop("raw_beta")
+
+    caps = gdn_prefill.Caps(
+        device=device,
+        max_tokens=int(args["q"].shape[0]),
+        max_seqs=int(args["cu_seqlens"].numel() - 1),
+        max_state_slots=int(args["recurrent_state"].shape[0]),
+        key_heads=key_heads,
+        value_heads=value_heads,
+        head_dim=int(args["q"].shape[2]),
+        model_dtype=torch.bfloat16,
+        state_dtype=args["recurrent_state"].dtype,
+        intermediate_dtype=torch.bfloat16,
+        qk_l2norm=True,
+        checkpoint_export=True,
+        null_state_index=0,
+    )
+
+    wt_ref = default_window_tiles(
+        caps.value_heads,
+        caps.max_tokens,
+        caps.max_seqs,
+        window_bytes_budget=(
+            SM121_WINDOW_BYTES_BUDGET if is_sm121 else WINDOW_BYTES_BUDGET
+        ),
+    )
+    ref_cfg = GdnPrefillConfig(
+        backend="cutedsl",
+        v_split=64,
+        k_split=1,
+        stages=3,
+        window_tiles=wt_ref,
+    )
+
+    args_default = dict(
+        args,
+        recurrent_state=args["recurrent_state"].clone(),
+        output=torch.full_like(args["output"], float("nan")),
+    )
+    args_ref = dict(
+        args,
+        recurrent_state=args["recurrent_state"].clone(),
+        output=torch.full_like(args["output"], float("nan")),
+    )
+    plan_default = gdn_prefill.plan(
+        caps, invocation=gdn_prefill.invocation_from_tensors(**args_default)
+    )
+    plan_ref = gdn_prefill.plan(
+        caps,
+        invocation=gdn_prefill.invocation_from_tensors(**args_ref),
+        override=ref_cfg,
+    )
+    saved = {}
+
+    def make_prepare(tag, call_args):
+        def prepare(state):
+            (spec,) = state.layout.scratch_specs()
+            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            binding = state.bind(scratch=scratch, **call_args)
+            saved[tag] = (state, binding, scratch)
+            return PreparedCall(
+                run=lambda: state.run(binding), owners=(scratch, binding)
+            )
+
+        return prepare
+
+    expected_v = (
+        32
+        if is_sm121
+        and 2 * caps.max_seqs * caps.value_heads <= props.multi_processor_count
+        else 64
+    )
+    expected_st = (
+        4
+        if is_sm121
+        and 4 * caps.max_seqs * caps.value_heads <= props.multi_processor_count
+        else 3
+    )
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare(
+            (
+                plan_default.request(
+                    name="default", prepare_call=make_prepare("default", args_default)
+                ),
+                plan_ref.request(
+                    name="ref", prepare_call=make_prepare("ref", args_ref)
+                ),
+            )
+        )
+        layout = plan_default.prepared.state.layout
+        assert (layout.v_split, layout.k_split, layout.stages) == (
+            expected_v,
+            1,
+            expected_st,
+        )
+        for tag in ("default", "ref"):
+            state, binding, _ = saved[tag]
+            state.run(binding)
+        torch.cuda.synchronize(device)
+
+    assert torch.isfinite(args_default["output"]).all()
+    torch.testing.assert_close(
+        args_default["output"], args_ref["output"], atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        args_default["recurrent_state"],
+        args_ref["recurrent_state"],
         atol=0.0,
         rtol=0.0,
     )

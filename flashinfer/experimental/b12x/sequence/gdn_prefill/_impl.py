@@ -216,7 +216,7 @@ def _materialize_layout(caps: Caps, config: GdnPrefillConfig) -> _Layout:
         workspace_windows=0
         if config.algorithm == "chunk_parallel"
         or caps.intermediate_dtype == torch.float32
-        else 2,
+        else (1 if config.window_tiles >= caps.tiles_capacity else 2),
     )
     if config.algorithm == "chunk_parallel":
         from ._parallel import materialize

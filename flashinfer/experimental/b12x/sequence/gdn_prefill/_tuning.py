@@ -115,6 +115,14 @@ class GdnPrefillConfig(PrefillConfig):
 # Maximum active FP32 recurrent-state bytes that still fit alongside two 9 MiB
 # pipeline windows (~18 MiB) and operand headroom inside GB10's 24 MiB L2 cache.
 _SM121_L2_STATE_BUDGET = 4 << 20
+# Window budget once active FP32 recurrent state exceeds GB10's 24 MiB L2
+# headroom, capping double-buffered workspace scratch at <= 224 MiB while
+# amortizing cross-window FP32 state reloads over GB10's 273 GB/s LPDDR5X bus.
+_SM121_LARGE_WINDOW_BYTES_BUDGET = 112 << 20
+# Minimum planned tokens per sequence for SM121 low-occupancy v_split=32 and
+# single-CTA-per-SM 4-stage pipelining to amortize CTA launch and prologue cost.
+_SM121_LOW_OCC_V_SPLIT_MIN_TOKENS_PER_SEQ = 1024
+_SM121_SINGLE_CTA_STAGES4_MIN_TOKENS_PER_SEQ = 2048
 
 
 def _recurrent_state_bytes(query: GdnPrefillQuery) -> int:
@@ -128,26 +136,57 @@ def _recurrent_state_bytes(query: GdnPrefillQuery) -> int:
 
 
 def _window_bytes_budget(query: GdnPrefillQuery, device) -> int:
-    if (
-        device is not None
-        and device.compute_capability == (12, 1)
-        and _recurrent_state_bytes(query) <= _SM121_L2_STATE_BUDGET
-    ):
+    if device is not None and device.compute_capability == (12, 1):
         # GB10 (SM121) has a 24 MiB L2 cache; two 9 MiB pipeline windows (~18 MiB)
         # stay L2-resident alongside the FP32 recurrent states while the active
         # states fit within _SM121_L2_STATE_BUDGET. Once recurrent state exceeds
         # that headroom, every window boundary spills and reloads state from DRAM,
-        # so the 36 MiB budget amortizes state reloads across fewer windows.
-        return SM121_WINDOW_BYTES_BUDGET
+        # so the 112 MiB budget amortizes state reloads across fewer windows.
+        if _recurrent_state_bytes(query) <= _SM121_L2_STATE_BUDGET:
+            return SM121_WINDOW_BYTES_BUDGET
+        return _SM121_LARGE_WINDOW_BYTES_BUDGET
     return WINDOW_BYTES_BUDGET
+
+
+def _default_v_split(query: GdnPrefillQuery, device) -> int:
+    if (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and query.intermediate_dtype == "bfloat16"
+        and 2 * int(query.max_seqs) * int(query.heads) <= int(device.sm_count)
+        and int(query.max_tokens)
+        >= _SM121_LOW_OCC_V_SPLIT_MIN_TOKENS_PER_SEQ * int(query.max_seqs)
+    ):
+        # At v_split=64, total CTAs = 2 * max_seqs * value_heads <= sm_count,
+        # leaving SMs idle or capped at 1 CTA/SM on GB10. Halving to v_split=32
+        # doubles the grid to fill SMs and reach 2 CTAs/SM while preserving
+        # sequential k_split=1 arithmetic.
+        return 32
+    return 64
+
+
+def _default_stages(query: GdnPrefillQuery, device) -> int:
+    if (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and query.intermediate_dtype == "bfloat16"
+        and 4 * int(query.max_seqs) * int(query.heads) <= int(device.sm_count)
+        and int(query.max_tokens)
+        >= _SM121_SINGLE_CTA_STAGES4_MIN_TOKENS_PER_SEQ * int(query.max_seqs)
+    ):
+        # Even at v_split=32, total CTAs = 4 * max_seqs * value_heads <= sm_count,
+        # so at most one CTA occupies each SM. Four pipeline stages (~60.5 KiB
+        # SMEM) sacrifice zero occupancy while deepening TMA latency hiding.
+        return 4
+    return 3
 
 
 def _default_config(query: GdnPrefillQuery, device) -> GdnPrefillConfig:
     return GdnPrefillConfig(
         backend=BACKEND,
-        v_split=64,
+        v_split=_default_v_split(query, device),
         k_split=1,
-        stages=3,
+        stages=_default_stages(query, device),
         window_tiles=default_window_tiles(
             query.heads,
             query.max_tokens,
@@ -274,25 +313,22 @@ def _tuning_parameters(query: GdnPrefillQuery, device):
         l2_default,
     }
     if device is not None and device.compute_capability == (12, 1):
-        # Keep both the 9 MiB L2-resident window and the 36 MiB amortized window
-        # reachable in the default SM121 search space so autotuning can select
-        # either depending on the live sequence count replayed in the plan.
-        window_set.add(
-            default_window_tiles(
-                query.heads,
-                query.max_tokens,
-                query.max_seqs,
-                window_bytes_budget=SM121_WINDOW_BYTES_BUDGET,
+        # Keep the 9 MiB L2-resident, 36 MiB baseline, and 112 MiB large-state
+        # windows reachable in the default SM121 search space so autotuning can
+        # select the best fit for the live sequence count and scratch budget.
+        for budget in (
+            SM121_WINDOW_BYTES_BUDGET,
+            WINDOW_BYTES_BUDGET,
+            _SM121_LARGE_WINDOW_BYTES_BUDGET,
+        ):
+            window_set.add(
+                default_window_tiles(
+                    query.heads,
+                    query.max_tokens,
+                    query.max_seqs,
+                    window_bytes_budget=budget,
+                )
             )
-        )
-        window_set.add(
-            default_window_tiles(
-                query.heads,
-                query.max_tokens,
-                query.max_seqs,
-                window_bytes_budget=WINDOW_BYTES_BUDGET,
-            )
-        )
     windows = tuple(sorted(window_set))
     # Segments at or above max_tokens all plan one segment per sequence: the
     # same segment count, window and work, over a wider shared-memory band.
