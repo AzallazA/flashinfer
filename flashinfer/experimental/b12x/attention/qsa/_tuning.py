@@ -13,6 +13,7 @@ from ._sparse_gqa_cute_config import (
     BLOCK_N as _QWEN_CUTE_BLOCK_N,
     NUM_SPLITS as _QWEN_CUTE_NUM_SPLITS,
     is_qwen_geometry,
+    split_row_limit,
 )
 from b12x.preparation import (
     DeviceIdentity,
@@ -148,6 +149,9 @@ class QsaConfig:
 _VALID_SPLIT_CTA_CAPS = (0, 96, 256)
 
 
+_SM121_DIRECT_4WARP_KV_DTYPES = frozenset({"bfloat16", "float8_e4m3fn"})
+
+
 def _default_config(
     query: QsaQuery,
     device: DeviceIdentity | None,
@@ -157,13 +161,34 @@ def _default_config(
     # 32/64-way oversplitting and FP32 partial-merge overhead across kv_heads=1/2/4
     # without underfilling odd 3-row batches, while max_q_rows > 4 retains the
     # 256-CTA cap.
-    if getattr(device, "compute_capability", None) == (12, 1):
+    #
+    # On the direct sparse-GQA prefill path (attention_splits == 0 and
+    # max_q_rows > split_row_limit(kv_heads)) with qk_warps == 1 (q_heads //
+    # kv_heads <= 16) and BF16/FP8 KV storage, 4 KV warps widen tile_n from 32
+    # to 64 while aliasing K/V shared memory below 48 KiB (preserving 2 CTAs/SM
+    # residency) and parallelizing QK^T across all 4 N-warps. Wider GQA ratios
+    # (q_heads // kv_heads > 16, qk_warps == 2) exceed 48 KiB SMEM at 4 warps,
+    # and NVFP4 KV already reaches 2 CTAs/SM with unaliased K/V shared memory
+    # at 2 warps, so both remain at 2 warps.
+    is_sm121 = getattr(device, "compute_capability", None) == (12, 1)
+    if is_sm121:
         split_cta_cap = 96 if query.max_q_rows <= 4 else 256
     else:
         split_cta_cap = 0
+    direct_kv_warps = (
+        4
+        if (
+            is_sm121
+            and query.attention_splits == 0
+            and query.kv_dtype in _SM121_DIRECT_4WARP_KV_DTYPES
+            and query.q_heads // query.kv_heads <= 16
+            and query.max_q_rows > split_row_limit(query.kv_heads)
+        )
+        else 2
+    )
     return QsaConfig(
         backend="cutedsl",
-        sparse_gqa_direct_kv_warps=2,
+        sparse_gqa_direct_kv_warps=direct_kv_warps,
         sparse_gqa_split_cta_cap=split_cta_cap,
     )
 
@@ -364,7 +389,6 @@ def _distinct_sm121_split_caps(
     default_cap: int,
 ) -> tuple[int, ...]:
     from ._contract import _qwen_row_splits
-    from ._sparse_gqa_cute_config import split_row_limit
 
     max_split_rows = min(query.max_q_rows, split_row_limit(query.kv_heads))
     ordered_caps = (default_cap, 0, 256) if query.max_q_rows <= 4 else (default_cap, 0)

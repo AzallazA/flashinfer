@@ -145,7 +145,7 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
     sm121_cfg = TUNING.default_config(base_q, gb10)
     assert sm121_cfg == QsaConfig(
         backend="cutedsl",
-        sparse_gqa_direct_kv_warps=2,
+        sparse_gqa_direct_kv_warps=4,
         sparse_gqa_split_cta_cap=256,
     )
     TUNING.validate_config(base_q, sm121_cfg, gb10)
