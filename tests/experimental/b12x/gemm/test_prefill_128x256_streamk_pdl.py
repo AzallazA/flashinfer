@@ -186,6 +186,7 @@ def test_prefill_128x256_outer_preparation_program_cache_pdl_isolation(
     from b12x._lib.dense_gemm._prefill_128x256 import PREFILL_128X256_PDL_ENV
     from b12x._lib.dense_gemm.preparation import _compile_dense_lowering
     from b12x._lib.program_cache import PreparationProgramCache
+    from b12x.gemm.block_fp8_linear._preparation import compile_block_fp8
     from b12x.gemm.blockscaled._epilogues import compile_swiglu_down
     from b12x.gemm.blockscaled._preparation import compile_fixed, compile_packed
 
@@ -217,6 +218,12 @@ def test_prefill_128x256_outer_preparation_program_cache_pdl_isolation(
             "compile_swiglu_down",
             compile_swiglu_down,
             ({"rows": 640}, 0, 188, "cutedsl_128x256_k64"),
+            False,
+        ),
+        (
+            "compile_block_fp8",
+            compile_block_fp8,
+            ({"q": 1}, {"c": 1}, 0, 188),
             False,
         ),
     ]
@@ -316,15 +323,31 @@ def test_prefill_128x256_streamk_pdl_gpu_parity(
     b_vals = qb.values.unsqueeze(-1)
 
     sk_bytes = streamk_required_bytes(m, n, 1, k, sm_count)
+    if use_streamk_ws:
+        assert sk_bytes > 0, "expected Stream-K workspace bytes for (640, 2048, 5120)"
     ws = (
         torch.empty(sk_bytes, device="cuda", dtype=torch.uint8)
-        if (use_streamk_ws and sk_bytes > 0)
+        if use_streamk_ws
         else None
     )
 
-    # 1. Prefill128x256Mxfp8Kernel: PDL=0 vs PDL=1
+    # 1. Prefill128x256Mxfp8Kernel: PDL=0 vs PDL=1 (verify distinct compiled programs)
+    from b12x._lib.dense_gemm import compile as dg_compile
+    from b12x._lib.dense_gemm import execution as dg_exec
+
+    orig_get_dense = dg_exec._get_compiled_dense_gemm
+    seen_dense: dict[str, list[object]] = {"0": [], "1": []}
+    active_flag = ["0"]
+
+    def _spy_get_dense(*args, **kwargs):
+        fn = orig_get_dense(*args, **kwargs)
+        seen_dense[active_flag[0]].append(fn)
+        return fn
+
+    monkeypatch.setattr(dg_exec, "_get_compiled_dense_gemm", _spy_get_dense)
     outs = {}
     for flag in ("0", "1"):
+        active_flag[0] = flag
         monkeypatch.setenv(PREFILL_128X256_PDL_ENV, flag)
         outs[flag] = dense_gemm(
             (a_vals, qa.scale_mma),
@@ -342,6 +365,12 @@ def test_prefill_128x256_streamk_pdl_gpu_parity(
             _prefill_atom_241_override=True,
             _prefill_streamk_override=True,
         )[:, :, 0].clone()
+    monkeypatch.setattr(dg_exec, "_get_compiled_dense_gemm", orig_get_dense)
+    assert seen_dense["0"] and seen_dense["1"]
+    assert seen_dense["0"][0] is not seen_dense["1"][0], (
+        "PDL=0 and PDL=1 must compile/dispatch distinct dense_gemm programs"
+    )
+    del dg_compile
     torch.cuda.synchronize()
     torch.testing.assert_close(outs["1"], outs["0"], rtol=0, atol=0)
 
@@ -349,14 +378,17 @@ def test_prefill_128x256_streamk_pdl_gpu_parity(
     n_half = n // 2
     rem_swiglu = streamk_rem_tiles(m, n_half, 1, k, sm_count, tile_n=128)
     sk_swiglu_bytes = streamk_required_bytes(m, n_half, 1, k, sm_count, tile_n=128)
+    if use_streamk_ws:
+        assert rem_swiglu > 0 and sk_swiglu_bytes > 0
     ws_swiglu = (
         torch.empty(sk_swiglu_bytes, device="cuda", dtype=torch.uint8)
-        if (use_streamk_ws and rem_swiglu > 0 and sk_swiglu_bytes > 0)
+        if use_streamk_ws
         else None
     )
     m_tiles = (m + 127) // 128
     k_tiles = (n_half + 127) // 128
     swiglu_outs = {}
+    swiglu_runners = {}
     for flag in ("0", "1"):
         monkeypatch.setenv(PREFILL_128X256_PDL_ENV, flag)
         runner = _get_compiled_prefill_128x256_swiglu_quant(
@@ -369,6 +401,7 @@ def test_prefill_128x256_streamk_pdl_gpu_parity(
             use_streamk=True,
             device_ordinal=0,
         )
+        swiglu_runners[flag] = runner
         qv = torch.empty((m, n_half), device="cuda", dtype=torch.float8_e4m3fn)
         qsr = torch.empty((m, n_half // 32), device="cuda", dtype=torch.float8_e8m0fnu)
         qsm_phys = torch.empty(
@@ -388,6 +421,9 @@ def test_prefill_128x256_streamk_pdl_gpu_parity(
             qv.view(torch.uint8).clone(),
             qsr.view(torch.uint8).clone(),
         )
+    assert swiglu_runners["0"] is not swiglu_runners["1"], (
+        "PDL=0 and PDL=1 must compile/dispatch distinct SwiGLU programs"
+    )
     torch.cuda.synchronize()
     assert torch.equal(swiglu_outs["1"][0], swiglu_outs["0"][0])
     assert torch.equal(swiglu_outs["1"][1], swiglu_outs["0"][1])
