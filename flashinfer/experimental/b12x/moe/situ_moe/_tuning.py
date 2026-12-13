@@ -362,6 +362,14 @@ def default_config(query: SituMoeQuery, device=None) -> SituMoeConfig:
         )
     if is_sm121 and 192 <= query.max_tokens <= 256:
         preferred_m = 32
+    elif is_sm121 and not query.has_csf and query.max_tokens >= 512:
+        # On SM121 (48 SMs, 273 GB/s LPDDR5X), non-CSF BM=64 and BM=128 share
+        # tile_n=128 and use_pdl=False while BM=128 stays at >=2 CTAs/SM in
+        # 99 KiB SMEM (36.5 KiB NVFP4, 34.5 KiB MXFP8), halving LPDDR5X weight
+        # loads on experts with >64 routes and reducing empty sentinel tasks.
+        # Inline-CSF keeps BM=64 for 257 <= M < 2048 because its decoded scale
+        # slab pushes BM=128 above the 2-CTA/SM shared-memory threshold.
+        preferred_m = 128
     else:
         preferred_m = (
             16 if query.max_tokens <= 256 else (128 if query.max_tokens >= 2048 else 64)

@@ -36,6 +36,12 @@ _SM103 = DeviceIdentity(
     sm_count=148,
     product_name="NVIDIA B300",
 )
+_SM89 = DeviceIdentity(
+    vendor="nvidia",
+    compute_capability=(8, 9),
+    sm_count=128,
+    product_name="NVIDIA RTX 4090",
+)
 
 
 def _is_sm121_cuda() -> bool:
@@ -91,14 +97,31 @@ def _make_query(
         ("nvfp4", False, 192, (False, 32, True), (False, 16, True)),
         ("nvfp4", False, 256, (False, 32, True), (False, 16, True)),
         ("nvfp4", True, 256, (False, 32, True), (False, 16, True)),
-        ("nvfp4", False, 512, (False, 64, True), (False, 64, True)),
+        # SM121 non-CSF BM=128 prefill promotion for 512 <= M < 2048; boundaries stay BM=64.
+        ("nvfp4", False, 257, (False, 64, True), (False, 64, True)),
+        ("nvfp4", False, 511, (False, 64, True), (False, 64, True)),
+        ("nvfp4", False, 512, (False, 128, True), (False, 64, True)),
+        ("nvfp4", False, 1024, (False, 128, True), (False, 64, True)),
+        ("nvfp4", False, 1536, (False, 128, True), (False, 64, True)),
+        ("nvfp4", False, 2047, (False, 128, True), (False, 64, True)),
         ("nvfp4", False, 2048, (False, 128, True), (False, 128, True)),
-        # MXFP8 preserves M <= 4 decode boundary on SM121, adopts BM=32 in 192..256.
+        # Inline-CSF keeps BM=64 for 257 <= M < 2048 on SM121 and non-SM121.
+        ("nvfp4", True, 511, (False, 64, True), (False, 64, True)),
+        ("nvfp4", True, 512, (False, 64, True), (False, 64, True)),
+        ("nvfp4", True, 1024, (False, 64, True), (False, 64, True)),
+        ("nvfp4", True, 2047, (False, 64, True), (False, 64, True)),
+        ("nvfp4", True, 2048, (False, 128, True), (False, 128, True)),
+        # MXFP8 preserves M <= 4 decode boundary on SM121, adopts BM=32 in 192..256,
+        # and promotes to BM=128 for M >= 512 on SM121.
         ("mxfp8", False, 4, (True, 0, False), (True, 0, False)),
         ("mxfp8", False, 8, (False, 16, True), (False, 16, True)),
         ("mxfp8", False, 16, (False, 16, True), (False, 16, True)),
         ("mxfp8", False, 256, (False, 32, True), (False, 16, True)),
-        ("mxfp8", False, 512, (False, 64, True), (False, 64, True)),
+        ("mxfp8", False, 511, (False, 64, True), (False, 64, True)),
+        ("mxfp8", False, 512, (False, 128, True), (False, 64, True)),
+        ("mxfp8", False, 1024, (False, 128, True), (False, 64, True)),
+        ("mxfp8", False, 2047, (False, 128, True), (False, 64, True)),
+        ("mxfp8", False, 2048, (False, 128, True), (False, 128, True)),
     ],
 )
 def test_sm121_defaults_and_non_sm121_invariance(
@@ -122,7 +145,7 @@ def test_sm121_defaults_and_non_sm121_invariance(
     TUNING.validate_config(q, cfg_121, _SM121)
     TUNING.validate_config(q, cfg_121, None)
 
-    for dev in (_SM120, _SM103, None):
+    for dev in (_SM120, _SM103, _SM89, None):
         cfg_o = TUNING.default_config(q, dev)
         assert (
             cfg_o.use_decode_kernel,
@@ -134,10 +157,132 @@ def test_sm121_defaults_and_non_sm121_invariance(
     assert default_config(q) == TUNING.default_config(q, None)
 
 
+@pytest.mark.parametrize(
+    "weight_format,has_csf,max_tokens,exp_sm121_bm,exp_other_bm",
+    [
+        ("nvfp4", False, 511, 64, 64),
+        ("nvfp4", False, 512, 128, 64),
+        ("nvfp4", False, 1024, 128, 64),
+        ("nvfp4", False, 2047, 128, 64),
+        ("nvfp4", True, 512, 64, 64),
+        ("nvfp4", True, 1024, 64, 64),
+        ("mxfp8", False, 511, 64, 64),
+        ("mxfp8", False, 512, 128, 64),
+        ("mxfp8", False, 1536, 128, 64),
+    ],
+)
+def test_sm121_non_csf_bm128_deterministic_output(
+    weight_format: str,
+    has_csf: bool,
+    max_tokens: int,
+    exp_sm121_bm: int,
+    exp_other_bm: int,
+) -> None:
+    q = _make_query(
+        weight_format=weight_format,
+        has_csf=has_csf,
+        max_tokens=max_tokens,
+        deterministic_output=True,
+    )
+    cfg_121 = TUNING.default_config(q, _SM121)
+    assert cfg_121 == SituMoeConfig(
+        use_decode_kernel=False,
+        prefill_tile_m=exp_sm121_bm,
+        fused_route_sum=False,
+    )
+    TUNING.validate_config(q, cfg_121, _SM121)
+    for dev in (_SM120, _SM103, _SM89, None):
+        cfg_o = TUNING.default_config(q, dev)
+        assert cfg_o == SituMoeConfig(
+            use_decode_kernel=False,
+            prefill_tile_m=exp_other_bm,
+            fused_route_sum=False,
+        )
+        TUNING.validate_config(q, cfg_o, dev)
+
+
+def test_sm121_config_fuzz_and_effort_invariants() -> None:
+    """Fuzz unaligned, boundary, and control combinations across SM121 and non-SM121."""
+    geometries = [
+        ("nvfp4", False, 512, 256, 8, 2),
+        ("nvfp4", False, 2048, 1024, 64, 6),
+        ("nvfp4", True, 2048, 1024, 64, 6),
+        ("nvfp4", False, 2304, 640, 128, 8),
+        ("nvfp4", False, 2304, 1152, 128, 8),
+        ("nvfp4", True, 2304, 1152, 128, 8),
+        ("nvfp4", False, 3072, 1536, 128, 8),
+        ("nvfp4", True, 4608, 1152, 128, 8),
+        ("mxfp8", False, 1024, 576, 32, 4),
+        ("mxfp8", False, 2304, 576, 128, 8),
+        ("mxfp8", False, 3072, 1536, 128, 8),
+    ]
+    token_counts = (
+        1,
+        4,
+        5,
+        16,
+        17,
+        191,
+        192,
+        256,
+        257,
+        511,
+        512,
+        513,
+        1000,
+        2047,
+        2048,
+    )
+    for wfmt, has_csf, hidden, inter, experts, top_k in geometries:
+        for max_tokens in token_counts:
+            for det in (False, True):
+                q_off = _make_query(
+                    weight_format=wfmt,
+                    hidden=hidden,
+                    intermediate=inter,
+                    num_experts=experts,
+                    top_k=top_k,
+                    max_tokens=max_tokens,
+                    has_csf=has_csf,
+                    deterministic_output=det,
+                    autotune_effort=AutotuneEffort.OFF,
+                )
+                q_def = _make_query(
+                    weight_format=wfmt,
+                    hidden=hidden,
+                    intermediate=inter,
+                    num_experts=experts,
+                    top_k=top_k,
+                    max_tokens=max_tokens,
+                    has_csf=has_csf,
+                    deterministic_output=det,
+                    autotune_effort=AutotuneEffort.DEFAULT,
+                )
+                cfg_121 = TUNING.default_config(q_def, _SM121)
+                TUNING.validate_config(q_def, cfg_121, _SM121)
+                TUNING.validate_config(q_def, cfg_121, None)
+                off_cfgs = [
+                    c for _, c in TUNING.eligible_plan(q_off, _SM121).candidates
+                ]
+                def_cfgs = [
+                    c for _, c in TUNING.eligible_plan(q_def, _SM121).candidates
+                ]
+                assert off_cfgs == [cfg_121]
+                assert cfg_121 in def_cfgs
+                if not cfg_121.use_decode_kernel:
+                    assert cfg_121.fused_route_sum is (not det)
+                for c in def_cfgs:
+                    TUNING.validate_config(q_def, c, _SM121)
+                # Non-SM121 devices must agree with device=None on every query.
+                base_none = TUNING.default_config(q_def, None)
+                for dev in (_SM120, _SM103, _SM89):
+                    assert TUNING.default_config(q_def, dev) == base_none
+
+
 @pytest.mark.parametrize("weight_format", ["nvfp4", "mxfp8"])
-@pytest.mark.parametrize("max_tokens", [4, 8, 16, 256, 512, 2048])
+@pytest.mark.parametrize("max_tokens", [4, 8, 16, 256, 512, 1024, 2048])
 @pytest.mark.parametrize("deterministic_output", [False, True])
-@pytest.mark.parametrize("device", [_SM121, _SM120, _SM103, None])
+@pytest.mark.parametrize("device", [_SM121, _SM120, _SM103, _SM89, None])
 def test_default_effort_races_decode_and_all_fitting_tiles(
     weight_format: str,
     max_tokens: int,
@@ -237,6 +382,72 @@ def _make_nvfp4_tensors(
     )
 
 
+def _make_mxfp8_tensors(
+    e: int, h: int, inter: int, m: int, k: int, dev: torch.device, seed: int
+):
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    w13 = (
+        (torch.randn((e, 2 * inter, h), generator=gen) * 0.5)
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+        .to(dev)
+        .contiguous()
+    )
+    w2 = (
+        (torch.randn((e, h, inter), generator=gen) * 0.5)
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+        .to(dev)
+        .contiguous()
+    )
+    s13 = situ_moe.prepare_mxfp8_scale(
+        torch.randint(
+            122, 128, (e, 2 * inter, h // 32), dtype=torch.uint8, generator=gen
+        )
+        .to(dev)
+        .contiguous(),
+        num_experts=e,
+        rows=2 * inter,
+        k=h,
+    )
+    s2 = situ_moe.prepare_mxfp8_scale(
+        torch.randint(122, 128, (e, h, inter // 32), dtype=torch.uint8, generator=gen)
+        .to(dev)
+        .contiguous(),
+        num_experts=e,
+        rows=h,
+        k=inter,
+    )
+    x = (torch.randn((m, h), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
+    ids = (
+        torch.randn((m, e), generator=gen)
+        .topk(k, dim=-1)
+        .indices.to(torch.int32)
+        .to(dev)
+        .contiguous()
+    )
+    wts = (
+        torch.softmax(torch.randn((m, k), generator=gen), dim=-1)
+        .to(torch.float32)
+        .to(dev)
+        .contiguous()
+    )
+    return dict(
+        x=x, ids=ids, weights=wts, w13=w13, s13=s13, g13=None, w2=w2, s2=s2, g2=None
+    )
+
+
+def _poisoned_scratch(plan) -> list[torch.Tensor]:
+    return [
+        torch.full(sp.shape, 0x5A, dtype=torch.uint8, device=sp.device).view(sp.dtype)
+        if sp.dtype == torch.uint8
+        else torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
+        for sp in plan.scratch_specs()
+    ]
+
+
 @_requires_sm121
 @pytest.mark.parametrize(
     "tokens,exp_decode,exp_bm",
@@ -271,10 +482,7 @@ def test_sm121_nvfp4_default_parity_and_legacy_override(
         assert plan_def.selection.config.use_decode_kernel is exp_decode
         if exp_bm:
             assert plan_def.selection.config.prefill_tile_m == exp_bm
-        sc_def = [
-            torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
-            for sp in plan_def.scratch_specs()
-        ]
+        sc_def = _poisoned_scratch(plan_def)
         out_def = torch.full(
             (tokens, h), float("nan"), dtype=torch.bfloat16, device=dev
         )
@@ -295,10 +503,7 @@ def test_sm121_nvfp4_default_parity_and_legacy_override(
                 ),
             )
         )
-        sc_leg = [
-            torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
-            for sp in plan_leg.scratch_specs()
-        ]
+        sc_leg = _poisoned_scratch(plan_leg)
         out_leg = torch.full(
             (tokens, h), float("nan"), dtype=torch.bfloat16, device=dev
         )
@@ -309,6 +514,139 @@ def test_sm121_nvfp4_default_parity_and_legacy_override(
     ).item()
     assert cos > 0.9999
     torch.testing.assert_close(out_def, out_leg, atol=5e-2, rtol=5e-2)
+
+
+@_requires_sm121
+@pytest.mark.parametrize(
+    "weight_format,tokens,deterministic_output,partial_live",
+    [
+        ("nvfp4", 512, False, False),
+        ("nvfp4", 512, True, True),
+        ("mxfp8", 512, False, True),
+    ],
+)
+def test_sm121_non_csf_bm128_default_parity_and_cudagraph(
+    weight_format: str,
+    tokens: int,
+    deterministic_output: bool,
+    partial_live: bool,
+) -> None:
+    dev = torch.device("cuda:0")
+    e, h, inter, k = 32, 512, 256, 4
+    maker = _make_nvfp4_tensors if weight_format == "nvfp4" else _make_mxfp8_tensors
+    t1 = maker(
+        e, h, inter, tokens, k, dev, seed=901 + tokens + int(deterministic_output)
+    )
+    t2 = maker(
+        e, h, inter, tokens, k, dev, seed=951 + tokens + int(deterministic_output)
+    )
+    if partial_live:
+        t1["ids"][tokens // 2 :, :] = -1
+        t2["ids"][tokens // 2 :, :] = -1
+    caps = situ_moe.Caps(
+        device=dev,
+        weight_format=weight_format,
+        hidden=h,
+        intermediate=inter,
+        num_experts=e,
+        top_k=k,
+        max_tokens=tokens,
+        has_csf=False,
+        deterministic_output=deterministic_output,
+    )
+    plan_def = situ_moe.plan(caps)
+    leg_cfg = SituMoeConfig(
+        use_decode_kernel=False,
+        prefill_tile_m=64,
+        fused_route_sum=not deterministic_output,
+    )
+    plan_leg = situ_moe.plan(caps, override=leg_cfg)
+    with PreparationSession(device=dev, autotune=False, cache_dir=None) as session:
+        session.prepare(
+            (
+                plan_def.request(
+                    name="situ_bm128_def",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
+                plan_leg.request(
+                    name="situ_bm64_leg",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        assert plan_def.selection.config == SituMoeConfig(
+            use_decode_kernel=False,
+            prefill_tile_m=128,
+            fused_route_sum=not deterministic_output,
+        )
+        assert plan_leg.selection.config == leg_cfg
+
+        sc_def = _poisoned_scratch(plan_def)
+        out_def = torch.full(
+            (tokens, h), float("nan"), dtype=torch.bfloat16, device=dev
+        )
+        bd_def = situ_moe.bind(plan_def, scratch=sc_def, output=out_def, **t1)
+        situ_moe.run(bd_def)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_def).all()
+
+        sc_leg = _poisoned_scratch(plan_leg)
+        out_leg = torch.full(
+            (tokens, h), float("nan"), dtype=torch.bfloat16, device=dev
+        )
+        situ_moe.run(situ_moe.bind(plan_leg, scratch=sc_leg, output=out_leg, **t1))
+        torch.cuda.synchronize()
+        cos = torch.nn.functional.cosine_similarity(
+            out_def.float().reshape(-1), out_leg.float().reshape(-1), dim=0
+        ).item()
+        assert cos > 0.9999
+        if deterministic_output:
+            assert torch.equal(out_def, out_leg)
+        else:
+            tol = 5e-2 if weight_format == "nvfp4" else 2.5e-1
+            torch.testing.assert_close(out_def, out_leg, atol=tol, rtol=tol)
+
+        # CUDAGraph capture & replay under live-mutated x/ids/weights.
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                situ_moe.run(bd_def)
+            t1["x"].copy_(t2["x"])
+            t1["ids"].copy_(t2["ids"])
+            t1["weights"].copy_(t2["weights"])
+            out_def.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+        finally:
+            graph.reset()
+        assert torch.isfinite(out_def).all()
+        out_eager = torch.full(
+            (tokens, h), float("nan"), dtype=torch.bfloat16, device=dev
+        )
+        situ_moe.run(
+            situ_moe.bind(
+                plan_def,
+                scratch=_poisoned_scratch(plan_def),
+                output=out_eager,
+                x=t2["x"],
+                ids=t2["ids"],
+                weights=t2["weights"],
+                w13=t1["w13"],
+                s13=t1["s13"],
+                g13=t1["g13"],
+                w2=t1["w2"],
+                s2=t1["s2"],
+                g2=t1["g2"],
+            )
+        )
+        torch.cuda.synchronize()
+        if deterministic_output:
+            assert torch.equal(out_def, out_eager)
+        else:
+            cos_g = torch.nn.functional.cosine_similarity(
+                out_def.float().reshape(-1), out_eager.float().reshape(-1), dim=0
+            ).item()
+            assert cos_g > 0.9999
 
 
 @_requires_sm121
@@ -339,10 +677,7 @@ def test_sm121_cudagraph_replay_and_live_autotune(tmp_path) -> None:
             )
         )
         assert plan.selection.config.use_decode_kernel is True
-        sc = [
-            torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
-            for sp in plan.scratch_specs()
-        ]
+        sc = _poisoned_scratch(plan)
         out_g = torch.full((tokens, h), float("nan"), dtype=torch.bfloat16, device=dev)
         b_g = situ_moe.bind(plan, scratch=sc, output=out_g, **t1)
         situ_moe.run(b_g)
