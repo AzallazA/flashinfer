@@ -140,14 +140,49 @@ class GdnConfig:
         )
 
 
+_SM121_RECOVERY_BLOCK_V16_MAX_COLUMNS = 2
+_SM121_RECOVERY_BLOCK_V16_MIN_HEADS = 4
+_SM121_RECOVERY_BLOCK_V16_MAX_HEADS = 128
+_SM121_RECOVERY_BLOCK_V16_MAX_SEQS = 128
+_SM121_RECOVERY_BLOCK_V16_MAX_SEQ_HEADS = 4096
+
+
+def _use_sm121_recovery_block_v16(
+    query: GdnQuery,
+    device: DeviceIdentity | None,
+) -> bool:
+    # CuTe KDA speculative-state recovery launches (128 // block_v) CTAs per
+    # (sequence, head) with block_v * 8 threads (4 warps for block_v=16 vs
+    # 8 warps for block_v=32). For 1-2 token windows within the measured SM121
+    # bounds, block_v=16 prepares the window in one pass with fewer idle warps
+    # and doubles CTA parallelism across SM121's 48 SMs in standalone
+    # _recovery._Verify/_Commit (run_kda/run_kda_commit); prepare_kda_fused_verify
+    # intentionally retains 4-CTA clusters (block_v=32). Wider windows and
+    # Triton KDA keep block_v=32.
+    return (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and query.recover_speculative_state
+        and query.key_heads == query.value_heads
+        and 1 <= query.state_index_columns <= _SM121_RECOVERY_BLOCK_V16_MAX_COLUMNS
+        and _SM121_RECOVERY_BLOCK_V16_MIN_HEADS
+        <= query.value_heads
+        <= _SM121_RECOVERY_BLOCK_V16_MAX_HEADS
+        and 1 <= query.max_seqs <= _SM121_RECOVERY_BLOCK_V16_MAX_SEQS
+        and query.max_seqs * query.value_heads
+        <= _SM121_RECOVERY_BLOCK_V16_MAX_SEQ_HEADS
+    )
+
+
 def _default_config(
     query: GdnQuery,
-    _device: DeviceIdentity | None,
+    device: DeviceIdentity | None,
 ) -> GdnConfig:
     backend = _backend(query)
+    recurrent_block_v = 16 if _use_sm121_recovery_block_v16(query, device) else 32
     return GdnConfig(
         backend=backend,
-        recurrent_block_v=32,
+        recurrent_block_v=recurrent_block_v,
     )
 
 
