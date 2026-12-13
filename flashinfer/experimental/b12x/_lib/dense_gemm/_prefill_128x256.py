@@ -182,6 +182,18 @@ def streamk_required_bytes(
     return sk_tiles * STREAMK_SLOT_BYTES + STREAMK_LOCKS_BYTES
 
 
+PREFILL_128X256_PDL_ENV = "B12X_PREFILL_128X256_PDL"
+
+
+def prefill_128x256_pdl_enabled(
+    device: int | torch.device | str | None = None,
+) -> bool:
+    """Return whether SM120 consumer PDL is enabled for Prefill128x256 Stream-K kernels (opt-in)."""
+    return sm120_consumer_pdl_enabled(
+        device, env_var=PREFILL_128X256_PDL_ENV, default=False
+    )
+
+
 def split_streamk_workspace(
     workspace: Optional[torch.Tensor],
     rem_tiles: int,
@@ -206,12 +218,8 @@ def split_streamk_workspace(
     ws_u8 = workspace.reshape(-1).view(torch.uint8)
     sk_partials = ws_u8.narrow(0, 0, partials_bytes).view(torch.float32)
     sk_locks = ws_u8.narrow(0, partials_bytes, STREAMK_LOCKS_BYTES).view(torch.int32)
-    max_sk_slots = min(
-        int(rem_tiles),
-        STREAMK_LOCKS_WORDS,
-        (ws_bytes - STREAMK_LOCKS_BYTES) // STREAMK_SLOT_BYTES,
-    )
-    return sk_partials, sk_locks, int(max_sk_slots)
+    max_sk_slots = int(rem_tiles)
+    return sk_partials, sk_locks, max_sk_slots
 
 
 @dsl_user_op
@@ -325,9 +333,7 @@ class Prefill128x256Mxfp8Kernel:
         self.atom_shape_241 = bool(atom_shape_241)
         self.use_streamk = bool(use_streamk)
         resolved_pdl = (
-            sm120_consumer_pdl_enabled(default=True)
-            if use_pdl is None
-            else bool(use_pdl)
+            prefill_128x256_pdl_enabled() if use_pdl is None else bool(use_pdl)
         )
         self.use_pdl = bool(self.use_streamk and resolved_pdl)
         self.quantize_c = bool(quantize_c)
