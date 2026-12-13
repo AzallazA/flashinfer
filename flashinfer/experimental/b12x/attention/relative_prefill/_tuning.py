@@ -192,24 +192,58 @@ def _default_config(
     query: RelativePrefillQuery, device: DeviceIdentity | None = None
 ) -> RelativePrefillConfig:
     base = _base_default_config(query)
-    if device is None or device.compute_capability != (12, 1):
+    if getattr(device, "compute_capability", None) != (12, 1) or query.sm_count <= 0:
         return base
-    # On SM121 (GB10, 48 SMs, 273 GB/s LPDDR5X), ungrouped 64-token Q tiles use
-    # 4 compute warps per CTA (high occupancy) and expose num_q_heads CTAs per Q
-    # tile, saturating 48 SMs without split-KV partial DRAM round-trips. Require
-    # at least one full SM wave of ungrouped Q64 CTAs so small-head windowed
-    # shapes and group_size == 1 wave-fill shapes do not underfill SMs.
+    # On SM121 (GB10, 48 SMs, 99 KiB opt-in SMEM, 273 GB/s LPDDR5X), ungrouped
+    # 64-token Q tiles use 4 compute warps per CTA (2 CTAs/SM -> 2 * sm_count
+    # CTAs per residency wave) and expose num_q_heads CTAs per Q tile, saturating
+    # SMs without split-KV partial DRAM round-trips.
     ungrouped_q64_ctas = ((query.max_total_q + 63) // 64) * query.num_q_heads
+    residency_wave_ctas = 2 * query.sm_count
+    if query.window_left >= 0:
+        if ungrouped_q64_ctas >= query.sm_count and query.max_total_q >= 128:
+            return _ungrouped_q64_config(query)
+        # Windowed ungrouped 16-token Q tiles also fit 2 CTAs/SM in 99 KiB SMEM.
+        # Once ceil(max_total_q / 16) * num_q_heads exceeds one residency wave
+        # (> 2 * sm_count) and average per-request Q exceeds one 16-token tile
+        # (max_total_q > 16 * max_batch), 16-token tiles spill into extra waves
+        # with 4x redundant K/V reads; ungrouped 64-token tiles collapse wave
+        # count with identical arithmetic and zero split scratch.
+        if (
+            base.q_tile_tokens == 16
+            and not base.grouped
+            and query.max_total_q >= 24
+            and query.max_total_q > 16 * query.max_batch
+            and ((query.max_total_q + 15) // 16) * query.num_q_heads
+            > residency_wave_ctas
+        ):
+            return _ungrouped_q64_config(query)
+        return base
     if ungrouped_q64_ctas < query.sm_count:
         return base
-    if query.window_left >= 0:
-        return _ungrouped_q64_config(query) if query.max_total_q >= 128 else base
-    # Preserve split-KV for short-Q chunked prefills where legacy splits >= 3
-    # are needed to parallelize long cached KV lengths across 48 SMs.
+    # Preserve split-KV for short-Q chunked prefills where splits >= 3 are needed
+    # to parallelize long cached KV lengths across SMs.
     if (query.max_total_q >= 512 and base.max_splits <= 2) or (
         query.max_total_q >= 256 and base.max_splits == 1
     ):
         return _ungrouped_q64_config(query)
+    # Single-request unsplit orphan zone (64 <= max_total_q < 256, grouped base
+    # with max_splits == 1): grouped CTAs land in (sm_count // 2, sm_count),
+    # leaving SMs idle while sm_count // base_ctas == 1 prevents split-KV.
+    # Require base_q_tiles >= 2 so single-tile high-Hkv shapes (e.g. 64h/32kv
+    # T=64) keep grouped K/V reuse when ungrouping has no cross-Q-tile reuse.
+    if (
+        query.max_batch == 1
+        and base.max_splits == 1
+        and base.grouped
+        and query.max_total_q >= 64
+        and ungrouped_q64_ctas <= residency_wave_ctas
+    ):
+        base_q_tiles = (
+            query.max_total_q + base.q_tile_tokens - 1
+        ) // base.q_tile_tokens
+        if base_q_tiles >= 2 and base_q_tiles * query.num_kv_heads < query.sm_count:
+            return _ungrouped_q64_config(query)
     return base
 
 

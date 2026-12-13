@@ -35,6 +35,12 @@ SM103 = DeviceIdentity(
     sm_count=148,
     product_name="nvidia b300",
 )
+SM89 = DeviceIdentity(
+    vendor="nvidia",
+    compute_capability=(8, 9),
+    sm_count=128,
+    product_name="nvidia rtx 4090",
+)
 
 
 def _iter_configs(
@@ -338,7 +344,8 @@ def test_parameter_space_propagates_effort_admission_levels_and_small_t_cap() ->
 @pytest.mark.parametrize(
     ("hq", "hkv", "max_total_q", "window_left"),
     [
-        # Windowed small-head T=128: ceil(128/64) * Hq = 12..24 < 48 SMs -> keep base.
+        # Windowed small-head T=128: Q16 fits within one 2-CTA/SM residency wave
+        # (ceil(128/16) * Hq = 48..96 <= 96) and ungrouped Q64 < 48 SMs -> keep base.
         (6, 2, 128, 1023),
         (8, 2, 128, 1023),
         (12, 2, 128, 1023),
@@ -561,6 +568,719 @@ def test_sm121_relative_prefill_default_parity_and_cudagraph(
         )
 
         # Capture CUDA graph and verify 0-ULP bit-identical replay after mutating inputs.
+        b_graph = st_def.bind(
+            plan=plan_def,
+            scratch=sc_def,
+            q=q_t,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=pt,
+            lengths=lengths,
+            cu_seqlens_q=cu_q,
+            bias=bias,
+            gate=gate,
+            sink=sink,
+            gated=out_graph,
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            st_def.run(b_graph)
+        q_t.copy_(
+            torch.randn(q_t.shape, dtype=torch.bfloat16, device=device, generator=gen)
+            * 0.2
+        )
+        bias.copy_(
+            torch.randn(bias.shape, dtype=torch.bfloat16, device=device, generator=gen)
+            * 0.1
+        )
+        out_graph.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        graph_copy = out_graph.clone()
+
+        out_def.fill_(float("nan"))
+        st_def.run(b_def)
+        torch.cuda.synchronize()
+        assert torch.equal(graph_copy, out_def)
+
+
+_SM121_WINDOWED_Q64 = RelativePrefillConfig(
+    q_tile_tokens=64,
+    grouped=False,
+    stage_rows=64,
+    bn_sub=64,
+    num_stages=3,
+    split_kv=False,
+    max_splits=1,
+    min_stages_per_split=16,
+    q_in_smem=False,
+)
+
+_WINDOWED_LEGACY_Q16 = RelativePrefillConfig(
+    q_tile_tokens=16,
+    grouped=False,
+    stage_rows=64,
+    bn_sub=64,
+    num_stages=3,
+    split_kv=False,
+    max_splits=1,
+    min_stages_per_split=16,
+    q_in_smem=False,
+)
+
+_SM121_FULL_SHORT_Q64 = RelativePrefillConfig(
+    q_tile_tokens=64,
+    grouped=False,
+    stage_rows=64,
+    bn_sub=64,
+    num_stages=3,
+    split_kv=False,
+    max_splits=1,
+    min_stages_per_split=4,
+    q_in_smem=False,
+)
+
+
+@pytest.mark.parametrize(
+    ("hq", "hkv", "max_total_q", "max_batch", "window_left"),
+    [
+        # Short-Q windowed shapes whose Q16 grid exceeds 2 * sm_count = 96 CTAs.
+        (64, 8, 24, 1, 1023),
+        (64, 8, 32, 1, 1023),
+        (48, 8, 33, 1, 1023),
+        (48, 8, 40, 1, 1023),
+        (48, 8, 48, 1, 1023),
+        (64, 8, 48, 1, 1023),
+        (64, 8, 64, 1, 1023),
+        (48, 8, 64, 1, 63),
+        (48, 8, 64, 1, 127),
+        (48, 8, 64, 1, 255),
+        (48, 8, 64, 1, 511),
+        (48, 8, 64, 1, 1023),
+        (48, 8, 64, 1, 2047),
+        (32, 4, 64, 1, 1023),
+        (32, 8, 64, 1, 1023),
+        (24, 8, 80, 1, 1023),
+        (24, 8, 96, 1, 1023),
+        # Small-head windowed shapes where Q64 CTAs < 48 but Q16 CTAs > 96.
+        (16, 4, 112, 1, 1023),
+        (16, 4, 128, 1, 127),
+        (16, 4, 128, 1, 255),
+        (16, 4, 128, 1, 1023),
+        (16, 4, 128, 1, 2047),
+        (12, 4, 192, 1, 1023),
+        (8, 4, 256, 1, 1023),
+        (6, 2, 320, 1, 1023),
+        (6, 2, 384, 1, 1023),
+        # Multi-batch windowed shapes with average per-request Q > 16.
+        (48, 8, 40, 2, 1023),
+        (48, 8, 48, 2, 1023),
+        (32, 4, 64, 2, 1023),
+        (48, 8, 64, 3, 1023),
+        (32, 4, 64, 3, 1023),
+        (16, 4, 128, 3, 1023),
+        (16, 4, 128, 4, 1023),
+    ],
+)
+def test_sm121_windowed_residency_wave_spill_promotes_to_ungrouped_q64(
+    hq: int, hkv: int, max_total_q: int, max_batch: int, window_left: int
+) -> None:
+    q = _query(
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        max_total_q=max_total_q,
+        max_batch=max_batch,
+        window_left=window_left,
+    )
+    cfg = TUNING.default_config(q, GB10)
+    TUNING.validate_config(q, cfg, GB10)
+    assert cfg == _SM121_WINDOWED_Q64
+    for non_sm121, sm in ((SM120, 170), (SM103, 148), (SM89, 128), (None, 170)):
+        q_other = _query(
+            num_q_heads=hq,
+            num_kv_heads=hkv,
+            max_total_q=max_total_q,
+            max_batch=max_batch,
+            sm_count=sm,
+            window_left=window_left,
+        )
+        assert TUNING.default_config(q_other, non_sm121) == _WINDOWED_LEGACY_Q16
+
+
+@pytest.mark.parametrize(
+    ("hq", "hkv", "max_total_q", "max_batch"),
+    [
+        # Q16 CTAs == 96 (exactly one 2-CTA/SM residency wave): keep Q16.
+        (48, 8, 32, 1),
+        (32, 4, 48, 1),
+        (24, 8, 64, 1),
+        (24, 4, 64, 1),
+        (16, 4, 96, 1),
+        (12, 4, 128, 1),
+        (12, 2, 128, 1),
+        (8, 4, 192, 1),
+        (6, 2, 256, 1),
+        # Average per-request Q <= 16 (max_total_q <= 16 * max_batch): keep Q16.
+        (48, 8, 64, 4),
+        (32, 4, 64, 4),
+        (16, 4, 128, 8),
+        # Below measured lower bound (max_total_q < 24): keep Q16.
+        (64, 8, 16, 1),
+        (64, 8, 20, 1),
+    ],
+)
+def test_sm121_windowed_residency_wave_boundaries_keep_legacy_q16(
+    hq: int, hkv: int, max_total_q: int, max_batch: int
+) -> None:
+    q = _query(
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        max_total_q=max_total_q,
+        max_batch=max_batch,
+        window_left=1023,
+    )
+    cfg = TUNING.default_config(q, GB10)
+    TUNING.validate_config(q, cfg, GB10)
+    assert cfg == _WINDOWED_LEGACY_Q16
+
+
+@pytest.mark.parametrize(
+    ("hq", "hkv", "max_total_q", "legacy_q_tile"),
+    [
+        # Single-request unsplit full orphan zone: base_ctas in (24, 48), q64_ctas in [48, 96].
+        (48, 8, 128, 32),
+        (48, 16, 96, 64),
+        (48, 16, 128, 64),
+        (32, 8, 128, 32),
+        (32, 16, 128, 64),
+        (64, 16, 64, 32),
+        (32, 8, 160, 32),
+        (24, 6, 192, 32),
+    ],
+)
+def test_sm121_full_orphan_zone_promotes_to_ungrouped_q64(
+    hq: int, hkv: int, max_total_q: int, legacy_q_tile: int
+) -> None:
+    q = _query(
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        max_total_q=max_total_q,
+        max_batch=1,
+        window_left=-1,
+    )
+    cfg = TUNING.default_config(q, GB10)
+    TUNING.validate_config(q, cfg, GB10)
+    assert cfg == _SM121_FULL_SHORT_Q64
+
+    legacy = RelativePrefillConfig(
+        q_tile_tokens=legacy_q_tile,
+        grouped=True,
+        stage_rows=64,
+        bn_sub=64,
+        num_stages=3,
+        split_kv=False,
+        max_splits=1,
+        min_stages_per_split=4,
+        q_in_smem=False,
+    )
+    assert TUNING.default_config(q, None) == legacy
+    for non_sm121 in (SM120, SM103, SM89):
+        q_other = _query(
+            num_q_heads=hq,
+            num_kv_heads=hkv,
+            max_total_q=max_total_q,
+            max_batch=1,
+            sm_count=48,
+            window_left=-1,
+        )
+        assert TUNING.default_config(q_other, non_sm121) == legacy
+
+
+@pytest.mark.parametrize(
+    ("hq", "hkv", "max_total_q", "max_batch", "want_q_tile"),
+    [
+        # Ungrouped Q64 exceeds one 2-CTA/SM residency wave (> 96 CTAs): keep grouped.
+        (48, 8, 160, 1, 32),
+        (36, 12, 192, 1, 64),
+        # Grouped base already fills >= 48 SMs: keep grouped.
+        (48, 8, 192, 1, 32),
+        (64, 16, 128, 1, 32),
+        (32, 8, 224, 1, 32),
+        # Single-tile high-Hkv grouped base (base_q_tiles == 1): keep grouped K/V reuse.
+        (64, 32, 64, 1, 64),
+        # Multi-batch can launch > 96 ungrouped CTAs across per-request boundaries: keep grouped.
+        (48, 8, 128, 2, 32),
+        (48, 8, 128, 4, 32),
+    ],
+)
+def test_sm121_full_orphan_zone_boundaries_keep_grouped_default(
+    hq: int, hkv: int, max_total_q: int, max_batch: int, want_q_tile: int
+) -> None:
+    q = _query(
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        max_total_q=max_total_q,
+        max_batch=max_batch,
+        window_left=-1,
+    )
+    cfg = TUNING.default_config(q, GB10)
+    TUNING.validate_config(q, cfg, GB10)
+    assert cfg == RelativePrefillConfig(
+        q_tile_tokens=want_q_tile,
+        grouped=True,
+        stage_rows=64,
+        bn_sub=64,
+        num_stages=3,
+        split_kv=False,
+        max_splits=1,
+        min_stages_per_split=4,
+        q_in_smem=False,
+    )
+
+
+def test_sm121_relative_prefill_contract_fuzz_sweep_and_defensive_device() -> None:
+    # Defensive handling of non-DeviceIdentity objects without compute_capability.
+    q_def = _query(num_q_heads=48, num_kv_heads=8, max_total_q=64, window_left=1023)
+    assert TUNING.default_config(q_def, object()) == _WINDOWED_LEGACY_Q16
+
+    geometries = (
+        (6, 2),
+        (8, 4),
+        (12, 2),
+        (12, 4),
+        (16, 4),
+        (24, 4),
+        (24, 8),
+        (32, 4),
+        (32, 8),
+        (48, 8),
+        (48, 16),
+        (64, 8),
+        (64, 16),
+    )
+    seq_lens = (16, 24, 32, 48, 64, 96, 128, 160, 192, 256, 512, 2048)
+    batches = (1, 2, 4)
+    windows = (-1, 127, 1023)
+
+    for hq, hkv in geometries:
+        for t in seq_lens:
+            for b in batches:
+                if b > t:
+                    continue
+                for wleft in windows:
+                    for dev, sm in (
+                        (GB10, 48),
+                        (GB10, 24),
+                        (SM120, 170),
+                        (SM103, 148),
+                        (SM89, 128),
+                        (None, 170),
+                    ):
+                        q_off = _query(
+                            num_q_heads=hq,
+                            num_kv_heads=hkv,
+                            max_total_q=t,
+                            max_batch=b,
+                            sm_count=sm,
+                            window_left=wleft,
+                            autotune_effort="off",
+                        )
+                        default_cfg = TUNING.default_config(q_off, dev)
+                        TUNING.validate_config(q_off, default_cfg, dev)
+                        if dev is None or dev.compute_capability != (12, 1):
+                            assert default_cfg == _base_default_config(q_off)
+
+                        off_cands = _iter_configs(q_off, dev)
+                        assert off_cands == [default_cfg]
+
+                        q_default = _query(
+                            num_q_heads=hq,
+                            num_kv_heads=hkv,
+                            max_total_q=t,
+                            max_batch=b,
+                            sm_count=sm,
+                            window_left=wleft,
+                            autotune_effort="default",
+                        )
+                        default_cands = _iter_configs(q_default, dev)
+                        assert default_cfg in default_cands
+                        assert _base_default_config(q_default) in default_cands
+                        assert len(default_cands) <= 6
+                        for cand in default_cands:
+                            TUNING.validate_config(q_default, cand, dev)
+
+
+def _reference_relative_prefill_fp32(
+    q: torch.Tensor,
+    k_u8: torch.Tensor,
+    v_u8: torch.Tensor,
+    page_table: torch.Tensor,
+    lengths: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    bias: torch.Tensor,
+    gate: torch.Tensor,
+    sink: torch.Tensor,
+    *,
+    window_left: int,
+) -> torch.Tensor:
+    """Independent FP32 reference for paged full and staged-window relative prefill."""
+    import math
+
+    t_total, hq, d = q.shape
+    hkv = k_u8.shape[2]
+    group_size = hq // hkv
+    rel_extent = bias.shape[2]
+    scale = 1.0 / math.sqrt(float(d))
+    out = torch.empty((t_total, hq, d), dtype=torch.bfloat16, device=q.device)
+    k_f32_all = k_u8.view(torch.float8_e4m3fn).float()
+    v_f32_all = v_u8.view(torch.float8_e4m3fn).float()
+    batch = lengths.numel()
+    for b in range(batch):
+        q_start = int(cu_seqlens_q[b].item())
+        q_end = int(cu_seqlens_q[b + 1].item())
+        q_len = q_end - q_start
+        kv_len = int(lengths[b].item())
+        if window_left >= 0:
+            window_size = window_left + 1
+            valid_lo = window_size + q_len - kv_len
+            assert 0 <= valid_lo <= window_size
+            k_seq = k_f32_all[b, valid_lo : window_size + q_len]
+            v_seq = v_f32_all[b, valid_lo : window_size + q_len]
+        else:
+            page_size = k_u8.shape[1]
+            num_pages = (kv_len + page_size - 1) // page_size
+            pids = page_table[b, :num_pages].long()
+            k_seq = k_f32_all[pids].reshape(-1, hkv, d)[:kv_len]
+            v_seq = v_f32_all[pids].reshape(-1, hkv, d)[:kv_len]
+        q_seq = q[q_start:q_end].float()
+        bias_seq = bias[q_start:q_end].float()
+        gate_seq = gate[q_start:q_end].float()
+        sink_seq = sink[q_start:q_end].float()
+        q_pos = torch.arange(kv_len - q_len, kv_len, device=q.device)
+        k_pos = torch.arange(kv_len, device=q.device)
+        dist = q_pos[:, None] - k_pos[None, :]
+        valid = dist >= 0
+        if window_left >= 0:
+            valid = valid & (dist <= window_left)
+        in_rel = valid & (dist < rel_extent)
+        dist_clamped = dist.clamp(0, rel_extent - 1)
+        for h in range(hq):
+            kv_h = h // group_size
+            scores = (q_seq[:, h, :] @ k_seq[:, kv_h, :].T) * scale
+            rel_b = bias_seq[:, h, :].gather(1, dist_clamped)
+            scores = scores + torch.where(in_rel, rel_b, torch.zeros_like(rel_b))
+            scores = scores.masked_fill(~valid, float("-inf"))
+            m = scores.max(dim=-1, keepdim=True).values
+            exp_s = torch.exp(scores - m)
+            lse = m.squeeze(-1) + torch.log(exp_s.sum(dim=-1))
+            probs = exp_s / exp_s.sum(dim=-1, keepdim=True)
+            acc = probs @ v_seq[:, kv_h, :]
+            sink_scale = torch.sigmoid(lse - sink_seq[:, h]).unsqueeze(-1)
+            gated = acc * sink_scale * torch.sigmoid(gate_seq[:, h, :])
+            out[q_start:q_end, h, :] = gated.to(torch.bfloat16)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("hq", "hkv", "max_batch", "max_total_q", "kv_len", "window_left", "legacy_cfg"),
+    [
+        # Windowed residency-wave spill: short-Q, small-head, and multi-batch.
+        (64, 8, 1, 32, 1055, 1023, _WINDOWED_LEGACY_Q16),
+        (48, 8, 1, 64, 1087, 1023, _WINDOWED_LEGACY_Q16),
+        (16, 4, 1, 128, 1151, 1023, _WINDOWED_LEGACY_Q16),
+        (16, 4, 4, 128, 1055, 1023, _WINDOWED_LEGACY_Q16),
+        # Full single-request orphan zone: short KV and cached prefix KV.
+        (
+            48,
+            8,
+            1,
+            128,
+            128,
+            -1,
+            RelativePrefillConfig(
+                q_tile_tokens=32,
+                grouped=True,
+                stage_rows=64,
+                bn_sub=64,
+                num_stages=3,
+                split_kv=False,
+                max_splits=1,
+                min_stages_per_split=4,
+                q_in_smem=False,
+            ),
+        ),
+        (
+            48,
+            8,
+            1,
+            128,
+            8192,
+            -1,
+            RelativePrefillConfig(
+                q_tile_tokens=32,
+                grouped=True,
+                stage_rows=64,
+                bn_sub=64,
+                num_stages=3,
+                split_kv=False,
+                max_splits=1,
+                min_stages_per_split=4,
+                q_in_smem=False,
+            ),
+        ),
+        (
+            48,
+            16,
+            1,
+            96,
+            1024,
+            -1,
+            RelativePrefillConfig(
+                q_tile_tokens=64,
+                grouped=True,
+                stage_rows=64,
+                bn_sub=64,
+                num_stages=3,
+                split_kv=False,
+                max_splits=1,
+                min_stages_per_split=4,
+                q_in_smem=False,
+            ),
+        ),
+    ],
+)
+@torch.inference_mode()
+def test_sm121_relative_prefill_wave_and_orphan_parity_and_cudagraph(
+    hq: int,
+    hkv: int,
+    max_batch: int,
+    max_total_q: int,
+    kv_len: int,
+    window_left: int,
+    legacy_cfg: RelativePrefillConfig,
+) -> None:
+    device = require_b12x()
+    identity = detect_device(device).identity
+    if identity.compute_capability != (12, 1):
+        pytest.skip("SM121 (GB10) hardware required")
+
+    from b12x.attention import relative_prefill as rp
+    from b12x.attention.relative_prefill._preparation import (
+        scratch_specs as rp_scratch_specs,
+    )
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    caps = rp.Caps(
+        device=device,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim=128,
+        page_size=128,
+        rel_extent=1024,
+        max_batch=max_batch,
+        max_total_q=max_total_q,
+        window_left=window_left,
+    )
+    plan_def = rp.plan(caps)
+    plan_legacy = rp.plan(caps, override=legacy_cfg)
+
+    gen = torch.Generator(device=device).manual_seed(101 + hq + max_total_q + max_batch)
+    q_t = (
+        torch.randn(
+            (max_total_q, hq, 128), dtype=torch.bfloat16, device=device, generator=gen
+        )
+        * 0.2
+    )
+    if window_left >= 0:
+        staged_len = max(
+            ((max_total_q + window_left + 1 + 63) // 64) * 64,
+            ((kv_len + 63) // 64) * 64,
+        )
+        k_cache = (
+            torch.randn(
+                (max_batch, staged_len, hkv, 128),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=gen,
+            )
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+            .contiguous()
+        )
+        v_cache = (
+            torch.randn(
+                (max_batch, staged_len, hkv, 128),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=gen,
+            )
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+            .contiguous()
+        )
+        pt = torch.zeros((max_batch, 1), dtype=torch.int32, device=device)
+        lengths = torch.full((max_batch,), kv_len, dtype=torch.int32, device=device)
+    else:
+        pages_per_req = (kv_len + 127) // 128 + 1
+        total_pages = max_batch * pages_per_req + 2
+        k_cache = (
+            torch.randn(
+                (total_pages, 128, hkv, 128),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=gen,
+            )
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+            .contiguous()
+        )
+        v_cache = (
+            torch.randn(
+                (total_pages, 128, hkv, 128),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=gen,
+            )
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+            .contiguous()
+        )
+        pt = torch.arange(
+            max_batch * pages_per_req, dtype=torch.int32, device=device
+        ).view(max_batch, pages_per_req)
+        lengths = torch.full((max_batch,), kv_len, dtype=torch.int32, device=device)
+    cu_q = torch.linspace(
+        0, max_total_q, max_batch + 1, dtype=torch.int32, device=device
+    )
+    bias = (
+        torch.randn(
+            (max_total_q, hq, 1024), dtype=torch.bfloat16, device=device, generator=gen
+        )
+        * 0.1
+    )
+    gate = (
+        torch.randn(
+            (max_total_q, hq, 128), dtype=torch.bfloat16, device=device, generator=gen
+        )
+        * 0.2
+    )
+    sink = (
+        torch.randn(
+            (max_total_q, hq), dtype=torch.bfloat16, device=device, generator=gen
+        )
+        * 0.1
+    )
+
+    def _poisoned_scratch(state):
+        return tuple(
+            torch.full(
+                sp.shape,
+                float("nan") if sp.dtype.is_floating_point else 0,
+                dtype=sp.dtype,
+                device=device,
+            )
+            for sp in rp_scratch_specs(state.query, state.config, device)
+        )
+
+    def _make_prep(state, plan):
+        sc = _poisoned_scratch(state)
+        out = torch.full_like(q_t, float("nan"))
+        b = state.bind(
+            plan=plan,
+            scratch=sc,
+            q=q_t,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=pt,
+            lengths=lengths,
+            cu_seqlens_q=cu_q,
+            bias=bias,
+            gate=gate,
+            sink=sink,
+            gated=out,
+        )
+        return PreparedCall(run=lambda: state.run(b), output=out, owners=(sc, b))
+
+    with PreparationSession(device=device, autotune=False, compile_workers=4) as sess:
+        sess.prepare(
+            (
+                plan_def.request(
+                    name="sm121-default",
+                    prepare_call=lambda st: _make_prep(st, plan_def),
+                ),
+                plan_legacy.request(
+                    name="legacy-override",
+                    prepare_call=lambda st: _make_prep(st, plan_legacy),
+                ),
+            )
+        )
+        st_def = plan_def.prepared.state
+        st_legacy = plan_legacy.prepared.state
+        want_def = _SM121_WINDOWED_Q64 if window_left >= 0 else _SM121_FULL_SHORT_Q64
+        assert st_def.config == want_def
+        assert st_legacy.config == legacy_cfg
+
+        out_def = torch.full_like(q_t, float("nan"))
+        out_legacy = torch.full_like(q_t, float("nan"))
+        out_graph = torch.full_like(q_t, float("nan"))
+        sc_def = _poisoned_scratch(st_def)
+        sc_legacy = _poisoned_scratch(st_legacy)
+        b_def = st_def.bind(
+            plan=plan_def,
+            scratch=sc_def,
+            q=q_t,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=pt,
+            lengths=lengths,
+            cu_seqlens_q=cu_q,
+            bias=bias,
+            gate=gate,
+            sink=sink,
+            gated=out_def,
+        )
+        b_legacy = st_legacy.bind(
+            plan=plan_legacy,
+            scratch=sc_legacy,
+            q=q_t,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=pt,
+            lengths=lengths,
+            cu_seqlens_q=cu_q,
+            bias=bias,
+            gate=gate,
+            sink=sink,
+            gated=out_legacy,
+        )
+        st_def.run(b_def)
+        st_legacy.run(b_legacy)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_def).all()
+        assert torch.isfinite(out_legacy).all()
+        torch.testing.assert_close(
+            out_def.float(), out_legacy.float(), atol=1e-3, rtol=1e-3
+        )
+
+        # Independent FP32 reference check (keeps short/medium KV fast on GPU).
+        if kv_len <= 2048:
+            ref = _reference_relative_prefill_fp32(
+                q_t,
+                k_cache,
+                v_cache,
+                pt,
+                lengths,
+                cu_q,
+                bias,
+                gate,
+                sink,
+                window_left=window_left,
+            )
+            torch.testing.assert_close(
+                out_def.float(), ref.float(), atol=2e-2, rtol=2e-2
+            )
+
+        # Capture CUDAGraph and verify 0-ULP replay under live-mutated inputs.
         b_graph = st_def.bind(
             plan=plan_def,
             scratch=sc_def,
