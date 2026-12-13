@@ -565,6 +565,10 @@ def _lower_launch(
             q_angles_present=query.q_angles_present,
             split_swa_present=query.swa_history_present,
         )
+        if query.swa_history_present and not launch.h24_split_swa:
+            raise ValueError(
+                "swa_history_present=True requires an H24 split-SWA eligible decode launch"
+            )
         decode_q_angles = (
             _fake((query.query_rows, 64), dtype=torch.float32, device=device)
             if (launch.native_dsv41_h24 and query.q_angles_present)
@@ -884,7 +888,7 @@ def compile_compressed_sparse_mla(query_payload, config_payload, ordinal):
     query = SparseMlaQuery(**dict(query_payload))
     config = SparseMlaConfig.from_config(FrozenMapping(config_payload))
     TUNING.validate_query(query, None)
-    if query.compute_mode != "auto":
+    if query.compute_mode != "auto" or query.swa_history_present:
         from b12x.preparation.device import detect_device
 
         device_identity = detect_device(torch.device("cuda", ordinal)).identity

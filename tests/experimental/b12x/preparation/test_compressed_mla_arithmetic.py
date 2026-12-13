@@ -269,13 +269,28 @@ def test_decode_split_swa_and_q_angles_plumbing():
     )
     inv = invocation_from_descriptors(
         q=FrozenMapping(
-            {"shape": (8, 24, 512), "stride": (24 * 512, 512, 1), "alignment": 16, "dtype": "bfloat16"}
+            {
+                "shape": (8, 24, 512),
+                "stride": (24 * 512, 512, 1),
+                "alignment": 16,
+                "dtype": "bfloat16",
+            }
         ),
         swa_cache=FrozenMapping(
-            {"shape": (16, 64 * 528), "stride": (64 * 528, 1), "alignment": 16, "dtype": "uint8"}
+            {
+                "shape": (16, 64 * 528),
+                "stride": (64 * 528, 1),
+                "alignment": 16,
+                "dtype": "uint8",
+            }
         ),
         indexed_cache=FrozenMapping(
-            {"shape": (16, 64 * 288), "stride": (64 * 288, 1), "alignment": 16, "dtype": "uint8"}
+            {
+                "shape": (16, 64 * 288),
+                "stride": (64 * 288, 1),
+                "alignment": 16,
+                "dtype": "uint8",
+            }
         ),
         q_angles_present=True,
         swa_history_present=True,
@@ -297,22 +312,72 @@ def test_decode_split_swa_and_q_angles_plumbing():
     # Auto compute_mode with swa_history_present=True still locks BF16 H24 decode.
     caps_auto = replace(caps, compute_mode="auto")
     p_auto = mla.plan(caps_auto, invocation=inv)
-    auto_modes = {c.v41_compute_mode for _, c in p_auto.contract.choices(p_auto.query, DEVICE)}
+    auto_modes = {
+        c.v41_compute_mode for _, c in p_auto.contract.choices(p_auto.query, DEVICE)
+    }
     assert auto_modes == {"bf16"}
 
-    # Non-decode or non-24-head queries reject swa_history_present=True.
+    # Non-decode, non-24-head, or non-H24-eligible decode queries reject swa_history_present=True.
     with pytest.raises(ValueError, match="mode='decode'"):
         mla.plan(replace(caps, mode="extend"), invocation=inv)
     with pytest.raises(ValueError, match="24 local Q heads"):
         inv32 = invocation_from_descriptors(
             q=FrozenMapping(
-                {"shape": (8, 32, 512), "stride": (32 * 512, 512, 1), "alignment": 16, "dtype": "bfloat16"}
+                {
+                    "shape": (8, 32, 512),
+                    "stride": (32 * 512, 512, 1),
+                    "alignment": 16,
+                    "dtype": "bfloat16",
+                }
             ),
             swa_cache=inv["swa_k_cache"],
             indexed_cache=inv["indexed_k_cache"],
             swa_history_present=True,
         )
         mla.plan(replace(caps, num_q_heads=32), invocation=inv32)
+    with pytest.raises(ValueError, match="swa_width > 0"):
+        mla.plan(replace(caps, swa_width=0, max_width=512), invocation=inv)
+    with pytest.raises(ValueError, match="q_stride\\[-1\\] == 1"):
+        inv_strided = invocation_from_descriptors(
+            q=FrozenMapping(
+                {
+                    "shape": (8, 24, 512),
+                    "stride": (24 * 512 * 2, 512 * 2, 2),
+                    "alignment": 16,
+                    "dtype": "bfloat16",
+                }
+            ),
+            swa_cache=inv["swa_k_cache"],
+            indexed_cache=inv["indexed_k_cache"],
+            swa_history_present=True,
+        )
+        mla.plan(caps, invocation=inv_strided)
+    with pytest.raises(ValueError, match="qk_head_dim == 512"):
+        TUNING.validate_query(replace(p.query, qk_head_dim=256), None)
+
+    # Direct config validation rejects single_pass or fp8 when swa_history_present=True.
+    with pytest.raises(ValueError, match="multi-split BF16 H24 decode"):
+        TUNING.validate_config(
+            p_auto.query, replace(cfg, v41_compute_mode="fp8"), DEVICE
+        )
+    with pytest.raises(
+        ValueError,
+        match="config path does not match|multi-split BF16 H24 decode",
+    ):
+        TUNING.validate_config(p_auto.query, replace(cfg, single_pass=True), DEVICE)
+
+    # _lower_launch fails closed if prepare_unified_decode_launch does not select h24_split_swa,
+    # and compile_compressed_sparse_mla validates config even when compute_mode == "auto".
+    import inspect
+
+    from b12x.attention.compressed_sparse_mla import _preparation as mla_prep
+
+    lower_src = inspect.getsource(mla_prep._lower_launch)
+    assert "if query.swa_history_present and not launch.h24_split_swa:" in lower_src
+    compile_src = inspect.getsource(mla_prep.compile_compressed_sparse_mla.__wrapped__)
+    assert (
+        'if query.compute_mode != "auto" or query.swa_history_present:' in compile_src
+    )
 
     # _PreparedCompressedSparseMla.uses_swa_history & run() guard missing/unexpected history.
     prepared_on = _PreparedCompressedSparseMla(

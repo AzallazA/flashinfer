@@ -413,7 +413,17 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
         if query.cache_format != "deepseek_v41":
             raise ValueError("swa_history_present requires cache_format='deepseek_v41'")
         if query.num_q_heads != 24:
-            raise ValueError("swa_history_present requires 24 local Q heads (H24 decode)")
+            raise ValueError(
+                "swa_history_present requires 24 local Q heads (H24 decode)"
+            )
+        if query.swa_width <= 0:
+            raise ValueError("swa_history_present requires swa_width > 0")
+        if query.qk_head_dim != 512:
+            raise ValueError("swa_history_present requires qk_head_dim == 512")
+        if not query.q_stride or query.q_stride[-1] != 1:
+            raise ValueError(
+                "swa_history_present requires contiguous Q head dim (q_stride[-1] == 1)"
+            )
     if (
         type(query.mxfp8_inv_rope_heads_per_group) is not int
         or query.mxfp8_inv_rope_heads_per_group < 0
@@ -507,9 +517,7 @@ def _validate_config(
     if query.swa_history_present and (
         config.single_pass or config.v41_compute_mode != "bf16"
     ):
-        raise ValueError(
-            "swa_history_present requires multi-split BF16 H24 decode"
-        )
+        raise ValueError("swa_history_present requires multi-split BF16 H24 decode")
     if config.v41_heads_per_block not in (8, 16):
         raise ValueError("v41_heads_per_block must be 8 or 16")
     fp8_decode = (
