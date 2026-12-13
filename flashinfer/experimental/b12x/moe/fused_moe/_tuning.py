@@ -1896,9 +1896,13 @@ def _default_config(
     if sm121_tile_m is not None:
         config = replace(config, dynamic_tile_m=sm121_tile_m)
     config = _sm121_w4a8_mx_default_config(query, config, device)
-    sm12x_device = device is not None and device.compute_capability[0] >= 12
+    # Restrict packed_m32 and split_phase_pdl defaults to SM120 (12, 0) so
+    # SM121 (GB10) preserves its measured monolithic M32 and CSF inline defaults.
+    sm120_device = device is not None and device.compute_capability == (12, 0)
+    # Pre-check packed_m32 before _csf_default_config (so _csf_inline_eligible
+    # sees the situ arm) and re-check after (for M16 -> M32 promotion).
     if (
-        sm12x_device
+        sm120_device
         and _W4A8_PACKED_M32_MIN_TOKENS
         <= query.num_tokens
         <= _W4A8_PACKED_M32_MAX_TOKENS
@@ -1907,14 +1911,14 @@ def _default_config(
         config = replace(config, packed_m32=True)
     config = _csf_default_config(query, config, device)
     if (
-        sm12x_device
+        sm120_device
         and _W4A8_PACKED_M32_MIN_TOKENS
         <= query.num_tokens
         <= _W4A8_PACKED_M32_MAX_TOKENS
         and _packed_m32_eligible(query, replace(config, packed_m32=True))
     ):
         config = replace(config, packed_m32=True)
-    if sm12x_device and _split_phase_pdl_eligible(
+    if sm120_device and _split_phase_pdl_eligible(
         query, replace(config, split_phase_pdl=True), device
     ):
         config = replace(config, split_phase_pdl=True)
@@ -2313,13 +2317,11 @@ def _tuning_parameters(query, device):
     from ._impl import _W4A8_PACKED_M32_MAX_TOKENS, _W4A8_PACKED_M32_MIN_TOKENS
 
     default_cfg_for_w4a8 = (
-        _default_config(query, device)
-        if launch_query.quant_mode == "w4a8_mx"
-        else None
+        _default_config(query, device) if launch_query.quant_mode == "w4a8_mx" else None
     )
     pinned_tile = query.controls.get("dynamic_tile_mn")
     pinned_tile_m = None if pinned_tile is None else int(tuple(pinned_tile)[0])
-    is_sm12x = device is not None and device.compute_capability[0] >= 12
+    is_sm120 = device is not None and device.compute_capability == (12, 0)
     is_sm121 = device is not None and device.compute_capability == (12, 1)
     compact_w4a8 = bool(
         launch_query.quant_mode == "w4a8_mx"
@@ -2339,7 +2341,7 @@ def _tuning_parameters(query, device):
         and default_cfg_for_w4a8.route_planner == "triton"
     )
     packed_m32_band = bool(
-        is_sm12x
+        is_sm120
         and _W4A8_PACKED_M32_MIN_TOKENS
         <= query.num_tokens
         <= _W4A8_PACKED_M32_MAX_TOKENS
@@ -2369,7 +2371,11 @@ def _tuning_parameters(query, device):
                     and default_cfg_for_w4a8.dynamic_tile_m != 32
                 ):
                     return False
-            if p["dynamic_tile_m"] == 32 and p["dynamic_route_mode"] == "grouped":
+            if (
+                is_sm120
+                and p["dynamic_tile_m"] == 32
+                and p["dynamic_route_mode"] == "grouped"
+            ):
                 probe_m32 = MoeDecodeConfig(
                     backend="dynamic",
                     route_planner=p["route_planner"],
@@ -2382,7 +2388,7 @@ def _tuning_parameters(query, device):
                     if p["packed_m32"] != packed_m32_band:
                         return False
         if (
-            is_sm12x
+            is_sm120
             and p["route_planner"] == "triton"
             and p["dynamic_route_mode"] == "grouped"
         ):

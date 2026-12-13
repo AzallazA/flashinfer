@@ -1846,62 +1846,64 @@ def compile_fused_moe_split_phases(
     if dynamic.get("packed_m32", False):
         w4a8_dynamic_options["packed_m32"] = True
     launches = []
-    for split_phase in (1, 2):
-        for dtype in (torch.int32, torch.int64):
-            launch, _ = _impl._get_dynamic_kernel(
-                plan.weight_E,
-                exact_m,
-                plan.k,
-                dynamic["n"],
-                plan.num_topk,
-                plan.max_rows,
-                topk_ids_dtype=dtype,
-                fast_math=caps.w4a16_fast_math,
-                activation=plan.activation,
-                quant_mode=plan.quant_mode,
-                w4a8_repacked=dynamic["w4a8_repacked"],
-                w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
-                nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
-                csf_inline_scales=dynamic["csf_inline_scales"],
-                csf_inline_phase2=dynamic.get("csf_inline_phase2", False),
-                separate_w13_halves=(
-                    _impl._nvfp4_uses_separate_w13_halves(
-                        plan.quant_mode,
-                        plan.activation,
-                        dynamic["n"],
-                        csf_inline_scales=caps.weight_plan.csf_inline_scales,
-                    )
-                    if plan.quant_mode == "nvfp4"
-                    else None
-                ),
-                direct_routing=dynamic["direct_routing"],
-                external_route_plan=dynamic["external_route_plan"],
-                share_input_across_experts=dynamic["share_input_across_experts"],
-                prequantized_input=dynamic["prequantized_input"],
-                deterministic_output=plan.deterministic_output,
-                raw_routes=dynamic["raw_routes"],
-                split_fc1_scales=caps.split_fc1_scales,
-                swiglu_limit=plan.swiglu_limit,
-                swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
-                swiglu_alpha=plan.swiglu_alpha,
-                swiglu_beta=plan.swiglu_beta,
-                trellis_bits=caps.weight_plan.trellis_bits or 0,
-                trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
-                planned_tile_m=dynamic["planned_tile_m"],
-                mma_warps=dynamic["mma_warps"],
-                materialized_fc1_cta_budget=dynamic["materialized_fc1_cta_budget"],
-                use_pdl=_impl._dynamic_pdl_enabled(
-                    plan.device,
-                    external_route_plan=dynamic["external_route_plan"],
-                    quant_mode=plan.quant_mode,
+    with torch.cuda.device(ordinal):
+        for split_phase in (1, 2):
+            for dtype in (torch.int32, torch.int64):
+                launch, _ = _impl._get_dynamic_kernel(
+                    plan.weight_E,
+                    exact_m,
+                    plan.k,
+                    dynamic["n"],
+                    plan.num_topk,
+                    plan.max_rows,
+                    topk_ids_dtype=dtype,
+                    fast_math=caps.w4a16_fast_math,
                     activation=plan.activation,
-                ),
-                split_phase_launch=split_phase,
-                skip_zero_scatter=getattr(caps, "skip_zero_scatter", False),
-                **w4a8_dynamic_options,
-                **trellis_options,
-            )
-            launches.append(launch)
+                    quant_mode=plan.quant_mode,
+                    w4a8_repacked=dynamic["w4a8_repacked"],
+                    w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
+                    nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+                    csf_inline_scales=dynamic["csf_inline_scales"],
+                    csf_inline_phase2=dynamic.get("csf_inline_phase2", False),
+                    separate_w13_halves=(
+                        _impl._nvfp4_uses_separate_w13_halves(
+                            plan.quant_mode,
+                            plan.activation,
+                            dynamic["n"],
+                            csf_inline_scales=caps.weight_plan.csf_inline_scales,
+                        )
+                        if plan.quant_mode == "nvfp4"
+                        else None
+                    ),
+                    direct_routing=dynamic["direct_routing"],
+                    external_route_plan=dynamic["external_route_plan"],
+                    share_input_across_experts=dynamic["share_input_across_experts"],
+                    prequantized_input=dynamic["prequantized_input"],
+                    deterministic_output=plan.deterministic_output,
+                    raw_routes=dynamic["raw_routes"],
+                    split_fc1_scales=caps.split_fc1_scales,
+                    swiglu_limit=plan.swiglu_limit,
+                    swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+                    swiglu_alpha=plan.swiglu_alpha,
+                    swiglu_beta=plan.swiglu_beta,
+                    trellis_bits=caps.weight_plan.trellis_bits or 0,
+                    trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
+                    planned_tile_m=dynamic["planned_tile_m"],
+                    mma_warps=dynamic["mma_warps"],
+                    materialized_fc1_cta_budget=dynamic["materialized_fc1_cta_budget"],
+                    use_pdl=_impl._dynamic_pdl_enabled(
+                        plan.device,
+                        external_route_plan=dynamic["external_route_plan"],
+                        quant_mode=plan.quant_mode,
+                        activation=plan.activation,
+                    ),
+                    split_phase_launch=split_phase,
+                    skip_zero_scatter=getattr(caps, "skip_zero_scatter", False),
+                    device=ordinal,
+                    **w4a8_dynamic_options,
+                    **trellis_options,
+                )
+                launches.append(launch)
     return tuple(launches)
 
 

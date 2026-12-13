@@ -46,9 +46,8 @@ _CUTE_ROUTE_TOPK_HIST_CACHE: dict[tuple, object] = {}
 register_program_cache(_CUTE_ROUTE_TOPK_HIST_CACHE)
 
 
-def fused_router_hist_grid_x(num_tokens: int, top_k: int = _CUTE_ROUTE_TOP_K) -> int:
+def fused_router_hist_grid_x(num_tokens: int) -> int:
     """Return the token-chunked CTA grid size for the fused router+histogram kernel."""
-    del top_k
     return max(
         1,
         min(
@@ -60,9 +59,7 @@ def fused_router_hist_grid_x(num_tokens: int, top_k: int = _CUTE_ROUTE_TOP_K) ->
 
 
 @dsl_user_op
-def _red_shared_add_u32(
-    smem_addr: Uint32, val: Int32, *, loc=None, ip=None
-) -> None:
+def _red_shared_add_u32(smem_addr: Uint32, val: Int32, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
         [
