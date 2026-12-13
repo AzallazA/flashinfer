@@ -19767,13 +19767,14 @@ def _resolve_fused_router_cta_counts(
     ):
         return None
     from b12x.moe._shared.routing import (
+        _CUTE_ROUTE_HIST_MAX_TOKENS,
         _CUTE_ROUTE_MIN_TOKENS,
         _can_use_cute_route_topk,
         fused_router_hist_grid_x,
     )
 
     num_toks = int(hidden_states.shape[0])
-    if num_toks < _CUTE_ROUTE_MIN_TOKENS:
+    if num_toks < _CUTE_ROUTE_MIN_TOKENS or num_toks >= _CUTE_ROUTE_HIST_MAX_TOKENS:
         return None
     hist_grid_x = fused_router_hist_grid_x(num_toks)
     need_bytes = hist_grid_x * 384 * 4

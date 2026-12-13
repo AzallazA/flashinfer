@@ -37,6 +37,9 @@ _CUTE_ROUTE_TOP_K = 6
 _CUTE_ROUTE_MIN_TOKENS = (
     256  # M<256 stays on Triton+PDL; M>=256 gets 1.82-1.91x CuTeDSL win
 )
+_CUTE_ROUTE_HIST_MAX_TOKENS = (
+    1024  # Gate fused hist off for M>=1024 (128-CTA cap + serial SMEM atomics regress)
+)
 _CUTE_ROUTE_WARPS_PER_CTA = 4
 _CUTE_ROUTE_HIST_WARPS_PER_CTA = 8
 _CUTE_ROUTE_HIST_MAX_GRID = 128
@@ -1459,19 +1462,25 @@ class _RouteTopKKernelDispatch:
                 has_image_bias=bool(kwargs["HAS_IMAGE_BIAS"]),
                 has_valid_tokens=bool(kwargs["HAS_VALID_TOKENS"]),
             )
-            compiled_hist = _compile_cute_route_topk_hist(
-                ordinal,
-                is_bf16=is_bf16,
-                score_func=str(kwargs["SCORE_FUNC"]),
-                renormalize=bool(kwargs["RENORMALIZE"]),
-                has_correction_bias=bool(kwargs["HAS_CORRECTION_BIAS"]),
-                has_image_bias=bool(kwargs["HAS_IMAGE_BIAS"]),
-                has_valid_tokens=bool(kwargs["HAS_VALID_TOKENS"]),
+            compiled_hist = (
+                _compile_cute_route_topk_hist(
+                    ordinal,
+                    is_bf16=is_bf16,
+                    score_func=str(kwargs["SCORE_FUNC"]),
+                    renormalize=bool(kwargs["RENORMALIZE"]),
+                    has_correction_bias=bool(kwargs["HAS_CORRECTION_BIAS"]),
+                    has_image_bias=bool(kwargs["HAS_IMAGE_BIAS"]),
+                    has_valid_tokens=bool(kwargs["HAS_VALID_TOKENS"]),
+                )
+                if num_tokens < _CUTE_ROUTE_HIST_MAX_TOKENS
+                else None
             )
             launcher = _CuteRouteTopKLauncher(
                 compiled, is_bf16=is_bf16, compiled_hist=compiled_hist
             )
-            return attach_programs(launcher, compiled, compiled_hist)
+            if compiled_hist is not None:
+                return attach_programs(launcher, compiled, compiled_hist)
+            return attach_programs(launcher, compiled)
         return self._triton_kernel.warmup(*args, **kwargs)
 
 
