@@ -38,14 +38,7 @@ from b12x._lib.intrinsics.conversion import (
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.mma import (
     e2m1x8_to_qmma_e2m1x8,
-    e2m1x8_to_qmma_e2m1x8_presplit,
     mxfp8_mma_m16n8k32_f32_e2m1_e4m3,
-)
-from b12x.moe._shared.kernels.w4a8.weights import (
-    W4A8_DEFAULT_WEIGHT_PACK,
-    W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
-    normalize_w4a8_weight_pack,
-    require_matching_w4a8_weight_pack,
 )
 from b12x._lib.intrinsics.atomics import (
     ld_shared_u32,
@@ -337,7 +330,6 @@ class W4A8CompactMicroProjectionKernel:
         csf_inline: bool = False,
         max_copy_groups: int = 2,
         pipeline_stages: int = 2,
-        weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
         if k <= 0 or n < 64 or k % 128 or n % 64:
             raise ValueError(
@@ -356,10 +348,6 @@ class W4A8CompactMicroProjectionKernel:
             raise ValueError("compact FC1 pipeline stages must be one or two")
         if pipeline_stages == 1 and max_copy_groups != 1:
             raise ValueError("one compact FC1 stage requires one pending copy group")
-        self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
-        self.canonical_presplit = (
-            self.weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
-        )
         self.max_copy_groups = max_copy_groups
         self.stages = pipeline_stages
         self.k = int(k)
@@ -904,23 +892,13 @@ class W4A8CompactMicroProjectionKernel:
                     )
             for kb in cutlass.range_constexpr(4):
                 # One activation is repeated across the eight hardware columns.
-                if cutlass.const_expr(self.canonical_presplit):
-                    a_src = (
-                        input_stage_base
-                        + Int32(self.a_offset)
-                        + Int32(kb * 32)
-                        + (c << Int32(2))
-                    )
-                    a0 = ld_shared_u32(a_src)
-                    a2 = ld_shared_u32(a_src + Int32(16))
-                else:
-                    a_src = (
-                        input_stage_base
-                        + Int32(self.a_offset)
-                        + Int32(kb * 32)
-                        + c * Int32(8)
-                    )
-                    a0, a2 = ld_shared_v2_u32(a_src)
+                a_src = (
+                    input_stage_base
+                    + Int32(self.a_offset)
+                    + Int32(kb * 32)
+                    + c * Int32(8)
+                )
+                a0, a2 = ld_shared_v2_u32(a_src)
                 b_words = cute.make_rmem_tensor((self.n_fragments * 2,), Uint32)
                 for chunk in cutlass.range_constexpr(self.n_fragments // 2):
                     source_chunk = (
@@ -936,12 +914,8 @@ class W4A8CompactMicroProjectionKernel:
                     b_words[chunk * 4 + 2] = bw2
                     b_words[chunk * 4 + 3] = bw3
                 for nt in cutlass.range_constexpr(self.n_fragments):
-                    if cutlass.const_expr(self.canonical_presplit):
-                        w0, w2 = e2m1x8_to_qmma_e2m1x8_presplit(b_words[nt * 2])
-                        w1, w3 = e2m1x8_to_qmma_e2m1x8_presplit(b_words[nt * 2 + 1])
-                    else:
-                        w0, w2 = e2m1x8_to_qmma_e2m1x8(b_words[nt * 2])
-                        w1, w3 = e2m1x8_to_qmma_e2m1x8(b_words[nt * 2 + 1])
+                    w0, w2 = e2m1x8_to_qmma_e2m1x8(b_words[nt * 2])
+                    w1, w3 = e2m1x8_to_qmma_e2m1x8(b_words[nt * 2 + 1])
                     sfb = b_scale_words[nt]
                     fragment = acc[nt]
                     x0, x1, x2, x3 = _mma_fp4_weights_fp8_activation(
@@ -1059,15 +1033,6 @@ class W4A8CompactMicroProjectionKernel:
             task += Int32(gdimx)
 
 
-    def validate_weight_pack(self, actual_weight_pack: str) -> str:
-        """Fail fast when weight storage disagrees with this compiled kernel."""
-        return require_matching_w4a8_weight_pack(
-            self.weight_pack,
-            actual_weight_pack,
-            context=type(self).__name__,
-        )
-
-
 class W4A8CompactMicroProjectionActivationKernel(W4A8CompactMicroProjectionKernel):
     """Pair gate/up projection groups and materialize their MXFP8 activation."""
 
@@ -1082,7 +1047,6 @@ class W4A8CompactMicroProjectionActivationKernel(W4A8CompactMicroProjectionKerne
         max_copy_groups: int = 2,
         fuse_input_quantization: bool = False,
         pipeline_stages: int = 2,
-        weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
         super().__init__(
             k,
@@ -1091,7 +1055,6 @@ class W4A8CompactMicroProjectionActivationKernel(W4A8CompactMicroProjectionKerne
             csf_inline=csf_inline,
             max_copy_groups=max_copy_groups,
             pipeline_stages=pipeline_stages,
-            weight_pack=weight_pack,
         )
         self.num_warps = 2
         self.threads_per_cta = self.num_warps * 32
@@ -1492,7 +1455,6 @@ class W4A8CompactCoalescedFC1Kernel:
         max_split_base_tasks: int = 0,
         split_k_target_tasks: int = 0,
         split_k_max_base_tasks: int = 0,
-        weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
         if k <= 0 or n < 64 or k % 128 or n % 64:
             raise ValueError(
@@ -1519,10 +1481,6 @@ class W4A8CompactCoalescedFC1Kernel:
             or split_k_max_base_tasks < 0
         ):
             raise ValueError("split-K parameters must be non-negative")
-        self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
-        self.canonical_presplit = (
-            self.weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
-        )
         self.k = int(k)
         self.n = int(n)
         self.num_topk = int(num_topk)
@@ -2379,21 +2337,14 @@ class W4A8CompactCoalescedFC1Kernel:
                         sfb_base + ((n8 * Int32(8) + q) << Int32(2))
                     )
             for kb in cutlass.range_constexpr(4):
-                if cutlass.const_expr(self.canonical_presplit):
-                    phys_vec0 = Int32(kb * 2) ^ q_in
-                    phys_vec1 = Int32(kb * 2 + 1) ^ q_in
-                    a_row = input_stage + (q_in << Int32(7)) + (c << Int32(2))
-                    a0 = ld_shared_u32(a_row + (phys_vec0 << Int32(4)))
-                    a2 = ld_shared_u32(a_row + (phys_vec1 << Int32(4)))
-                else:
-                    phys_vec = (Int32(kb * 2) + (c >> Int32(1))) ^ q_in
-                    a_src = (
-                        input_stage
-                        + (q_in << Int32(7))
-                        + (phys_vec << Int32(4))
-                        + ((c & Int32(1)) << Int32(3))
-                    )
-                    a0, a2 = ld_shared_v2_u32(a_src)
+                phys_vec = (Int32(kb * 2) + (c >> Int32(1))) ^ q_in
+                a_src = (
+                    input_stage
+                    + (q_in << Int32(7))
+                    + (phys_vec << Int32(4))
+                    + ((c & Int32(1)) << Int32(3))
+                )
+                a0, a2 = ld_shared_v2_u32(a_src)
                 for chunk in cutlass.range_constexpr(self.n_fragments // 2):
                     source_chunk = (
                         Int32(kb * (self.tile_n // 32))
@@ -2408,12 +2359,8 @@ class W4A8CompactCoalescedFC1Kernel:
                         (1, bw2, bw3),
                     ):
                         nt = chunk * 2 + sub
-                        if cutlass.const_expr(self.canonical_presplit):
-                            w0, w2 = e2m1x8_to_qmma_e2m1x8_presplit(packed_b0)
-                            w1, w3 = e2m1x8_to_qmma_e2m1x8_presplit(packed_b1)
-                        else:
-                            w0, w2 = e2m1x8_to_qmma_e2m1x8(packed_b0)
-                            w1, w3 = e2m1x8_to_qmma_e2m1x8(packed_b1)
+                        w0, w2 = e2m1x8_to_qmma_e2m1x8(packed_b0)
+                        w1, w3 = e2m1x8_to_qmma_e2m1x8(packed_b1)
                         sfb = b_scale_words[nt]
                         fragment = acc[nt]
                         x0, x1, x2, x3 = _mma_fp4_weights_fp8_activation(
@@ -2720,15 +2667,6 @@ class W4A8CompactCoalescedFC1Kernel:
         cute.arch.sync_threads()
 
 
-    def validate_weight_pack(self, actual_weight_pack: str) -> str:
-        """Fail fast when weight storage disagrees with this compiled kernel."""
-        return require_matching_w4a8_weight_pack(
-            self.weight_pack,
-            actual_weight_pack,
-            context=type(self).__name__,
-        )
-
-
 class W4A8CompactCoalescedFC2Kernel:
     """8-column expert-coalesced FC2 down projection with L2::evict_first weights."""
 
@@ -2746,7 +2684,6 @@ class W4A8CompactCoalescedFC2Kernel:
         *,
         csf_inline: bool = False,
         use_pdl: bool = False,
-        weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
         if k <= 0 or n < 64 or k % 256 or n % 64:
             raise ValueError(
@@ -2754,10 +2691,6 @@ class W4A8CompactCoalescedFC2Kernel:
             )
         if max_pairs <= 0:
             raise ValueError("max_pairs must be positive")
-        self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
-        self.canonical_presplit = (
-            self.weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
-        )
         self.k = int(k)
         self.n = int(n)
         self.max_pairs = int(max_pairs)
@@ -3371,21 +3304,14 @@ class W4A8CompactCoalescedFC2Kernel:
                     )
 
             for kb in cutlass.range_constexpr(4):
-                if cutlass.const_expr(self.canonical_presplit):
-                    u_phys0 = Int32(kb * 2) ^ q_in
-                    u_phys1 = Int32(kb * 2 + 1) ^ q_in
-                    a_row = a_base + (q_in << Int32(7)) + (c << Int32(2))
-                    a0 = ld_shared_u32(a_row + (u_phys0 << Int32(4)))
-                    a2 = ld_shared_u32(a_row + (u_phys1 << Int32(4)))
-                else:
-                    u_phys = (Int32(kb * 2) + (c >> Int32(1))) ^ q_in
-                    a_lo = (
-                        a_base
-                        + (q_in << Int32(7))
-                        + (u_phys << Int32(4))
-                        + ((c & Int32(1)) << Int32(3))
-                    )
-                    a0, a2 = ld_shared_v2_u32(a_lo)
+                u_phys = (Int32(kb * 2) + (c >> Int32(1))) ^ q_in
+                a_lo = (
+                    a_base
+                    + (q_in << Int32(7))
+                    + (u_phys << Int32(4))
+                    + ((c & Int32(1)) << Int32(3))
+                )
+                a0, a2 = ld_shared_v2_u32(a_lo)
                 w0, w1, w2, w3 = ld_shared_v4_u32(
                     b_base
                     + (((Int32(kb * 4) + warp_idx) * Int32(32) + lane) << Int32(4))
@@ -3395,10 +3321,7 @@ class W4A8CompactCoalescedFC2Kernel:
                 words[2] = w2
                 words[3] = w3
                 for nt in cutlass.range_constexpr(4):
-                    if cutlass.const_expr(self.canonical_presplit):
-                        wb0, wb1 = e2m1x8_to_qmma_e2m1x8_presplit(words[nt])
-                    else:
-                        wb0, wb1 = e2m1x8_to_qmma_e2m1x8(words[nt])
+                    wb0, wb1 = e2m1x8_to_qmma_e2m1x8(words[nt])
                     dn_b0[nt] = wb0
                     dn_b1[nt] = wb1
                 for nt in cutlass.range_constexpr(2):
@@ -3467,15 +3390,6 @@ class W4A8CompactCoalescedFC2Kernel:
                                     scale * peer[half * 2 + row_part],
                                 ),
                             )
-
-
-    def validate_weight_pack(self, actual_weight_pack: str) -> str:
-        """Fail fast when weight storage disagrees with this compiled kernel."""
-        return require_matching_w4a8_weight_pack(
-            self.weight_pack,
-            actual_weight_pack,
-            context=type(self).__name__,
-        )
 
 
 class W4A8CompactTopkSumKernel:

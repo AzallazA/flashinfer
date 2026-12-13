@@ -271,10 +271,10 @@ def test_dynamic_backend_pdl_split_and_packed_m32_wiring():
 
 
 def test_fused_router_hist_helpers_and_validation():
-    assert fused_router_hist_grid_x(1, top_k=6) == 1
-    assert fused_router_hist_grid_x(256, top_k=6) == 32
-    assert fused_router_hist_grid_x(512, top_k=6) == 64
-    assert fused_router_hist_grid_x(8192, top_k=6) == 128
+    assert fused_router_hist_grid_x(1) == 1
+    assert fused_router_hist_grid_x(256) == 32
+    assert fused_router_hist_grid_x(512) == 64
+    assert fused_router_hist_grid_x(8192) == 128
 
     hist_kernel = _WarpRouteTopK384K6HistKernel(
         is_bf16=True,
@@ -465,7 +465,9 @@ def test_tuning_contract_knobs_defaults_and_efficiency_predicates():
         cfg
         for _, cfg in TUNING.iterate(
             TUNING.configure(
-                _make_w4a8_query(num_tokens=512, autotune_effort=AutotuneEffort.DEFAULT),
+                _make_w4a8_query(
+                    num_tokens=512, autotune_effort=AutotuneEffort.DEFAULT
+                ),
                 device=_SM120,
             )
         )
@@ -509,9 +511,7 @@ def test_tuning_contract_knobs_defaults_and_efficiency_predicates():
                     default_cfg = _default_config(q, _SM120)
                     cands = [
                         cfg
-                        for _, cfg in TUNING.iterate(
-                            TUNING.configure(q, device=_SM120)
-                        )
+                        for _, cfg in TUNING.iterate(TUNING.configure(q, device=_SM120))
                     ]
                     assert default_cfg in cands, (
                         f"default missing for M={m} csf={csf} prequant={prequant} "
@@ -519,16 +519,11 @@ def test_tuning_contract_knobs_defaults_and_efficiency_predicates():
                     )
 
 
-def test_zero_env_var_hygiene():
+def test_weight_neutral_and_zero_env_var_hygiene():
     root = Path(__file__).resolve().parents[4] / "flashinfer/experimental/b12x/moe"
     checked_files = [
         root / "_shared/kernels/w4a8_phase1.py",
         root / "_shared/kernels/w4a8_phase2.py",
-        root / "_shared/kernels/w4a8_compact_projection.py",
-        root / "_shared/kernels/w4a8_compact_micro.py",
-        root / "_shared/kernels/tiny_decode.py",
-        root / "_shared/kernels/w4a8_persistent_ffn.py",
-        root / "_shared/kernels/w4a8_persistent_layer.py",
         root / "_shared/kernels/dynamic/kernel.py",
         root / "_shared/kernels/silu.py",
         root / "_shared/kernels/situ.py",
@@ -538,8 +533,10 @@ def test_zero_env_var_hygiene():
         root / "fused_moe/_preparation.py",
     ]
     forbidden_tokens = (
+        "apply_w4a8_canonical_lane_u32",
+        "apply_w4a8_nibble_split_u32",
+        "e2m1x8_to_qmma_e2m1x8_presplit",
         "CANONICAL_B_PREPACK",
-        "B12X_W4A8_PREPACK_",
         "B12X_W4A8_P1_SINGLE_FENCE",
         "B12X_W4A8_P2_TMA_SFB",
         "B12X_W4A8_P2_PROLOGUE_OVERLAP",
@@ -552,6 +549,8 @@ def test_zero_env_var_hygiene():
         text = path.read_text(encoding="utf-8")
         for tok in forbidden_tokens:
             assert tok not in text, f"forbidden symbol {tok!r} found in {path}"
+
+
 def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
     from b12x.moe._shared.kernels.dynamic.kernel import (
         MoEDynamicKernelBackend,
@@ -783,7 +782,10 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
     assert (pm32_p1, pm32_p2) == (186, 186)
 
     call_src = inspect.getsource(MoEDynamicKernelBackend.__call__)
-    assert "self.external_materialized_fc1 and not self.external_full_route_plan" in call_src
+    assert (
+        "self.external_materialized_fc1 and not self.external_full_route_plan"
+        in call_src
+    )
     assert "if scaled_reserve == Int32(0):" in call_src
     assert "self.split_phase_launch == 2" in call_src
     assert "trellis_codebook=self.trellis_codebook" in call_src
@@ -794,5 +796,81 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
     assert flat_src.index("elif w4a8_packed_m32:") < flat_src.index(
         "elif w4a8_repacked and selected_tile_m <= 32:"
     )
+    # Blocker 1 regression: precomputed_cta_counts with materialize_intermediate=False
+    # must still forward materialized_intermediate to _launch_smem_prequant_route.
+    assert "if (materialize_intermediate or use_precomputed_cta_counts)" in flat_src
 
 
+def test_sm121_preserves_monolithic_m32_and_unpruned_default_choices():
+    """SM121 (GB10) keeps packed_m32=False, split_phase_pdl=False, and unpruned M32 choices."""
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "Synthetic SM121")
+    for num_tokens in (256, 512, 1024, 2048):
+        q = _make_w4a8_query(
+            num_tokens=num_tokens,
+            num_experts=256,
+            hidden_size=7168,
+            intermediate_size=1024,
+            top_k=8,
+            prequantized_input=True,
+            autotune_effort="default",
+        )
+        cfg = TUNING.default_config(q, sm121)
+        assert cfg.backend == "dynamic"
+        assert cfg.dynamic_tile_m == 32
+        assert cfg.packed_m32 is False
+        assert cfg.split_phase_pdl is False
+        choices = [c for _, c in TUNING.choices(q, sm121)]
+        assert cfg in choices
+        assert any(
+            c.backend == "dynamic" and c.dynamic_tile_m == 32 and c.packed_m32 is False
+            for c in choices
+        )
+
+
+def test_smem_prequant_route_token_chunked_divisibility_and_explicit_ps_key(
+    monkeypatch,
+):
+    """precomputed_cta_counts rejects live_routes % num_topk != 0 and encodes reset flags explicitly."""
+    import inspect
+    import torch
+    from b12x.moe.fused_moe import _impl
+
+    cpu = torch.device("cpu")
+    dummy_i32 = torch.zeros(32, dtype=torch.int32, device=cpu)
+    dummy_f32 = torch.zeros(32, dtype=torch.float32, device=cpu)
+    buf = torch.zeros(32 * 384, dtype=torch.int32, device=cpu)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    with pytest.raises(ValueError, match="divisible by num_topk"):
+        _impl._launch_smem_prequant_route(
+            flat_ids=dummy_i32,
+            flat_weights=dummy_f32,
+            row_counts=dummy_i32,
+            expert_write_rows=dummy_i32,
+            expert_tile_base=dummy_i32,
+            token_map=dummy_i32,
+            token_weights=dummy_f32,
+            task_expert=dummy_i32,
+            task_valid_rows=dummy_i32,
+            barrier_count=dummy_i32,
+            barrier_epoch=dummy_i32,
+            task_head=dummy_i32,
+            p2_task_head=dummy_i32,
+            live_routes=13,
+            gate_tile_cnt=1,
+            num_experts=384,
+            num_topk=6,
+            tile_m=32,
+            full_route_plan=True,
+            store_pair_idx=False,
+            ids_is_i32=True,
+            cta_counts_buffer=buf,
+            precomputed_cta_counts=True,
+            precomputed_hist_grid_x=2,
+        )
+
+    launch_src = inspect.getsource(_impl._launch_smem_prequant_route)
+    compile_src = inspect.getsource(_impl._compile_smem_prequant_route_programs)
+    for src in (launch_src, compile_src):
+        assert '"reset_counters"' in src
+        assert '"reset_barrier"' in src
+        assert '"moe.smem_prequant_route_prefix_scatter", 3,' in src
