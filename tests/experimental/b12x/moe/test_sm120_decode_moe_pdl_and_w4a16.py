@@ -790,7 +790,7 @@ def test_w4a16_decode_inline_csf_occupancy_and_fp32_sum_parity(
         invocation={"fast_math": True, "w4a16_small_m_occupancy": 2},
     )
     # Build explicit opposite inline-CSF mode at occ=1 to verify bit-exact parity
-    # (expanded default vs inline override at M=8,12; inline default vs expanded at M>=16 on SM120).
+    # (expanded default vs inline override at M=8,12; inline default vs expanded at M>=16 on SM120 and M>=33 on SM121).
     live_cc = torch.cuda.get_device_capability(device)
     live_dev = DeviceIdentity(
         vendor="nvidia",
@@ -801,7 +801,9 @@ def test_w4a16_decode_inline_csf_occupancy_and_fp32_sum_parity(
     default_cfg = _tuning.TUNING.configure(
         plan_occ1_default.query, device=live_dev, search=False
     ).default
-    assert default_cfg.csf_inline_scales is (live_cc == (12, 0) and tokens >= 16)
+    assert default_cfg.csf_inline_scales is (
+        (live_cc == (12, 0) and tokens >= 16) or (live_cc == (12, 1) and tokens >= 33)
+    )
     sm120_dev = DeviceIdentity(
         vendor="nvidia",
         compute_capability=(12, 0),

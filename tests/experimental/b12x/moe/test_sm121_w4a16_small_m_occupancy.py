@@ -314,11 +314,19 @@ def test_sm121_narrow_expert_and_a4_prefill_boundaries() -> None:
         assert cfg.w4a16_small_m_occupancy == 2
         assert cfg.csf_inline_scales is True
 
-    # A4 prefill keeps occ=1 and expanded CSF scales on SM121.
-    q_a4 = _w4a16_query(num_tokens=1024, csf_inline_scales=True, a4_prefill=True)
-    cfg_a4 = _assert_default_valid_and_reachable(q_a4, SM121)
-    assert cfg_a4.w4a16_small_m_occupancy == 1
-    assert cfg_a4.csf_inline_scales is False
+    # A4 prefill keeps occ=1 on SM121 and uses inline CSF through 128 routed
+    # rows/expert (M=1024, E=288, k=8 -> 28.4 r/e; M=4608 -> 128.0 r/e),
+    # reverting to expanded scales above 128 routed rows/expert (M=4609).
+    for m_a4 in (1024, 4608):
+        q_a4 = _w4a16_query(num_tokens=m_a4, csf_inline_scales=True, a4_prefill=True)
+        cfg_a4 = _assert_default_valid_and_reachable(q_a4, SM121)
+        assert cfg_a4.w4a16_small_m_occupancy == 1
+        assert cfg_a4.csf_inline_scales is True
+
+    q_a4_over = _w4a16_query(num_tokens=4609, csf_inline_scales=True, a4_prefill=True)
+    cfg_a4_over = _assert_default_valid_and_reachable(q_a4_over, SM121)
+    assert cfg_a4_over.w4a16_small_m_occupancy == 1
+    assert cfg_a4_over.csf_inline_scales is False
 
 
 def _compress_fixture(

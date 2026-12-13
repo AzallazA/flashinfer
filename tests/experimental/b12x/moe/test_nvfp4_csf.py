@@ -396,11 +396,21 @@ def test_a16_expanded_scales_reuse_the_planned_launch_for_live_counts():
         moe.prepare_weights(plan=weight_plan, weights=packed),
         moe.prepare_weights(plan=weight_plan, weights=compressed),
     )
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig
+
+    expanded_override = MoeDecodeConfig(
+        backend="w4a16",
+        route_planner="internal",
+        max_active_clusters=None,
+        w4a16_route_mode="packed",
+        csf_inline_scales=False,
+    )
     plans = tuple(
         moe.plan_execution(
             experts=owner,
             capacity=moe.ExecutionCapacity(max_tokens=capacity, top_k=topk),
             invocation={"fast_math": False},
+            override=expanded_override,
             routing=moe.RoutingSpec(deterministic_output=True),
         )
         for owner in experts

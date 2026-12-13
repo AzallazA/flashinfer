@@ -312,8 +312,8 @@ def _check_csf_graphs(
 @pytest.mark.parametrize(
     "tokens,topk,expected_cap,expected_rounded",
     [
-        (16, 10, 160, 256),
-        (18, 10, 320, 512),
+        (8, 10, 80, 128),
+        (12, 10, 160, 256),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])

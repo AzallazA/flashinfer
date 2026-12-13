@@ -49,7 +49,8 @@ controls. When neither `invocation["w4a16_small_m_occupancy"]` nor
 `B12X_W4A16_SMALL_M_OCCUPANCY` is set, `MoeDecodeConfig.w4a16_small_m_occupancy`
 is a compile-bound tuning knob searched over `(1, 2)` for eligible packed NVFP4
 `m8` W4A16 plans; setting either pins occupancy in both default selection and
-autotuning (on SM121, pinning `1` also disables the inline-CSF decode default).
+autotuning (on SM121, pinning `1` also disables the inline-CSF default within the
+small-M `M <= 32` decode band).
 The declared choice participates in the tuning query
 and compilation identity. Binding inherits it when the argument is omitted;
 an explicit conflicting choice is rejected. An A16 declaration can tune both
@@ -102,8 +103,21 @@ to `w4a16_small_m_occupancy=2` with `csf_inline_scales=True` for NVFP4+CSF
 non-A4-prefill workloads (`routed_rows <= 16 * num_experts`, `num_tokens <= 32`,
 and `num_tokens >= 8` or `num_tokens >= 2` with `hidden_size >= 4096`), and to
 `w4a16_small_m_occupancy=2` for narrow experts (`intermediate_size <= 512`) at
-`num_tokens <= 2`; SM121 A4 prefill retains `w4a16_small_m_occupancy=1` and
-expanded scales. For untuned CSF scale expansion on SM121
+`num_tokens <= 2`. Across the remaining eligible CSF paths on SM121, untuned
+defaults select `csf_inline_scales=True` for: W4A16 A4 prefill (retaining
+`w4a16_small_m_occupancy=1`) through `128 * num_experts` routed rows from
+`num_tokens >= 16` on explicit A4-prefill plans (`a4_prefill=True`) or
+`num_tokens >= 33` on hybrid plans (`a4_prefill=None`); standard packed W4A16
+through `32 * num_experts` routed rows from `num_tokens >= 33` (NVFP4) or
+`num_tokens >= 16` (MXFP4 `fp4_e8m0_k32`); `micro` `nvfp4_decode_tc` with
+`intermediate_size >= 1024` and `hidden_size >= 7168` (`num_tokens >= 1`) or
+`hidden_size >= 6144` (`num_tokens >= 8`); and `dynamic` NVFP4 and non-compact
+BF16 `w4a8_mx` for `num_tokens >= 8`, `dynamic_tile_m in {16, 32}`, and
+`routed_rows <= dynamic_tile_m * num_experts`. On SM121 `dynamic` NVFP4 grouped
+token-layout non-deterministic queries without an explicit `dynamic_tile_mn`
+control, `dynamic_tile_m=16` is promoted to `32` (`route_planner="internal"`)
+for `8 * num_experts <= routed_rows <= 32 * num_experts` when the promoted
+configuration is inline-eligible. For untuned CSF scale expansion on SM121
 (`quantization.csf_block_expansion`), four-bit (NVFP4) scale plane pairs enable
 shared-memory exception staging (`shared_exceptions=True`) when the active
 expanded scale output footprint (`min(routes, num_experts)` experts) is at most

@@ -1218,6 +1218,98 @@ def validate_moe_decode_config(
         raise ValueError("dynamic_route_mode is only valid for dynamic MoE")
 
 
+def _sm121_csf_default_config(
+    query: MoeDecodeQuery, config: MoeDecodeConfig
+) -> MoeDecodeConfig:
+    """Choose SM121 inline-CSF scale and tile defaults from routing density.
+
+    On GB10 (SM121, 48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), expanding CSF scales
+    into scratch DRAM before the MoE kernel pays a full scale-plane write and
+    read once active scales spill L2, whereas inline CSF decoding eliminates
+    the upfront expand_scales launch and DRAM round-trip while per-expert row
+    reuse stays within the measured kernel efficiency band.
+    """
+    if config.backend == "w4a16":
+        # Small-M packed NVFP4 W4A16 (m8 block): inline CSF stalls under
+        # 1 CTA/SM on scale memory latency, whereas 2 CTAs/SM (3 stages) hides
+        # that latency. Keep explicit occupancy=1 pins on expanded scales.
+        if config.w4a16_small_m_occupancy == 2 and _sm121_csf_small_m_band(
+            query, config
+        ):
+            return replace(config, csf_inline_scales=True)
+        if not _csf_inline_eligible(query, config):
+            return config
+        if _w4a16_a4_prefill_active(query):
+            # A4 prefill over W4A16 weights: inline CSF eliminates the upfront
+            # scale-expansion launch and DRAM round-trip through 128 routed
+            # rows/expert across both block_m=64 and block_m=128 regimes.
+            # Hybrid plans (a4_prefill=None) keep M <= 32 on expanded scales so
+            # W4A16 m8 decode at occ=1 is not forced onto inline scales.
+            min_a4_tokens = 16 if query.a4_prefill is True else 33
+            if (
+                query.num_tokens >= min_a4_tokens
+                and query.routed_rows <= 128 * query.num_experts
+            ):
+                return replace(config, csf_inline_scales=True)
+            return config
+        min_tokens = 16 if query.source_format == "fp4_e8m0_k32" else 33
+        if (
+            query.num_tokens >= min_tokens
+            and query.routed_rows <= 32 * query.num_experts
+        ):
+            return replace(config, csf_inline_scales=True)
+        return config
+
+    if config.backend == "micro" and config.nvfp4_decode_tc:
+        if not _csf_inline_eligible(query, config):
+            return config
+        # Wide-expert scale planes spill SM121 L2 even at low active token
+        # counts; smaller experts keep expanded scales resident in L2.
+        if query.intermediate_size >= 1024 and (
+            query.hidden_size >= 7168
+            or (query.hidden_size >= 6144 and query.num_tokens >= 8)
+        ):
+            return replace(config, csf_inline_scales=True)
+        return config
+
+    if config.backend == "dynamic":
+        nvfp4 = _nvfp4_query(query)
+        if (
+            nvfp4
+            and config.dynamic_tile_m == 16
+            and config.dynamic_route_mode == "grouped"
+            and query.output_layout == "token"
+            and not query.deterministic_output
+            and query.controls.get("dynamic_tile_mn") is None
+            and 8 * query.num_experts <= query.routed_rows <= 32 * query.num_experts
+        ):
+            promoted = replace(
+                config,
+                dynamic_tile_m=32,
+                dynamic_mma_warps=None,
+                route_planner="internal",
+                max_active_clusters=None,
+            )
+            if _csf_inline_eligible(query, promoted):
+                config = promoted
+        if (
+            (
+                nvfp4
+                or (
+                    query.quant_mode == "w4a8_mx"
+                    and not _compact_n64_w4a8_query(query)
+                    and not query.prequantized_input
+                )
+            )
+            and _csf_inline_eligible(query, config)
+            and query.num_tokens >= 8
+            and config.dynamic_tile_m in {16, 32}
+            and query.routed_rows <= config.dynamic_tile_m * query.num_experts
+        ):
+            return replace(config, csf_inline_scales=True)
+    return config
+
+
 def _csf_default_config(query, config, device):
     """Choose conservative SM120/SM121 scale and tile defaults from routing density."""
     if (
@@ -1257,16 +1349,7 @@ def _csf_default_config(query, config, device):
             result = replace(result, csf_inline_phase2=True)
         return result
     if device.compute_capability == (12, 1):
-        # On SM121 (48 SMs, LPDDR5x), inline CSF scale decode under 1 CTA/SM
-        # stalls on scale memory latency, whereas 2 CTAs/SM (3 stages) hides
-        # that latency and eliminates the upfront expand_scales launch for
-        # small-M packed NVFP4 W4A16 decode. Keep A4 prefill on expanded scales
-        # and respect explicit occupancy=1 pins.
-        if config.w4a16_small_m_occupancy == 2 and _sm121_csf_small_m_band(
-            query, config
-        ):
-            return replace(config, csf_inline_scales=True)
-        return config
+        return _sm121_csf_default_config(query, config)
     if device.compute_capability != (12, 0):
         return config
     nvfp4 = _nvfp4_query(query)
