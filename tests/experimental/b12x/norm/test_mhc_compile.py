@@ -151,7 +151,11 @@ def test_mhc_bound_mxfp8_schema_fake_and_dispatch_cpu(monkeypatch) -> None:
     assert mhc.bound_mxfp8_op is _ops._bound_mxfp8
     assert hasattr(torch.ops.b12x, "mhc_bound_mxfp8")
     schema = torch.ops.b12x.mhc_bound_mxfp8.default._schema
-    mutable_args = [arg.name for arg in schema.arguments if arg.alias_info and arg.alias_info.is_write]
+    mutable_args = [
+        arg.name
+        for arg in schema.arguments
+        if arg.alias_info and arg.alias_info.is_write
+    ]
     assert mutable_args == ["buffers", "fp8_values", "fp8_scale_mma"]
 
     # Meta / FakeTensor tracing exercises register_fake cleanly on CPU.
@@ -203,7 +207,9 @@ def test_mhc_bound_mxfp8_schema_fake_and_dispatch_cpu(monkeypatch) -> None:
     fake_state = SimpleNamespace(tag="stub-state")
     calls: list[tuple[str, tuple, dict]] = []
 
-    monkeypatch.setattr(_ops, "plan_from_handle", lambda h: fake_plan if h == 42 else None)
+    monkeypatch.setattr(
+        _ops, "plan_from_handle", lambda h: fake_plan if h == 42 else None
+    )
     monkeypatch.setattr(_ops, "require_prepared", lambda p, key: fake_state)
     monkeypatch.setattr(
         _impl,
@@ -287,3 +293,166 @@ def test_mhc_bound_mxfp8_schema_fake_and_dispatch_cpu(monkeypatch) -> None:
             20,
             1e-5,
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("tokens", [1, 65])
+@pytest.mark.parametrize("write_bf16", [True, False])
+@torch.no_grad()
+def test_bound_mxfp8_op_gpu_parity_and_cuda_graph(
+    tokens: int, write_bf16: bool
+) -> None:
+    """Verify b12x::mhc_bound_mxfp8 fullgraph torch.compile + CUDA graph parity on GPU."""
+    device, hidden = require_b12x(), 4096
+    residual, x, fn, scale, bias = make_inputs(
+        tokens=tokens, hidden_size=hidden, seed=9620 + tokens, device=device
+    )
+    norm_weight = torch.randn(hidden, device=device, dtype=torch.bfloat16)
+    options = dict(
+        rms_eps=1e-5,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+        norm_weight=norm_weight,
+        norm_eps=1e-5,
+    )
+    _, previous_post, previous_comb = pre_reference(
+        residual, fn, scale, bias, rms_eps=1e-5, hc_eps=1e-6, sinkhorn_iters=20
+    )
+    pre_args = (residual, fn, scale, bias)
+    post_pre_args = (
+        x,
+        residual,
+        previous_post.contiguous(),
+        previous_comb.contiguous(),
+        fn,
+        scale,
+        bias,
+    )
+    scale_bytes = ((tokens + 127) // 128) * ((hidden + 127) // 128) * 512
+    pre_fp8_vals = torch.empty(
+        (tokens, hidden), dtype=torch.float8_e4m3fn, device=device
+    )
+    pre_fp8_smma = torch.empty((scale_bytes,), dtype=torch.uint8, device=device)
+    post_fp8_vals = torch.empty(
+        (tokens, hidden), dtype=torch.float8_e4m3fn, device=device
+    )
+    post_fp8_smma = torch.empty((scale_bytes,), dtype=torch.uint8, device=device)
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        pre_plan = prepare(session, "pre", pre_args, options)
+        post_pre_plan = prepare(session, "post_pre", post_pre_args, options)
+        pre_binding, post_pre_binding = bind(pre_plan), bind(post_pre_plan)
+
+        pre_buffers = [
+            pre_binding.partials,
+            pre_binding.y,
+            pre_binding.post_buffer,
+            pre_binding.comb_buffer,
+            pre_binding.out,
+        ]
+        post_buffers = [
+            post_pre_binding.partials,
+            post_pre_binding.y,
+            post_pre_binding.post_buffer,
+            post_pre_binding.comb_buffer,
+            post_pre_binding.out,
+        ]
+
+        def forward():
+            mhc.bound_mxfp8_op(
+                list(pre_args),
+                pre_buffers,
+                norm_weight,
+                None,
+                None,
+                pre_fp8_vals,
+                pre_fp8_smma,
+                write_bf16,
+                0.0,
+                "pre",
+                pre_plan.handle,
+                tokens,
+                1e-5,
+                1e-6,
+                20,
+                1e-5,
+            )
+            mhc.bound_mxfp8_op(
+                list(post_pre_args),
+                post_buffers,
+                norm_weight,
+                None,
+                None,
+                post_fp8_vals,
+                post_fp8_smma,
+                write_bf16,
+                0.0,
+                "post_pre",
+                post_pre_plan.handle,
+                tokens,
+                1e-5,
+                1e-6,
+                20,
+                1e-5,
+            )
+
+        traced = make_fx(forward)()
+        ops = [str(n.target) for n in traced.graph.nodes if n.op == "call_function"]
+        assert ops.count("b12x.mhc_bound_mxfp8.default") == 2
+
+        compiled = torch.compile(forward, fullgraph=True)
+        compiled()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            compiled()
+        session.freeze()
+
+        watched = [
+            pre_binding.out,
+            pre_binding.post_buffer,
+            pre_binding.comb_buffer,
+            pre_fp8_vals.view(torch.uint8),
+            pre_fp8_smma,
+            post_pre_binding.out,
+            post_pre_binding.post_buffer,
+            post_pre_binding.comb_buffer,
+            post_fp8_vals.view(torch.uint8),
+            post_fp8_smma,
+        ]
+        if write_bf16:
+            watched.extend([pre_binding.y, post_pre_binding.y])
+
+        residual.normal_()
+        x.normal_()
+        _impl._b12x_mhc_pre_impl(
+            *pre_args,
+            **options,
+            binding=pre_binding,
+            _state=pre_binding.state,
+            fp8_values=pre_fp8_vals,
+            fp8_scale_mma=pre_fp8_smma,
+            write_bf16=write_bf16,
+            min_amax=0.0,
+        )
+        _impl._b12x_mhc_post_pre_impl(
+            *post_pre_args,
+            **options,
+            binding=post_pre_binding,
+            _state=post_pre_binding.state,
+            fp8_values=post_fp8_vals,
+            fp8_scale_mma=post_fp8_smma,
+            write_bf16=write_bf16,
+            min_amax=0.0,
+        )
+        expected = [t.clone() for t in watched]
+        for t in watched:
+            t.zero_()
+        torch.cuda.synchronize()
+        graph.replay()
+        torch.cuda.synchronize()
+        for actual, ref in zip(watched, expected, strict=True):
+            assert torch.equal(actual, ref)
+        graph.reset()

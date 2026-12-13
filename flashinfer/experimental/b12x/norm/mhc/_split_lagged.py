@@ -1033,6 +1033,17 @@ class ReadOnlyFnPartialM8:
     accumulates into a single partial slot so low-SM GPUs retain free SMs for
     concurrent communication kernels. Signals dependent ``_SplitFinalize`` launch
     through SM120 PDL.
+
+    PDL precondition for ``use_pdl=True, wait_pdl=False``:
+    ``wait_pdl=False`` keeps ``use_pdl=True`` on launch while omitting
+    ``griddepcontrol_wait()`` and ``griddepcontrol_launch_dependents()``, switching
+    ``residual_out`` loads to L1-bypassing ``ld_global_cg_v4_u32``. Callers MUST
+    ensure ``residual_out`` is already L2-visible before the immediately preceding
+    PDL kernel on the same stream fires ``launch_dependents()`` (never immediately
+    after a same-stream ``residual_out`` producer such as
+    ``ClusterMhcPostYNorm(early_pdl=True)``) and that all output/scratch buffers
+    (``partials``, ``pre_out``, ``post_out``, ``comb_out``) are disjoint from that
+    predecessor.
     """
 
     def __init__(
@@ -1087,14 +1098,13 @@ class ReadOnlyFnPartialM8:
     ):
         stage_off = Uint32(stage) * Uint32(24 * 132 * 4)
         k_total_i64 = Int64(self.k_total)
+        fn_aligned = (fn_base & Int64(15)) == Int64(0)
         for i in cutlass.range_constexpr(3):
             linear = i * 1024 + tid * 4
             n, k = linear // 128, linear % 128
             dst = bbase + stage_off + Uint32((n * 132 + k) * 4)
-            address = fn_base + (
-                Int64(n) * k_total_i64 + Int64(k_base + k)
-            ) * Int64(4)
-            if (address & Int64(15)) == Int64(0):
+            address = fn_base + (Int64(n) * k_total_i64 + Int64(k_base + k)) * Int64(4)
+            if fn_aligned:
                 cp_async4_shared_global(dst, address)
             else:
                 for part in cutlass.range_constexpr(4):
@@ -1284,11 +1294,23 @@ class ReadOnlyFnPartialM8:
 class ReadOnlyFnPartial:
     """Read-only ``residual_out @ fn.T`` partial projection for M <= 128 (tile_m=32, 6 TF32 warps).
 
-    Uses a 2D ``(ceil(tokens / 32), num_partials, 1)`` grid with 20.6 KiB SMEM per CTA
-    (``a[32, 128]`` BF16 + ``b[24, 128]`` FP32, stride 132) and compensated TF32
-    ``m16n8k8`` MMAs matching ``_FusedPartial`` bit-for-bit. When ``num_partials < hidden // 32``,
-    each CTA strides over multiple K-tiles and accumulates into a single partial slot so
-    low-SM GPUs retain free SMs for concurrent communication kernels.
+    Uses a 2D ``(ceil(tokens / 32), num_partials, 1)`` grid with ~33.8 KiB SMEM per CTA
+    (``a[32, 128]`` BF16 + double-buffered ``b[2, 24, 128]`` FP32, stride 132) and
+    compensated TF32 ``m16n8k8`` MMAs matching ``_FusedPartial`` bit-for-bit. When
+    ``num_partials < hidden // 32``, each CTA strides over multiple K-tiles and
+    accumulates into a single partial slot so low-SM GPUs retain free SMs for
+    concurrent communication kernels.
+
+    PDL precondition for ``use_pdl=True, wait_pdl=False``:
+    ``wait_pdl=False`` keeps ``use_pdl=True`` on launch while omitting
+    ``griddepcontrol_wait()`` and ``griddepcontrol_launch_dependents()``, switching
+    ``residual_out`` loads to L1-bypassing ``ld_global_cg_v4_u32``. Callers MUST
+    ensure ``residual_out`` is already L2-visible before the immediately preceding
+    PDL kernel on the same stream fires ``launch_dependents()`` (never immediately
+    after a same-stream ``residual_out`` producer such as
+    ``ClusterMhcPostYNorm(early_pdl=True)``) and that all output/scratch buffers
+    (``partials``, ``pre_out``, ``post_out``, ``comb_out``) are disjoint from that
+    predecessor.
     """
 
     def __init__(
@@ -1358,6 +1380,7 @@ class ReadOnlyFnPartial:
         tid: Int32,
     ):
         stage_off = Uint32(stage) * Uint32(24 * 132 * 4)
+        fn_aligned = (fn_base & Int64(15)) == Int64(0)
         for i in cutlass.range_constexpr(3):
             linear = i * 1024 + tid * 4
             n, k = linear // 128, linear % 128
@@ -1368,7 +1391,7 @@ class ReadOnlyFnPartial:
             )
             dst = bbase + stage_off + Uint32((n * 132 + k) * 4)
             address = fn_base + src * Int64(4)
-            if (address & Int64(15)) == Int64(0):
+            if fn_aligned:
                 cp_async4_shared_global(dst, address)
             else:
                 for part in cutlass.range_constexpr(4):
@@ -1475,15 +1498,11 @@ class ReadOnlyFnPartial:
                             sub8 = lane & Int32(3)
                             u32_col = seg * Int32(16) + sub8 * Int32(4)
                             if row < tokens:
-                                res_addr = (
-                                    res_base
-                                    + (
-                                        Int64(row) * Int64(4 * self.hidden)
-                                        + Int64(seg) * Int64(self.hidden)
-                                        + Int64(hbase + sub8 * Int32(8))
-                                    )
-                                    * Int64(2)
-                                )
+                                res_addr = res_base + (
+                                    Int64(row) * Int64(4 * self.hidden)
+                                    + Int64(seg) * Int64(self.hidden)
+                                    + Int64(hbase + sub8 * Int32(8))
+                                ) * Int64(2)
                                 rw0, rw1, rw2, rw3 = ld_global_cg_v4_u32(res_addr)
                                 a_u32[localrow, u32_col + Int32(0)] = rw0
                                 a_u32[localrow, u32_col + Int32(1)] = rw1
@@ -1777,6 +1796,17 @@ class ReadOnlyFnFusedM18:
        or 1 warp per token in parallel for ``2 <= tokens <= 8``), runs 16-lane
        warp-parallel 4x4 Sinkhorn matching ``_SplitFinalize``, and releases SM120
        PDL dependents.
+
+    PDL precondition for ``use_pdl=True, wait_pdl=False``:
+    ``wait_pdl=False`` keeps ``use_pdl=True`` on launch while omitting
+    ``griddepcontrol_wait()`` and ``griddepcontrol_launch_dependents()``, switching
+    ``residual_out`` loads to L1-bypassing ``ld_global_cg_v4_u32``. Callers MUST
+    ensure ``residual_out`` is already L2-visible before the immediately preceding
+    PDL kernel on the same stream fires ``launch_dependents()`` (never immediately
+    after a same-stream ``residual_out`` producer such as
+    ``ClusterMhcPostYNorm(early_pdl=True)``) and that all output/scratch buffers
+    (``partials``, ``arrive_counter``, ``pre_out``, ``post_out``, ``comb_out``) are
+    disjoint from that predecessor.
     """
 
     max_tokens = SPLIT_LAGGED_FUSED_MAX_TOKENS
@@ -1860,14 +1890,13 @@ class ReadOnlyFnFusedM18:
     ):
         stage_off = Uint32(stage) * Uint32(24 * 132 * 4)
         k_total_i64 = Int64(self.k_total)
+        fn_aligned = (fn_base & Int64(15)) == Int64(0)
         for i in cutlass.range_constexpr(3):
             linear = i * 1024 + tid * 4
             n, k = linear // 128, linear % 128
             dst = bbase + stage_off + Uint32((n * 132 + k) * 4)
-            address = fn_base + (
-                Int64(n) * k_total_i64 + Int64(k_base + k)
-            ) * Int64(4)
-            if (address & Int64(15)) == Int64(0):
+            address = fn_base + (Int64(n) * k_total_i64 + Int64(k_base + k)) * Int64(4)
+            if fn_aligned:
                 cp_async4_shared_global(dst, address)
             else:
                 for part in cutlass.range_constexpr(4):
@@ -1988,9 +2017,7 @@ class ReadOnlyFnFusedM18:
 
             if cutlass.const_expr(step + 1 < self.k_steps):
                 next_k_tile = cta + Int32((step + 1) * self.num_ctas)
-                self._load_b_stage(
-                    fn_base, bbase, next_k_tile * Int32(128), nxt_b, tid
-                )
+                self._load_b_stage(fn_base, bbase, next_k_tile * Int32(128), nxt_b, tid)
 
             if warp < Int32(6):
                 hi0, hi1, hi2, hi3 = (
@@ -2482,6 +2509,8 @@ def _readonly_fn_cache_context_key(
     ro_k_steps: int | None = None,
     wait_pdl: bool = True,
 ):
+    # Accepted to match compile_readonly_fn_sinkhorn's signature for program_cache;
+    # wait_pdl is already hashed via kwargs in functools._make_key and KernelCompileSpec.
     del wait_pdl
     need_fused_m18 = (
         max_tokens is None or int(max_tokens) <= SPLIT_LAGGED_FUSED_MAX_TOKENS
@@ -2520,6 +2549,21 @@ def compile_readonly_fn_sinkhorn(
     ro_k_steps: int | None = None,
     wait_pdl: bool = True,
 ):
+    """Compile cached read-only ``residual_out @ fn.T`` + Sinkhorn runners.
+
+    PDL precondition when ``wait_pdl=False``:
+    ``ReadOnlyFn{PartialM8,Partial,FusedM18}`` remain launched with ``use_pdl=True``
+    so they can overlap with an *unrelated* preceding PDL kernel on the same stream,
+    while omitting ``griddepcontrol_wait()`` and ``griddepcontrol_launch_dependents()``
+    and reading ``residual_out`` via L1-bypassing ``ld_global_cg_v4_u32``.
+    ``_SplitFinalize`` is compiled with ``use_pdl=wait_pdl`` to match. Callers MUST
+    guarantee that ``residual_out`` is already L2-visible before the immediately
+    preceding PDL kernel on the same stream fires ``launch_dependents()`` (never
+    immediately after a same-stream ``residual_out`` producer like
+    ``ClusterMhcPostYNorm(early_pdl=True)``) and that all output/scratch buffers
+    (``partials``, ``arrive_counter``, ``pre_out``, ``post_out``, ``comb_out``) are
+    disjoint from that predecessor.
+    """
     hidden = int(hidden)
     rms_eps = float(rms_eps)
     hc_eps = float(hc_eps)
@@ -2615,6 +2659,7 @@ def compile_readonly_fn_sinkhorn(
                     hc_eps,
                     sinkhorn_iters,
                     num_partials=m8_num_partials,
+                    use_pdl=wait_pdl,
                 ),
                 *fake_f,
                 Int32(1),
@@ -2622,7 +2667,14 @@ def compile_readonly_fn_sinkhorn(
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.mhc.split_finalize",
                     5,
-                    (hidden, m8_num_partials, rms_eps, hc_eps, sinkhorn_iters),
+                    (
+                        hidden,
+                        m8_num_partials,
+                        rms_eps,
+                        hc_eps,
+                        sinkhorn_iters,
+                        wait_pdl,
+                    ),
                 ),
             )
             programs.append(raw_finalize_m8)
@@ -2651,6 +2703,7 @@ def compile_readonly_fn_sinkhorn(
                         hc_eps,
                         sinkhorn_iters,
                         num_partials=wide_num_partials,
+                        use_pdl=wait_pdl,
                     ),
                     *fake_f,
                     Int32(1),
@@ -2658,7 +2711,14 @@ def compile_readonly_fn_sinkhorn(
                     compile_spec=KernelCompileSpec.from_key(
                         "norm.mhc.split_finalize",
                         5,
-                        (hidden, wide_num_partials, rms_eps, hc_eps, sinkhorn_iters),
+                        (
+                            hidden,
+                            wide_num_partials,
+                            rms_eps,
+                            hc_eps,
+                            sinkhorn_iters,
+                            wait_pdl,
+                        ),
                     ),
                 )
                 programs.append(raw_finalize_wide)
