@@ -2016,3 +2016,109 @@ def test_real_2gpu_tp2_persistent_ffn_1152(csf_inline: bool, m_tokens: int):
     assert cos_mlp > 0.998, (
         f"2-GPU TP=2 FFN cos={cos_mlp:.6f} (M={m_tokens}, csf={csf_inline})"
     )
+
+
+def test_persistent_pn_cursor_and_smem_layout_contract_cpu() -> None:
+    """Host-only contract check for constant-memory pm_* params, SMEM occupancy cap, early PDL, and guarded pn_cursor."""
+    import inspect
+
+    from b12x.moe._shared.kernels import w4a8_persistent_ffn as ffn_mod
+    from b12x.moe._shared.kernels.persistent_layer._layout import (
+        CTRL_PN_CURSOR,
+        CTRL_WORDS,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_ffn import (
+        W4A8PersistentFFNMegakernel,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_layer import (
+        W4A8PersistentLayerMegakernel,
+    )
+
+    for inter in (576, 768, 1152):
+        for max_rows in (8, 16, 96):
+            for csf_inline in (False, True):
+                ffn = W4A8PersistentFFNMegakernel(
+                    num_experts=384,
+                    top_k=6,
+                    intermediate=inter,
+                    max_rows=max_rows,
+                    sm_count=188,
+                    csf_inline=csf_inline,
+                    fuse_post_mhc=True,
+                )
+                # Post-mHC args stay in constant memory (128B meta block).
+                assert not hasattr(ffn, "_smem_pm_ptrs_off")
+                assert ffn._smem_meta_end == ffn._smem_union_bytes + 128
+                assert ffn._smem_meta_end % 128 == 0
+                assert ffn._smem_csf_bounds_p0_off == ffn._smem_meta_end
+                # 2 CTAs/SM must fit in the 48 KiB SMEM carve-out (<= 24 KiB / CTA)
+                assert ffn.smem_total_words * 4 <= 24576
+                # pn_cursor sits inside ctrl[0.._CTRL_WORDS-2] cleared by _final_cta_reset
+                assert (
+                    ffn._ws_off_ctrl
+                    <= ffn._ws_off_pn_cursor
+                    < ffn._ws_off_ctrl + (ffn_mod._CTRL_WORDS - 1) * 4
+                )
+
+                for mode in ("full_tail", "ffn_only"):
+                    layer = W4A8PersistentLayerMegakernel(
+                        mode=mode,
+                        num_experts=384,
+                        top_k=6,
+                        intermediate=inter,
+                        max_rows=max_rows,
+                        sm_count=188,
+                        csf_inline=csf_inline,
+                        fuse_post_mhc=True,
+                    )
+                    assert not hasattr(layer, "_smem_pm_ptrs_off")
+                    assert layer._smem_meta_end == layer._smem_union_bytes + 128
+                    assert layer._smem_meta_end % 128 == 0
+                    assert layer._smem_csf_bounds_p0_off == layer._smem_meta_end
+                    assert layer.smem_total_words * 4 <= 24576
+                    assert (
+                        layer._ws_off_pn_cursor
+                        == layer._ws_off_ctrl + CTRL_PN_CURSOR * 4
+                    )
+                    assert CTRL_PN_CURSOR < CTRL_WORDS - 1
+
+    # Verify _run_ffn_body keeps pm_* as constant-memory kernel params and guards pn_cursor with a read-only load.
+    body_params = set(
+        inspect.signature(W4A8PersistentFFNMegakernel._run_ffn_body).parameters
+    )
+    assert "smem_pm_ptrs" not in body_params
+    assert {"pm_resid1", "pm_next_norm", "pm_norm_eps", "pm_min_amax"} <= body_params
+    body_src = inspect.getsource(W4A8PersistentFFNMegakernel._run_ffn_body)
+    assert (
+        "ld_relaxed_gpu_u32(\n                    ws_base + Int64(self._ws_off_pn_cursor)"
+        in body_src
+    )
+
+    # Verify early PDL fires before the final-CTA workspace reset branch.
+    reset_src = inspect.getsource(W4A8PersistentFFNMegakernel._final_cta_reset)
+    assert reset_src.index("fence_acq_rel_gpu()") < reset_src.index(
+        "atom_add_acq_rel_gpu_i32"
+    )
+    assert reset_src.index("griddepcontrol_launch_dependents()") < reset_src.index(
+        "if ld_shared_i32(smem_flag) == Int32(1):"
+    )
+
+    # Verify only truly immutable peer_ptrs setup is hoisted ahead of griddepcontrol_wait(),
+    # while mutable/dynamic prologue reads (epoch, num_valid_tokens, positions) stay after
+    # griddepcontrol_wait() to avoid stale-RO / RAW hazards.
+    for cls in (W4A8PersistentLayerMegakernel, W4A8PersistentFFNMegakernel):
+        ksrc = inspect.getsource(cls.kernel)
+        wait_pos = ksrc.index("cute.arch.griddepcontrol_wait()")
+        sync_pos = ksrc.index("cute.arch.sync_threads()", wait_pos)
+        assert ksrc.index("load_peer_bases(pp_base)") < wait_pos
+        for sym in (
+            "PUSH_V2_CTRL_EPOCH_W1_OFF",
+            "self._ws_off_epoch",
+            "get_ptr_as_int64(num_valid_tokens",
+            "get_ptr_as_int64(positions",
+            "st_shared_i32(smem_mlive, tight_live)",
+        ):
+            pos = ksrc.index(sym)
+            assert wait_pos < pos < sync_pos, (
+                f"{cls.__name__}: {sym} must be after wait and before sync"
+            )
