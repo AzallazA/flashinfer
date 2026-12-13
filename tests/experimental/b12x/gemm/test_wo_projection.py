@@ -155,10 +155,10 @@ def test_declared_weight_contract_rejects_incompatible_binding():
         state._check_weights(SimpleNamespace(wo_a=SimpleNamespace(values_tiled=None)))
 
 
-def _prepared(caps, source, weights, *, invocation=None):
+def _prepared(caps, source, weights, *, invocation=None, override=None):
     resources = ExitStack()
     specs = ()
-    declaration = wo.plan(caps, invocation=invocation or {})
+    declaration = wo.plan(caps, invocation=invocation or {}, override=override)
 
     def prepare(state):
         nonlocal specs
@@ -529,23 +529,27 @@ def test_decode_projection_replays_with_poisoned_caller_scratch(
                 with no_compilation(), torch.cuda.graph(graph):
                     replayed = wo.run(binding=binding, plan=plan)
                 for operand in (binding.x_q, binding.tmp_q):
-                    operand.scale_mma.view(torch.uint8).fill_(255)
-                    operand.values.view(torch.uint8).fill_(255)
+                    if operand is not None and hasattr(operand, "scale_mma"):
+                        operand.scale_mma.view(torch.uint8).fill_(255)
+                        operand.values.view(torch.uint8).fill_(255)
                 binding.tmp.fill_(float("nan"))
                 replayed.fill_(float("nan"))
-                pointers = tuple(
-                    tensor.data_ptr()
-                    for tensor in (replayed, binding.tmp, binding.x_q.values)
+                tracked = tuple(
+                    tensor
+                    for tensor in (
+                        replayed,
+                        binding.tmp,
+                        None if binding.x_q is None else binding.x_q.values,
+                    )
+                    if tensor is not None
                 )
+                pointers = tuple(tensor.data_ptr() for tensor in tracked)
                 allocated = torch.cuda.memory_allocated(device)
                 with no_compilation():
                     graph.replay()
                 torch.cuda.synchronize(device)
                 assert torch.cuda.memory_allocated(device) == allocated
-                assert pointers == tuple(
-                    tensor.data_ptr()
-                    for tensor in (replayed, binding.tmp, binding.x_q.values)
-                )
+                assert pointers == tuple(tensor.data_ptr() for tensor in tracked)
                 assert (
                     torch.isfinite(replayed).all() and torch.count_nonzero(replayed) > 0
                 )
@@ -657,15 +661,16 @@ def test_packed_decode_layout_matches_generic_projection(rows, seed):
     )
     with ExitStack() as resources:
         plans, bindings = {}, {}
-        for arm, invocation in (
-            ("generic", {}),
+        for arm, invocation, override in (
+            ("generic", {}, wo.WoProjectionConfig(backend="mxfp8")),
             (
                 "packed",
                 {"sfb_k_replicated": True, "wo_a_tiled": True, "wo_b_tiled": True},
+                None,
             ),
         ):
             owned, plans[arm], bindings[arm] = _prepared(
-                caps, source, weights, invocation=invocation
+                caps, source, weights, invocation=invocation, override=override
             )
             resources.enter_context(owned)
         generic = plans["generic"].prepared.state.fused_b.lowering
@@ -1500,6 +1505,338 @@ def test_default_dense_prefill_parity_and_cuda_graph(
                 )
             elif operation == "inv_rope":
                 o_buf.mul_(-0.75)
+            else:
+                x_buf.mul_(-0.75)
+            out_def.fill_(float("nan"))
+            run_ref()
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert not torch.isnan(out_def).any()
+            torch.testing.assert_close(out_def, out_ref, rtol=1e-2, atol=2e-2)
+        finally:
+            graph.reset()
+
+
+@pytest.mark.parametrize(
+    ("groups", "group_width", "rank", "hidden", "m_rows"),
+    [
+        (4, 4096, 1024, 4096, 1),
+        (2, 4096, 1024, 5120, 16),
+        (1, 4096, 1024, 4096, 32),
+    ],
+)
+def test_sm121_plain_decode_a16_default_parity_and_cuda_graph(
+    groups: int,
+    group_width: int,
+    rank: int,
+    hidden: int,
+    m_rows: int,
+) -> None:
+    """Unmocked plain decode default_config matches FP32 dequantized reference and replays in CUDAGraph."""
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(20261213 + groups * 100 + m_rows)
+
+    wa = torch.randn(
+        (groups, rank, group_width), dtype=torch.bfloat16, device=device
+    ) / (group_width**0.5)
+    wb = torch.randn((hidden, groups * rank), dtype=torch.bfloat16, device=device) / (
+        (groups * rank) ** 0.5
+    )
+    weights = quantize_wo_projection_weights_mxfp8_torch(wa, wb)
+    x_buf = (
+        torch.randn((m_rows, groups, group_width), dtype=torch.bfloat16, device=device)
+        * 0.5
+    )
+
+    wa_dq = dequantize_mxfp8_rows_torch(
+        weights.wo_a.values, weights.wo_a.scale_rows
+    ).float()
+    if wa_dq.ndim == 2:
+        wa_dq = wa_dq.unsqueeze(0)
+    elif wa_dq.shape == (rank, group_width, groups):
+        wa_dq = wa_dq.permute(2, 0, 1).contiguous()
+    wb_dq = dequantize_mxfp8_rows_torch(
+        weights.wo_b.values, weights.wo_b.scale_rows
+    ).float()
+    if wb_dq.ndim == 3:
+        wb_dq = wb_dq[0] if wb_dq.shape[0] == 1 else wb_dq[:, :, 0]
+
+    def fp32_ref(src: torch.Tensor) -> torch.Tensor:
+        mid = torch.einsum("mgd,grd->mgr", src.float(), wa_dq).reshape(
+            m_rows, groups * rank
+        )
+        return (mid @ wb_dq.T).to(torch.bfloat16)
+
+    caps = wo.Caps(
+        device=device,
+        max_tokens=m_rows,
+        groups=groups,
+        group_width=group_width,
+        rank=rank,
+        hidden=hidden,
+    )
+    plan_default = wo.plan(caps)
+
+    from b12x.preparation import detect_device, require_prepared
+
+    dev_id = detect_device(device).identity
+    default_cfg = plan_default.contract.default_config(plan_default.query, dev_id)
+    if dev_id.compute_capability == (12, 1):
+        assert default_cfg.backend == "a16_tc_gemv"
+        assert default_cfg.decode_tile_n == 16
+        assert default_cfg.wo_a_split_k == 1
+
+    out_def = torch.full(
+        (m_rows, hidden), float("nan"), dtype=torch.bfloat16, device=device
+    )
+
+    def make_prep(state):
+        sc = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=s.device)
+            for s in state.scratch_specs()
+        )
+        for buf in sc:
+            buf.view(torch.uint8).fill_(0x5A)
+        binding = state.bind(scratch=sc, source_tgd=x_buf, weights=weights)
+        return PreparedCall(run=lambda: state.run(binding), owners=sc)
+
+    with PreparationSession(device=device, autotune=False, compile_workers=4) as sess:
+        sess.prepare(
+            (
+                plan_default.request(
+                    name=f"wo-plain-dec-{groups}-{m_rows}", prepare_call=make_prep
+                ),
+            )
+        )
+        st_def = require_prepared(plan_default, "gemm.wo_projection", device)
+        sc_def = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=s.device)
+            for s in st_def.scratch_specs()
+        )
+        for buf in sc_def:
+            buf.view(torch.uint8).fill_(0x5A)
+        b_def = st_def.bind(scratch=sc_def, source_tgd=x_buf, weights=weights)
+
+        def run_def() -> None:
+            out_def.copy_(st_def.run(b_def))
+
+        expected = fp32_ref(x_buf)
+        tol_atol = 2e-2 if dev_id.compute_capability == (12, 1) else 1.5e-1
+        tol_rtol = 1e-2 if dev_id.compute_capability == (12, 1) else 1e-1
+
+        run_def()
+        torch.cuda.synchronize(device)
+        assert not torch.isnan(out_def).any()
+        torch.testing.assert_close(out_def, expected, rtol=tol_rtol, atol=tol_atol)
+
+        graph = torch.cuda.CUDAGraph()
+        try:
+            out_def.fill_(float("nan"))
+            with torch.cuda.graph(graph):
+                run_def()
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert not torch.isnan(out_def).any()
+            torch.testing.assert_close(out_def, expected, rtol=tol_rtol, atol=tol_atol)
+
+            x_buf.mul_(-0.75)
+            expected_mut = fp32_ref(x_buf)
+            out_def.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert not torch.isnan(out_def).any()
+            torch.testing.assert_close(
+                out_def, expected_mut, rtol=tol_rtol, atol=tol_atol
+            )
+        finally:
+            graph.reset()
+
+
+@pytest.mark.parametrize(
+    ("operation", "groups", "hidden", "m_rows"),
+    [
+        ("prequantized", 4, 5120, 3072),
+        ("plain", 4, 3712, 4096),
+    ],
+)
+def test_sm121_prefill_128x256_default_parity_and_cuda_graph(
+    operation: str,
+    groups: int,
+    hidden: int,
+    m_rows: int,
+) -> None:
+    """Unmocked SM121 Prefill128x256 default_config matches (128, 128) baseline and replays in CUDAGraph."""
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(20261214 + m_rows + hidden)
+    group_width, rank = 4096, 1024
+
+    wa = (
+        torch.randn((groups, rank, group_width), dtype=torch.bfloat16, device=device)
+        * 0.05
+    )
+    wb = (
+        torch.randn((hidden, groups * rank), dtype=torch.bfloat16, device=device) * 0.05
+    )
+    weights = quantize_wo_projection_weights_mxfp8_torch(wa, wb)
+
+    caps = wo.Caps(
+        device=device,
+        max_tokens=m_rows,
+        groups=groups,
+        group_width=group_width,
+        rank=rank,
+        hidden=hidden,
+    )
+    if operation == "prequantized":
+        inv = {"operation": "prequantized"}
+        val_shape, sr_shape, sm_shape = wo.input_storage_shapes(
+            m_rows, groups, group_width
+        )
+        vals = (torch.randn(val_shape, device=device) * 4).to(torch.float8_e4m3fn)
+        sr = torch.full(sr_shape, 127, dtype=torch.uint8, device=device)
+        sm = torch.full(sm_shape, 127, dtype=torch.uint8, device=device)
+        x_q = wo.input_rows_from_bases(vals, sr, sm, groups=groups)
+        x_buf = None
+    else:
+        inv = {}
+        x_q = None
+        x_buf = (
+            torch.randn(
+                (m_rows, groups, group_width), dtype=torch.bfloat16, device=device
+            )
+            * 0.25
+        )
+
+    plan_default = wo.plan(caps, invocation=inv)
+    plan_ref = wo.plan(caps, invocation=inv)
+
+    from b12x.preparation import detect_device, require_prepared
+
+    dev_id = detect_device(device).identity
+    default_cfg = plan_default.contract.default_config(plan_default.query, dev_id)
+    if dev_id.compute_capability == (12, 1):
+        assert default_cfg.wo_a_mma_tiler_mn == (128, 256)
+        assert default_cfg.wo_b_mma_tiler_mn == (128, 256)
+        assert default_cfg.wo_a_tile_k == 64
+        assert default_cfg.wo_b_tile_k == 64
+        assert default_cfg.wo_a_prefill_variant == "v15_241_dp"
+        assert default_cfg.wo_b_prefill_variant == "v15_241_dp"
+
+    ref_cfg = wo.WoProjectionConfig(
+        wo_a_mma_tiler_mn=(128, 128),
+        wo_b_mma_tiler_mn=(128, 128),
+        wo_a_tile_k=64,
+        wo_b_tile_k=64,
+        wo_a_large_m_unroll=True,
+        wo_b_large_m_unroll=True,
+        wo_a_preserve_raster=True,
+        wo_b_preserve_raster=True,
+    )
+
+    out_def = torch.full(
+        (m_rows, hidden), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    out_ref = torch.full(
+        (m_rows, hidden), float("nan"), dtype=torch.bfloat16, device=device
+    )
+
+    def make_req(decl, out_buf):
+        def prep(state):
+            sc = tuple(
+                torch.empty(s.shape, dtype=s.dtype, device=s.device)
+                for s in state.scratch_specs()
+            )
+            for buf in sc:
+                buf.view(torch.uint8).fill_(0x5A)
+            if operation == "prequantized":
+                return PreparedCall(
+                    run=lambda: state.run_prequantized(
+                        x_q=x_q, weights=weights, scratch=sc, out=out_buf
+                    ),
+                    owners=sc,
+                )
+            b = state.bind(scratch=sc, source_tgd=x_buf, weights=weights)
+            return PreparedCall(run=lambda: state.run(b), owners=sc)
+
+        return decl.request(name=f"wo-256-{operation}-{m_rows}", prepare_call=prep)
+
+    with ExitStack() as stack:
+        s_def = stack.enter_context(
+            PreparationSession(device=device, autotune=False, compile_workers=4)
+        )
+        stack.enter_context(s_def.prepare((make_req(plan_default, out_def),)))
+        st_def = require_prepared(plan_default, "gemm.wo_projection", device)
+
+        s_ref = stack.enter_context(
+            PreparationSession(device=device, autotune=False, compile_workers=4)
+        )
+        stack.enter_context(
+            s_ref.prepare(
+                (make_req(plan_ref, out_ref),), selected_configs={plan_ref: ref_cfg}
+            )
+        )
+        st_ref = require_prepared(plan_ref, "gemm.wo_projection", device)
+
+        sc_def = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=s.device)
+            for s in st_def.scratch_specs()
+        )
+        sc_ref = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=s.device)
+            for s in st_ref.scratch_specs()
+        )
+        for buf in (*sc_def, *sc_ref):
+            buf.view(torch.uint8).fill_(0x5A)
+
+        b_def = (
+            None
+            if operation == "prequantized"
+            else st_def.bind(scratch=sc_def, source_tgd=x_buf, weights=weights)
+        )
+        b_ref = (
+            None
+            if operation == "prequantized"
+            else st_ref.bind(scratch=sc_ref, source_tgd=x_buf, weights=weights)
+        )
+
+        def run_def() -> None:
+            if operation == "prequantized":
+                st_def.run_prequantized(
+                    x_q=x_q, weights=weights, scratch=sc_def, out=out_def
+                )
+            else:
+                out_def.copy_(st_def.run(b_def))
+
+        def run_ref() -> None:
+            if operation == "prequantized":
+                st_ref.run_prequantized(
+                    x_q=x_q, weights=weights, scratch=sc_ref, out=out_ref
+                )
+            else:
+                out_ref.copy_(st_ref.run(b_ref))
+
+        run_def()
+        run_ref()
+        torch.cuda.synchronize(device)
+        assert not torch.isnan(out_def).any()
+        torch.testing.assert_close(out_def, out_ref, rtol=1e-2, atol=2e-2)
+
+        graph = torch.cuda.CUDAGraph()
+        try:
+            out_def.fill_(float("nan"))
+            with torch.cuda.graph(graph):
+                run_def()
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert not torch.isnan(out_def).any()
+            torch.testing.assert_close(out_def, out_ref, rtol=1e-2, atol=2e-2)
+
+            if operation == "prequantized":
+                vals.copy_(
+                    (torch.randn(val_shape, device=device) * 4).to(torch.float8_e4m3fn)
+                )
             else:
                 x_buf.mul_(-0.75)
             out_def.fill_(float("nan"))

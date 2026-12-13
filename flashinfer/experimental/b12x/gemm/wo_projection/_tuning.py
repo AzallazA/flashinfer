@@ -90,6 +90,31 @@ def _decode_wo_config(payload) -> WoProjectionConfig:
     return WoProjectionConfig(**data)
 
 
+def _is_sm121(device) -> bool:
+    if device is None:
+        return False
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        identity = getattr(device, "identity", None)
+        cap = getattr(identity, "compute_capability", None)
+    return (
+        isinstance(cap, (tuple, list))
+        and len(cap) == 2
+        and all(type(v) is int and v >= 0 for v in cap)
+        and (cap[0], cap[1]) == (12, 1)
+    )
+
+
+def _device_sm_count(device) -> int:
+    if device is None:
+        return 0
+    raw = getattr(device, "sm_count", None)
+    if raw is None:
+        identity = getattr(device, "identity", None)
+        raw = getattr(identity, "sm_count", None)
+    return int(raw) if type(raw) is int and raw > 0 else 0
+
+
 def _dense_autotune_geometry(query, device):
     """Return dense autotuning metadata for SM120/SM121 prefill WO, or None if ineligible."""
     if not (
@@ -118,7 +143,9 @@ def _dense_autotune_geometry(query, device):
         _select_mxfp8_tile_k,
     )
 
-    sm_count = device.sm_count
+    sm_count = _device_sm_count(device)
+    if sm_count <= 0:
+        return None
     m = query.max_tokens
     plan_a = _select_default_dense_gemm_plan(
         m,
@@ -254,11 +281,10 @@ def _dense_autotune_geometry(query, device):
                 swap_tiles.add(tile)
         return tuple(tiles), frozenset(swap_tiles)
 
-    a_allow_128x256 = (
-        m >= 512
-        and not _use_low_sm_dense_tactics(sm_count)
-        and _PREFILL_128X256_QUANTIZE_C
-    )
+    # SM121 (GB10, 48 SMs, 99 KiB opt-in SMEM) fits the 94 KiB Prefill128x256
+    # kernel at 1 CTA/SM and halves activation DRAM traffic per output tile.
+    allow_128x256_device = not _use_low_sm_dense_tactics(sm_count) or _is_sm121(device)
+    a_allow_128x256 = m >= 512 and allow_128x256_device and _PREFILL_128X256_QUANTIZE_C
     a_tiles, a_swap_tiles = _legal_tiles(
         plan_a.mma_tiler_mn,
         query.rank,
@@ -266,7 +292,7 @@ def _dense_autotune_geometry(query, device):
         query.groups,
         allow_128x256=a_allow_128x256,
     )
-    b_allow_128x256 = m >= 512 and not _use_low_sm_dense_tactics(sm_count)
+    b_allow_128x256 = m >= 512 and allow_128x256_device
     b_tiles, b_swap_tiles = _legal_tiles(
         plan_b.mma_tiler_mn,
         query.hidden,
@@ -403,6 +429,10 @@ def _validate(query, config, device):
     if config.backend == "a16_tc_gemv":
         if not _a16_tc_gemv_eligible(query, device):
             raise ValueError("WO A16 TC-GEMV backend is ineligible for this query")
+        if query.operation == "plain" and query.codegen.get("wo_b_fused_tile", ""):
+            raise ValueError(
+                "WO A16 TC-GEMV backend cannot override explicit wo_b_fused_tile"
+            )
         if (
             type(config.decode_tile_n) is not int
             or config.decode_tile_n not in (16, 32)
@@ -637,11 +667,7 @@ def _validate(query, config, device):
                         streamk_required_bytes,
                     )
 
-                    sm_count = (
-                        int(device.sm_count)
-                        if device is not None and getattr(device, "sm_count", None)
-                        else 188
-                    )
+                    sm_count = _device_sm_count(device) or 188
                     if (
                         streamk_required_bytes(
                             query.max_tokens, n_dim, l_dim, k_dim, sm_count
@@ -653,25 +679,59 @@ def _validate(query, config, device):
                         )
 
 
-def _is_sm121(device) -> bool:
-    if device is None:
-        return False
-    cap = getattr(device, "compute_capability", None)
-    if cap is None:
-        identity = getattr(device, "identity", None)
-        cap = getattr(identity, "compute_capability", None)
+def _sm121_plain_a16_default_eligible(query, device) -> bool:
+    """Return True when SM121 plain WO decode benefits from A16 TC-GEMV default."""
     return (
-        isinstance(cap, (tuple, list))
-        and len(cap) == 2
-        and all(type(v) is int and v >= 0 for v in cap)
-        and (cap[0], cap[1]) == (12, 1)
+        _is_sm121(device)
+        and _a16_tc_gemv_eligible(query, device)
+        and query.operation == "plain"
+        and not query.dynamic_tokens
+        and not query.codegen.get("wo_b_fused_tile", "")
+        and query.group_width >= 2048
+        and query.hidden >= 2048
+        and query.groups * (query.rank // 16) >= 64
     )
 
 
 def _sm121_dense_default_config(query, device, dense_geo):
     """Select SM121 (GB10, 48 SMs, 24 MiB L2) prefill WO defaults."""
     m = query.max_tokens
-    sm_count = int(device.sm_count)
+    sm_count = _device_sm_count(device)
+    a_256_ctas = query.groups * ((m + 127) // 128) * ((query.rank + 255) // 256)
+    b_256_ctas = ((m + 127) // 128) * ((query.hidden + 255) // 256)
+    if (
+        not query.dynamic_tokens
+        and m >= 3072
+        and query.group_width >= 4096
+        and query.rank >= 1024
+        and query.rank % 32 == 0
+        and query.groups * query.rank >= 4096
+        and query.hidden >= 3712
+        and query.hidden % 8 == 0
+        and a_256_ctas >= 2 * sm_count
+        and b_256_ctas >= 2 * sm_count
+        and (128, 256) in dense_geo["a_tiles"]
+        and (128, 256) in dense_geo["b_tiles"]
+        and 64 in dense_geo["a_tile_ks"]
+        and 64 in dense_geo["b_tile_ks"]
+    ):
+        return WoProjectionConfig(
+            wo_a_mma_tiler_mn=(128, 256),
+            wo_b_mma_tiler_mn=(128, 256),
+            wo_a_tile_k=64,
+            wo_b_tile_k=64,
+            wo_a_swap_ab=False,
+            wo_b_swap_ab=False,
+            wo_a_evict_first=False,
+            wo_b_evict_first=False,
+            wo_a_large_m_unroll=True,
+            wo_b_large_m_unroll=True,
+            wo_a_preserve_raster=True,
+            wo_b_preserve_raster=True,
+            wo_a_prefill_variant="v15_241_dp",
+            wo_b_prefill_variant="v15_241_dp",
+            programmatic_serialization=False,
+        )
     a_128_ctas = query.groups * ((m + 127) // 128) * ((query.rank + 127) // 128)
     b_128_ctas = ((m + 127) // 128) * ((query.hidden + 127) // 128)
     if (
@@ -728,12 +788,13 @@ def _sm121_dense_default_config(query, device, dense_geo):
 
 
 def _default(query, device):
-    if (
+    use_inv_rope_a16 = (
         _a16_tc_gemv_eligible(query, device)
         and not query.dynamic_tokens
         and query.operation == "inv_rope"
         and query.cos_sin_dtype == "float32"
-    ):
+    )
+    if use_inv_rope_a16 or _sm121_plain_a16_default_eligible(query, device):
         if _is_sm121(device):
             # On 48-SM SM121 (GB10), decode_tile_n=16 avoids halving WO-B CTA count
             # at M >= 25, and keeping wo_a_warps=8 up to M=24 (or when WO-A has
@@ -789,11 +850,19 @@ def _parameters(query, device):
     override = query.codegen.get("wo_b_fused_tile", "")
     mxfp8_tiles = (0, int(override.split("x")[1])) if override else (0, 64, 128)
     mxfp8_tiles = mxfp8_tiles if _decode_domain(query) else (0,)
-    a16_ok = (
+    inv_rope_a16_ok = (
         _a16_tc_gemv_eligible(query, device)
         and query.operation == "inv_rope"
         and query.cos_sin_dtype == "float32"
     )
+    sm121_plain_a16_ok = (
+        _is_sm121(device)
+        and _a16_tc_gemv_eligible(query, device)
+        and query.operation == "plain"
+        and not override
+    )
+    sm121_plain_a16_default_ok = _sm121_plain_a16_default_eligible(query, device)
+    a16_ok = inv_rope_a16_ok or sm121_plain_a16_ok
     dense_geo = _dense_autotune_geometry(query, device)
     a16_tiles = (16, 32) if query.max_tokens >= 17 else (16,)
     a16_splits = [1]
@@ -808,11 +877,7 @@ def _parameters(query, device):
     from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
 
     race_wo_variants = dense_geo is not None
-    sm_c = (
-        int(device.sm_count)
-        if device is not None and getattr(device, "sm_count", None)
-        else 188
-    )
+    sm_c = _device_sm_count(device) or 188
     a_has_sk = (
         race_wo_variants
         and (128, 256) in dense_geo["a_tiles"]
@@ -959,11 +1024,29 @@ def _parameters(query, device):
         # Single-launch grouped A16 TC-GEMV streams WO-A and WO-B once from DRAM
         # without activation quantization, consistently beating MXFP8 DenseGemm
         # in cold DRAM for M <= 32 even when hot-L2 single-layer tuning prefers MXFP8.
-        return not a16_ok or query.dynamic_tokens or choice["backend"] == "a16_tc_gemv"
+        # Keep MXFP8 candidates reachable for admitted SM121 plain WO while pruning
+        # unpromoted small/dynamic SM121 plain shapes from default-effort A16 search
+        # (audit remains free to explore legal small/dynamic A16 candidates).
+        if sm121_plain_a16_ok and not sm121_plain_a16_default_ok:
+            return choice["backend"] != "a16_tc_gemv"
+        return (
+            not inv_rope_a16_ok
+            or query.dynamic_tokens
+            or choice["backend"] == "a16_tc_gemv"
+        )
 
     def compact_dense_search(choice):
         if dense_geo is None or choice["backend"] != "mxfp8":
             return True
+        if (
+            _is_sm121(device)
+            and query.max_tokens < 2048
+            and (
+                choice["wo_a_mma_tiler_mn"] == (128, 256)
+                or choice["wo_b_mma_tiler_mn"] == (128, 256)
+            )
+        ):
+            return False
         def_a_tile = dense_geo["def_a_tile"]
         def_b_tile = dense_geo["def_b_tile"]
         def_a_tk = dense_geo["def_a_tk"]
@@ -1212,7 +1295,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=15,
+    candidate_contract_version=16,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
 )
