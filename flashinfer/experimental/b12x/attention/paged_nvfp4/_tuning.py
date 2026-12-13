@@ -182,23 +182,48 @@ def _is_sm121(device: DeviceIdentity | None) -> bool:
     return getattr(identity, "compute_capability", None) == _SM121_CAPABILITY
 
 
+def _device_sm_count(device: DeviceIdentity | None) -> int:
+    if device is None:
+        return 0
+    sm_count = getattr(device, "sm_count", None)
+    if sm_count is None:
+        identity = getattr(device, "identity", None)
+        sm_count = getattr(identity, "sm_count", 0)
+    return int(sm_count or 0)
+
+
 def default_config(
     query: PagedNVFP4Query, device: DeviceIdentity | None = None
 ) -> PagedNVFP4Config:
     stage_rows = default_stage_rows(query.head_dim_qk, query.head_dim_vo)
+    sm_count = _device_sm_count(device)
+    split_kv, work_slots, partial_rows_capacity = resolve_split_kv_config(
+        query, sm_count
+    )
     # On SM121 (GB10), 3 pipeline stages (24,672 B SMEM/CTA vs 32,896 B for 4
-    # stages) consistently outperforms 4 stages for non-relative-bias prefill
-    # and chunked extend while keeping 4 stages for factored relative bias.
-    stages = 3 if (_is_sm121(device) and not query.has_factored_relative_bias) else 4
+    # stages) outperforms 4 stages for non-relative-bias prefill and extend,
+    # and for D=256 split-KV factored relative bias (eliminating the 32-64 B
+    # per-thread register spills emitted at 4 stages), except when combined
+    # with row-layout attention sinks and a sliding window (where 4 stages
+    # compiles without the 56 B/thread stack spill emitted at 3 stages).
+    use_three_stages = _is_sm121(device) and (
+        not query.has_factored_relative_bias
+        or (
+            split_kv
+            and (query.head_dim_qk, query.head_dim_vo) == (256, 256)
+            and not (
+                query.has_sinks
+                and query.sink_layout == "row"
+                and query.window_left >= 0
+            )
+        )
+    )
+    stages = 3 if use_three_stages else 4
     while (
         stages > 2
         and _stage_bytes(query, stage_rows, stages) + SMEM_HEADROOM_BYTES > SMEM_LIMIT
     ):
         stages -= 1
-    sm_count = int(getattr(device, "sm_count", 0) or 0)
-    split_kv, work_slots, partial_rows_capacity = resolve_split_kv_config(
-        query, sm_count
-    )
     return PagedNVFP4Config(
         stage_rows=stage_rows,
         num_stages=stages,

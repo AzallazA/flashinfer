@@ -2195,3 +2195,358 @@ def test_paged_nvfp4_sm121_default_matches_4stage_and_reference_under_frozen_gra
         (out_default.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
     ).item()
     assert rel_l2 < 4e-2, f"unexpected rel_l2={rel_l2}"
+
+
+def test_paged_nvfp4_sm121_d256_split_relbias_default_stages_cpu():
+    """SM121 promotes D=256 split-KV factored relative bias to 3 stages except row-sinks+window."""
+    from dataclasses import replace as _replace
+    from types import SimpleNamespace
+
+    from b12x.attention.paged_nvfp4._tuning import (
+        TUNING,
+        PagedNVFP4Query,
+        default_config,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 1),
+        sm_count=48,
+        product_name="nvidia gb10",
+    )
+    sm121_wrapped = SimpleNamespace(identity=sm121)
+    sm121_no_sms = SimpleNamespace(compute_capability=(12, 1), sm_count=0)
+    sm121_missing_sms = SimpleNamespace(compute_capability=(12, 1))
+    sm120 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 0),
+        sm_count=170,
+        product_name="nvidia geforce rtx 5090",
+    )
+    sm103 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(10, 3),
+        sm_count=148,
+        product_name="nvidia b300",
+    )
+    sm89 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(8, 9),
+        sm_count=128,
+        product_name="nvidia rtx 4090",
+    )
+
+    for kv_format, page_size, has_sinks, sink_layout, window_left in (
+        ("nvfp4_4o6k", 128, False, "head", -1),
+        ("nvfp4_4o6kv", 128, False, "head", -1),
+        ("nvfp4_4o6k", 64, False, "head", -1),
+        ("nvfp4_4o6k", 128, True, "head", -1),
+        ("nvfp4_4o6k", 128, True, "head", 1024),
+        ("nvfp4_4o6k", 128, True, "row", -1),
+        ("nvfp4_4o6k", 128, False, "head", 1024),
+    ):
+        q = PagedNVFP4Query(
+            kv_format=kv_format,
+            num_q_heads=16,
+            num_kv_heads=4,
+            head_dim_qk=256,
+            head_dim_vo=256,
+            page_size=page_size,
+            max_batch=1,
+            max_q_per_req=64,
+            window_left=window_left,
+            causal=True,
+            has_sinks=has_sinks,
+            sink_layout=sink_layout,
+            has_factored_relative_bias=True,
+            autotune_effort="default",
+        )
+        cfg_sm121 = default_config(q, sm121)
+        assert cfg_sm121.split_kv is True
+        assert cfg_sm121.num_stages == 3
+        assert default_config(q, sm121_wrapped) == cfg_sm121
+
+        # Non-SM121 architectures, missing device, and sm_count=0 (no split_kv) stay at 4.
+        for dev in (sm120, sm103, sm89, None, sm121_no_sms, sm121_missing_sms):
+            cfg_other = default_config(q, dev)
+            assert cfg_other.num_stages == 4
+            TUNING.validate_config(q, cfg_other, dev)
+            assert cfg_other in [cfg for _, cfg in TUNING.choices(q, dev)]
+
+        # Contract invariants across all autotune efforts.
+        for effort, expected in (
+            ("off", [3]),
+            ("default", [3]),
+            ("audit", [2, 3, 4]),
+        ):
+            eq = _replace(q, autotune_effort=effort)
+            cfg_eq = default_config(eq, sm121)
+            TUNING.validate_config(eq, cfg_eq, sm121)
+            assert cfg_eq in [cfg for _, cfg in TUNING.choices(eq, sm121)]
+            elig = TUNING.eligible_plan(eq, sm121)
+            assert [c.num_stages for _, c in elig.candidates] == expected
+
+    # Guarded exclusions on SM121 that must remain at 4 stages:
+    # 1. D=256 split-KV factored relative bias with row-layout sinks AND sliding window.
+    q_row_win = PagedNVFP4Query(
+        kv_format="nvfp4_4o6k",
+        num_q_heads=16,
+        num_kv_heads=4,
+        head_dim_qk=256,
+        head_dim_vo=256,
+        page_size=128,
+        max_batch=1,
+        max_q_per_req=64,
+        window_left=1024,
+        causal=True,
+        has_sinks=True,
+        sink_layout="row",
+        has_factored_relative_bias=True,
+        autotune_effort="default",
+    )
+    cfg_row_win = default_config(q_row_win, sm121)
+    assert cfg_row_win.split_kv is True
+    assert cfg_row_win.num_stages == 4
+
+    # 2. D=256 non-split (wave-filled) factored relative bias.
+    q_nosplit = _replace(
+        q_row_win,
+        max_q_per_req=1024,
+        has_sinks=False,
+        sink_layout="head",
+        window_left=-1,
+    )
+    cfg_nosplit = default_config(q_nosplit, sm121)
+    assert cfg_nosplit.split_kv is False
+    assert cfg_nosplit.num_stages == 4
+
+    # 3. D=128 split-KV factored relative bias.
+    q_d128_split = PagedNVFP4Query(
+        kv_format="nvfp4_4o6k",
+        num_q_heads=16,
+        num_kv_heads=8,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_batch=1,
+        max_q_per_req=64,
+        window_left=-1,
+        causal=True,
+        has_sinks=False,
+        sink_layout="head",
+        has_factored_relative_bias=True,
+        autotune_effort="default",
+    )
+    cfg_d128_split = default_config(q_d128_split, sm121)
+    assert cfg_d128_split.split_kv is True
+    assert cfg_d128_split.num_stages == 4
+
+
+@pytest.mark.parametrize(
+    ("kv_format", "has_sinks", "sink_layout", "window_left"),
+    [
+        ("nvfp4_4o6k", False, "head", -1),
+        ("nvfp4_4o6kv", True, "head", 1024),
+        ("nvfp4_4o6k", True, "row", -1),
+        ("nvfp4_4o6k", True, "row", 1024),
+    ],
+)
+def test_paged_nvfp4_sm121_d256_split_relbias_default_matches_4stage_and_reference(
+    kv_format, has_sinks, sink_layout, window_left
+):
+    """Unoverridden D=256 split-KV factored relative bias matches explicit 4-stage and FP32 oracle."""
+    from dataclasses import replace as _replace
+
+    from ..conftest import require_b12x
+
+    device = require_b12x()
+    torch.manual_seed(20261213 + int(has_sinks) * 7 + (window_left > 0) * 13)
+
+    hq, hkv, d, page_size = 16, 4, 256, 128
+    ctx, qlen = 1024, 64
+    tot = ctx + qlen
+    num_pages = (tot + page_size - 1) // page_size
+
+    writer = _prepare(
+        paged_kv_write.plan(
+            paged_kv_write.Caps(
+                device=device,
+                num_kv_heads=hkv,
+                head_dim_k=d,
+                head_dim_v=d,
+                page_size=page_size,
+                kv_dtype=kv_format,
+            )
+        ),
+        device,
+    )
+    k_cache = torch.empty(
+        (num_pages, page_size, hkv, d // 2), dtype=torch.uint8, device=device
+    )
+    v_cache = torch.empty(
+        (num_pages, page_size, hkv, d // 2), dtype=torch.uint8, device=device
+    )
+    k_scales = torch.empty(
+        (num_pages, page_size, hkv, d // 16),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    v_scales = torch.empty(
+        (num_pages, page_size, hkv, d // 16),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    k_raw = (torch.randn(tot, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+    v_raw = (torch.randn(tot, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+    slots = torch.arange(tot, dtype=torch.int64, device=device)
+    paged_kv_write.run(
+        writer,
+        key=k_raw,
+        value=v_raw,
+        k_cache=k_cache,
+        k_scales=k_scales,
+        v_cache=v_cache,
+        v_scales=v_scales,
+        slot_mapping=slots,
+    )
+
+    q = (torch.randn(qlen, hq, d, device=device) * 0.5).to(torch.bfloat16)
+    page_table = torch.arange(num_pages, dtype=torch.int32, device=device).unsqueeze(0)
+    cache_seqlens = torch.tensor([tot], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, qlen], dtype=torch.int32, device=device)
+    sinks = None
+    if has_sinks:
+        sink_shape = (qlen, hq) if sink_layout == "row" else (hq,)
+        sinks = torch.randn(sink_shape, dtype=torch.float32, device=device) * 0.5
+    rel_factors = (torch.randn((qlen, hq, 16), device=device) * 0.1).to(torch.bfloat16)
+    rel_proj = (torch.randn((tot, 16), device=device) * 0.1).to(torch.bfloat16)
+
+    caps = paged_nvfp4.Caps(
+        device=device,
+        kv_format=kv_format,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=d,
+        head_dim_vo=d,
+        page_size=page_size,
+        max_batch=1,
+        max_q_per_req=qlen,
+        window_left=window_left,
+        has_sinks=has_sinks,
+        sink_layout=sink_layout,
+        has_factored_relative_bias=True,
+    )
+    default_plan = paged_nvfp4.plan(caps)
+
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as sess:
+        default_cfg = default_plan.contract.default_config(
+            default_plan.query, sess.device.identity
+        )
+        stage4_plan = paged_nvfp4.plan(
+            caps, override=_replace(default_cfg, num_stages=4)
+        )
+        sess.prepare(
+            (
+                default_plan.request(
+                    name="default",
+                    prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                ),
+                stage4_plan.request(
+                    name="stage4",
+                    prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        is_row_win = has_sinks and sink_layout == "row" and window_left >= 0
+        expected_stages = (
+            3
+            if torch.cuda.get_device_capability(device) == (12, 1) and not is_row_win
+            else 4
+        )
+        assert default_plan.selection.config.split_kv is True
+        assert default_plan.selection.config.num_stages == expected_stages
+        assert stage4_plan.selection.config.num_stages == 4
+        assert (
+            default_plan.selection.config.work_slots
+            == stage4_plan.selection.config.work_slots
+        )
+
+        sess.freeze()
+
+        out_default = torch.full_like(q, float("nan"))
+        out_stage4 = torch.full_like(q, float("nan"))
+        scratch_default = _alloc_scratch(default_plan, device)
+        scratch_stage4 = _alloc_scratch(stage4_plan, device)
+        b_default = paged_nvfp4.bind(
+            default_plan,
+            q=q,
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            output=out_default,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            attention_sink_bias=sinks,
+            relative_bias_factors=rel_factors,
+            relative_bias_projection=rel_proj,
+            scratch=scratch_default,
+        )
+        b_stage4 = paged_nvfp4.bind(
+            stage4_plan,
+            q=q,
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            output=out_stage4,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            attention_sink_bias=sinks,
+            relative_bias_factors=rel_factors,
+            relative_bias_projection=rel_proj,
+            scratch=scratch_stage4,
+        )
+
+        g_default = torch.cuda.CUDAGraph()
+        g_stage4 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_default):
+            paged_nvfp4.run(b_default)
+        with torch.cuda.graph(g_stage4):
+            paged_nvfp4.run(b_stage4)
+
+        out_default.fill_(float("nan"))
+        out_stage4.fill_(float("nan"))
+        for buf in scratch_default + scratch_stage4:
+            buf.fill_(0x7F)
+        g_default.replay()
+        g_stage4.replay()
+        torch.cuda.synchronize()
+        g_default.reset()
+        g_stage4.reset()
+
+    assert torch.isfinite(out_default).all()
+    assert torch.isfinite(out_stage4).all()
+    torch.testing.assert_close(out_default, out_stage4, rtol=0, atol=0)
+
+    k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
+    v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
+    ref = _reference_attention(
+        q,
+        k_deq,
+        v_deq,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        window_left=window_left,
+        sinks=sinks,
+        rel_factors=rel_factors,
+        rel_proj=rel_proj,
+    )
+    rel_l2 = (
+        (out_default.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+    ).item()
+    assert rel_l2 < 4e-2, f"unexpected rel_l2={rel_l2}"
