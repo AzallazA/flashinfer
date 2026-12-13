@@ -47,7 +47,6 @@ import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
 from b12x._lib.utils.device import get_num_sm
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -73,6 +72,7 @@ from b12x._lib.dense_gemm._prefill_128x256 import (
     STREAMK_MIN_K_TILES,
     Prefill128x256Mxfp8Kernel,
     Prefill128x256SwiGLUQuantKernel,
+    prefill_128x256_pdl_enabled,
     split_streamk_workspace,
     streamk_rem_tiles,
 )
@@ -214,14 +214,15 @@ class _DenseGemmLaunch:
             and self._prefill_128x256_v15
             and (k >= STREAMK_MIN_K_TILES * 64)
         )
-        resolved_streamk_pdl = (
-            sm120_consumer_pdl_enabled(default=True)
-            if prefill_streamk_pdl is None
-            else bool(prefill_streamk_pdl)
-        )
-        self._prefill_128x256_streamk_pdl = bool(
-            self._prefill_128x256_streamk and resolved_streamk_pdl
-        )
+        if mma_tiler_mn == (128, 256) and self._prefill_128x256_streamk:
+            resolved_streamk_pdl = (
+                prefill_128x256_pdl_enabled()
+                if prefill_streamk_pdl is None
+                else bool(prefill_streamk_pdl)
+            )
+            self._prefill_128x256_streamk_pdl = bool(resolved_streamk_pdl)
+        else:
+            self._prefill_128x256_streamk_pdl = False
         self._prefill_128x256_atom241 = (
             (_prefill_128x256_atom241_race_enabled() and self._prefill_128x256_streamk)
             if prefill_atom_241 is None
@@ -1075,12 +1076,13 @@ class _Prefill128x256SwiGLUQuantLaunch:
         self._swizzle_cap = int(swizzle_cap)
         self._atom_shape_241 = bool(atom_shape_241)
         self._use_streamk = bool(use_streamk)
-        resolved_pdl = (
-            sm120_consumer_pdl_enabled(default=True)
-            if use_pdl is None
-            else bool(use_pdl)
-        )
-        self._use_pdl = bool(self._use_streamk and resolved_pdl)
+        if self._use_streamk:
+            resolved_pdl = (
+                prefill_128x256_pdl_enabled() if use_pdl is None else bool(use_pdl)
+            )
+            self._use_pdl = bool(resolved_pdl)
+        else:
+            self._use_pdl = False
 
     def compile_key(self) -> tuple[object, ...]:
         return (
@@ -1187,7 +1189,7 @@ class _Prefill128x256SwiGLUQuantLaunch:
 def _prefill_128x256_swiglu_pdl_context_key(*args, **kwargs):
     del args
     device_ordinal = kwargs.get("device_ordinal")
-    return (sm120_consumer_pdl_enabled(device_ordinal, default=True),)
+    return (prefill_128x256_pdl_enabled(device_ordinal),)
 
 
 @program_cache(context_key=_prefill_128x256_swiglu_pdl_context_key)
@@ -1209,7 +1211,7 @@ def _get_compiled_prefill_128x256_swiglu_quant(
     device_ordinal: Optional[int] = None,
 ) -> Callable:
     """Compile and cache 288-thread fused ``sh_up + SwiGLU + MXFP8Quant`` launcher."""
-    use_pdl = sm120_consumer_pdl_enabled(device_ordinal, default=True)
+    use_pdl = prefill_128x256_pdl_enabled(device_ordinal)
     sk_enabled = (
         _prefill_128x256_streamk_enabled() if use_streamk is None else bool(use_streamk)
     ) and (k >= STREAMK_MIN_K_TILES * 64)
@@ -2608,7 +2610,7 @@ def _dense_gemm_pdl_context_key(*args, **kwargs):
     device_ordinal = kwargs.get("device_ordinal")
     if device_ordinal is None and len(args) > 42:
         device_ordinal = args[42]
-    return (sm120_consumer_pdl_enabled(device_ordinal, default=True),)
+    return (prefill_128x256_pdl_enabled(device_ordinal),)
 
 
 @program_cache(context_key=_dense_gemm_pdl_context_key)
@@ -2835,9 +2837,9 @@ def _get_compiled_dense_gemm(
         prefill_atom_241=prefill_atom_241,
         prefill_streamk=prefill_streamk,
         prefill_streamk_pdl=(
-            sm120_consumer_pdl_enabled(device_ordinal, default=True)
+            prefill_128x256_pdl_enabled(device_ordinal)
             if mma_tiler_mn == (128, 256)
-            else None
+            else False
         ),
     )
     if weight_only is not None and torch.cuda.is_current_stream_capturing():
