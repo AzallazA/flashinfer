@@ -1156,7 +1156,7 @@ def test_snapshot_cache_writer_pdl_on_and_off_gpu(monkeypatch) -> None:
 
     outputs = {}
     for pdl_val in ("1", "0"):
-        monkeypatch.setenv("B12X_MLA_CACHE_WRITER_PDL", pdl_val)
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", pdl_val)
         cache = torch.zeros((1, page_size * 528), device=device, dtype=torch.uint8)
         q = CacheWriterQuery(
             max_rows=append_rows,

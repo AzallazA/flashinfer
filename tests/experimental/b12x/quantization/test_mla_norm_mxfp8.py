@@ -404,3 +404,104 @@ def test_released_query_encoding_feeds_public_prepared_gemm_bases():
                 assert torch.count_nonzero(output[0]) == 0
         finally:
             graph.reset()
+
+
+def test_fused_grid_pdl_wiring_and_no_env_vars_cpu(monkeypatch):
+    """CPU-only verification of FusedMlaNormMxfp8Kernel PDL wiring, default compile_norm, and zero env vars."""
+    import ast
+    import contextlib
+    import inspect
+    import torch
+
+    from b12x.quantization.mla_norm_mxfp8 import _kernels, _preparation
+
+    # No env-var toggle should exist in _kernels or _preparation.
+    assert not hasattr(_kernels, "mla_norm_fused_grid_enabled")
+    for mod in (_kernels, _preparation):
+        src = inspect.getsource(mod)
+        assert "B12X_" not in src
+        assert "os.getenv" not in src
+        assert "os.environ" not in src
+
+    # Non-FMA helpers and div_rn_f32 must be wired into FusedMlaNormMxfp8Kernel.
+    kernel_src = inspect.getsource(_kernels.FusedMlaNormMxfp8Kernel)
+    assert "div_rn_f32(" in kernel_src
+    assert "_mul_rn_f32(" in kernel_src
+    assert "_add_rn_f32(" in kernel_src
+    assert "_sub_rn_f32(" in kernel_src
+    assert "use_pdl=self.incoming_pdl" in kernel_src
+
+    # Verify wait precedes launch_dependents in FusedMlaNormMxfp8Kernel.kernel.
+    import textwrap
+
+    tree = ast.parse(
+        textwrap.dedent(inspect.getsource(_kernels.FusedMlaNormMxfp8Kernel.kernel))
+    )
+    wait_line = launch_line = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "griddepcontrol_wait":
+                wait_line = node.lineno
+            elif node.func.attr == "griddepcontrol_launch_dependents":
+                launch_line = node.lineno
+    assert wait_line is not None and launch_line is not None
+    assert wait_line < launch_line
+
+    # Verify compile_norm defaults to fused_grid=True and forwards SWA/PDL/RoPE metadata.
+    compiled_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        torch.cuda, "device", lambda _ordinal: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        _kernels,
+        "compile_fused_mla_norm_mxfp8",
+        lambda **kwargs: compiled_calls.append(kwargs) or "fused-program",
+    )
+    _preparation.compile_norm.cache_clear()
+    try:
+        q = query(rows=8, affine=True, release=True)
+        q_swa = replace(q, quantize_swa_kv=True, write_kv_bf16=False, kv_rope_dim=64)
+        prog = _preparation.compile_norm(TUNING.encode_query(q_swa), True, 0)
+        assert prog == "fused-program"
+        assert len(compiled_calls) == 1
+        assert compiled_calls[0]["incoming_pdl"] is True
+        assert compiled_calls[0]["release_dependents"] is True
+        assert compiled_calls[0]["quantize_swa_kv"] is True
+        assert compiled_calls[0]["write_kv_bf16"] is False
+        assert compiled_calls[0]["kv_rope_dim"] == 64
+    finally:
+        _preparation.compile_norm.cache_clear()
+
+    # Verify State.run dispatches to launch_fused_mla_norm_mxfp8 when fused_grid=True.
+    launched: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    monkeypatch.setattr(
+        _kernels,
+        "launch_fused_mla_norm_mxfp8",
+        lambda *args, **kwargs: launched.append((args, kwargs)),
+    )
+    cpu = torch.device("cpu")
+    q_run = replace(query(rows=4), quantize_swa_kv=True)
+    state = _preparation.State(q_run, cpu, False, "fused-program", fused_grid=True)
+    from b12x.quantization import mxfp8
+
+    v_shape, r_shape, m_shape = mxfp8.dense_rows_storage_shapes(4, 1280)
+    # Allocate 16-byte aligned CPU buffers via storage slice helper.
+    def _aligned(shape, dtype):
+        t = torch.empty(shape, dtype=dtype, device=cpu)
+        assert t.data_ptr() % 16 == 0
+        return t
+
+    state.run(
+        _aligned((4, 1792), torch.bfloat16),
+        _aligned((1280,), torch.bfloat16),
+        _aligned((512,), torch.bfloat16),
+        _aligned((4, 1280), torch.bfloat16),
+        _aligned((4, 512), torch.bfloat16),
+        _aligned(v_shape, torch.float8_e4m3fn),
+        _aligned(r_shape, torch.uint8),
+        _aligned(m_shape, torch.uint8),
+        kv_swa_out=_aligned((4, 528), torch.uint8),
+    )
+    assert len(launched) == 1
+    assert launched[0][0][0] == "fused-program"
+    assert launched[0][1]["kv_swa_out"] is not None
