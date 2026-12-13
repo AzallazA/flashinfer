@@ -405,3 +405,212 @@ def test_sm121_multiwave_default_q_tile_parity_and_cuda_graph(
         ref_st.run(ref_b)
         torch.cuda.synchronize()
         _assert_parity()
+
+
+@pytest.mark.parametrize(
+    "rows,width,page_size,max_candidates,expected_ctas,expected_sp,reserve_sms",
+    [
+        (4, 65536, 128, 16384, 24, 1, 0),
+        (32, 65536, 128, 16384, 3, 1, 0),
+        (64, 65536, 128, 16384, 1, 2, 0),
+        (256, 65536, 128, 16384, 1, 2, 0),
+        (8, 32768, 64, 0, 12, 1, 0),
+        (16, 65536, 128, 16384, 4, 1, 16),
+    ],
+)
+def test_sm121_fused_coop2_default_parity_and_cuda_graph(
+    rows: int,
+    width: int,
+    page_size: int,
+    max_candidates: int,
+    expected_ctas: int,
+    expected_sp: int,
+    reserve_sms: int,
+) -> None:
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("SM121 fused coop2 parity check requires SM121")
+    from b12x.attention.dsa_indexer import _mxfp4_tuning as mt
+    from b12x.attention.dsa_indexer import _tuning as dt
+    from b12x.preparation.device import detect_device
+
+    device = torch.device("cuda", 0)
+    heads = 32
+    topk = 512
+    num_pages = width // page_size
+    page_bytes = dsa_indexer.index_mxfp4_page_bytes(page_size)
+
+    gen = torch.Generator(device=device)
+    gen.manual_seed(4321 + rows + width + max_candidates + reserve_sms)
+    pool = torch.empty((num_pages, page_bytes), dtype=torch.uint8, device=device)
+    pool[:, : page_size * 64].random_(0, 256, generator=gen)
+    pool[:, page_size * 64 :].random_(120, 132, generator=gen)
+    packed = torch.randint(
+        0, 256, (rows, heads, 64), generator=gen, dtype=torch.uint8, device=device
+    )
+    scales = torch.randint(
+        120, 132, (rows, heads, 4), generator=gen, dtype=torch.uint8, device=device
+    )
+    weights = (
+        torch.randn((rows, heads), generator=gen, dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    page_table = (
+        torch.arange(num_pages, dtype=torch.int32, device=device)[None]
+        .expand(rows, -1)
+        .contiguous()
+    )
+    lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    extra_args = {}
+    if max_candidates:
+        cand = (
+            torch.arange(max_candidates, dtype=torch.int32, device=device)[None]
+            .expand(rows, -1)
+            .contiguous()
+        )
+        cand_len = torch.full((rows,), max_candidates, dtype=torch.int32, device=device)
+        extra_args["candidate_indices"] = cand
+        extra_args["candidate_lengths"] = cand_len
+
+    out_idx = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
+    out_val = torch.full((rows, topk), float("nan"), dtype=torch.float32, device=device)
+    ref_idx = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
+    ref_val = torch.full((rows, topk), float("nan"), dtype=torch.float32, device=device)
+
+    caps = dsa_indexer.Caps(
+        device=device,
+        mode="decode" if rows <= 64 else "prefill",
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=num_pages,
+        topk=topk,
+        page_size=page_size,
+        cache_format="mxfp4",
+        max_candidates=max_candidates,
+        reserve_sms=reserve_sms,
+    )
+    inv = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_mxfp4=packed,
+        q_scales=scales,
+        query_weights=weights,
+        index_k_cache=pool,
+        page_table=page_table,
+        cache_lengths=lengths,
+        active_width=active_width,
+        output_indices=out_idx,
+        output_scores=out_val,
+        **extra_args,
+    )
+    default_plan = dsa_indexer.plan(caps, invocation=inv)
+    ident = detect_device(device).identity
+    default_cfg = dt.TUNING.default_config(default_plan.query, ident)
+    assert default_cfg.mxfp4.mxfp4_threads == 512
+    assert default_cfg.mxfp4.mxfp4_compact_shared is True
+    assert default_cfg.mxfp4.mxfp4_coop_residency == 2
+    assert default_cfg.mxfp4.ctas_per_row == expected_ctas
+    assert default_cfg.mxfp4.mxfp4_score_passes == expected_sp
+
+    eff_sms = mt.effective_device_sms(default_plan.query, ident)
+    w = max_candidates or width
+    ref_cfg = dt.DsaIndexerConfig(
+        backend="native",
+        mxfp4=mt.default_fused_config(
+            default_plan.query,
+            ident,
+            ctas_per_row=mt.default_ctas(rows, w, eff_sms),
+            sms=eff_sms,
+        ),
+    )
+    ref_plan = dsa_indexer.plan(caps, invocation=inv, override=ref_cfg)
+
+    owned = {}
+
+    def _make(st, idx, val, tag):
+        (spec,) = st.layout.scratch_specs()
+        scr = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        b = st.bind(
+            scratch=scr,
+            q_mxfp4=packed,
+            q_scales=scales,
+            query_weights=weights,
+            index_k_cache=pool,
+            page_table=page_table,
+            cache_lengths=lengths,
+            active_width=active_width,
+            output_indices=idx,
+            output_scores=val,
+            **extra_args,
+        )
+        owned[tag] = (st, scr, b)
+        return PreparedCall(run=lambda st=st, b=b: st.run(b))
+
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        sess.prepare(
+            (
+                default_plan.request(
+                    name="def",
+                    prepare_call=lambda st: _make(st, out_idx, out_val, "def"),
+                ),
+                ref_plan.request(
+                    name="ref",
+                    prepare_call=lambda st: _make(st, ref_idx, ref_val, "ref"),
+                ),
+            )
+        )
+        sess.freeze()
+        def_st, _, def_b = owned["def"]
+        ref_st, _, ref_b = owned["ref"]
+
+        def _assert_parity(active_bound: int) -> None:
+            assert torch.all((out_idx >= 0) & (out_idx < active_bound))
+            assert torch.all(out_idx[:, 1:] > out_idx[:, :-1])
+            got_sorted_v = out_val.sort(dim=-1).values
+            ref_sorted_v = ref_val.sort(dim=-1).values
+            assert torch.equal(
+                got_sorted_v.view(torch.int32), ref_sorted_v.view(torch.int32)
+            )
+            cutoff = ref_sorted_v[:, :1]
+            got_above = torch.where(out_val > cutoff, out_idx, -1)
+            ref_above = torch.where(ref_val > cutoff, ref_idx, -1)
+            torch.testing.assert_close(
+                got_above.sort(dim=-1).values, ref_above.sort(dim=-1).values
+            )
+
+        def_st.run(def_b)
+        ref_st.run(ref_b)
+        torch.cuda.synchronize()
+        _assert_parity(w)
+
+        # Capture, mutate live query weights, and replay under CUDAGraph.
+        graph = torch.cuda.CUDAGraph()
+        out_idx.fill_(-1)
+        out_val.fill_(float("nan"))
+        with torch.cuda.graph(graph):
+            def_st.run(def_b)
+        torch.cuda.synchronize()
+
+        weights.neg_()
+        out_idx.fill_(-1)
+        out_val.fill_(float("nan"))
+        ref_idx.fill_(-1)
+        ref_val.fill_(float("nan"))
+        graph.replay()
+        ref_st.run(ref_b)
+        torch.cuda.synchronize()
+        _assert_parity(w)
+
+        # Mutate live length to short partial-live (2048) and replay captured CUDAGraph.
+        short_len = 2048
+        lengths.fill_(short_len)
+        active_width.fill_(short_len)
+        if max_candidates:
+            extra_args["candidate_lengths"].fill_(short_len)
+        out_idx.fill_(-1)
+        out_val.fill_(float("nan"))
+        ref_idx.fill_(-1)
+        ref_val.fill_(float("nan"))
+        graph.replay()
+        ref_st.run(ref_b)
+        torch.cuda.synchronize()
+        _assert_parity(short_len)

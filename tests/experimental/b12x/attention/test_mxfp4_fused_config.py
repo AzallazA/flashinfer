@@ -1070,3 +1070,409 @@ def test_sm121_multiwave_q_tile_autotuner_reachability_and_validation():
         for item in TUNING.choices(q_huge_hier, dev121)
     ]
     assert all(cfg.mxfp4.mxfp4_mq_q_tile == 0 for cfg in huge_choices)
+
+
+def test_sm121_fused_coop2_defaults_and_invariance():
+    from types import SimpleNamespace
+
+    from b12x.attention.dsa_indexer._mxfp4_preparation import _multiquery_dense_spec
+    from b12x.attention.dsa_indexer._mxfp4_tuning import (
+        default_ctas,
+        default_fused_config,
+    )
+    from b12x.attention.dsa_indexer._tuning import TUNING, DsaIndexerQuery
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    dev121 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GB10",
+        compute_capability=(12, 1),
+        sm_count=48,
+    )
+    dev121_64 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="Hypothetical SM121",
+        compute_capability=(12, 1),
+        sm_count=64,
+    )
+    dev120 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="RTX PRO 6000",
+        compute_capability=(12, 0),
+        sm_count=188,
+    )
+    dev103 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="B300",
+        compute_capability=(10, 3),
+        sm_count=160,
+    )
+    dev48_unknown = SimpleNamespace(sm_count=48)
+
+    def make_query(
+        rows: int,
+        *,
+        width: int = 65536,
+        page_size: int = 128,
+        heads: int = 32,
+        max_candidates: int = 0,
+        hier: bool = False,
+        pt_rows: int | None = None,
+        request_ids: bool = False,
+        query_start_loc: bool = False,
+        reserve_sms: int = 0,
+        active_sm_count: int = 0,
+    ) -> DsaIndexerQuery:
+        pages = width // page_size
+        resolved_pt_rows = rows if pt_rows is None else pt_rows
+        ops = {
+            "q_mxfp4": {"alignment": 16},
+            "q_scales": {"alignment": 16},
+            "page_table": {"shape": (resolved_pt_rows, pages)},
+        }
+        if request_ids:
+            ops["request_ids"] = {"shape": (rows,)}
+        if query_start_loc:
+            ops["query_start_loc"] = {"shape": (2,)}
+        return DsaIndexerQuery(
+            source_layout="paged",
+            mode="decode" if rows <= 64 else "prefill",
+            dtype="bfloat16",
+            kv_dtype="mxfp4",
+            num_q_heads=heads,
+            num_idx_heads=heads,
+            max_q_rows=rows,
+            max_k_rows=width,
+            top_k=512,
+            page_size=page_size,
+            score_mode="relu",
+            shared_page_table=resolved_pt_rows == 1,
+            max_page_table_width=pages,
+            route="auto",
+            output_physical_slots=False,
+            supertile_k=0,
+            prefill_block_k=0,
+            reserve_paged_logits=False,
+            paged_logits_k_rows=0,
+            operands=FrozenMapping(ops),
+            cache_format="mxfp4",
+            max_candidates=max_candidates,
+            candidate_topk_blocks=2048 if hier else 0,
+            reserve_sms=reserve_sms,
+            active_sm_count=active_sm_count,
+        )
+
+    assert TUNING.candidate_contract_version == 18
+
+    # Case A: candidate-restricted single-CTA rows (sms < rows <= 2048, width in [1024, 16384]).
+    for mc in (1024, 2048, 4096, 8192, 16384):
+        for rows in (49, 64, 96, 97, 128, 256, 512, 1024, 2048):
+            q = make_query(rows, max_candidates=mc)
+            cfg = TUNING.default_config(q, dev121).mxfp4
+            assert cfg.ctas_per_row == 1
+            assert cfg.mxfp4_threads == 512
+            assert cfg.mxfp4_compact_shared is True
+            assert cfg.mxfp4_coop_residency == 2
+            assert cfg.mxfp4_score_passes == 2
+            assert cfg.tile_schedule == "contiguous"
+            assert cfg.state_reset_pdl is False
+            assert cfg.mxfp4_serial_state_words == (8968 if rows <= 96 else 2)
+
+    # Case A boundaries: rows=48, rows=2049, max_candidates=512 stay 1024-thread.
+    for q in (
+        make_query(48, max_candidates=16384),
+        make_query(2049, max_candidates=16384),
+        make_query(64, max_candidates=512),
+    ):
+        cfg = TUNING.default_config(q, dev121).mxfp4
+        assert cfg.mxfp4_threads == 1024
+        assert cfg.mxfp4_coop_residency == 1
+        assert cfg.mxfp4_compact_shared is False
+
+    # Case A under reserve_sms / active_sm_count (eff_sms=32).
+    q_res48 = make_query(48, max_candidates=16384, reserve_sms=16)
+    cfg_res48 = TUNING.default_config(q_res48, dev121).mxfp4
+    assert (
+        cfg_res48.ctas_per_row,
+        cfg_res48.mxfp4_threads,
+        cfg_res48.mxfp4_coop_residency,
+        cfg_res48.mxfp4_score_passes,
+        cfg_res48.mxfp4_serial_state_words,
+    ) == (1, 512, 2, 2, 8968)
+    q_act65 = make_query(65, max_candidates=16384, active_sm_count=32)
+    cfg_act65 = TUNING.default_config(q_act65, dev121).mxfp4
+    assert (
+        cfg_act65.ctas_per_row,
+        cfg_act65.mxfp4_threads,
+        cfg_act65.mxfp4_coop_residency,
+        cfg_act65.mxfp4_score_passes,
+        cfg_act65.mxfp4_serial_state_words,
+    ) == (1, 512, 2, 2, 2)
+
+    # Case B: multi-CTA cooperative fused decode/verify (2 <= rows <= sms, base_c > 1, 4096 <= width <= 131072).
+    for rows, expected_c in (
+        (2, 32),
+        (4, 24),
+        (8, 12),
+        (12, 8),
+        (16, 6),
+        (17, 5),
+        (24, 4),
+        (32, 3),
+        (35, 2),
+    ):
+        q = make_query(rows, max_candidates=16384)
+        cfg = TUNING.default_config(q, dev121).mxfp4
+        assert cfg.ctas_per_row == expected_c
+        assert cfg.mxfp4_threads == 512
+        assert cfg.mxfp4_compact_shared is True
+        assert cfg.mxfp4_coop_residency == 2
+        assert cfg.mxfp4_score_passes == 1
+        assert cfg.tile_schedule == "cyclic"
+        assert cfg.state_reset_pdl is True
+        assert cfg.mxfp4_serial_state_words == 8968
+
+    # Case B boundaries: rows=1, rows=36 (base_c==1), max_candidates=2048 (<4096) stay 1024-thread.
+    for q in (
+        make_query(1, max_candidates=16384),
+        make_query(36, max_candidates=16384),
+        make_query(16, max_candidates=2048),
+        make_query(32, max_candidates=2048),
+    ):
+        cfg = TUNING.default_config(q, dev121).mxfp4
+        assert cfg.mxfp4_threads == 1024
+        assert cfg.mxfp4_coop_residency == 1
+
+    # Case B dense decode (rows < 16, non-explicit request page table).
+    for width, rows, expect_coop2, expected_c in (
+        (2048, 8, False, 4),
+        (4096, 2, False, 8),
+        (4096, 4, False, 8),
+        (4096, 8, True, 8),
+        (4096, 12, True, 8),
+        (8192, 4, True, 16),
+        (16384, 2, True, 32),
+        (32768, 4, True, 24),
+        (65536, 12, True, 8),
+        (131072, 15, True, 6),
+        (262144, 8, False, 6),
+    ):
+        q = make_query(rows, width=width, page_size=64, max_candidates=0, pt_rows=1)
+        cfg = TUNING.default_config(q, dev121).mxfp4
+        assert cfg.ctas_per_row == expected_c
+        assert cfg.mxfp4_coop_residency == (2 if expect_coop2 else 1)
+        assert cfg.mxfp4_threads == (512 if expect_coop2 else 1024)
+        assert cfg.mxfp4_compact_shared is expect_coop2
+
+    # Exclusions: MultiQuery dense (rows>=16 or explicit request_ids/query_start_loc/compact pt),
+    # hierarchical, non-32 heads, pinned ctas_per_row, and non-SM121 / >48-SM devices.
+    for q in (
+        make_query(16, width=65536, page_size=64, pt_rows=1),
+        make_query(64, width=65536, page_size=64, pt_rows=1),
+        make_query(8, width=65536, page_size=64, pt_rows=2),
+        make_query(8, width=65536, page_size=64, pt_rows=1, request_ids=True),
+        make_query(8, width=65536, page_size=64, pt_rows=1, query_start_loc=True),
+    ):
+        full_cfg = TUNING.default_config(q, dev121)
+        assert full_cfg.mxfp4.mxfp4_threads == 1024
+        assert full_cfg.mxfp4.mxfp4_coop_residency == 1
+        assert _multiquery_dense_spec(q, full_cfg, dev121) is not None
+
+    q_hier = make_query(32, width=65536, page_size=128, hier=True)
+    assert TUNING.default_config(q_hier, dev121).mxfp4.mxfp4_threads == 1024
+
+    for heads in (8, 16, 64):
+        for q in (
+            make_query(32, heads=heads, max_candidates=16384),
+            make_query(96, heads=heads, max_candidates=16384),
+            make_query(8, width=32768, page_size=64, heads=heads, pt_rows=1),
+        ):
+            cfg = TUNING.default_config(q, dev121).mxfp4
+            assert cfg.mxfp4_threads == 1024
+            assert cfg.mxfp4_coop_residency == 1
+
+    # Explicit ctas_per_row pin stays canonical 1024-thread even on SM121.
+    q_pin = make_query(64, max_candidates=16384)
+    pinned = default_fused_config(q_pin, dev121, ctas_per_row=1)
+    assert pinned.mxfp4_threads == 1024
+    assert pinned.mxfp4_coop_residency == 1
+
+    # Architecture invariance: SM120, SM103, unknown capability (48 SMs), and >48-SM SM121 unchanged.
+    for other_dev in (dev120, dev103, dev48_unknown, dev121_64):
+        for q in (
+            make_query(32, max_candidates=16384),
+            make_query(64, max_candidates=16384),
+            make_query(256, max_candidates=16384),
+            make_query(8, width=32768, page_size=64, pt_rows=1),
+        ):
+            w = q.max_candidates or q.max_page_table_width * q.page_size
+            c_def = default_ctas(q.max_q_rows, w, other_dev.sm_count)
+            got = default_fused_config(q, other_dev)
+            canonical = default_fused_config(q, other_dev, ctas_per_row=c_def)
+            assert got == canonical
+            assert got.mxfp4_threads == 1024
+            assert got.mxfp4_coop_residency == 1
+
+
+def test_sm121_fused_coop2_autotuner_reachability_and_validation():
+    from b12x.attention.dsa_indexer._mxfp4_tuning import (
+        default_ctas,
+        default_fused_config,
+        effective_device_sms,
+    )
+    from b12x.attention.dsa_indexer._tuning import (
+        TUNING,
+        DsaIndexerConfig,
+        DsaIndexerQuery,
+    )
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    dev121 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GB10",
+        compute_capability=(12, 1),
+        sm_count=48,
+    )
+    dev120 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="RTX PRO 6000",
+        compute_capability=(12, 0),
+        sm_count=188,
+    )
+
+    def make_query(
+        rows: int,
+        *,
+        width: int = 65536,
+        page_size: int = 128,
+        heads: int = 32,
+        max_candidates: int = 0,
+        reserve_sms: int = 0,
+        effort: str = "default",
+    ) -> DsaIndexerQuery:
+        pages = width // page_size
+        return DsaIndexerQuery(
+            source_layout="paged",
+            mode="decode" if rows <= 64 else "prefill",
+            dtype="bfloat16",
+            kv_dtype="mxfp4",
+            num_q_heads=heads,
+            num_idx_heads=heads,
+            max_q_rows=rows,
+            max_k_rows=width,
+            top_k=512,
+            page_size=page_size,
+            score_mode="relu",
+            shared_page_table=True,
+            max_page_table_width=pages,
+            route="auto",
+            output_physical_slots=False,
+            supertile_k=0,
+            prefill_block_k=0,
+            reserve_paged_logits=False,
+            paged_logits_k_rows=0,
+            operands=FrozenMapping(
+                {
+                    "q_mxfp4": {"alignment": 16},
+                    "q_scales": {"alignment": 16},
+                    "page_table": {"shape": (1, pages)},
+                }
+            ),
+            cache_format="mxfp4",
+            max_candidates=max_candidates,
+            reserve_sms=reserve_sms,
+            autotune_effort=effort,
+        )
+
+    cases = [
+        (4, 65536, 128, 32, 16384, 0, True),
+        (16, 65536, 128, 32, 16384, 0, True),
+        (32, 65536, 128, 32, 16384, 0, True),
+        (64, 65536, 128, 32, 16384, 0, True),
+        (96, 65536, 128, 32, 16384, 0, True),
+        (256, 65536, 128, 32, 16384, 0, True),
+        (1024, 65536, 128, 32, 16384, 0, True),
+        (64, 65536, 128, 32, 1024, 0, True),
+        (8, 4096, 64, 32, 0, 0, True),
+        (2, 65536, 64, 32, 0, 0, True),
+        (12, 65536, 64, 32, 0, 0, True),
+        (16, 65536, 128, 32, 16384, 16, True),
+        (64, 65536, 128, 32, 16384, 16, True),
+        (48, 65536, 128, 32, 16384, 0, False),
+        (32, 65536, 128, 16, 16384, 0, False),
+        (32, 65536, 64, 32, 0, 0, False),
+    ]
+    for rows, width, ps, heads, mc, rsms, expect_coop2 in cases:
+        q_off = make_query(
+            rows,
+            width=width,
+            page_size=ps,
+            heads=heads,
+            max_candidates=mc,
+            reserve_sms=rsms,
+            effort="off",
+        )
+        q_def = make_query(
+            rows,
+            width=width,
+            page_size=ps,
+            heads=heads,
+            max_candidates=mc,
+            reserve_sms=rsms,
+            effort="default",
+        )
+        q_aud = make_query(
+            rows,
+            width=width,
+            page_size=ps,
+            heads=heads,
+            max_candidates=mc,
+            reserve_sms=rsms,
+            effort="audit",
+        )
+        def_cfg = TUNING.default_config(q_def, dev121)
+        assert (def_cfg.mxfp4.mxfp4_coop_residency == 2) is expect_coop2
+        TUNING.validate_config(q_def, def_cfg, dev121)
+
+        off_choices = [
+            item[-1] if isinstance(item, tuple) else item
+            for item in TUNING.choices(q_off, dev121)
+        ]
+        def_choices = [
+            item[-1] if isinstance(item, tuple) else item
+            for item in TUNING.choices(q_def, dev121)
+        ]
+        aud_choices = [
+            item[-1] if isinstance(item, tuple) else item
+            for item in TUNING.choices(q_aud, dev121)
+        ]
+
+        assert off_choices == [def_cfg]
+        assert def_cfg in def_choices
+        assert def_cfg in aud_choices
+
+        # Canonical 1024-thread default remains reachable in default and audit (zero pruning).
+        eff_sms = effective_device_sms(q_def, dev121)
+        w = mc or width
+        base_1024 = DsaIndexerConfig(
+            backend="native",
+            mxfp4=default_fused_config(
+                q_def, dev121, ctas_per_row=default_ctas(rows, w, eff_sms), sms=eff_sms
+            ),
+        )
+        assert base_1024 in def_choices
+        assert base_1024 in aud_choices
+        for choice in def_choices:
+            TUNING.validate_config(q_def, choice, dev121)
+
+    # SM120 default remains 1024-thread and autotune_effort="off" yields singleton.
+    for rows, mc in ((32, 16384), (256, 16384), (8, 0)):
+        q_120_off = make_query(rows, max_candidates=mc, effort="off")
+        q_120_def = make_query(rows, max_candidates=mc, effort="default")
+        def_120 = TUNING.default_config(q_120_def, dev120)
+        assert def_120.mxfp4.mxfp4_threads == 1024
+        assert def_120.mxfp4.mxfp4_coop_residency == 1
+        assert [
+            item[-1] if isinstance(item, tuple) else item
+            for item in TUNING.choices(q_120_off, dev120)
+        ] == [def_120]

@@ -498,7 +498,7 @@ def _parameters(query, device):
                         )
                     )
         if not query.candidate_topk_blocks and not requires_mq_dense:
-            base = default_fused_config(query, device, sms=eff_sms)
+            base = default_fused_config(query, device, ctas_per_row=def_c, sms=eff_sms)
             variants = [
                 replace(base, mxfp4_warp_weights=not base.mxfp4_warp_weights),
                 replace(base, mxfp4_query_offset_mode=1),
@@ -589,6 +589,10 @@ def _parameters(query, device):
                             mxfp4_serial_state_words=8968,
                         )
                     )
+            if is_sm121_device(device):
+                sm121_default = default_fused_config(query, device, sms=eff_sms)
+                if sm121_default != base:
+                    variants.append(sm121_default)
             configs.extend(FrozenMapping(config.to_dict()) for config in variants)
         if (
             is_sm121_device(device)
@@ -678,7 +682,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=17,
+    candidate_contract_version=18,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

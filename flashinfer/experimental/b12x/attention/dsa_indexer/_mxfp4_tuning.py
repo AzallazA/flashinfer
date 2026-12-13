@@ -248,6 +248,110 @@ def configuration_values(query, device, *, sms: int | None = None):
     )
 
 
+def _is_explicit_request_page_table(query) -> bool:
+    operands = getattr(query, "operands", None) or {}
+    if (
+        operands.get("request_ids") is not None
+        or operands.get("query_start_loc") is not None
+    ):
+        return True
+    pt = operands.get("page_table")
+    if pt is None:
+        return False
+    pt_rows = int(pt["shape"][0])
+    strides = pt.get("strides")
+    if pt_rows == 1 or (
+        strides is not None and len(strides) > 0 and int(strides[0]) == 0
+    ):
+        return False
+    return pt_rows != int(query.max_q_rows)
+
+
+def _sm121_default_fused_config(
+    query,
+    device,
+    *,
+    width: int,
+    sms: int,
+    base_ctas: int,
+    aligned_q: bool,
+) -> FusedMXFP4Config | None:
+    """Select 2-CTA/SM compact-shared 512-thread fused MXFP4 defaults on SM121.
+
+    On SM121 (at most 48 SMs), 32-head DSAFusedIndexerKernel with 512
+    threads and compact shared memory reaches 2 resident blocks per SM (up to
+    96 concurrent CTAs):
+
+    - Candidate-restricted single-CTA rows (max_candidates in
+      [1024, 16384], sms < rows <= 2048, base_ctas == 1) double
+      concurrent rows per wave with mxfp4_score_passes=2 and no merge.
+    - Multi-CTA cooperative fused queries (2 <= rows <= sms,
+      base_ctas > 1, 4096 <= width <= 131072) use
+      ctas = min(tiles, (2 * sms) // rows) with mxfp4_score_passes=1
+      when sms < rows * ctas <= 2 * sms and this avoids serial last-CTA
+      merge or reduces score tiles per CTA.
+
+    Dense queries routed to MultiQueryFusedMXFP4 (rows >= 16 or
+    explicit request-indexed page tables) and hierarchical queries return
+    None so their multi-query dispatch contract stays unchanged.
+    """
+    if not is_sm121_device(device) or not 0 < sms <= 48:
+        return None
+    if getattr(query, "candidate_topk_blocks", 0):
+        return None
+    if int(getattr(query, "num_q_heads", 0)) != 32:
+        return None
+    rows = int(query.max_q_rows)
+    max_candidates = int(getattr(query, "max_candidates", 0))
+    if not max_candidates and (rows >= 16 or _is_explicit_request_page_table(query)):
+        return None
+    tiles = max(1, (width + 511) // 512)
+    if (
+        max_candidates
+        and 1024 <= width <= 16384
+        and sms < rows <= 2048
+        and base_ctas == 1
+    ):
+        serial2 = rows > 2 * sms
+        return FusedMXFP4Config(
+            ctas_per_row=1,
+            tile_schedule="contiguous",
+            grid_layout="row_major" if rows <= 65535 else "slice_major",
+            state_reset_pdl=False,
+            mxfp4_aligned_q=aligned_q,
+            mxfp4_serial_state_words=2 if serial2 else 8968,
+            mxfp4_histogram_count_bits=16,
+            mxfp4_threads=512,
+            mxfp4_score_passes=2,
+            mxfp4_coop_residency=2,
+            mxfp4_compact_shared=True,
+        )
+    if 2 <= rows <= sms and base_ctas > 1 and 4096 <= width <= 131072:
+        ctas2 = max(1, min(tiles, (2 * sms) // rows))
+        depth1 = (tiles + base_ctas - 1) // base_ctas
+        depth2 = (tiles + ctas2 - 1) // ctas2
+        base_serial = rows * base_ctas > sms
+        if sms < rows * ctas2 <= 2 * sms and (base_serial or depth2 < depth1):
+            return FusedMXFP4Config(
+                ctas_per_row=ctas2,
+                tile_schedule="cyclic" if ctas2 > 1 else "contiguous",
+                grid_layout="row_major"
+                if rows <= 65535
+                else "slice_major"
+                if ctas2 <= 65535
+                else "flat",
+                state_reset_pdl=ctas2 > 1,
+                mxfp4_aligned_q=aligned_q,
+                mxfp4_serial_state_words=8968,
+                mxfp4_histogram_count_bits=16,
+                mxfp4_threads=512,
+                mxfp4_score_passes=1,
+                mxfp4_coop_residency=2,
+                mxfp4_compact_shared=True,
+            )
+    return None
+
+
 def default_fused_config(query, device, *, ctas_per_row=None, sms: int | None = None):
     """Resolve a resource-based backup, including explicitly pinned CTA counts."""
     width = query.max_candidates or query.max_page_table_width * query.page_size
@@ -266,6 +370,17 @@ def default_fused_config(query, device, *, ctas_per_row=None, sms: int | None = 
         operands.get(name) is not None and operands[name]["alignment"] >= 4
         for name in ("q_mxfp4", "q_scales")
     )
+    if ctas_per_row is None:
+        sm121_cfg = _sm121_default_fused_config(
+            query,
+            device,
+            width=width,
+            sms=sms,
+            base_ctas=ctas,
+            aligned_q=aligned_q,
+        )
+        if sm121_cfg is not None:
+            return sm121_cfg
     return FusedMXFP4Config(
         ctas_per_row=ctas,
         tile_schedule="cyclic" if not serial and ctas > 1 else "contiguous",
