@@ -158,8 +158,8 @@ def compile_dma_surface(query_payload, ordinal: int) -> DmaLaunchers:
         return compile_launchers(
             world_size=query.world_size,
             wire_mode=str(values["wire_mode"]),
-            add3_load_cs=bool(values.get("add3_load_cs", True)),
-            add3_store_cs=bool(values.get("add3_store_cs", True)),
+            add3_load_cs=bool(values.get("add3_load_cs", False)),
+            add3_store_cs=bool(values.get("add3_store_cs", False)),
         )
 
 
@@ -193,22 +193,16 @@ class _DmaExecutionState:
         dtype=None,
         data_done_event=None,
     ):
-        kwargs = {}
-        if dst_targets is not None:
-            kwargs["dst_targets"] = dst_targets
-        if shard_shape is not None:
-            kwargs["shard_shape"] = shard_shape
-        if dtype is not None:
-            kwargs["dtype"] = dtype
-        if data_done_event is not None:
-            kwargs["data_done_event"] = data_done_event
         return self.runtime._run_prepared_all_gather(
             inp,
             out=out,
             state=self,
             shard_bytes_per_rank=shard_bytes_per_rank,
             segments=segments,
-            **kwargs,
+            dst_targets=dst_targets,
+            shard_shape=shard_shape,
+            dtype=dtype,
+            data_done_event=data_done_event,
         )
 
     def run_all_gather_to_scratch(

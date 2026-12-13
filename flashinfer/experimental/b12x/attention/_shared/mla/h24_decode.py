@@ -5699,10 +5699,7 @@ class H24DecodeKernel:
         # griddepcontrol_wait() to the math warps (and the empty-split path) so the IO
         # warp immediately issues cp.async.bulk SWA KV loads into SMEM during Q's tail.
         defer_pdl_to_math = cutlass.const_expr(
-            self.use_pdl
-            and self.kv_ready_before_pdl
-            and split_swa
-            and not has_extra
+            self.use_pdl and self.kv_ready_before_pdl and split_swa and not has_extra
         )
         if cutlass.const_expr(self.use_pdl and not defer_pdl_to_math):
             cute.arch.griddepcontrol_wait()

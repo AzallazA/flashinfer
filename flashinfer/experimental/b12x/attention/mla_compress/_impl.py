@@ -14,6 +14,7 @@ def supports_strided_vg() -> bool:
     """Return True when ``mla_compress`` accepts 2D row-strided ``values`` and ``gates`` views."""
     return SUPPORTS_STRIDED_VG
 
+
 try:
     from ._cute import (
         _CompiledCompressPair,
