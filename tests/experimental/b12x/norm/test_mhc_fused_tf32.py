@@ -450,14 +450,18 @@ def test_fused_tf32_preparation_carries_resolved_pdl_and_separates_cache(monkeyp
 @pytest.mark.parametrize(
     ("phase", "lagged_mix", "rows", "expected_tm", "expected_ks"),
     [
-        ("post_pre", False, 16, 16, 160),
-        ("post_pre", False, 64, 32, 10),
-        ("post_pre", False, 128, 64, 10),
-        ("post_pre", False, 256, 64, 8),
-        ("post_pre", True, 64, 32, 10),
-        ("post_pre", True, 256, 64, 8),
-        ("pre", False, 64, 32, 10),
-        ("pre", True, 256, 64, 8),
+        ("post_pre", False, 8, 64, 40),
+        ("post_pre", False, 16, 64, 40),
+        ("post_pre", False, 64, 64, 40),
+        ("post_pre", False, 128, 64, 20),
+        ("post_pre", False, 256, 64, 10),
+        ("post_pre", False, 512, 64, 5),
+        ("post_pre", True, 1, 64, 40),
+        ("post_pre", True, 64, 64, 40),
+        ("post_pre", True, 256, 64, 10),
+        ("post_pre", True, 512, 64, 5),
+        ("pre", False, 64, 64, 40),
+        ("pre", True, 256, 64, 10),
     ],
 )
 def test_default_config_fused_tf32_graph_parity(

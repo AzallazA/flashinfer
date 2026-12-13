@@ -294,22 +294,51 @@ def test_sm121_fused_defaults_and_reachability_preserve_non_sm121():
     sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
     sm121 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
 
-    # Small non-lagged decode stays native below M=12, switches to tf32_fused(16) at M=12..48.
-    for hidden in (4096, 5120, 7168):
-        total_steps = hidden // 32
-        expected_mid_ks = 10 if total_steps % 10 == 0 else 16
-        for tokens, exp_backend, exp_tm, exp_ks in (
-            (6, "native", None, None),
-            (8, "native", None, None),
-            (12, "tf32_fused", 16, total_steps),
-            (32, "tf32_fused", 16, total_steps),
-            (64, "tf32_fused", 32, expected_mid_ks),
-            (128, "tf32_fused", 64, expected_mid_ks),
+    expected_by_hidden = {
+        4096: (
+            (1, "native", None, None),
+            (7, "native", None, None),
+            (8, "tf32_fused", 64, 32),
+            (32, "tf32_fused", 64, 32),
+            (64, "tf32_fused", 64, 32),
+            (128, "tf32_fused", 64, 16),
             (256, "tf32_fused", 64, 8),
-            (512, "tf32_fused", 64, 8),
+            (512, "tf32_fused", 64, 4),
+            (768, "tf32_fused", 64, 4),
             (1024, "tf32_fused", 64, 8),
             (2048, "tf32_fused", 64, 8),
-        ):
+        ),
+        5120: (
+            (1, "native", None, None),
+            (7, "native", None, None),
+            (8, "tf32_fused", 64, 40),
+            (32, "tf32_fused", 64, 40),
+            (64, "tf32_fused", 64, 40),
+            (128, "tf32_fused", 64, 20),
+            (256, "tf32_fused", 64, 10),
+            (512, "tf32_fused", 64, 5),
+            (768, "tf32_fused", 64, 4),
+            (1024, "tf32_fused", 64, 8),
+            (2048, "tf32_fused", 64, 8),
+        ),
+        7168: (
+            (1, "native", None, None),
+            (7, "native", None, None),
+            (8, "tf32_fused", 64, 28),
+            (32, "tf32_fused", 64, 28),
+            (64, "tf32_fused", 64, 28),
+            (128, "tf32_fused", 64, 14),
+            (256, "tf32_fused", 64, 8),
+            (512, "tf32_fused", 64, 4),
+            (768, "tf32_fused", 64, 4),
+            (1024, "tf32_fused", 64, 8),
+            (2048, "tf32_fused", 64, 8),
+        ),
+    }
+
+    # Small non-lagged decode stays native below M=8 and uses wave-packed tile_m=64 g_steps=4 for M >= 8.
+    for hidden, table in expected_by_hidden.items():
+        for tokens, exp_backend, exp_tm, exp_ks in table:
             q = replace(query(tokens=tokens, hidden=hidden), lagged_mix=False)
             cfg = _tuning.TUNING.default_config(q, sm121)
             assert cfg.backend == exp_backend
@@ -317,30 +346,24 @@ def test_sm121_fused_defaults_and_reachability_preserve_non_sm121():
                 assert cfg.projection_tile_m == exp_tm
                 assert cfg.projection_k_splits == exp_ks
 
-        # Lagged mHC on SM121 stays on tf32_fused for M >= 256 instead of falling back to tf32_tma.
-        for tokens, exp_tm, exp_ks in (
-            (16, 16, total_steps),
-            (64, 32, expected_mid_ks),
-            (128, 64, expected_mid_ks),
-            (256, 64, 8),
-            (512, 64, 8),
-            (1024, 64, 8),
-            (2048, 64, 8),
-        ):
+        # Lagged mHC on SM121 uses wave-packed tile_m=64 g_steps=4 from M=1 through M=768 and k_splits=8 at M >= 769.
+        for tokens, _, exp_tm, exp_ks in table:
+            if exp_tm is None:
+                exp_tm, exp_ks = table[2][2], table[2][3]
             q_lag = query(tokens=tokens, hidden=hidden)
             cfg_lag = _tuning.TUNING.default_config(q_lag, sm121)
             assert cfg_lag.backend == "tf32_fused"
             assert cfg_lag.projection_tile_m == exp_tm
             assert cfg_lag.projection_k_splits == exp_ks
 
-    # Autotuner reachability on SM121: M=8 exposes tf32_fused alongside native/tf32_tma,
-    # M=64 exposes tile_m in (16, 32, 64) and pipelined k_splits alongside total_steps.
-    q8 = replace(query(tokens=8, hidden=5120), lagged_mix=False)
-    backends_8_sm121 = {cfg.backend for _, cfg in _tuning.TUNING.choices(q8, sm121)}
-    assert {"native", "tf32_tma", "tf32_fused"} <= backends_8_sm121
+    # Autotuner reachability on SM121: M=4 exposes tf32_fused alongside native/tf32_tma,
+    # and fused choices expose tile_m in (16, 32, 64) and g_steps=4 k_splits alongside total_steps.
+    q4 = replace(query(tokens=4, hidden=5120), lagged_mix=False)
+    backends_4_sm121 = {cfg.backend for _, cfg in _tuning.TUNING.choices(q4, sm121)}
+    assert {"native", "tf32_tma", "tf32_fused"} <= backends_4_sm121
     for other in (None, sm103, sm120):
-        backends_8_other = {cfg.backend for _, cfg in _tuning.TUNING.choices(q8, other)}
-        assert "tf32_fused" not in backends_8_other
+        backends_4_other = {cfg.backend for _, cfg in _tuning.TUNING.choices(q4, other)}
+        assert "tf32_fused" not in backends_4_other
 
     q64 = replace(query(tokens=64, hidden=5120), lagged_mix=False)
     fused_64_sm121 = [
@@ -349,7 +372,9 @@ def test_sm121_fused_defaults_and_reachability_preserve_non_sm121():
         if cfg.backend == "tf32_fused"
     ]
     assert {cfg.projection_tile_m for cfg in fused_64_sm121} == {16, 32, 64}
-    assert {8, 10, 16, 20, 160} <= {cfg.projection_k_splits for cfg in fused_64_sm121}
+    assert {4, 5, 8, 10, 16, 20, 40, 160} <= {
+        cfg.projection_k_splits for cfg in fused_64_sm121
+    }
 
     # Non-SM121 targets keep unchanged defaults and parameter spaces at M=32, 64, 256, 512.
     for other in (None, sm103, sm120):
