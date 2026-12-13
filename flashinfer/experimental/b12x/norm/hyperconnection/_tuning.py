@@ -85,9 +85,42 @@ def _encode(query: HyperConnectionQuery) -> dict[str, object]:
     }
 
 
+def _combine_norm_grid_ctas(query: HyperConnectionQuery) -> int:
+    # _Fused4StreamPackedCombineNorm launches one CTA per token for 4-stream
+    # batches of at least 64 tokens; _PackedCombineNorm launches one CTA per
+    # (token, stream) pair.
+    if query.streams == 4 and query.max_tokens >= 64:
+        return query.max_tokens
+    return query.max_tokens * query.streams
+
+
+def _default_combine_norm_warps(
+    query: HyperConnectionQuery,
+    device: DeviceIdentity | None,
+) -> int:
+    # Packed combine_norm loads 8 BF16 elements per pack and loops
+    # ceil(packs / (32 * warps)) times per thread. On SM121 (GB10, 48 SMs),
+    # widening the CTA to the smallest legal warp count in (8, 10, 16) that
+    # minimizes pack iterations cuts extra passes while the grid stays within
+    # 64 CTAs (before wider CTAs spill into an extra wave).
+    if (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and query.hidden_size % 8 == 0
+        and 2048 < query.hidden_size <= 5120
+        and _combine_norm_grid_ctas(query) <= 64
+    ):
+        packs = query.hidden_size // 8
+        return min(
+            (8, 10, 16),
+            key=lambda warps: (packs + 32 * warps - 1) // (32 * warps),
+        )
+    return 8
+
+
 def _default_config(
     query: HyperConnectionQuery,
-    _device: DeviceIdentity | None,
+    device: DeviceIdentity | None,
 ) -> HyperConnectionConfig:
     reduction_block_h = 1 << (query.hidden_size - 1).bit_length()
     return HyperConnectionConfig(
@@ -96,10 +129,9 @@ def _default_config(
         pointwise_block=min(256, reduction_block_h)
         if query.operation == "gate_mean"
         else 256,
-        reduction_num_warps=8
+        reduction_num_warps=_default_combine_norm_warps(query, device)
         if query.operation == "combine_norm"
-        or (_uses_triton_reduction(query) and reduction_block_h >= 2048)
-        else 4,
+        else (8 if _uses_triton_reduction(query) and reduction_block_h >= 2048 else 4),
     )
 
 

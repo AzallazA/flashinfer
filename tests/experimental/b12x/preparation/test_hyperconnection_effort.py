@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from b12x.norm.hyperconnection import _preparation, _tuning
-from b12x.preparation import FrozenMapping
+from b12x.preparation import DeviceIdentity, FrozenMapping
 
 
 def query(operation="grouped_rmsnorm", hidden=5120, effort="default", **kwargs):
@@ -181,3 +181,82 @@ def test_combine_norm_cta_candidates_require_packed_width(rows, hidden, warps):
                 _tuning.TUNING.validate_config(
                     q, replace(default, reduction_num_warps=larger), None
                 )
+
+
+_SM121 = DeviceIdentity("nvidia", (12, 1), 48, "synthetic SM121")
+_SM120 = DeviceIdentity("nvidia", (12, 0), 188, "synthetic SM120")
+_SM103 = DeviceIdentity("nvidia", (10, 3), 148, "synthetic SM103")
+
+
+@pytest.mark.parametrize(
+    "hidden,streams,rows,expected_warps",
+    [
+        # Packed widths fitting in one 8-warp pass stay at 8 warps.
+        (2048, 4, 1, 8),
+        (2048, 4, 16, 8),
+        (2048, 4, 64, 8),
+        # 257..320 packs reduce from 2 passes to 1 pass at 10 warps.
+        (2056, 4, 1, 10),
+        (2560, 4, 1, 10),
+        (2560, 4, 8, 10),
+        (2560, 4, 16, 10),
+        (2560, 4, 64, 10),
+        (2560, 1, 1, 10),
+        (2560, 1, 64, 10),
+        (2560, 2, 32, 10),
+        (2560, 8, 8, 10),
+        # 321..512 packs reduce from 2 passes to 1 pass at 16 warps.
+        (2568, 4, 1, 16),
+        (3072, 4, 1, 16),
+        (3584, 4, 16, 16),
+        (4096, 4, 1, 16),
+        (4096, 4, 64, 16),
+        # 513..640 packs reduce from 3 passes to 2 passes at 10 warps.
+        (4104, 4, 1, 10),
+        (5120, 4, 1, 10),
+        (5120, 4, 64, 10),
+        # Grid CTA cutoff (>64), non-packed widths, and >5120 stay at 8 warps.
+        (2560, 4, 17, 8),
+        (2560, 4, 48, 8),
+        (2560, 4, 63, 8),
+        (2560, 4, 65, 8),
+        (2560, 4, 128, 8),
+        (2560, 4, 256, 8),
+        (2560, 1, 65, 8),
+        (2560, 2, 33, 8),
+        (2560, 8, 9, 8),
+        (2559, 4, 1, 8),
+        (2561, 4, 1, 8),
+        (5128, 4, 1, 8),
+    ],
+)
+@pytest.mark.parametrize("effort", ["off", "default", "audit"])
+def test_combine_norm_sm121_default_warps_and_isolation(
+    hidden, streams, rows, expected_warps, effort
+):
+    q = replace(
+        query("combine_norm", hidden=hidden, effort=effort, streams=streams),
+        max_tokens=rows,
+    )
+    default_sm121 = _tuning.TUNING.default_config(q, _SM121)
+    assert default_sm121.reduction_num_warps == expected_warps
+    _tuning.TUNING.validate_config(q, default_sm121, _SM121)
+    space = _tuning.TUNING.parameter_space(q, _SM121)
+    space.validate(assignment(default_sm121))
+    choices = [cfg for _, cfg in _tuning.TUNING.choices(q, _SM121)]
+    assert default_sm121 in choices
+    if effort == "off":
+        configured = _tuning.TUNING.configure(q, device=_SM121)
+        assert [cfg for _, cfg in _tuning.TUNING.iterate(configured)] == [default_sm121]
+    elif rows <= 128 and hidden % 8 == 0:
+        assert {cfg.reduction_num_warps for cfg in choices} == {8, 10, 16}
+
+    # Non-SM121 devices and device=None keep the existing 8-warp default and choice set.
+    for other_device in (None, _SM120, _SM103):
+        other_default = _tuning.TUNING.default_config(q, other_device)
+        assert other_default.reduction_num_warps == 8
+        other_choices = [cfg for _, cfg in _tuning.TUNING.choices(q, other_device)]
+        if effort == "off":
+            assert other_choices == [other_default]
+        else:
+            assert other_choices == choices

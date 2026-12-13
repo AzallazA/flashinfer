@@ -837,3 +837,131 @@ def test_prepared_swiglu_clamp_order(after, round_silu):
             graph.replay()
             torch.cuda.synchronize(device)
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "hidden_size,tokens,sm121_expected_warps",
+    [
+        (2048, 1, 8),
+        (2560, 1, 10),
+        (2560, 8, 10),
+        (2560, 16, 10),
+        (2560, 63, 8),
+        (2560, 64, 10),
+        (3072, 1, 16),
+        (4096, 8, 16),
+        (5120, 1, 10),
+    ],
+)
+def test_combine_norm_default_config_sm121_parity_and_replay(
+    hidden_size, tokens, sm121_expected_warps
+):
+    from b12x.preparation.types import require_prepared
+
+    device = require_b12x()
+    width = 4 * hidden_size
+    generator = torch.Generator(device=device).manual_seed(7741 + hidden_size + tokens)
+    state = torch.randn(
+        tokens, width, generator=generator, device=device, dtype=torch.bfloat16
+    )
+    block = torch.randn(
+        tokens, hidden_size, generator=generator, device=device, dtype=torch.bfloat16
+    )
+    logits = torch.randn(
+        tokens, 4, generator=generator, device=device, dtype=torch.bfloat16
+    )
+    weight = (
+        torch.randn(width, generator=generator, device=device, dtype=torch.float32)
+        * 0.3
+        + 1.0
+    )
+    combined = torch.full_like(state, float("nan"))
+    normalized = torch.full_like(state, float("nan"))
+    eps = 1e-6
+    plan = hc.plan(
+        hc.Caps(device=device, max_tokens=tokens, hidden_size=hidden_size),
+        invocation=FrozenMapping(
+            {
+                "operation": "combine_norm",
+                "output_mode": "provided",
+                "zero_centered": False,
+                "weight_dtype": "float32",
+                "eps": eps,
+            }
+        ),
+    )
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name="combine_norm_default",
+                    prepare_call=lambda prepared: PreparedCall(
+                        run=lambda: prepared.launch(
+                            state, block, logits, weight, combined, normalized, eps=eps
+                        )
+                    ),
+                ),
+            )
+        )
+        expected_warps = (
+            sm121_expected_warps
+            if torch.cuda.get_device_capability(device) == (12, 1)
+            else 8
+        )
+        prepared_state = require_prepared(plan, "norm.hyperconnection")
+        assert prepared_state.config.reduction_num_warps == expected_warps
+
+        def run():
+            if hidden_size in (2048, 2560):
+                hc.run_combine_norm(
+                    state,
+                    block,
+                    logits,
+                    weight,
+                    eps=eps,
+                    plan=plan,
+                    zero_centered=False,
+                    out=(combined, normalized),
+                )
+            else:
+                prepared_state.launch(
+                    state, block, logits, weight, combined, normalized, eps=eps
+                )
+
+        run()
+        with session.capture():
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run()
+
+        state.normal_(generator=generator)
+        block.normal_(generator=generator)
+        logits.normal_(generator=generator)
+        combined.fill_(float("nan"))
+        normalized.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+
+        residual = state.reshape(tokens, 4, hidden_size).float()
+        scale = 2 * torch.sigmoid(logits.float() / 4)
+        expected_combined = (
+            (residual + scale[..., None] * block[:, None].float())
+            .bfloat16()
+            .reshape(tokens, width)
+        )
+        values = expected_combined.reshape(tokens, 4, hidden_size).float()
+        expected_normalized = (
+            (
+                values
+                * torch.rsqrt(values.square().mean(-1, keepdim=True) + eps)
+                * weight.reshape(4, hidden_size)
+            )
+            .bfloat16()
+            .reshape(tokens, width)
+        )
+        torch.testing.assert_close(combined, expected_combined, rtol=0.01, atol=0.016)
+        torch.testing.assert_close(
+            normalized, expected_normalized, rtol=0.01, atol=0.032
+        )
