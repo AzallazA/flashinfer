@@ -1664,7 +1664,20 @@ def test_v41_bf16_extend_3buf_wraparound_and_partial_validity(mla_session) -> No
         return_lse=True,
         lse_scale="natural",
     )
-    plan = compressed_sparse_mla.plan(caps, invocation=invocation)
+    # Pin swa32_pipe=False so this test specifically exercises the 3-buf 64-row
+    # MG2 KV wraparound path against 16-head MG1 for bit-exact parity.
+    plan = compressed_sparse_mla.plan(
+        caps,
+        invocation=invocation,
+        override=compressed_sparse_mla.SparseMlaConfig(
+            max_chunks_per_row=1,
+            split_chunk_size=1,
+            single_pass=True,
+            v41_compute_mode="bf16",
+            v41_heads_per_block=16,
+            swa32_pipe=False,
+        ),
+    )
     bind_args = dict(
         q=q,
         swa_indices=swa_indices,

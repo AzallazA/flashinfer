@@ -230,6 +230,18 @@ def _default_config(
         if query.compute_mode == "auto"
         else query.compute_mode
     )
+    # On SM121 (GB10), single-pass DeepSeek V4.1 BF16 with 32-head groups and at
+    # least 256 SWA tokens benefits from the 32-row pipelined SWA stage with
+    # K-split QK (swa32_pipe). Smaller SWA widths (64-128) stay on the 64-row
+    # SWA tile because pipeline startup is not amortized at high row counts.
+    swa32_pipe = (
+        is_sm121
+        and single_pass
+        and query.cache_format == "deepseek_v41"
+        and compute_mode == "bf16"
+        and query.num_q_heads % 32 == 0
+        and query.swa_width >= 256
+    )
     return SparseMlaConfig(
         max_chunks_per_row=1 if split is None else split.num_chunks,
         split_chunk_size=1 if split is None else split.chunk_size,
@@ -243,6 +255,7 @@ def _default_config(
             and query.num_q_heads % 16
             else 16
         ),
+        swa32_pipe=swa32_pipe,
     )
 
 
