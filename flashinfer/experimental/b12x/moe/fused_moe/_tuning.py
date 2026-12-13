@@ -1929,8 +1929,16 @@ def _default_config(
         and _packed_m32_eligible(query, replace(config, packed_m32=True))
     ):
         config = replace(config, packed_m32=True)
-    if sm120_device and _split_phase_pdl_eligible(
-        query, replace(config, split_phase_pdl=True), device
+    # Enable split_phase_pdl by default only for packed_m32 on SM120.
+    # M128 split-materialized prefill keeps split_phase_pdl=False by default
+    # because Phase-1/Phase-2 PDL overlap regresses M128 prefill (~1.5% at M=3072
+    # on SM120), while explicit overrides and audit autotuning remain eligible.
+    if (
+        sm120_device
+        and config.packed_m32
+        and _split_phase_pdl_eligible(
+            query, replace(config, split_phase_pdl=True), device
+        )
     ):
         config = replace(config, split_phase_pdl=True)
     # On SM121 (GB10, 273 GB/s LPDDR5X), split-intermediate materialization adds
@@ -2413,7 +2421,9 @@ def _tuning_parameters(query, device):
                 split_phase_pdl=True,
             )
             if _split_phase_pdl_eligible(launch_query, probe_pdl, device):
-                if not p["split_phase_pdl"]:
+                # Default effort locks split_phase_pdl to packed_m32 (True for
+                # packed_m32, False for M128); AUDIT effort explores both.
+                if p["split_phase_pdl"] != bool(p["packed_m32"]):
                     return False
         return True
 

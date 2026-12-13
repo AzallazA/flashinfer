@@ -440,7 +440,9 @@ def test_tuning_contract_knobs_defaults_and_efficiency_predicates():
             _SM120,
         )
 
-    # Defaults choose packed_m32 in [256, 2048] and M128 above, with split_phase_pdl on SM120.
+    # Defaults choose packed_m32 in [256, 2048] (with split_phase_pdl=True on SM120)
+    # and M128 above (keeping split_phase_pdl=False by default; M128 PDL regresses
+    # ~1.5% at M=3072 on SM120, while explicit overrides and audit search remain valid).
     d512 = _default_config(q512, _SM120)
     assert d512.backend == "dynamic"
     assert d512.dynamic_tile_m == 32
@@ -454,14 +456,56 @@ def test_tuning_contract_knobs_defaults_and_efficiency_predicates():
     assert d4096.dynamic_tile_m == 128
     assert d4096.packed_m32 is False
     assert d4096.route_planner == "triton"
-    assert d4096.split_phase_pdl is True
+    assert d4096.split_phase_pdl is False
 
-    d3072 = _default_config(_make_w4a8_query(num_tokens=3072), _SM120)
+    q3072 = _make_w4a8_query(num_tokens=3072)
+    d3072 = _default_config(q3072, _SM120)
     assert d3072.backend == "dynamic"
     assert d3072.dynamic_tile_m == 128
     assert d3072.packed_m32 is False
     assert d3072.route_planner == "triton"
-    assert d3072.split_phase_pdl is True
+    assert d3072.split_phase_pdl is False
+
+    # Explicit M128 split_phase_pdl=True override remains valid and reachable in AUDIT.
+    explicit_m128_pdl = MoeDecodeConfig(
+        backend="dynamic",
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+        route_planner="triton",
+        max_active_clusters=None,
+        split_phase_pdl=True,
+    )
+    validate_moe_decode_config(q3072, explicit_m128_pdl, _SM120)
+    cands_default_3072 = [
+        cfg
+        for _, cfg in TUNING.iterate(
+            TUNING.configure(
+                _make_w4a8_query(
+                    num_tokens=3072, autotune_effort=AutotuneEffort.DEFAULT
+                ),
+                device=_SM120,
+            )
+        )
+    ]
+    cands_audit_3072 = [
+        cfg
+        for _, cfg in TUNING.iterate(
+            TUNING.configure(
+                _make_w4a8_query(num_tokens=3072, autotune_effort=AutotuneEffort.AUDIT),
+                device=_SM120,
+            )
+        )
+    ]
+    assert d3072 in cands_default_3072
+    assert all(
+        cfg.split_phase_pdl is False
+        for cfg in cands_default_3072
+        if cfg.dynamic_tile_m == 128
+    )
+    assert any(
+        cfg.dynamic_tile_m == 128 and cfg.split_phase_pdl is True
+        for cfg in cands_audit_3072
+    )
 
     # DEFAULT effort prunes W4A8 search space cleanly; AUDIT restores exhaustive search.
     cands_default_512 = [
