@@ -447,11 +447,19 @@ def test_dma_add3_cs_and_wait_add_gpu_parity(dtype_name: str, torch_dtype) -> No
     assert torch.equal(out_cs, ref3)
 
     # Verify wait_add system-scope acquire + ld.relaxed.sys matches plain add.
-    out_wait = a.clone()
+    out_wait = torch.empty_like(a)
     flag = torch.tensor([1], dtype=torch.int32, device=device)
-    k_cached.dma_wait_and_add(
-        out_wait.data_ptr(), b.data_ptr(), numel, dtype_code, flag.data_ptr(), 1
+    counter = torch.tensor([0], dtype=torch.int32, device=device)
+    done = torch.tensor([0], dtype=torch.int32, device=device)
+    k_cached.dma_add(
+        out_wait.data_ptr(),
+        a.data_ptr(),
+        b.data_ptr(),
+        numel,
+        dtype_code,
+        wait=(flag.data_ptr(), counter.data_ptr(), done.data_ptr()),
     )
     torch.cuda.synchronize(device)
+    assert int(counter.item()) == 1
     ref2 = (a.float() + b.float()).to(tdtype)
     assert torch.equal(out_wait, ref2)
