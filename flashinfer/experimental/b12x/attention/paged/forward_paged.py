@@ -920,30 +920,6 @@ def _cp_async_load_128b_pred(
 
 
 @dsl_user_op
-def _cp_async_load_128b_zfill(
-    smem_addr: Int32,
-    gmem_addr: Int64,
-    src_bytes: Int32,
-    *,
-    loc=None,
-    ip=None,
-):
-    llvm.inline_asm(
-        None,
-        [
-            Int32(smem_addr).ir_value(loc=loc, ip=ip),
-            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
-            Int32(src_bytes).ir_value(loc=loc, ip=ip),
-        ],
-        "cp.async.cg.shared.global.L2::128B [$0], [$1], 16, $2;",
-        "r,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
-
-
-@dsl_user_op
 def _exp2_approx_ftz_f32(a: Float32, *, loc=None, ip=None) -> Float32:
     return Float32(
         llvm.inline_asm(
@@ -989,13 +965,22 @@ def _apply_attention_sink_after_lse_scale(
         if sink_owner:
             old_m = m_frag[mma_q, row_slot]
             sink_m = Float32(mAttentionSinkBias[q_head_idx] * attention_ops.LOG2_E)
+            # +inf sink contract with epilogue & PagedPersistentMergeKernel._state_merge:
+            # an infinite sink dominates all KV weights (output = 0, row_lse = +inf);
+            # keep softmax accumulation finite here so exp2(sink_m - new_m) never forms
+            # (+inf) - (+inf) = NaN, then let the epilogue emit output = 0 / lse = +inf.
+            sink_m = cutlass.select_(sink_m == Float32.inf, -Float32.inf, sink_m)
             new_m = _max_nan_f32(old_m, sink_m)
             old_scale = (
                 Float32(0.0)
                 if old_m == -Float32.inf
                 else _exp2_approx_ftz_f32(old_m - new_m)
             )
-            sink_scale = _exp2_approx_ftz_f32(sink_m - new_m)
+            sink_scale = (
+                Float32(0.0)
+                if sink_m == -Float32.inf
+                else _exp2_approx_ftz_f32(sink_m - new_m)
+            )
             d_frag[mma_q, row_slot] = Float32(
                 d_frag[mma_q, row_slot] * old_scale + sink_scale
             )
@@ -3812,22 +3797,32 @@ class PagedForwardKernel:
         q_row_idx,
         tile_token_base,
         page_size,
+        cache_pages,
     ):
+        # Dense walks already bound tile_token_base < chunk_end <= cache_len, so
+        # tile_token_base // page_size < cache_pages holds unconditionally.
+        # Under msa_block_sparse, unsorted mQ2KIndices can place -1 slots or a
+        # partial final 128-token block (whose second 64-token subpage does not
+        # exist in mPageTable) as an interior hole before later valid blocks in
+        # the lockstep TMA mbarrier pipeline; clamp those masked slots to page 0
+        # so the producer stays in-bounds while the consumer masks all keys >=
+        # cache_len.
         if const_expr(self.msa_block_sparse):
             block_j = tile_token_base // Int32(self.MSA_BLOCK_TOKENS)
             if const_expr(self.entries_per_block == 1):
                 block_id = mQ2KIndices[kv_head_idx, q_row_idx, block_j]
                 return cutlass.select_(
-                    block_id >= Int32(0),
+                    (block_id >= Int32(0)) & (block_id < cache_pages),
                     block_id,
                     Int32(0),
                 )
             block_offset = tile_token_base - block_j * Int32(self.MSA_BLOCK_TOKENS)
             subpage = block_offset // page_size
             block_id = mQ2KIndices[kv_head_idx, q_row_idx, block_j]
+            page_idx = block_id * Int32(self.entries_per_block) + subpage
             return cutlass.select_(
-                block_id >= Int32(0),
-                block_id * Int32(self.entries_per_block) + subpage,
+                (block_id >= Int32(0)) & (page_idx < cache_pages),
+                page_idx,
                 Int32(0),
             )
         return tile_token_base // page_size
@@ -3860,67 +3855,6 @@ class PagedForwardKernel:
                 Int32(0x7FFFFFFF),
             )
         return tile_token_base
-
-    @cute.jit
-    def _async_copy_paged_tile_permuted_128b(
-        self,
-        mCacheBytes: cute.Tensor,
-        mPageTable: cute.Tensor,
-        request_idx,
-        tile_token_base,
-        kv_head_idx,
-        num_kv_heads,
-        row_bytes,
-        page_stride_bytes,
-        token_stride_bytes,
-        head_stride_bytes,
-        sStageBytes: cute.Tensor,
-        stage_byte_offset,
-        lane,
-        warp_linear_idx,
-        valid_rows,
-        upcast_stride,
-        fill_zero: cutlass.Constexpr,
-    ):
-        page_size = Int32(self.page_size)
-        lane_row = lane // 8
-        lane_col = lane % 8
-        for tile_iter in cutlass.range_constexpr(
-            self.traits.num_mma_kv * 4 // self.traits.num_warps_q
-        ):
-            row_idx = Int32(
-                warp_linear_idx * 4 + lane_row + tile_iter * self.total_warps * 4
-            )
-            token_idx = Int32(tile_token_base + row_idx)
-            page_iter = token_idx // page_size
-            entry_idx = token_idx - page_iter * page_size
-            page_id = mPageTable[request_idx, page_iter]
-            row_valid = row_idx < valid_rows
-            row_byte_base = (
-                Int64(page_id) * Int64(page_stride_bytes)
-                + Int64(entry_idx) * Int64(token_stride_bytes)
-                + Int64(kv_head_idx) * Int64(head_stride_bytes)
-            )
-            for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
-                vec_idx = Int32(lane_col + vec_iter * 8)
-                src_byte_idx = row_byte_base + vec_idx * 16
-                dst_byte_idx = (
-                    stage_byte_offset
-                    + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
-                )
-                vec_valid = row_valid and (vec_idx * Int32(16) < row_bytes)
-                if const_expr(fill_zero):
-                    _cp_async_load_128b_zfill(
-                        shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
-                        get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                        cutlass.select_(vec_valid, Int32(16), Int32(0)),
-                    )
-                else:
-                    _cp_async_load_128b_pred(
-                        shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
-                        get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                        Int32(vec_valid),
-                    )
 
     @cute.jit
     def _tile_src_idx_from_page_id(self, page_id, sub_tile):
@@ -4673,6 +4607,7 @@ class PagedForwardKernel:
         else:
             num_chunks_kv = 1
         page_size = mKCache.shape[1]
+        cache_pages = (cache_len + Int32(self.page_size - 1)) // Int32(self.page_size)
         stage_tile_rows = self.stage_tile_rows
         q_head_bytes = self.traits.q_smem_bytes
         q_bytes = q_head_bytes * self.heads_per_cta
@@ -5436,6 +5371,7 @@ class PagedForwardKernel:
                         msa_q_row_idx,
                         role_prefetch_base,
                         page_size,
+                        cache_pages,
                     )
                     role_sub_tile = self._tile_subtile_idx(role_prefetch_base)
                     if const_expr(self.laguna_fp8_head_pair_wide_tma):
@@ -5783,6 +5719,7 @@ class PagedForwardKernel:
                         msa_q_row_idx,
                         prefetch_base,
                         page_size,
+                        cache_pages,
                     )
                     prefetch_sub_tile = self._tile_subtile_idx(prefetch_base)
                     if const_expr(self.k_tma_plane_count > 3):
@@ -6561,6 +6498,7 @@ class PagedForwardKernel:
                                     msa_q_row_idx,
                                     next_tile_base,
                                     page_size,
+                                    cache_pages,
                                 )
                                 next_sub_tile = self._tile_subtile_idx(next_tile_base)
                                 if const_expr(self.k_tma_plane_count > 3):
@@ -6704,6 +6642,7 @@ class PagedForwardKernel:
                                     msa_q_row_idx,
                                     next_tile_base,
                                     page_size,
+                                    cache_pages,
                                 )
                                 next_sub_tile = self._tile_subtile_idx(next_tile_base)
                                 if const_expr(self.k_tma_plane_count > 3):
@@ -7146,6 +7085,7 @@ class PagedForwardKernel:
                                 msa_q_row_idx,
                                 next_tile_base,
                                 page_size,
+                                cache_pages,
                             )
                             next_sub_tile = self._tile_subtile_idx(next_tile_base)
                             if const_expr(self.v_tma_plane_count > 3):
@@ -7485,6 +7425,12 @@ class PagedForwardKernel:
                             norm2 = scale2 * inv_d
                             norm3 = scale3 * inv_d
 
+                    positive_sink = Int32(0)
+                    if const_expr(self.has_attention_sink_bias):
+                        if valid_row_store:
+                            positive_sink = Int32(
+                                mAttentionSinkBias[q_head_idx] == Float32.inf
+                            )
                     for mma_d in cutlass.range_constexpr(num_mma_d_vo):
                         dim_low = mma_d * 16 + lane_pair_base
                         dim_high = dim_low + 8
@@ -7492,7 +7438,11 @@ class PagedForwardKernel:
                         out_low1 = Float32(0.0)
                         out_high0 = Float32(0.0)
                         out_high1 = Float32(0.0)
-                        if valid_row_store and merged_m != -Float32.inf:
+                        if (
+                            valid_row_store
+                            and merged_m != -Float32.inf
+                            and positive_sink == Int32(0)
+                        ):
                             out_low0 = Float32(
                                 o_frag[0, mma_d, 0] * norm0
                                 + sSyncO[0, packed_row_local, dim_low + 0] * norm1
@@ -7590,6 +7540,8 @@ class PagedForwardKernel:
                                 merged_m + cute.math.log2(merged_d, fastmath=True)
                             )
                         )
+                        if positive_sink != Int32(0):
+                            row_lse = Float32.inf
                         if const_expr(self.split_kv):
                             st_global_f32(
                                 get_ptr_as_int64(
@@ -7673,6 +7625,12 @@ class PagedForwardKernel:
                             norm2 = scale2 * inv_d
                             norm3 = scale3 * inv_d
 
+                    positive_sink = Int32(0)
+                    if const_expr(self.has_attention_sink_bias):
+                        if valid_row_store:
+                            positive_sink = Int32(
+                                mAttentionSinkBias[q_head_idx] == Float32.inf
+                            )
                     for mma_d in cutlass.range_constexpr(num_mma_d_vo):
                         dim_low = mma_d * 16 + lane_pair_base
                         dim_high = dim_low + 8
@@ -7680,7 +7638,11 @@ class PagedForwardKernel:
                         out_low1 = Float32(0.0)
                         out_high0 = Float32(0.0)
                         out_high1 = Float32(0.0)
-                        if valid_row_store and merged_m != -Float32.inf:
+                        if (
+                            valid_row_store
+                            and merged_m != -Float32.inf
+                            and positive_sink == Int32(0)
+                        ):
                             out_low0 = Float32(
                                 o_frag[0, mma_d, 0] * norm0
                                 + sSyncO[1, packed_row_local, dim_low + 0] * norm1
@@ -7778,6 +7740,8 @@ class PagedForwardKernel:
                                 merged_m + cute.math.log2(merged_d, fastmath=True)
                             )
                         )
+                        if positive_sink != Int32(0):
+                            row_lse = Float32.inf
                         if const_expr(self.split_kv):
                             st_global_f32(
                                 get_ptr_as_int64(
@@ -7837,6 +7801,12 @@ class PagedForwardKernel:
                                         else _exp2_approx_ftz_f32(part_m - merged_m)
                                     )
 
+                        positive_sink = Int32(0)
+                        if const_expr(self.has_attention_sink_bias):
+                            if valid_row_store:
+                                positive_sink = Int32(
+                                    mAttentionSinkBias[q_head_idx] == Float32.inf
+                                )
                         for mma_d in cutlass.range_constexpr(num_mma_d_vo):
                             dim_low = mma_d * 16 + lane_pair_base
                             dim_high = dim_low + 8
@@ -7844,7 +7814,11 @@ class PagedForwardKernel:
                             out_low1 = Float32(0.0)
                             out_high0 = Float32(0.0)
                             out_high1 = Float32(0.0)
-                            if valid_row_store and merged_m != -Float32.inf:
+                            if (
+                                valid_row_store
+                                and merged_m != -Float32.inf
+                                and positive_sink == Int32(0)
+                            ):
                                 acc_low0 = Float32(0.0)
                                 acc_low1 = Float32(0.0)
                                 acc_high0 = Float32(0.0)
@@ -7959,6 +7933,8 @@ class PagedForwardKernel:
                                     merged_m + cute.math.log2(merged_d, fastmath=True)
                                 )
                             )
+                            if positive_sink != Int32(0):
+                                row_lse = Float32.inf
                             if const_expr(self.split_kv):
                                 partial_row_idx = (
                                     decode_partial_row_idx
@@ -8030,6 +8006,12 @@ class PagedForwardKernel:
                                             else _exp2_approx_ftz_f32(part_m - merged_m)
                                         )
 
+                            positive_sink = Int32(0)
+                            if const_expr(self.has_attention_sink_bias):
+                                if valid_row_store:
+                                    positive_sink = Int32(
+                                        mAttentionSinkBias[q_head_idx] == Float32.inf
+                                    )
                             for mma_d in cutlass.range_constexpr(num_mma_d_vo):
                                 dim_low = mma_d * 16 + lane_pair_base
                                 dim_high = dim_low + 8
@@ -8037,7 +8019,11 @@ class PagedForwardKernel:
                                 out_low1 = Float32(0.0)
                                 out_high0 = Float32(0.0)
                                 out_high1 = Float32(0.0)
-                                if valid_row_store and merged_m != -Float32.inf:
+                                if (
+                                    valid_row_store
+                                    and merged_m != -Float32.inf
+                                    and positive_sink == Int32(0)
+                                ):
                                     acc_low0 = Float32(0.0)
                                     acc_low1 = Float32(0.0)
                                     acc_high0 = Float32(0.0)
@@ -8167,6 +8153,8 @@ class PagedForwardKernel:
                                         + cute.math.log2(merged_d, fastmath=True)
                                     )
                                 )
+                                if positive_sink != Int32(0):
+                                    row_lse = Float32.inf
                                 if const_expr(self.split_kv):
                                     partial_row_idx = (
                                         decode_partial_row_idx
@@ -8207,6 +8195,12 @@ class PagedForwardKernel:
                         if merged_m != -Float32.inf:
                             inv_d = cute.arch.rcp_approx(merged_d)
 
+                    positive_sink = Int32(0)
+                    if const_expr(self.has_attention_sink_bias):
+                        if store_enabled and valid_row_store:
+                            positive_sink = Int32(
+                                mAttentionSinkBias[q_head_idx] == Float32.inf
+                            )
                     for mma_d in cutlass.range_constexpr(num_mma_d_vo):
                         dim_low = mma_d * 16 + lane_pair_base
                         dim_high = dim_low + 8
@@ -8219,6 +8213,7 @@ class PagedForwardKernel:
                             store_enabled
                             and valid_row_store
                             and merged_m != -Float32.inf
+                            and positive_sink == Int32(0)
                         ):
                             out_low0 = o_frag[mma_q, mma_d, reg_base + 0] * inv_d
                             out_low1 = o_frag[mma_q, mma_d, reg_base + 1] * inv_d
@@ -8297,6 +8292,8 @@ class PagedForwardKernel:
                                 merged_m + cute.math.log2(merged_d, fastmath=True)
                             )
                         )
+                        if positive_sink != Int32(0):
+                            row_lse = Float32.inf
                         if const_expr(self.split_kv):
                             partial_row_idx = (
                                 decode_partial_row_idx
