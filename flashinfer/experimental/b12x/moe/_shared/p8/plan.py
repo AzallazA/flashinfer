@@ -257,7 +257,7 @@ def launch_spec(
     return replace(
         spec,
         rp2_direct_tile_m=config.direct_tile_m,
-        grouped_tile_m=config.grouped_tile_m or spec.grouped_tile_m,
+        grouped_tile_m=spec.grouped_tile_m or config.grouped_tile_m,
         rp2_stride=config.rp2_stride,
         fc1_pipeline_stages=config.fc1_pipeline_stages,
         fc1_warps=config.fc1_warps,

@@ -392,7 +392,7 @@ def test_p8_csf_inline_rejects_direct_tile_m_32() -> None:
         _validate_p8_config,
     )
 
-    assert P8_TUNING.query_schema_version == 38
+    assert P8_TUNING.query_schema_version == 39
     query_csf = TrellisMxP8Query(
         backend=P8_BACKEND,
         package="b12x.moe._shared.p8",
