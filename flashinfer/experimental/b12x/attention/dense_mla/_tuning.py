@@ -11,6 +11,7 @@ from b12x.preparation._efficiency import (
 )
 from typing import Mapping
 
+from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x.preparation import (
     DeviceIdentity,
     FrozenMapping,
@@ -120,6 +121,24 @@ _SM121_WAVE_ALIGN_DEEP_REQ_KV_BYTES = 2 * 1024 * 1024
 _SM121_WAVE_ALIGN_MAX_FACTOR = 6
 
 
+def _partial_scratch_bytes(query: DenseMlaQuery, num_splits: int) -> int:
+    """Return exact aligned partial-output and FP32 partial-LSE scratch bytes."""
+    if num_splits <= 1:
+        return 0
+    partial_elem_bytes = 4 if query.partial_dtype == "float32" else 2
+    partial_output_bytes = (
+        query.query_rows
+        * query.num_q_heads
+        * num_splits
+        * query.v_head_dim
+        * partial_elem_bytes
+    )
+    partial_lse_bytes = query.query_rows * query.num_q_heads * num_splits * 4
+    return align_up(partial_output_bytes, SCRATCH_ALIGN_BYTES) + align_up(
+        partial_lse_bytes, SCRATCH_ALIGN_BYTES
+    )
+
+
 def _sm121_wave_align_factor(
     independent_tiles: int,
     sm_count: int,
@@ -201,8 +220,7 @@ def _sm121_l2_min_splits(
         1,
         query.query_rows
         * query.num_q_heads
-        * (query.v_head_dim + 1)
-        * partial_elem_bytes,
+        * (query.v_head_dim * partial_elem_bytes + 4),
     )
 
     if query.mode == "extend":
@@ -301,6 +319,11 @@ def _sm121_l2_min_splits(
                     return 1
 
     scratch_limited = max(1, _SM121_L2_SCRATCH_CAP_BYTES // bytes_per_split)
+    while (
+        scratch_limited > 1
+        and _partial_scratch_bytes(query, scratch_limited) > _SM121_L2_SCRATCH_CAP_BYTES
+    ):
+        scratch_limited -= 1
     max_attended_chunks = max(1, (max_attended_tokens + 63) // 64)
     return max(
         1,

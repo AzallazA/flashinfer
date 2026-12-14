@@ -1315,3 +1315,101 @@ def test_sm121_relative_prefill_wave_and_orphan_parity_and_cudagraph(
         st_def.run(b_def)
         torch.cuda.synchronize()
         assert torch.equal(graph_copy, out_def)
+
+
+def test_cuda_grid_y_and_grid_z_limits_enforced() -> None:
+    from dataclasses import replace
+
+    # grid.z = max_batch * max_splits must remain <= 65535 across all archs and efforts.
+    q_batch = RelativePrefillQuery(
+        num_q_heads=4,
+        num_kv_heads=1,
+        head_dim=128,
+        page_size=64,
+        rel_extent=16,
+        max_batch=32768,
+        max_total_q=32768,
+        sm_count=170,
+        window_left=-1,
+        autotune_effort="default",
+    )
+    for dev in (GB10, SM120, SM103, None):
+        for effort in ("off", "default", "audit"):
+            q_eff = replace(q_batch, autotune_effort=effort)
+            default_cfg = TUNING.default_config(q_eff, dev)
+            TUNING.validate_config(q_eff, default_cfg, dev)
+            assert q_eff.max_batch * default_cfg.max_splits <= 65535
+            choices = _iter_configs(q_eff, dev)
+            assert default_cfg in choices
+            for cfg in choices:
+                TUNING.validate_config(q_eff, cfg, dev)
+                assert q_eff.max_batch * cfg.max_splits <= 65535
+    with pytest.raises(ValueError, match="grid.z limit"):
+        TUNING.validate_config(
+            q_batch,
+            replace(TUNING.default_config(q_batch, SM120), split_kv=True, max_splits=2),
+            SM120,
+        )
+
+    # grid.y = num_kv_heads (grouped) or num_q_heads (ungrouped) must remain <= 65535.
+    for window_left in (-1, 1023):
+        for total_q in (16, 256, 2048):
+            q_wide_h = RelativePrefillQuery(
+                num_q_heads=65536,
+                num_kv_heads=32768,
+                head_dim=128,
+                page_size=64,
+                rel_extent=16,
+                max_batch=1,
+                max_total_q=total_q,
+                sm_count=48,
+                window_left=window_left,
+                autotune_effort="default",
+            )
+            for dev in (GB10, SM120, SM103, None):
+                for effort in ("off", "default", "audit"):
+                    q_eff = replace(q_wide_h, autotune_effort=effort)
+                    default_cfg = TUNING.default_config(q_eff, dev)
+                    TUNING.validate_config(q_eff, default_cfg, dev)
+                    assert default_cfg.grouped is True
+                    assert default_cfg.split_kv is False
+                    choices = _iter_configs(q_eff, dev)
+                    assert default_cfg in choices
+                    for cfg in choices:
+                        TUNING.validate_config(q_eff, cfg, dev)
+                        head_grid = (
+                            q_eff.num_kv_heads if cfg.grouped else q_eff.num_q_heads
+                        )
+                        assert head_grid <= 65535
+                        assert not cfg.split_kv
+
+    q_wide_full = RelativePrefillQuery(
+        num_q_heads=65536,
+        num_kv_heads=32768,
+        head_dim=128,
+        page_size=64,
+        rel_extent=16,
+        max_batch=1,
+        max_total_q=256,
+        sm_count=48,
+        window_left=-1,
+    )
+    valid_wide = TUNING.default_config(q_wide_full, GB10)
+    with pytest.raises(ValueError, match="grid.y limit"):
+        TUNING.validate_config(q_wide_full, replace(valid_wide, grouped=False), GB10)
+    with pytest.raises(ValueError, match="grid.y limit"):
+        TUNING.validate_config(
+            q_wide_full, replace(valid_wide, split_kv=True, max_splits=2), GB10
+        )
+
+    # Impossible geometries where no legal grid exists are rejected at query validation.
+    with pytest.raises(ValueError, match="grid.z limit"):
+        TUNING.validate_query(replace(q_batch, max_batch=65536), SM120)
+    with pytest.raises(ValueError, match="grid.y limit"):
+        TUNING.validate_query(
+            replace(q_wide_full, num_q_heads=131072, num_kv_heads=65536), GB10
+        )
+    with pytest.raises(ValueError, match="grid.y limit"):
+        TUNING.validate_query(
+            replace(q_wide_full, num_q_heads=65536, num_kv_heads=4096), GB10
+        )

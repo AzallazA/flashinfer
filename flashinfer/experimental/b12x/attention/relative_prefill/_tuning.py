@@ -17,6 +17,7 @@ from b12x.preparation._efficiency import capture_autotune_effort
 from .._shared._relative_constants import SMEM_LIMIT
 
 MAX_SPLITS = 32
+_CUDA_MAX_GRID_YZ = 65535
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -85,6 +86,19 @@ def validate_query(query: RelativePrefillQuery) -> None:
         raise ValueError("window_left must be -1 (full) or non-negative")
     if query.max_batch <= 0 or query.max_total_q <= 0 or query.sm_count <= 0:
         raise ValueError("max_batch, max_total_q and sm_count must be positive")
+    if query.max_batch > _CUDA_MAX_GRID_YZ:
+        raise ValueError(
+            f"max_batch {query.max_batch} exceeds CUDA grid.z limit {_CUDA_MAX_GRID_YZ}"
+        )
+    if query.num_kv_heads > _CUDA_MAX_GRID_YZ:
+        raise ValueError(
+            f"num_kv_heads {query.num_kv_heads} exceeds CUDA grid.y limit {_CUDA_MAX_GRID_YZ}"
+        )
+    if query.num_q_heads > _CUDA_MAX_GRID_YZ and query.group_size > 12:
+        raise ValueError(
+            f"num_q_heads {query.num_q_heads} exceeds CUDA grid.y limit {_CUDA_MAX_GRID_YZ} "
+            f"and group_size {query.group_size} cannot use grouped mode (max 12 compute warps)"
+        )
     if query.autotune_effort not in ("off", "default", "audit"):
         raise ValueError(
             f"autotune_effort must be 'off', 'default', or 'audit', got {query.autotune_effort!r}"
@@ -96,6 +110,15 @@ def _split_kv_mem_cap(query: RelativePrefillQuery) -> int:
     if row_bytes <= 0:
         return MAX_SPLITS
     return min(MAX_SPLITS, max(1, (256 << 20) // row_bytes))
+
+
+def _split_kv_max_splits(query: RelativePrefillQuery) -> int:
+    # Split-KV launches the forward kernel with grid.z = num_reqs * num_splits
+    # and the merge kernel with grid.y = num_q_heads; both must stay <= 65535.
+    if query.num_q_heads > _CUDA_MAX_GRID_YZ:
+        return 1
+    grid_z_cap = max(1, _CUDA_MAX_GRID_YZ // max(1, query.max_batch))
+    return min(_split_kv_mem_cap(query), grid_z_cap)
 
 
 def _default_split_count(
@@ -110,12 +133,13 @@ def _default_split_count(
         splits = 2
     else:
         splits = 1
-    return min(splits, _split_kv_mem_cap(query))
+    return min(splits, _split_kv_max_splits(query))
 
 
 def _base_default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
     group_size = query.group_size
     is_window = query.window_left >= 0
+    must_group = query.num_q_heads > _CUDA_MAX_GRID_YZ
     if is_window:
         # Grouped 64-token Q tiles use 4 warps/head, so cap at group_size <= 3 (ncw <= 12).
         if group_size <= 3 and query.max_total_q >= 2048:
@@ -127,6 +151,10 @@ def _base_default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
             grouped = True
             q_in_smem = False
         elif group_size <= 4 and query.max_total_q >= 512:
+            q_tile_tokens = 16
+            grouped = True
+            q_in_smem = False
+        elif must_group:
             q_tile_tokens = 16
             grouped = True
             q_in_smem = False
@@ -151,6 +179,10 @@ def _base_default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
         bn_sub = 64
     elif group_size <= 6 and query.max_total_q >= 32:
         q_tile_tokens = 32
+        grouped = True
+        bn_sub = 64
+    elif must_group:
+        q_tile_tokens = 16
         grouped = True
         bn_sub = 64
     else:
@@ -192,7 +224,11 @@ def _default_config(
     query: RelativePrefillQuery, device: DeviceIdentity | None = None
 ) -> RelativePrefillConfig:
     base = _base_default_config(query)
-    if getattr(device, "compute_capability", None) != (12, 1) or query.sm_count <= 0:
+    if (
+        getattr(device, "compute_capability", None) != (12, 1)
+        or query.sm_count <= 0
+        or query.num_q_heads > _CUDA_MAX_GRID_YZ
+    ):
         return base
     # On SM121 (GB10, 48 SMs, 99 KiB opt-in SMEM, 273 GB/s LPDDR5X), ungrouped
     # 64-token Q tiles use 4 compute warps per CTA (2 CTAs/SM -> 2 * sm_count
@@ -268,6 +304,20 @@ def _validate_config(
         raise ValueError("non-split relative_prefill requires max_splits == 1")
     if config.split_kv and config.max_splits < 2:
         raise ValueError("split_kv relative_prefill requires max_splits >= 2")
+    head_grid = query.num_kv_heads if config.grouped else query.num_q_heads
+    if head_grid > _CUDA_MAX_GRID_YZ:
+        raise ValueError(
+            f"head grid {head_grid} exceeds CUDA grid.y limit {_CUDA_MAX_GRID_YZ}"
+        )
+    if config.split_kv and query.num_q_heads > _CUDA_MAX_GRID_YZ:
+        raise ValueError(
+            f"split_kv merge head grid {query.num_q_heads} exceeds CUDA grid.y limit {_CUDA_MAX_GRID_YZ}"
+        )
+    if query.max_batch * config.max_splits > _CUDA_MAX_GRID_YZ:
+        raise ValueError(
+            f"max_batch * max_splits ({query.max_batch * config.max_splits}) "
+            f"exceeds CUDA grid.z limit {_CUDA_MAX_GRID_YZ}"
+        )
     warps_per_head = config.q_tile_tokens // 16
     ncw = (query.group_size * warps_per_head) if config.grouped else warps_per_head
     if ncw > 12:
@@ -284,7 +334,7 @@ def _tuning_parameters(
 ) -> ParameterSpace:
     default = _default_config(query, device)
     base = _base_default_config(query)
-    can_split = query.window_left < 0 and _split_kv_mem_cap(query) >= 2
+    can_split = query.window_left < 0 and _split_kv_max_splits(query) >= 2
 
     default_q_tiles = frozenset(
         {
@@ -297,7 +347,7 @@ def _tuning_parameters(
         {
             default.grouped,
             base.grouped,
-            False,
+            *((False,) if query.num_q_heads <= _CUDA_MAX_GRID_YZ else ()),
             *((True,) if query.group_size <= 6 else ()),
         }
     )
@@ -305,6 +355,11 @@ def _tuning_parameters(
     default_q_in_smem = frozenset({default.q_in_smem, base.q_in_smem, False})
 
     def _is_legal(p) -> bool:
+        head_grid = query.num_kv_heads if p["grouped"] else query.num_q_heads
+        if head_grid > _CUDA_MAX_GRID_YZ:
+            return False
+        if p["split_kv"] and not can_split:
+            return False
         warps_per_head = int(p["q_tile_tokens"]) // 16
         ncw = (query.group_size * warps_per_head) if p["grouped"] else warps_per_head
         if ncw > 12:
@@ -350,11 +405,11 @@ def _materialize_config(
     q_in_smem = bool(choice["q_in_smem"])
     split_kv = bool(choice["split_kv"])
     if split_kv:
-        mem_cap = _split_kv_mem_cap(query)
+        split_cap = _split_kv_max_splits(query)
         splits = _default_split_count(
             query, q_tile_tokens=q_tile_tokens, grouped=grouped
         )
-        max_splits = splits if splits >= 2 else min(2, mem_cap)
+        max_splits = splits if splits >= 2 else min(2, split_cap)
     else:
         max_splits = 1
     min_stages = 16 if (query.window_left >= 0 or query.max_total_q >= 2048) else 4

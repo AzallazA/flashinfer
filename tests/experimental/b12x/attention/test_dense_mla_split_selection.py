@@ -592,3 +592,76 @@ def test_sm121_default_l2_splits_match_reference_under_graph_replay(
         )
         torch.testing.assert_close(lse, single_lse, rtol=1e-3, atol=1e-3)
         graph.reset()
+
+
+@pytest.mark.parametrize("mode", ("extend", "verify"))
+def test_sm121_l2_scratch_cap_counts_fp32_lse_and_alignment(mode: str) -> None:
+    from b12x.attention.dense_mla._scratch import Caps, _dense_mla_scratch_layout
+    from b12x.attention.dense_mla._tuning import (
+        DenseMlaQuery,
+        TUNING,
+        _SM121_L2_SCRATCH_CAP_BYTES,
+    )
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    gb10 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GB10",
+        compute_capability=(12, 1),
+        sm_count=48,
+    )
+
+    def _make_query(query_rows: int) -> DenseMlaQuery:
+        return DenseMlaQuery(
+            mode=mode,
+            q_dtype="bfloat16",
+            kv_dtype="bfloat16",
+            num_q_heads=128,
+            qk_head_dim=576,
+            v_head_dim=512,
+            page_size=64,
+            query_rows=query_rows,
+            max_batch=32,
+            cache_tokens=4096,
+            physical_record_width=576,
+            window_size=None,
+            use_cuda_graph=False,
+            max_page_table_width=64,
+            num_cache_pages=2048,
+            abi=FrozenMapping({"version": 1}),
+        )
+
+    def _partial_bytes(query_rows: int, num_splits: int) -> int:
+        caps = Caps(
+            device=torch.device("cpu"),
+            mode=mode,
+            q_dtype=torch.bfloat16,
+            kv_dtype=torch.bfloat16,
+            num_q_heads=128,
+            page_size=64,
+            max_total_q=query_rows,
+            max_batch=32,
+            max_cache_tokens=4096,
+            max_page_table_width=64,
+            num_cache_pages=2048,
+            physical_record_width=576,
+            head_dim=576,
+            v_head_dim=512,
+        )
+        return (
+            _dense_mla_scratch_layout(caps, num_splits=num_splits).nbytes
+            - _dense_mla_scratch_layout(caps, num_splits=1).nbytes
+        )
+
+    # At 2044 rows, 2 splits require 537,915,392 bytes with FP32 partial LSE (> 512 MiB cap).
+    assert _partial_bytes(2044, 2) == 537_915_392
+    q_over = _make_query(2044)
+    cfg_over = TUNING.default_config(q_over, gb10)
+    assert cfg_over.max_splits == 1
+    assert _partial_bytes(2044, cfg_over.max_splits) <= _SM121_L2_SCRATCH_CAP_BYTES
+
+    # At 2040 rows, 2 splits fit within the 512 MiB partial scratch cap.
+    q_fit = _make_query(2040)
+    cfg_fit = TUNING.default_config(q_fit, gb10)
+    assert cfg_fit.max_splits == 2
+    assert _partial_bytes(2040, cfg_fit.max_splits) <= _SM121_L2_SCRATCH_CAP_BYTES

@@ -224,6 +224,16 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
                 if is_sm121_device(_device) and fused.mxfp4_mq_q_tile in (8, 9, 10, 11)
                 else 3072
             )
+            from ._mxfp4_preparation import (
+                _multiquery_dense_spec,
+                _multiquery_hierarchical_spec,
+            )
+
+            mq_spec = (
+                _multiquery_hierarchical_spec(query, config, _device, sms=eff_sms)
+                if query.candidate_topk_blocks
+                else _multiquery_dense_spec(query, config, _device, sms=eff_sms)
+            )
             if (
                 config.fused_merge != FUSED_MERGE_AUTO
                 or query.max_q_rows < min_q_tile_rows
@@ -232,9 +242,10 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
                 or width <= 512
                 or replace(fused, mxfp4_mq_q_tile=0)
                 != default_fused_config(query, _device, ctas_per_row=fused.ctas_per_row)
+                or mq_spec is None
             ):
                 raise ValueError(
-                    "mxfp4_mq_q_tile override (8..14) requires wide prefill "
+                    "mxfp4_mq_q_tile override (8..14) requires eligible wide multiquery prefill "
                     f"(max_q_rows >= {min_q_tile_rows}, num_q_heads <= 32, canonical multiquery config)"
                 )
         if fused.mxfp4_small_output and (

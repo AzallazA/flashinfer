@@ -1071,6 +1071,36 @@ def test_sm121_multiwave_q_tile_autotuner_reachability_and_validation():
     ]
     assert all(cfg.mxfp4.mxfp4_mq_q_tile == 0 for cfg in huge_choices)
 
+    # Explicit mxfp4_mq_q_tile overrides are rejected when hierarchical dispatch
+    # exceeds the 67,108,864-element direct block-max cap and falls back to
+    # HierarchicalFusedMXFP4.
+    q_fallback_hier = make_query(2048, width=524288, hier=True)
+    c_fallback_hier = TUNING.default_config(q_fallback_hier, dev121)
+    assert (
+        _multiquery_hierarchical_spec(
+            q_fallback_hier, c_fallback_hier, SimpleNamespace(identity=dev121)
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="mxfp4_mq_q_tile override"):
+        TUNING.validate_config(
+            q_fallback_hier,
+            replace(
+                c_fallback_hier,
+                mxfp4=replace(c_fallback_hier.mxfp4, mxfp4_mq_q_tile=10),
+            ),
+            dev121,
+        )
+    with pytest.raises(ValueError, match="mxfp4_mq_q_tile override"):
+        TUNING.configure(
+            q_fallback_hier,
+            device=dev121,
+            override=replace(
+                c_fallback_hier,
+                mxfp4=replace(c_fallback_hier.mxfp4, mxfp4_mq_q_tile=10),
+            ),
+        )
+
 
 def test_sm121_fused_coop2_defaults_and_invariance():
     from types import SimpleNamespace
