@@ -235,6 +235,10 @@ class Bf16PrefillKernel:
         self.has_alpha = bool(has_alpha)
         self.slice_k_tiles = self.k_tiles // split_k
         self.n_tiles = (self.n + self.tile_n - 1) // self.tile_n
+        if self.n_tiles > 65535:
+            raise ValueError(
+                f"BF16 prefill n_tiles ({self.n_tiles}) exceeds CUDA grid.y limit 65535"
+            )
 
     def _get_tiled_mma(self) -> cute.TiledMma:
         return cute.make_tiled_mma(

@@ -503,6 +503,12 @@ class Bf16GemmKernel:
         self.has_alpha = bool(has_alpha)
         self.use_pdl = bool(use_pdl)
         self.tile_m, self.tile_n, self.tile_k = 32, 64, 64
+        n_tiles = (self.n + self.tile_n - 1) // self.tile_n
+        if n_tiles > 65535:
+            raise ValueError(
+                f"BF16 MMA GEMM n_tiles={n_tiles} (n={self.n}, tile_n={self.tile_n}) "
+                "exceeds CUDA grid.y limit 65535"
+            )
 
     @cute.jit
     def __call__(

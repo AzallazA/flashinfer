@@ -63,6 +63,15 @@ _PREFILL_ROUTER_TILES = (
 _PREFILL_VALID_TILES = tuple(
     dict.fromkeys((*_PREFILL_TK128_TILES, *_PREFILL_ROUTER_TILES))
 )
+_CUDA_MAX_GRID_Y = 65535
+_PREFILL_DEFAULT_TILE_N = 64
+
+
+def _prefill_tile_fits_grid_y(
+    out_features: int, prefill_tile: tuple[int, int, int, int, int] | None
+) -> bool:
+    tile_n = _PREFILL_DEFAULT_TILE_N if prefill_tile is None else int(prefill_tile[1])
+    return (out_features + tile_n - 1) // tile_n <= _CUDA_MAX_GRID_Y
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -114,7 +123,12 @@ def validate_query(query):
 
 
 def _mma_eligible(query):
-    return query.source_dtype == query.weight_dtype == "bfloat16"
+    return (
+        query.source_dtype == query.weight_dtype == "bfloat16"
+        and (query.out_features + _PREFILL_DEFAULT_TILE_N - 1)
+        // _PREFILL_DEFAULT_TILE_N
+        <= _CUDA_MAX_GRID_Y
+    )
 
 
 def _mma_preferred(query):
@@ -181,6 +195,10 @@ def _prefill_eligible(query):
         and query.weight_aligned
         and query.output_contiguous
         and query.output_aligned
+        and any(
+            _prefill_tile_fits_grid_y(query.out_features, tile)
+            for tile in (None, *_PREFILL_VALID_TILES)
+        )
     )
 
 
@@ -272,11 +290,14 @@ def _sm121_dense_prefill_default(
                 (64, 64, 128, 4, 2) if query.max_rows <= 128 else (128, 64, 128, 4, 2)
             )
         )
-        return GemvConfig(backend="prefill", prefill_tile=opt_tile)
+        if _prefill_tile_fits_grid_y(query.out_features, opt_tile):
+            return GemvConfig(backend="prefill", prefill_tile=opt_tile)
+        return None
     if (
         (8 << 20) <= weight_bytes < (32 << 20)
         and 1024 <= query.out_features <= 8192
         and 17 <= query.max_rows <= 192
+        and _prefill_tile_fits_grid_y(query.out_features, None)
     ):
         return GemvConfig(backend="prefill", prefill_tile=None)
     return None
@@ -333,6 +354,7 @@ def _wide_lm_head_excludes_torch(query, sm_count: int | None) -> bool:
         sm_count is not None
         and sm_count >= 128
         and _prefill_eligible(query)
+        and _prefill_tile_fits_grid_y(query.out_features, None)
         and query.out_features >= 32768
         and 17 <= query.max_rows <= 64
         and query.in_features >= 1024
@@ -635,6 +657,10 @@ def validate_config(query, config, device):
             or query.in_features % config.prefill_tile[2] != 0
         ):
             raise ValueError("invalid prefill_tile for BF16 prefill projection")
+        if not _prefill_tile_fits_grid_y(query.out_features, config.prefill_tile):
+            raise ValueError(
+                f"BF16 prefill n_tiles exceeds CUDA grid.y limit {_CUDA_MAX_GRID_Y}"
+            )
         return
     raise ValueError(
         f"projection backend {config.backend!r} is ineligible for this query"
@@ -651,7 +677,24 @@ def _parameters(query, device):
     if _tc_eligible(query):
         backends.append("tc")
         tc_splits = _tc_split_k_candidates(query, device)
-    if _prefill_eligible(query):
+    sm_count = _device_sm_count(device)
+    sm121 = _device_compute_capability(device) == (12, 1)
+    prefill_large = (
+        query.max_rows >= 17
+        and query.out_features >= (1024 if sm121 else 8192)
+        and query.in_features >= 1024
+    )
+    candidate_prefill_tiles = (
+        (None, *_PREFILL_TK128_TILES)
+        if (prefill_large and query.in_features % 128 == 0)
+        else (None,)
+    )
+    prefill_tiles = tuple(
+        tile
+        for tile in candidate_prefill_tiles
+        if _prefill_tile_fits_grid_y(query.out_features, tile)
+    )
+    if _prefill_eligible(query) and prefill_tiles:
         backends.append("prefill")
     if _torch_eligible(query):
         backends.append("torch")
@@ -672,8 +715,6 @@ def _parameters(query, device):
             and choice["split_k"] == 1
         )
 
-    sm_count = _device_sm_count(device)
-    sm121 = _device_compute_capability(device) == (12, 1)
     n_blocks = (query.out_features + 15) // 16
     weight_bytes = _weight_bytes(query)
     min_dram_ctas = (
@@ -714,23 +755,12 @@ def _parameters(query, device):
         and any(sk > 1 for sk in tc_splits)
     )
     sm121_wide_tc_split2 = _sm121_medium_m_wide_tc_split2(query, sm121)
-    prefill_large = (
-        query.max_rows >= 17
-        and query.out_features >= (1024 if sm121 else 8192)
-        and query.in_features >= 1024
-    )
-    prefill_tiles = (
-        (None, *_PREFILL_TK128_TILES)
-        if (prefill_large and query.in_features % 128 == 0)
-        else (None,)
-    )
-
     return ParameterSpace.create(
         TUNING.knobs,
         values={
             "backend": tuple(backends),
             "split_k": split_values,
-            "prefill_tile": prefill_tiles,
+            "prefill_tile": prefill_tiles or (None,),
         },
         predicates=(eligible,),
         efficiency_predicates=(

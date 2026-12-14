@@ -572,3 +572,94 @@ def test_sm121_bf16_tuning_default_cuda_graph_parity(
                 )
         finally:
             graph.reset()
+
+
+def test_bf16_prefill_enforces_cuda_grid_y_limit() -> None:
+    from b12x.gemm.bf16_gemv._kernel import Bf16GemmKernel
+    from b12x.gemm.bf16_gemv._prefill import Bf16PrefillKernel
+
+    # At N = 65535 * 64 = 4,194,240, tile_n=64 prefill still fits CUDA grid.y <= 65535.
+    q_fit = _q(
+        max_rows=17,
+        out_features=65535 * 64,
+        in_features=1024,
+        effort="default",
+    )
+    cfg_fit = _assert_contract_invariants(q_fit, SM121)
+    assert cfg_fit == GemvConfig(backend="prefill", prefill_tile=(48, 64, 128, 3, 2))
+
+    # At N = 65536 * 64 = 4,194,304, tile_n=64 requires n_tiles=65536 > 65535,
+    # so default selection falls back to torch and candidate spaces omit illegal tiles.
+    for dev in (SM121, SM120, SM103, None):
+        q_over = _q(
+            max_rows=17,
+            out_features=65536 * 64,
+            in_features=1024,
+            effort="default",
+        )
+        cfg = _assert_contract_invariants(q_over, dev)
+        assert cfg == GemvConfig(backend="torch")
+        for effort in ("off", "default", "audit"):
+            q_eff = replace(q_over, autotune_effort=effort)
+            choices = [c for _, c in TUNING.choices(q_eff, dev)]
+            assert cfg in choices
+            for c in choices:
+                TUNING.validate_config(q_eff, c, dev)
+                assert c.backend not in ("prefill", "mma")
+
+    q_over_off = _q(
+        max_rows=17,
+        out_features=65536 * 64,
+        in_features=1024,
+        effort="off",
+    )
+    with pytest.raises(ValueError, match="grid.y limit"):
+        TUNING.validate_config(
+            q_over_off,
+            GemvConfig(backend="prefill", prefill_tile=(48, 64, 128, 3, 2)),
+            SM121,
+        )
+    with pytest.raises(ValueError, match="grid.y limit"):
+        TUNING.validate_config(
+            q_over_off,
+            GemvConfig(backend="prefill", prefill_tile=None),
+            SM121,
+        )
+    # Explicit tile_n=128 router tile fits 4,194,304 (n_tiles=32768 <= 65535),
+    # while N = 65536 * 128 = 8,388,608 exceeds even tile_n=128.
+    TUNING.validate_config(
+        q_over_off,
+        GemvConfig(backend="prefill", prefill_tile=(64, 128, 64, 4, 2)),
+        SM121,
+    )
+    q_over_128 = _q(
+        max_rows=17,
+        out_features=65536 * 128,
+        in_features=1024,
+        effort="off",
+    )
+    with pytest.raises(ValueError, match="ineligible"):
+        TUNING.validate_config(
+            q_over_128,
+            GemvConfig(backend="prefill", prefill_tile=(64, 128, 64, 4, 2)),
+            SM121,
+        )
+
+    # mma backend also rejects N = 65536 * 64 while allowing N = 65535 * 64.
+    TUNING.validate_config(q_fit, GemvConfig(backend="mma"), SM121)
+    with pytest.raises(ValueError, match="ineligible"):
+        TUNING.validate_config(q_over_off, GemvConfig(backend="mma"), SM121)
+
+    # Kernel constructors also enforce grid.y <= 65535 directly.
+    with pytest.raises(ValueError, match="grid.y limit"):
+        Bf16PrefillKernel(
+            n=65536 * 64,
+            k=1024,
+            tile_m=48,
+            tile_n=64,
+            tile_k=128,
+            m_warps=3,
+            n_warps=2,
+        )
+    with pytest.raises(ValueError, match="grid.y limit"):
+        Bf16GemmKernel(n=65536 * 64, k=1024, has_bias=False)
