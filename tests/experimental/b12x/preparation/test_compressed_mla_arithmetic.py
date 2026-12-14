@@ -120,10 +120,8 @@ def test_auto_retains_default_candidates_and_query_cache_identity(heads, mode):
         for plan in (implicit, explicit)
     ]
     assert defaults[0] == defaults[1]
-    assert defaults[0].v41_compute_mode == "fp8"
-    assert defaults[0].v41_heads_per_block == (
-        8 if mode == "decode" and heads % 16 else 16
-    )
+    assert defaults[0].v41_compute_mode == "bf16"
+    assert defaults[0].v41_heads_per_block == 16
     configs = [
         config for _, config in TUNING.eligible_plan(implicit.query, DEVICE).candidates
     ]
@@ -139,12 +137,11 @@ def test_auto_retains_default_candidates_and_query_cache_identity(heads, mode):
 
 @pytest.mark.parametrize("mode", ["decode", "extend", "verify", "draft_extend"])
 def test_bf16_rejects_direct_or_cached_fp8_configuration(mode):
-    auto = declaration(mode=mode)
     constrained = declaration(mode=mode, arithmetic="bf16")
-    fp8 = auto.contract.configure(auto.query, device=DEVICE).default
-    assignment = FrozenMapping(asdict(fp8))
     contract = constrained.contract
     configuration = contract.configure(constrained.query, device=DEVICE)
+    fp8 = replace(configuration.default, v41_compute_mode="fp8")
+    assignment = FrozenMapping(asdict(fp8))
     with pytest.raises(ValueError, match="arithmetic constraint"):
         contract.configure(constrained.query, device=DEVICE, override=fp8)
     with pytest.raises(ValueError, match="arithmetic constraint"):
@@ -161,9 +158,10 @@ def test_bf16_rejects_direct_or_cached_fp8_configuration(mode):
 def test_compile_payload_rejects_fp8_before_lowering(monkeypatch):
     from b12x.attention.compressed_sparse_mla import _preparation
 
-    auto = declaration()
     constrained = declaration(arithmetic="bf16")
-    fp8 = auto.contract.configure(auto.query, device=DEVICE).default
+    fp8 = replace(
+        TUNING.default_config(constrained.query, DEVICE), v41_compute_mode="fp8"
+    )
     monkeypatch.setattr(
         _preparation,
         "_lower_launch",
@@ -199,43 +197,49 @@ def test_bf16_constraint_requires_mixed_v41_cache_format():
         )
 
 
-def test_sm121_v41_auto_defaults_to_bf16_and_preserves_sm120_and_v4():
+def test_sm12x_v41_auto_defaults_to_bf16_and_preserves_other_targets_and_v4():
     gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
-    rtx_5080 = DeviceIdentity("nvidia", (12, 0), 84, "NVIDIA GeForce RTX 5080")
+    b300 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
+    b200 = DeviceIdentity("nvidia", (10, 0), 148, "NVIDIA B200")
+    ada = DeviceIdentity("nvidia", (8, 9), 128, "NVIDIA RTX 4090")
 
     for mode in ("decode", "extend", "verify", "draft_extend"):
         for heads in (8, 16, 24, 32, 64, 128):
             plan = declaration(heads=heads, mode=mode, arithmetic="auto")
             q = plan.query
-            cfg_gb10 = TUNING.default_config(q, gb10)
-            assert cfg_gb10.v41_compute_mode == "bf16"
-            assert cfg_gb10.v41_heads_per_block == 16
-            TUNING.validate_config(q, cfg_gb10, gb10)
-            off_set = {
-                c for _, c in TUNING.choices(replace(q, autotune_effort="off"), gb10)
-            }
-            def_set = {c for _, c in TUNING.choices(q, gb10)}
-            audit_set = {
-                c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), gb10)
-            }
-            assert off_set == {cfg_gb10}
-            assert cfg_gb10 in def_set
-            assert def_set <= audit_set
+            for sm12x_dev in (DEVICE, gb10):
+                cfg = TUNING.default_config(q, sm12x_dev)
+                assert cfg.v41_compute_mode == "bf16"
+                assert cfg.v41_heads_per_block == 16
+                TUNING.validate_config(q, cfg, sm12x_dev)
+                off_set, def_set, audit_set = (
+                    {
+                        c
+                        for _, c in TUNING.choices(
+                            replace(q, autotune_effort=e), sm12x_dev
+                        )
+                    }
+                    for e in ("off", q.autotune_effort, "audit")
+                )
+                assert off_set == {cfg}
+                assert cfg in def_set
+                assert def_set <= audit_set
 
-            for other in (DEVICE, rtx_5080, None):
+            for other in (b300, b200, ada, None):
                 cfg_other = TUNING.default_config(q, other)
                 assert cfg_other.v41_compute_mode == "fp8"
                 assert cfg_other.v41_heads_per_block == (
                     8 if mode == "decode" and heads % 16 else 16
                 )
 
-    # deepseek_v4 must retain v41_compute_mode="fp8" on SM121.
+    # deepseek_v4 must retain v41_compute_mode="fp8" on both SM120 and SM121.
     v4_query = replace(
         declaration(heads=64, mode="decode", arithmetic="auto").query,
         cache_format="deepseek_v4",
         kv_dtype="float8_e4m3fn",
     )
-    cfg_v4 = TUNING.default_config(v4_query, gb10)
-    assert cfg_v4.v41_compute_mode == "fp8"
-    assert cfg_v4.v41_heads_per_block == 16
-    TUNING.validate_config(v4_query, cfg_v4, gb10)
+    for sm12x_dev in (DEVICE, gb10):
+        cfg_v4 = TUNING.default_config(v4_query, sm12x_dev)
+        assert cfg_v4.v41_compute_mode == "fp8"
+        assert cfg_v4.v41_heads_per_block == 16
+        TUNING.validate_config(v4_query, cfg_v4, sm12x_dev)

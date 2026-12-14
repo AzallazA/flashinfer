@@ -537,8 +537,8 @@ def test_v41_precision_candidates_match_native_head_group_contract(heads, mode):
         (config.v41_compute_mode, config.v41_heads_per_block) for config in configs
     } == expected
     default = TUNING.configure(plan.query, device=DEVICE).default
-    assert default in configs and default.v41_compute_mode == "fp8"
-    assert default.v41_heads_per_block == (8 if mode == "decode" and heads % 16 else 16)
+    assert default in configs and default.v41_compute_mode == "bf16"
+    assert default.v41_heads_per_block == 16
     for config in configs:
         assert (
             TUNING.configure(plan.query, device=DEVICE, override=config).default
@@ -552,7 +552,9 @@ def test_v41_precision_candidates_match_native_head_group_contract(heads, mode):
             TUNING.configure(
                 plan.query,
                 device=DEVICE,
-                override=replace(default, v41_heads_per_block=16),
+                override=replace(
+                    default, v41_compute_mode="fp8", v41_heads_per_block=16
+                ),
             )
 
 

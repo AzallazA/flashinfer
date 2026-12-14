@@ -222,11 +222,13 @@ def _default_config(
 ) -> SparseMlaConfig:
     single_pass = _single_pass(query, device)
     split = None if single_pass else _split_config(query, 256)
-    # On SM121 (GB10), DeepSeek V4.1 BF16 avoids both the decode map_indexed_pages
+    # On SM120/SM121 (SM12x), DeepSeek V4.1 BF16 avoids decode map_indexed_pages
     # launch/scratch overhead and single-pass fp8_internal serial IO/rescaling.
-    is_sm121 = device is not None and device.compute_capability == (12, 1)
+    capability = getattr(device, "compute_capability", None)
+    is_sm121 = capability == (12, 1)
+    is_sm12x = capability in ((12, 0), (12, 1))
     compute_mode = (
-        ("bf16" if is_sm121 and query.cache_format == "deepseek_v41" else "fp8")
+        ("bf16" if is_sm12x and query.cache_format == "deepseek_v41" else "fp8")
         if query.compute_mode == "auto"
         else query.compute_mode
     )
