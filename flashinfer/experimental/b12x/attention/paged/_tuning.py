@@ -17,6 +17,8 @@ from b12x.preparation.tuning import (
     TuningContract,
 )
 
+from ._controls import DECODE_GRAPH_CHUNK_POLICY_CONTROLS
+
 
 def _compress_lut(values: tuple[int, ...]) -> tuple[tuple[int, int], ...]:
     runs: list[tuple[int, int]] = []
@@ -224,9 +226,68 @@ class GqaConfig:
         )
 
 
+_SM121_DIRECT_DECODE_HEAD_DIMS = frozenset(((128, 128), (192, 128), (256, 256)))
+_SM121_DIRECT_DECODE_MAX_TOKENS = {
+    "bfloat16": 512,
+    "float8_e4m3fn": 256,
+}
+
+
+def _sm121_prefers_direct_short_span_decode(
+    query: GqaQuery,
+    device: DeviceIdentity | None,
+) -> bool:
+    """Return whether SM121 decode avoids split-KV merge overhead on short spans.
+
+    On SM121 (48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), bounded short-span decode
+    with at least two KV heads finishes faster in one direct pass than
+    splitting across multiple chunks and launching a merge kernel.
+    """
+    if device is None or device.compute_capability != (12, 1):
+        return False
+    if (
+        query.mode != "decode"
+        or query.q_dtype != "bfloat16"
+        or query.kv_dtype not in _SM121_DIRECT_DECODE_MAX_TOKENS
+        or query.page_size not in (64, 128)
+        or (query.head_dim_qk, query.head_dim_vo) not in _SM121_DIRECT_DECODE_HEAD_DIMS
+        or query.kv_heads < 2
+        or query.requested_graph_ctas_per_sm is not None
+        or query.force_split_kv is not None
+        or query.abi.get("q2k_indices") is not None
+    ):
+        return False
+    if any(
+        raw is not None and str(raw).strip() != ""
+        for name in DECODE_GRAPH_CHUNK_POLICY_CONTROLS
+        for raw in (query.controls.get(name),)
+    ):
+        return False
+    # Preserve the specialized Laguna GQA6 FP8 page-128 analytic split-KV
+    # decode path, which skips the metadata updater and outperforms direct
+    # decode on 1-live partial batches.
+    if (
+        query.kv_dtype == "float8_e4m3fn"
+        and query.q_heads == 24
+        and query.kv_heads == 4
+        and query.head_dim_qk == 128
+        and query.head_dim_vo == 128
+        and query.page_size == 128
+        and query.window_left < 0
+        and query.batch_size <= 8
+    ):
+        return False
+    effective_tokens = (
+        min(query.cache_tokens, query.window_left + 1)
+        if query.window_left >= 0
+        else query.cache_tokens
+    )
+    return 0 < effective_tokens <= _SM121_DIRECT_DECODE_MAX_TOKENS[query.kv_dtype]
+
+
 def _heuristic(
     query: GqaQuery,
-    _device: DeviceIdentity | None,
+    device: DeviceIdentity | None,
     *,
     apply_chunk_efficiency_policy: bool = True,
 ) -> GqaConfig:
@@ -234,6 +295,14 @@ def _heuristic(
 
     from .planner import _plan_decode_graph_capacity_heuristic
     from ._controls import paged_controls
+
+    graph_ctas_per_sm = query.requested_graph_ctas_per_sm
+    force_split_kv = query.force_split_kv
+    if apply_chunk_efficiency_policy and _sm121_prefers_direct_short_span_decode(
+        query, device
+    ):
+        graph_ctas_per_sm = 1
+        force_split_kv = False
 
     with paged_controls(query.controls):
         capacity = _plan_decode_graph_capacity_heuristic(
@@ -253,10 +322,10 @@ def _heuristic(
             if query.selected_verify
             else (query.cache_tokens + query.page_size - 1) // query.page_size,
             window_left=query.window_left,
-            graph_ctas_per_sm=query.requested_graph_ctas_per_sm,
+            graph_ctas_per_sm=graph_ctas_per_sm,
             max_work_items=query.requested_max_work_items,
             max_partial_rows=query.requested_max_partial_rows,
-            force_split_kv=query.force_split_kv,
+            force_split_kv=force_split_kv,
             apply_chunk_efficiency_policy=apply_chunk_efficiency_policy,
         )
     config = GqaConfig.from_capacity(capacity)

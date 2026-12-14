@@ -20,7 +20,7 @@ import os
 import sys
 from dataclasses import dataclass
 from typing import Literal
-from ._controls import paged_control
+from ._controls import DECODE_GRAPH_CHUNK_POLICY_CONTROLS, paged_control
 
 import torch
 
@@ -183,10 +183,11 @@ def _decode_graph_chunk_pages_env(name: str) -> int | None:
 
 
 def _apply_decode_graph_chunk_pages_debug_policy(chunk_pages: int) -> int:
-    forced = _decode_graph_chunk_pages_env("B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES")
+    forced_name, minimum_name = DECODE_GRAPH_CHUNK_POLICY_CONTROLS
+    forced = _decode_graph_chunk_pages_env(forced_name)
     if forced is not None:
         return forced
-    minimum = _decode_graph_chunk_pages_env("B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES")
+    minimum = _decode_graph_chunk_pages_env(minimum_name)
     if minimum is not None:
         return max(int(chunk_pages), minimum)
     return int(chunk_pages)

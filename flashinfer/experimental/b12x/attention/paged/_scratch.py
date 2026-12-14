@@ -1818,7 +1818,6 @@ def _materialize_paged_attention_scratch(
         and not caps.msa_block_sparse
         and plan is not None
         and plan.enable_cuda_graph
-        and plan.split_kv
         and not plan.msa_block_sparse
         and plan_metadata_cache is not None
         and decode_graph_chunk_pages_lut is not None
@@ -1950,7 +1949,6 @@ class B12XPagedAttentionScratchPlan:
             and not self.caps.msa_block_sparse
             and self._plan is not None
             and self._plan.enable_cuda_graph
-            and self._plan.split_kv
             and not self._plan.msa_block_sparse
             and self._decode_graph_chunk_pages_lut is not None
         )
@@ -2511,10 +2509,10 @@ class B12XPagedAttentionScratchPlan:
             and torch.cuda.is_current_stream_capturing()
         ):
             # Every prepared decode capture embeds Plan-owned addresses.  Dense
-            # split binds them directly; MSA and no-split graphs capture D2D
-            # copies whose sources are the same Plan cache.  Fail closed against
-            # replacing either kind of address after capture.  Multiple captures
-            # may reuse the state, but replaying them concurrently is unsupported.
+            # decode binds them directly; MSA graphs capture D2D copies whose
+            # sources are the same Plan cache.  Fail closed against replacing
+            # either kind of address after capture.  Multiple captures may reuse
+            # the state, but replaying them concurrently is unsupported.
             self._mark_decode_graph_replay_state_captured(
                 scratch_views._plan_metadata_cache
             )
