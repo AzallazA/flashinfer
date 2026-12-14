@@ -62,9 +62,12 @@ from b12x._lib.dense_gemm.config import (
     logger,
 )
 from b12x._lib.dense_gemm.policy import (
+    _infer_explicit_tile_swap_ab,
     _select_default_dense_gemm_plan,
     _select_fp4_tile_k,
     _select_mxfp8_tile_k,
+    _select_swapped_output_storage,
+    _supports_dense_swap_ab,
     _validate_mxfp8_bk64_plan,
 )
 from b12x._lib.dense_gemm.reductions import (
@@ -220,7 +223,7 @@ def dense_gemm_fused_quant_a(
         rhs_values_tiled is not None,
         a_inner_span,
         kernel_c_l,
-        (expected_m if expected_m is not None else m) == 1,
+        policy.use_m1_non_tma,
     )
     compiled(
         source,
@@ -607,6 +610,14 @@ def dense_gemm(
     c_cutlass_dtype = get_cutlass_dtype(c_dtype)
     c_row_stride_bytes = n * c_cutlass_dtype.width // 8
     output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
+    supports_swap_ab = _supports_dense_swap_ab(
+        l=l,
+        ab_dtype=ab_dtype,
+        sf_vec_size=sf_vec_size,
+        is_mxfp8=is_mxfp8,
+        block_fp8=block_fp8,
+        k=k,
+    )
     use_default_mma_tiler = mma_tiler_mn is None
     use_default_output_storage = mma_tiler_mn is None and swap_ab is None
     if mma_tiler_mn is None or load_path is None or swap_ab is None:
@@ -621,10 +632,13 @@ def dense_gemm(
             plain_fp8=plain_fp8,
             allow_fp4_swap=ab_dtype != "float4_e2m1fn" or sf_vec_size == 16,
             expected_m=expected_m,
-            select_swapped_output_storage=(
-                use_default_output_storage
-                and l == 1
-                and (n < 64 or output_requires_swapped_store)
+            select_swapped_output_storage=_select_swapped_output_storage(
+                use_default_output_storage=use_default_output_storage,
+                supports_swap_ab=supports_swap_ab,
+                output_requires_swapped_store=output_requires_swapped_store,
+                is_mxfp8=is_mxfp8,
+                block_fp8=block_fp8,
+                n=n,
             ),
             batch=l,
         )
@@ -636,7 +650,11 @@ def dense_gemm(
             if use_default_mma_tiler:
                 swap_ab = default_plan.swap_ab
             else:
-                swap_ab = default_plan.swap_ab if mma_tiler_mn[1] < 64 else False
+                swap_ab = _infer_explicit_tile_swap_ab(
+                    mma_tiler_mn,
+                    supports_swap_ab=supports_swap_ab,
+                    output_requires_swapped_store=output_requires_swapped_store,
+                )
     assert load_path is not None
     assert swap_ab is not None
     if ab_dtype == "float4_e2m1fn" and _tile_k_override is None:
@@ -675,6 +693,10 @@ def dense_gemm(
         # an explicitly forced incompatible BK64 still fails validation below.
         tile_k = 128
     if is_mxfp8 and swap_ab:
+        if _tile_k_override is not None and _tile_k_override != 128:
+            raise ValueError(
+                f"swapped MXFP8 dense_gemm requires tile_k=128, got {_tile_k_override}"
+            )
         # BK64 packed-scale staging requires the weight operand to remain in
         # the unswapped 128-row slot. Swapped storage therefore uses BK128.
         tile_k = 128
@@ -851,7 +873,7 @@ def dense_gemm(
                 and allow_bf16_atomic_reduction
             ),
             large_m_unroll=policy.large_m_unroll,
-            preserve_raster=policy.preserve_raster,
+            preserve_raster=policy.preserve_raster and _split_k_slices_override == 1,
         )
     if _large_m_unroll_override is not None:
         if not is_mxfp8 or is_mxfp6:
@@ -865,7 +887,7 @@ def dense_gemm(
             split_k_slices=policy.split_k_slices,
             split_k_atomic_bf16=policy.split_k_atomic_bf16,
             large_m_unroll=_large_m_unroll_override,
-            preserve_raster=policy.preserve_raster,
+            preserve_raster=policy.preserve_raster and _large_m_unroll_override,
         )
     if _preserve_raster_override is not None:
         if not is_mxfp8 or is_mxfp6 or block_fp8 or plain_fp8:

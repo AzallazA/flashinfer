@@ -411,33 +411,41 @@ def _dense_gemm_policy_for(
     allow_bf16_atomic_reduction: bool = True,
 ) -> _DenseGemmPolicy:
     raw_m = m
-    # A declared row bound owns scheduling as well as tile and unroll tuning.
-    if expected_m is not None:
-        m = expected_m
+    # Correctness-sensitive scheduling and epilogue bounds must cover at least
+    # the physical row capacity `raw_m` (and `expected_m` when larger so all
+    # live_m <= expected_m share one scheduling regime). Performance heuristics
+    # follow `plan_m`.
+    sched_m = max(raw_m, expected_m) if expected_m is not None else raw_m
+    plan_m = expected_m if expected_m is not None else raw_m
     max_active_clusters = _max_active_clusters_for(cluster_shape_mn, sm_count)
     tile_m, tile_n = mma_tiler_mn
-    one_work_tile_per_cta = ((m + tile_m - 1) // tile_m) * (
+    one_work_tile_per_cta = ((sched_m + tile_m - 1) // tile_m) * (
         (n + tile_n - 1) // tile_n
     ) * l <= max_active_clusters
     single_work_tile_per_cta = (
-        one_work_tile_per_cta and m < 16 and m <= tile_m and l == 1
+        one_work_tile_per_cta and sched_m < 16 and sched_m <= tile_m and l == 1
     )
     direct_one_m_tile_scheduler = (
-        one_work_tile_per_cta and m == 1 and m <= tile_m and l == 1
+        one_work_tile_per_cta and sched_m == 1 and sched_m <= tile_m and l == 1
     )
-    use_m1_non_tma = ab_dtype == cutlass.Float8E4M3FN and m == 1
+    use_m1_non_tma = ab_dtype == cutlass.Float8E4M3FN and sched_m == 1
+    plan_one_work_tile_per_cta = ((plan_m + tile_m - 1) // tile_m) * (
+        (n + tile_n - 1) // tile_n
+    ) * l <= max_active_clusters
     split_k_candidate = (
-        single_work_tile_per_cta
+        plan_one_work_tile_per_cta
+        and plan_m < 16
+        and plan_m <= tile_m
         and ab_dtype == cutlass.Float8E4M3FN
         and c_dtype == cutlass.BFloat16
-        and m <= 8
+        and plan_m <= 8
         and n >= 4096
         and k >= 4096
         and k % 256 == 0
         and l == 1
     )
     split_k_slices = 1
-    block_fp8_slices = _select_block_fp8_decode_slices(m, n, k, sm_count)
+    block_fp8_slices = _select_block_fp8_decode_slices(plan_m, n, k, sm_count)
     planned_block_fp8_split = (
         generalize_block_fp8_split_k
         and mma_tiler_mn == (32, 64)
@@ -446,7 +454,7 @@ def _dense_gemm_policy_for(
     low_sm_four_way_split = (
         generalize_mxfp8_split_k
         and _use_low_sm_dense_tactics(sm_count)
-        and m <= 6
+        and plan_m <= 6
         and n >= 64 * sm_count
         and 4096 <= k <= 6144
         and k % (4 * 128) == 0
@@ -468,10 +476,10 @@ def _dense_gemm_policy_for(
         elif generalize_mxfp8_split_k:
             if not _use_low_sm_dense_tactics(sm_count):
                 work_tiles = (
-                    ((m + tile_m - 1) // tile_m) * ((n + tile_n - 1) // tile_n) * l
+                    ((plan_m + tile_m - 1) // tile_m) * ((n + tile_n - 1) // tile_n) * l
                 )
                 four_way_fits = (
-                    (m == 8 or k >= 5120)
+                    (plan_m == 8 or k >= 5120)
                     and k % (4 * 128) == 0
                     and work_tiles * 6 >= max_active_clusters
                     and work_tiles * 4 <= max_active_clusters
@@ -485,7 +493,7 @@ def _dense_gemm_policy_for(
             # slice sweep. Preserve their established policy until they are.
             split_k_slices = (
                 4
-                if m == 8 and (n, k) == (4096, 4096) and mma_tiler_mn == (16, 128)
+                if plan_m == 8 and (n, k) == (4096, 4096) and mma_tiler_mn == (16, 128)
                 else 2
             )
     if not _B12X_DENSE_SPLITK_TURBO and allow_bf16_atomic_reduction:

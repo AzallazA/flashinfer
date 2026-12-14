@@ -444,6 +444,47 @@ def _select_fp4_tile_k(
     return 128
 
 
+def _supports_dense_swap_ab(
+    *,
+    l: int,
+    ab_dtype: str,
+    sf_vec_size: int,
+    is_mxfp8: bool,
+    block_fp8: bool,
+    k: int,
+) -> bool:
+    return l == 1 and (
+        (ab_dtype == "float4_e2m1fn" and sf_vec_size == 16)
+        or (is_mxfp8 and not block_fp8 and k % 128 == 0)
+    )
+
+
+def _select_swapped_output_storage(
+    *,
+    use_default_output_storage: bool,
+    supports_swap_ab: bool,
+    output_requires_swapped_store: bool,
+    is_mxfp8: bool,
+    block_fp8: bool,
+    n: int,
+) -> bool:
+    return (
+        use_default_output_storage
+        and supports_swap_ab
+        and (output_requires_swapped_store or (is_mxfp8 and not block_fp8 and n < 64))
+    )
+
+
+def _infer_explicit_tile_swap_ab(
+    mma_tiler_mn: Tuple[int, int],
+    *,
+    supports_swap_ab: bool,
+    output_requires_swapped_store: bool,
+) -> bool:
+    tile_requires_swap_ab = mma_tiler_mn[0] >= 64 and mma_tiler_mn[1] < 64
+    return supports_swap_ab and (tile_requires_swap_ab or output_requires_swapped_store)
+
+
 def _validate_mxfp8_bk64_plan(
     tile_k: int,
     mma_tiler_mn: Tuple[int, int],
@@ -629,7 +670,19 @@ def _select_default_dense_gemm_plan(
         load_path="tma",
         swap_ab=(not is_mxfp8 and not is_mxfp6 and tile[1] < 64),
     )
-    if not (is_mxfp8 and select_swapped_output_storage):
+    if (
+        not is_mxfp8
+        and not is_mxfp6
+        and allow_fp4_swap
+        and select_swapped_output_storage
+    ):
+        if plan.swap_ab:
+            return plan
+        swapped_tile = (128, 64) if tile == (64, 128) else tile
+        return _DenseGemmPlan(swapped_tile, plan.load_path, True)
+    if not (
+        is_mxfp8 and not block_fp8 and k % 128 == 0 and select_swapped_output_storage
+    ):
         return plan
 
     # Swapping operands reverses the logical MMA tile axes. Transpose the

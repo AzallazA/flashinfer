@@ -2476,7 +2476,7 @@ def dense_gemm_fused_quant_a_grouped(
         int(head_dim),
         int(nope_dim),
         int(rope_dim),
-        (expected_m if expected_m is not None else m) == 1,
+        policy.use_m1_non_tma,
         positions_dtype,
         cos_sin_dtype,
     )

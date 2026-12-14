@@ -350,3 +350,128 @@ def test_sm121_fp4_default_matches_prior_config_under_frozen_graph(
     assert torch.isfinite(out_default).all()
     assert torch.isfinite(out_prior).all()
     torch.testing.assert_close(out_default, out_prior, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("device", "m", "n", "k", "want_tile"),
+    [
+        (GB10, 32, 5121, 5120, (128, 64)),
+        (GB10, 64, 5121, 5120, (128, 64)),
+        (GB10, 128, 5121, 5120, (128, 128)),
+        (SM120, 32, 5121, 5120, (128, 64)),
+        (SM120, 64, 5121, 5120, (64, 64)),
+        (SM120, 128, 5121, 5120, (64, 64)),
+        (DeviceIdentity("nvidia", (10, 3), 148, "SM103"), 64, 5121, 5120, (64, 64)),
+        (DeviceIdentity("nvidia", (10, 3), 148, "SM103"), 128, 5121, 5120, (64, 64)),
+    ],
+)
+def test_nvfp4_unaligned_output_selects_swapped_storage(
+    device: DeviceIdentity,
+    m: int,
+    n: int,
+    k: int,
+    want_tile: tuple[int, int],
+) -> None:
+    query = _fp4_query(m, n, k)
+    cfg = _assert_tuning_contract(query, device)
+    assert cfg.swap_ab is True
+    assert (cfg.tile_m, cfg.tile_n) == want_tile
+
+
+@pytest.mark.parametrize("device", (GB10, SM120))
+@pytest.mark.parametrize(
+    ("m", "n", "overrides", "want_swap"),
+    [
+        (64, 5120, {"mma_tiler_mn": (64, 32)}, True),
+        (64, 5120, {"mma_tiler_mn": (64, 16)}, True),
+        (64, 5120, {"mma_tiler_mn": (128, 32)}, True),
+        (64, 5121, {"mma_tiler_mn": (64, 64)}, True),
+        (
+            16,
+            5120,
+            {"mma_tiler_mn": (16, 32), "load_path": "tma", "_tile_k_override": 1024},
+            False,
+        ),
+    ],
+)
+def test_nvfp4_explicit_tile_override_infers_required_swap_ab(
+    device: DeviceIdentity,
+    m: int,
+    n: int,
+    overrides: dict,
+    want_swap: bool,
+) -> None:
+    query = _fp4_query(m, n, 5120, overrides=overrides)
+    cfg = _assert_tuning_contract(query, device)
+    assert (cfg.tile_m, cfg.tile_n) == overrides["mma_tiler_mn"]
+    assert cfg.swap_ab is want_swap
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "overrides", "want_tile_sm121"),
+    [
+        (64, 5121, 5120, {}, (128, 64)),
+        (64, 5120, 5120, {"mma_tiler_mn": (64, 32)}, (64, 32)),
+    ],
+)
+def test_sm121_nvfp4_swapped_contract_cuda_graph_parity(
+    m: int,
+    n: int,
+    k: int,
+    overrides: dict,
+    want_tile_sm121: tuple[int, int],
+) -> None:
+    from .test_gemm_stack import _make_quantized_operand, nvfp4_gemm_reference
+
+    device = require_b12x()
+    torch.manual_seed(32300 + n)
+    lhs, lhs_s = _make_quantized_operand((1, m, k), dtype=torch.bfloat16)
+    rhs, rhs_s = _make_quantized_operand((1, n, k), dtype=torch.bfloat16)
+    alpha = (1.0 / (lhs_s[0] * rhs_s[0])).view(1)
+    out = torch.full((m, n, 1), float("nan"), device=device, dtype=torch.bfloat16)
+    ws = torch.empty((0,), device=device, dtype=torch.float32)
+
+    query = _fp4_query(m, n, k, overrides=overrides)
+    plan = gemm.plan(query)
+    with PreparationSession(device=device, autotune=False) as sess:
+        sess.prepare(
+            (
+                plan.request(
+                    name="nvfp4_swapped_contract",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            lhs[0],
+                            lhs[1],
+                            rhs[0],
+                            rhs[1],
+                            alpha,
+                            out,
+                            ws,
+                            torch.bfloat16,
+                            None,
+                        ),
+                        owners=(lhs[0], lhs[1], rhs[0], rhs[1], alpha, out, ws),
+                    ),
+                ),
+            )
+        )
+        cfg = plan.selection.config
+        if torch.cuda.get_device_properties(device).multi_processor_count <= 64:
+            assert (cfg.tile_m, cfg.tile_n) == want_tile_sm121
+        assert cfg.swap_ab is True
+        sess.freeze()
+
+        gemm.mm(lhs, rhs, alpha=alpha, out=out, workspace=ws, plan=plan)
+        torch.cuda.synchronize()
+        out.fill_(float("nan"))
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gemm.mm(lhs, rhs, alpha=alpha, out=out, workspace=ws, plan=plan)
+        graph.replay()
+        torch.cuda.synchronize()
+        graph.reset()
+
+    oracle = nvfp4_gemm_reference(lhs, rhs, lhs_s, rhs_s, k=k, dtype=torch.bfloat16)[0]
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out[:, :, 0], oracle, rtol=0, atol=0)
