@@ -189,6 +189,32 @@ def test_sm121_low_occupancy_v_split_and_stages_defaults(
     TUNING.validate_config(fp32_query, cfg_fp32, sm121)
 
 
+def test_sm121_fp32_intermediate_preserves_large_state_window_budget() -> None:
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "SM120")
+
+    query = GdnPrefillQuery(
+        key_heads=16,
+        value_heads=32,
+        head_dim=128,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        intermediate_dtype="float32",
+        max_tokens=2048,
+        max_seqs=4,
+        max_state_slots=4,
+        qk_l2norm=True,
+        checkpoint_export=False,
+        autotune_effort="off",
+    )
+    cfg_121 = TUNING.default_config(query, sm121)
+    cfg_120 = TUNING.default_config(query, sm120)
+    assert cfg_121 == cfg_120
+    assert cfg_121.window_tiles == 83
+    TUNING.validate_config(query, cfg_121, sm121)
+    assert [cfg for _, cfg in TUNING.choices(query, sm121)] == [cfg_121]
+
+
 @pytest.mark.parametrize("max_seqs", [1, 16])
 @pytest.mark.parametrize("autotune_effort", ["off", "default", "audit"])
 def test_sm121_parameter_space_keeps_both_l2_and_amortized_windows_reachable(

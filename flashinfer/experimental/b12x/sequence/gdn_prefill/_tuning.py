@@ -141,10 +141,12 @@ def _window_bytes_budget(query: GdnPrefillQuery, device) -> int:
         # stay L2-resident alongside the FP32 recurrent states while the active
         # states fit within _SM121_L2_STATE_BUDGET. Once recurrent state exceeds
         # that headroom, every window boundary spills and reloads state from DRAM,
-        # so the 112 MiB budget amortizes state reloads across fewer windows.
+        # so the 112 MiB budget amortizes state reloads across fewer windows for
+        # BF16-intermediate plans while keeping FP32-intermediate defaults unchanged.
         if _recurrent_state_bytes(query) <= _SM121_L2_STATE_BUDGET:
             return SM121_WINDOW_BYTES_BUDGET
-        return _SM121_LARGE_WINDOW_BYTES_BUDGET
+        if query.intermediate_dtype == "bfloat16":
+            return _SM121_LARGE_WINDOW_BYTES_BUDGET
     return WINDOW_BYTES_BUDGET
 
 

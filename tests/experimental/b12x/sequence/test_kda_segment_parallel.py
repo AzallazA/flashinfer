@@ -782,6 +782,44 @@ def test_sm121_kda_segment_default_config_and_choices(
         } == none_choices
 
 
+def test_sm121_kda_segment_preserves_base_window_above_64_seqs() -> None:
+    from dataclasses import replace
+
+    from b12x.preparation import DeviceIdentity
+    from b12x.sequence.kda_prefill._segment import SEGMENT_TUNING
+    from b12x.sequence.kda_prefill._tuning import KdaPrefillQuery
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "SM120")
+
+    query = KdaPrefillQuery(
+        heads=4,
+        head_dim=128,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        max_tokens=2048,
+        max_seqs=65,
+        max_state_slots=262,
+        null_state_index=0,
+        qk_l2norm=True,
+        checkpoint_export=False,
+    )
+    default_121 = SEGMENT_TUNING.default_config(query, sm121)
+    assert default_121.window_tiles == 193
+    SEGMENT_TUNING.validate_config(query, default_121, sm121)
+
+    for effort in ("default", "audit"):
+        active = replace(query, autotune_effort=effort)
+        choices_121 = {cfg for _, cfg in SEGMENT_TUNING.choices(active, sm121)}
+        choices_120 = {cfg for _, cfg in SEGMENT_TUNING.choices(active, sm120)}
+        assert choices_121 == choices_120
+        assert len(choices_121) == 24
+        assert {cfg.window_tiles for cfg in choices_121} == {65, 193}
+        assert default_121 in choices_121
+        for cfg in choices_121:
+            SEGMENT_TUNING.validate_config(active, cfg, sm121)
+
+
 def test_sm121_kda_segment_default_valid_across_extreme_shapes() -> None:
     """SM121 segment defaults remain valid and selectable across extreme head, batch, and token geometries."""
     from dataclasses import replace

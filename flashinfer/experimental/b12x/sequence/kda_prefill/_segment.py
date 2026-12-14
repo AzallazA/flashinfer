@@ -90,9 +90,14 @@ _SEGMENT_INPUTS = (
 )
 
 
+def _base_segment_window(query: KdaPrefillQuery) -> int:
+    total = tiles_capacity(query.max_tokens, query.max_seqs)
+    return min(total, max(int(query.max_seqs), 32))
+
+
 def _default_segment_window(query: KdaPrefillQuery, device) -> int:
     total = tiles_capacity(query.max_tokens, query.max_seqs)
-    base_window = min(total, max(int(query.max_seqs), 32))
+    base_window = _base_segment_window(query)
     if device is not None and device.compute_capability == (12, 1):
         # Segment prefill allocates a linear workspace across all tiles so
         # segment_finalize can reuse prepared records, so widening window_tiles
@@ -183,10 +188,11 @@ def _segment_validate_config(
 def _segment_tuning_parameters(query: KdaPrefillQuery, device):
     full_window = tiles_capacity(query.max_tokens, query.max_seqs)
     min_window = int(query.max_seqs)
+    base_window = _base_segment_window(query)
     default_window = _default_segment_window(query, device)
     windows = tuple(
         dict.fromkeys(
-            [default_window]
+            [default_window, base_window]
             + [w for w in _SEGMENT_WINDOW_CANDIDATES if min_window <= w <= full_window]
             + [full_window]
         )
