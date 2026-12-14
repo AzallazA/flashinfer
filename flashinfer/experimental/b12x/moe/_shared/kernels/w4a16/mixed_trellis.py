@@ -1764,6 +1764,11 @@ def compile_mixed_trellis(
         int(value) for value in force_tile_config
     )
     trellis_codebook = str(trellis_codebook).lower()
+    if trellis_codebook == "mul1":
+        raise ValueError(
+            "two-tier mixed Trellis does not support the MUL1 codebook; "
+            "use the uniform W4A16 Trellis path"
+        )
     if fc1_tile_k < 128:
         raise ValueError(
             "mixed Trellis FC1 requires tile_k >= 128; narrower K tiles lose "

@@ -157,6 +157,26 @@ def test_mcg_manifest_requires_seed() -> None:
         Exl3Manifest.from_dict(wrong)
 
 
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6])
+def test_mul1_manifest_requires_seed(bits: int) -> None:
+    data = _uniform_manifest_dict(codebook="mul1", bits=bits)
+    data["codebook_seed"] = 0x83DCD12D
+    manifest = Exl3Manifest.from_dict(data)
+    assert manifest.codebook == "mul1"
+    assert manifest.codebook_seed == 0x83DCD12D
+    assert manifest.rates.bits == bits
+
+    missing = copy.deepcopy(data)
+    del missing["codebook_seed"]
+    with pytest.raises(ValueError, match="codebook_seed"):
+        Exl3Manifest.from_dict(missing)
+
+    wrong = copy.deepcopy(data)
+    wrong["codebook_seed"] = 0xCBAC1FED
+    with pytest.raises(ValueError, match="codebook_seed"):
+        Exl3Manifest.from_dict(wrong)
+
+
 def test_lut_manifest_forbids_seed() -> None:
     data = _uniform_manifest_dict()
     data["codebook_seed"] = 0xCBAC1FED

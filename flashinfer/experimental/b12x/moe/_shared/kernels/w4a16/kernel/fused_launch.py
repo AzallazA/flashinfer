@@ -7,7 +7,7 @@ from b12x._lib.quant.block_codec import IQ2_CODECS
 from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
 from b12x._lib.compiler import KernelCompileSpec
-from b12x.moe._shared.trellis_codebooks import LUT_E4M3
+from b12x.moe._shared.trellis_codebooks import LUT_E4M3, codebook_requires_lut
 from cutlass.base_dsl.compiler import OptLevel
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import compile as b12x_compile
@@ -1018,14 +1018,14 @@ def _w4a16_fused_moe_launch_flat(
         )
         fc1_trellis_lut_addr = iq2_lut.data_ptr()
         fc2_trellis_lut_addr = iq2_lut.data_ptr()
-    elif weight_layout == "trellis_t256" and trellis_codebook != "mcg":
+    elif weight_layout == "trellis_t256" and codebook_requires_lut(trellis_codebook):
         trellis_rank_lut = _trellis256_execution_lut(
             a_input.device, trellis_codebook, direct_lut=fused.trellis_direct_lut
         )
         fc1_trellis_lut_addr = trellis_rank_lut.data_ptr()
         fc2_trellis_lut_addr = trellis_rank_lut.data_ptr()
     else:
-        # Non-trellis and MCG kernels never dereference this ABI slot.
+        # Non-trellis and table-free trellis kernels never dereference this ABI slot.
         fc1_trellis_lut_addr = w13_scale_i32.data_ptr()
         fc2_trellis_lut_addr = w13_scale_i32.data_ptr()
     fused.compiled(

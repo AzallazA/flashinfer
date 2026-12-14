@@ -323,17 +323,15 @@ class W4A16FusedMoeKernel:
                 raise ValueError(
                     "intermediate_rotation is only supported for trellis_t256"
                 )
-            # An external boundary owns the input stage, so the release's
-            # silu-cap10 limit applies to the intermediate activation instead
-            # of the (unclamped) input rotation path.
             if (
                 not is_gated
                 or self.activation_is_swigluoai
-                or (self.has_swiglu_limit and not self.external_input_boundary)
+                or self.activation_is_geglu
+                or (self.has_swiglu_limit and self.activation_is_situ)
             ):
                 raise ValueError(
-                    "intermediate_rotation requires unclamped gated silu or situ "
-                    "(no swiglu limit/oai) unless the input boundary is external"
+                    "intermediate_rotation requires gated silu (with optional "
+                    "swiglu_limit) or unclamped situ"
                 )
             if int(intermediate_size) % 128 != 0:
                 raise ValueError(
@@ -346,6 +344,14 @@ class W4A16FusedMoeKernel:
                 "chain still runs inside the kernel)"
             )
         self.intermediate_hadamard = bool(intermediate_hadamard)
+        if (
+            self.intermediate_hadamard
+            and self.has_swiglu_limit
+            and self.swiglu_clamp_after_silu
+        ):
+            raise ValueError(
+                "intermediate_hadamard does not support swiglu_clamp_after_silu"
+            )
         # suh tables hold one row shared by every expert: index them with a
         # zero expert stride.
         self.broadcast_suh = bool(broadcast_suh)
@@ -2303,10 +2309,30 @@ class W4A16FusedMoeKernel:
                         * sd3
                     )
                 else:
-                    a0 = self._silu_f32(ig0) * iu0 * sd0
-                    a1 = self._silu_f32(ig1) * iu1 * sd1
-                    a2 = self._silu_f32(ig2) * iu2 * sd2
-                    a3 = self._silu_f32(ig3) * iu3 * sd3
+                    ig0, iu0 = self._clamp_swiglu_inputs(ig0, iu0)
+                    ig1, iu1 = self._clamp_swiglu_inputs(ig1, iu1)
+                    ig2, iu2 = self._clamp_swiglu_inputs(ig2, iu2)
+                    ig3, iu3 = self._clamp_swiglu_inputs(ig3, iu3)
+                    s0 = self._silu_f32(ig0)
+                    s1 = self._silu_f32(ig1)
+                    s2 = self._silu_f32(ig2)
+                    s3 = self._silu_f32(ig3)
+                    if cutlass.const_expr(
+                        self.has_swiglu_limit and self.swiglu_clamp_after_silu
+                    ):
+                        limit = cutlass.Float32(self.swiglu_limit)
+                        if s0 > limit:
+                            s0 = limit
+                        if s1 > limit:
+                            s1 = limit
+                        if s2 > limit:
+                            s2 = limit
+                        if s3 > limit:
+                            s3 = limit
+                    a0 = s0 * iu0 * sd0
+                    a1 = s1 * iu1 * sd1
+                    a2 = s2 * iu2 * sd2
+                    a3 = s3 * iu3 * sd3
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
                 out_base = row * isz + col0
                 activated_bf16_flat[out_base + Int32(0)] = self._cast_elem(o0)
@@ -2705,10 +2731,30 @@ class W4A16FusedMoeKernel:
                 sd1 = rot_scales_flat[s_base + d2 + Int32(1)].to(cutlass.Float32)
                 sd2 = rot_scales_flat[s_base + d2 + Int32(2)].to(cutlass.Float32)
                 sd3 = rot_scales_flat[s_base + d2 + Int32(3)].to(cutlass.Float32)
-                a0 = self._silu_f32(ig2_0) * iu2_0 * sd0
-                a1 = self._silu_f32(ig2_1) * iu2_1 * sd1
-                a2 = self._silu_f32(ig2_2) * iu2_2 * sd2
-                a3 = self._silu_f32(ig2_3) * iu2_3 * sd3
+                ig2_0, iu2_0 = self._clamp_swiglu_inputs(ig2_0, iu2_0)
+                ig2_1, iu2_1 = self._clamp_swiglu_inputs(ig2_1, iu2_1)
+                ig2_2, iu2_2 = self._clamp_swiglu_inputs(ig2_2, iu2_2)
+                ig2_3, iu2_3 = self._clamp_swiglu_inputs(ig2_3, iu2_3)
+                s0 = self._silu_f32(ig2_0)
+                s1 = self._silu_f32(ig2_1)
+                s2 = self._silu_f32(ig2_2)
+                s3 = self._silu_f32(ig2_3)
+                if cutlass.const_expr(
+                    self.has_swiglu_limit and self.swiglu_clamp_after_silu
+                ):
+                    limit = cutlass.Float32(self.swiglu_limit)
+                    if s0 > limit:
+                        s0 = limit
+                    if s1 > limit:
+                        s1 = limit
+                    if s2 > limit:
+                        s2 = limit
+                    if s3 > limit:
+                        s3 = limit
+                a0 = s0 * iu2_0 * sd0
+                a1 = s1 * iu2_1 * sd1
+                a2 = s2 * iu2_2 * sd2
+                a3 = s3 * iu2_3 * sd3
                 # blockwise-128 Hadamard on the activation (post-silu, input side)
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
                 out_base = row * isz + col0

@@ -14,6 +14,7 @@ from typing import Any, Mapping
 
 class TrellisCodebook(str, Enum):
     MCG = "mcg"
+    MUL1 = "mul1"
     LUT_E4M3 = "lut_e4m3"
     LUT_FP16 = "lut_fp16"
     # The owner's procedural NPK law (TrellisMX). Defined for K2/K3/K4; the

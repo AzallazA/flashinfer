@@ -63,6 +63,10 @@ from b12x._lib.intrinsics.packed import packed_dequant_e4m3x4_to_bfloat2x2
 from b12x._lib.intrinsics.packed import packed_dequant_e4m3x4_to_half2x2
 from b12x._lib.intrinsics.packed import packed_dequant_e8m0x4_to_bfloat2x2
 from b12x._lib.intrinsics.packed import packed_dequant_e8m0x4_to_half2x2
+from b12x._lib.intrinsics.trellis import packed_dequant_mul1_stream_to_bfloat2x4
+from b12x._lib.intrinsics.trellis import packed_dequant_mul1_stream_to_half2x4
+from b12x._lib.intrinsics.trellis import packed_dequant_mul1_to_bfloat2x4
+from b12x._lib.intrinsics.trellis import packed_dequant_mul1_to_half2x4
 from b12x._lib.intrinsics.trellis import packed_dequant_trellis_stream_to_bfloat2x4
 from b12x._lib.intrinsics.trellis import packed_dequant_trellis_stream_to_half2x4
 from b12x._lib.intrinsics.trellis import packed_dequant_trellis_to_bfloat2x4
@@ -84,6 +88,7 @@ from b12x._lib.intrinsics.atomics import st_shared_v4_f32
 from b12x._lib.intrinsics.memory import st_shared_v4_u32
 import torch
 from b12x._lib.intrinsics.trellis import trellis_align_stream_u32x2
+from b12x.moe._shared.trellis_codebooks import MUL1
 from b12x.moe._shared.trellis_codebooks import PROCEDURAL_NPK
 from b12x.moe._shared.trellis_codebooks import validate_codebook_bits
 from b12x.moe._shared.kernels.w4a8_npk_decode import packed_decode_npk_to_e4m3x8
@@ -3673,6 +3678,22 @@ class W4A16GemmKernel:
                 )
             else:
                 o0, o1, o2, o3 = packed_dequant_trellis_to_bfloat2x4(
+                    win_a, win_b, int(bits)
+                )
+        elif cutlass.const_expr(self.trellis_codebook == MUL1):
+            if cutlass.const_expr(int(bits) == 6):
+                if cutlass.const_expr(self.is_fp16):
+                    o0, o1, o2, o3 = packed_dequant_mul1_stream_to_half2x4(
+                        win_a, win_b, int(bits)
+                    )
+                else:
+                    o0, o1, o2, o3 = packed_dequant_mul1_stream_to_bfloat2x4(
+                        win_a, win_b, int(bits)
+                    )
+            elif cutlass.const_expr(self.is_fp16):
+                o0, o1, o2, o3 = packed_dequant_mul1_to_half2x4(win_a, win_b, int(bits))
+            else:
+                o0, o1, o2, o3 = packed_dequant_mul1_to_bfloat2x4(
                     win_a, win_b, int(bits)
                 )
         elif cutlass.const_expr(self.trellis_codebook == PROCEDURAL_NPK):

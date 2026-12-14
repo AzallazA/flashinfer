@@ -127,7 +127,9 @@ def _c_tmp_elements(query: TrellisQuery, config: TrellisConfig, sm_count: int) -
 
 
 def _lut_memory(query: TrellisQuery, device) -> PersistentMemory | None:
-    if query.codebook == "mcg":
+    from b12x.moe._shared.trellis_codebooks import codebook_requires_lut
+
+    if not codebook_requires_lut(query.codebook):
         return None
     resolved = torch.device("cuda", device.ordinal)
     if query.codebook == "lut_e4m3":
@@ -370,9 +372,11 @@ def plan(
         else:
             scratch = c_tmp
         launch = _W4A16GemmLaunch(kernel=programs["gemm"], c_tmp=scratch)
+        from b12x.moe._shared.trellis_codebooks import codebook_requires_lut
+
         lut = (
             None
-            if query.codebook == "mcg"
+            if not codebook_requires_lut(query.codebook)
             else _trellis256_execution_lut(resolved_device, query.codebook)
         )
         return _TrellisExecutionState(

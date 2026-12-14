@@ -2,10 +2,14 @@
 
 A ``trellis_t256`` tile stores 256 tail-biting codes whose 16-bit decode
 windows are interpreted by one codebook. The codebook is a model-level
-setting; three are defined:
+setting; four checkpoint-declarable codebooks and one W4A8 release law are
+defined:
 
 - ``mcg``: multiplicative congruential decode (multiplier ``0xCBAC1FED``)
   with a lop3 mask/or into two added fp16 halves.
+- ``mul1``: ExLlamaV3 ``cb == 2`` table-free decode (multiplier ``0x83DCD12D``,
+  four-byte sum via ``dp4a`` biased by ``0x6400``, affine FP16 FMA with
+  ``0x1eee`` and ``0xc931``); defined for K2/K3/K4/K5/K6.
 - ``lut_e4m3``: integer permutation of each decode window followed by a
   fixed E4M3 value table; defined for K2/K3/K4.
 - ``lut_fp16``: integer permutation followed by a piecewise-linear FP16 value
@@ -29,24 +33,34 @@ constants, so the ids participate in kernel cache keys.
 from __future__ import annotations
 
 MCG = "mcg"
+MUL1 = "mul1"
 LUT_E4M3 = "lut_e4m3"
 LUT_FP16 = "lut_fp16"
 PROCEDURAL_NPK = "procedural_npk"
 
-CODEBOOKS: tuple[str, ...] = (MCG, LUT_E4M3, LUT_FP16)
+CODEBOOKS: tuple[str, ...] = (MCG, MUL1, LUT_E4M3, LUT_FP16)
 
-# The laws the W4A8 trellis arm decodes to E4M3 operands (the ``mcg`` and
-# ``lut_fp16`` decoders produce fp16/bf16 operands for the W4A16 family).
+# The laws the W4A8 trellis arm decodes to E4M3 operands (the ``mcg``, ``mul1``,
+# and ``lut_fp16`` decoders produce fp16/bf16 operands for the W4A16 family).
 W4A8_ARM_CODEBOOKS: tuple[str, ...] = (LUT_E4M3, PROCEDURAL_NPK)
 
 MCG_MULTIPLIER = 0xCBAC1FED
-CODEBOOK_SENTINELS: dict[int, str] = {MCG_MULTIPLIER: MCG}
+MUL1_MULTIPLIER = 0x83DCD12D
+CODEBOOK_SENTINELS: dict[int, str] = {
+    MCG_MULTIPLIER: MCG,
+    MUL1_MULTIPLIER: MUL1,
+}
+
+
+def codebook_requires_lut(codebook: str) -> bool:
+    """Return True when ``codebook`` reads an execution lookup table."""
+    return str(codebook).strip().lower() in (LUT_E4M3, LUT_FP16)
 
 
 def normalize_codebook(codebook: str | int) -> str:
     """Return the canonical codebook id for ``codebook``.
 
-    Integers are checkpoint sentinels (the MCG multiplier); strings are
+    Integers are checkpoint sentinels (the MCG or MUL1 multiplier); strings are
     matched case-insensitively against the canonical ids.
     """
 
@@ -55,7 +69,8 @@ def normalize_codebook(codebook: str | int) -> str:
         if normalized is None:
             raise ValueError(
                 "unsupported trellis codebook sentinel "
-                f"{int(codebook) & 0xFFFFFFFF:#010x}; expected MCG 0xcbac1fed"
+                f"{int(codebook) & 0xFFFFFFFF:#010x}; expected MCG 0xcbac1fed "
+                "or MUL1 0x83dcd12d"
             )
         return normalized
     text = str(codebook).strip().lower()
@@ -63,7 +78,7 @@ def normalize_codebook(codebook: str | int) -> str:
         return text
     raise ValueError(
         f"unsupported trellis codebook {codebook!r}; expected "
-        "'mcg', 'lut_e4m3', or 'lut_fp16'"
+        "'mcg', 'mul1', 'lut_e4m3', or 'lut_fp16'"
     )
 
 
@@ -89,7 +104,7 @@ def normalize_w4a8_arm_codebook(codebook: str) -> str:
 def validate_codebook_bits(codebook: str, bits: int) -> None:
     """Reject (codebook, bitrate) pairs the decoders do not define.
 
-    MCG decodes any supported tile bitrate; the lookup-table codebooks are
+    MCG and MUL1 decode any supported tile bitrate; the lookup-table codebooks are
     defined only on their construction ranges.
     """
 

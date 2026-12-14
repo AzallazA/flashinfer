@@ -309,7 +309,7 @@ def _symmetric_bits(
         allowed = (uniform_bits,)
     elif config.codebook is TrellisCodebook.MCG:
         allowed = (3, 4, 5)
-    elif config.codebook is TrellisCodebook.LUT_E4M3:
+    elif config.codebook in (TrellisCodebook.LUT_E4M3, TrellisCodebook.MUL1):
         allowed = (3,)
     elif config.codebook is TrellisCodebook.PROCEDURAL_NPK:
         allowed = (2, 3, 4)
@@ -443,9 +443,9 @@ def _uniform_prepared(
         up_suh = (
             gate_suh
             if shared_suh
-            else allocate(
-                up_suh.shape, dtype=up_suh.dtype, device=up_suh.device
-            ).copy_(up_suh)
+            else allocate(up_suh.shape, dtype=up_suh.dtype, device=up_suh.device).copy_(
+                up_suh
+            )
         )
         down_svh = allocate(
             down_svh.shape, dtype=down_svh.dtype, device=down_svh.device
@@ -492,6 +492,10 @@ def _uniform_prepared(
                 "expert_sign_patterns is invalid when expert transform is 'none'"
             )
         return prepared
+    if config.codebook is TrellisCodebook.MUL1:
+        raise ValueError(
+            "MUL1 trellis weights do not support intermediate_hadamard expert transforms"
+        )
     sign_patterns = weights.expert_sign_patterns
     if sign_patterns is None:
         raise ValueError(
@@ -551,10 +555,12 @@ def _uniform_prepared(
             neg = (
                 (intermediate[:, :2, :].view(torch.uint16).to(torch.int32) >> 15) & 1
             ).view(num_experts, 2 * (intermediate_size // 16), 16)
-            sign_words = (neg << bit_shifts).sum(dim=-1, dtype=torch.int32).to(torch.uint16)
-            rot_scales[:, intermediate_size : intermediate_size + intermediate_size // 8].view(
-                torch.uint16
-            ).copy_(sign_words)
+            sign_words = (
+                (neg << bit_shifts).sum(dim=-1, dtype=torch.int32).to(torch.uint16)
+            )
+            rot_scales[
+                :, intermediate_size : intermediate_size + intermediate_size // 8
+            ].view(torch.uint16).copy_(sign_words)
             rot_scales[:, intermediate_size + intermediate_size // 8].copy_(
                 intermediate[:, 0, 0].abs()
             )
@@ -942,7 +948,12 @@ def prepare_trellis_weights(
             down_svh=down_svh,
             extent=source.extent,
             staging=staging,
-            tile_config=tile_config or (64, 256, 64, 256),
+            tile_config=tile_config
+            or (
+                (64, 256, 64, 256)
+                if intermediate_size % 256 == 0 and hidden_size % 256 == 0
+                else (64, 128, 64, 128)
+            ),
             dummy_scale=dummy_scale,
             workspace=workspace,
             allocate=allocate,

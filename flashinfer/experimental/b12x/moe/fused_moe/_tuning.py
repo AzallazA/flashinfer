@@ -67,6 +67,13 @@ class MoeDecodeQuery:
     prequantized_input: bool = False
     reserve_sms: int = 0
     skip_zero_scatter: bool = False
+    trellis_bits: int | None = None
+    trellis_tile_config: tuple[int, int, int, int] | None = None
+    intermediate_hadamard: bool = False
+    trellis_codebook: str | None = None
+    trellis_rate_granularity: str | None = None
+    trellis_pair_kinds: tuple[str, ...] | None = None
+    intermediate_hadamard_blocks: tuple[int, int] | None = None
 
     def to_dict(self) -> dict[str, object]:
         d = {
@@ -113,6 +120,24 @@ class MoeDecodeQuery:
             d["skip_zero_scatter"] = True
         if not self.csf_inline_scales_versioned:
             d["csf_inline_scales_versioned"] = False
+        if self.trellis_bits is not None:
+            d["trellis_bits"] = int(self.trellis_bits)
+        if self.trellis_tile_config is not None:
+            d["trellis_tile_config"] = tuple(int(v) for v in self.trellis_tile_config)
+        if self.intermediate_hadamard:
+            d["intermediate_hadamard"] = True
+        if self.trellis_codebook is not None:
+            d["trellis_codebook"] = str(self.trellis_codebook)
+        if self.trellis_rate_granularity is not None:
+            d["trellis_rate_granularity"] = str(self.trellis_rate_granularity)
+        if self.trellis_pair_kinds is not None:
+            d["trellis_pair_kinds"] = tuple(
+                sorted(str(v) for v in self.trellis_pair_kinds)
+            )
+        if self.intermediate_hadamard_blocks is not None:
+            d["intermediate_hadamard_blocks"] = tuple(
+                int(v) for v in self.intermediate_hadamard_blocks
+            )
         return d
 
 
@@ -474,6 +499,47 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         or query.reserve_sms < 0
     ):
         raise ValueError("MoE reserve_sms must be a non-negative integer")
+    if query.trellis_bits is not None and (
+        type(query.trellis_bits) is not int or query.trellis_bits <= 0
+    ):
+        raise ValueError("MoE trellis_bits must be a positive integer or None")
+    if query.trellis_tile_config is not None and (
+        not isinstance(query.trellis_tile_config, tuple)
+        or len(query.trellis_tile_config) != 4
+        or any(type(v) is not int or v <= 0 for v in query.trellis_tile_config)
+    ):
+        raise ValueError(
+            "MoE trellis_tile_config must be a 4-tuple of positive integers"
+        )
+    if type(query.intermediate_hadamard) is not bool:
+        raise TypeError("intermediate_hadamard must be boolean")
+    if query.trellis_codebook is not None and (
+        not isinstance(query.trellis_codebook, str) or not query.trellis_codebook
+    ):
+        raise ValueError("MoE trellis_codebook must be a non-empty string or None")
+    if query.trellis_rate_granularity is not None and (
+        not isinstance(query.trellis_rate_granularity, str)
+        or not query.trellis_rate_granularity
+    ):
+        raise ValueError(
+            "MoE trellis_rate_granularity must be a non-empty string or None"
+        )
+    if query.trellis_pair_kinds is not None and (
+        not isinstance(query.trellis_pair_kinds, tuple)
+        or not query.trellis_pair_kinds
+        or any(not isinstance(v, str) or not v for v in query.trellis_pair_kinds)
+    ):
+        raise ValueError(
+            "MoE trellis_pair_kinds must be a non-empty tuple of non-empty strings"
+        )
+    if query.intermediate_hadamard_blocks is not None and (
+        not isinstance(query.intermediate_hadamard_blocks, tuple)
+        or len(query.intermediate_hadamard_blocks) != 2
+        or any(type(v) is not int or v <= 0 for v in query.intermediate_hadamard_blocks)
+    ):
+        raise ValueError(
+            "MoE intermediate_hadamard_blocks must be a 2-tuple of positive integers"
+        )
 
 
 def _nvfp4_query(query):
@@ -2230,7 +2296,7 @@ NVFP4_PREFILL_DIRECT_POOL_TUNING = replace(
 
 TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=33,
+    query_schema_version=34,
     config_schema_version=37,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),

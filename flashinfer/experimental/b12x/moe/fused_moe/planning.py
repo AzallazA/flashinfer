@@ -509,6 +509,8 @@ def plan_weights(
             else (128, 256, 64, 256)
             if config.codebook.value == "mcg" and source.uniform_bits is None
             else (64, 256, 64, 256)
+            if geometry.intermediate_size % 256 == 0 and geometry.hidden_size % 256 == 0
+            else (64, 128, 64, 128)
         )
         raw_plan = plan_b12x_fp4_moe_weights(
             quant_modes=recipe,

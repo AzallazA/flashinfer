@@ -75,6 +75,17 @@ class Caps(_impl.TPMoEScratchCaps):
                 numerical_recipe=None,
                 controls=_control_snapshot(),
                 csf_inline_scales=weight.csf_inline_scales,
+                trellis_bits=weight.trellis_bits,
+                trellis_tile_config=weight.trellis_tile_config,
+                intermediate_hadamard=bool(weight.intermediate_hadamard),
+                trellis_codebook=weight.trellis_codebook,
+                trellis_rate_granularity=weight.trellis_rate_granularity,
+                trellis_pair_kinds=(
+                    None
+                    if weight.trellis_pair_kinds is None
+                    else tuple(sorted(weight.trellis_pair_kinds))
+                ),
+                intermediate_hadamard_blocks=weight.intermediate_hadamard_blocks,
             )
             configured = TUNING.configure(
                 query, device=detect_device(self.device).identity, search=False

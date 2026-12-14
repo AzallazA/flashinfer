@@ -101,10 +101,14 @@ def validate_query(query):
     if query.pair_kind != pair_kind.upper() or query.rate_axis != rate_axis:
         raise ValueError("Trellis pair layout and explicit pair/rate metadata differ")
     size = query.in_features if rate_axis == "k" else query.out_features
-    if query.bits != 3 or size != 256 or query.codebook not in ("mcg", "lut_e4m3"):
+    if (
+        query.bits != 3
+        or size != 256
+        or query.codebook not in ("mcg", "mul1", "lut_e4m3")
+    ):
         raise ValueError(
             "compact Trellis pairs require three stored bits per weight, a 256-channel "
-            "rate axis, and the mcg or lut_e4m3 codebook"
+            "rate axis, and the mcg, mul1, or lut_e4m3 codebook"
         )
 
 

@@ -332,6 +332,17 @@ def _query(
         prequantized_input=capacity.input_format == "mxfp8",
         reserve_sms=capacity.reserve_sms,
         skip_zero_scatter=capacity.skip_zero_scatter,
+        trellis_bits=plan.trellis_bits,
+        trellis_tile_config=plan.trellis_tile_config,
+        intermediate_hadamard=bool(plan.intermediate_hadamard),
+        trellis_codebook=plan.trellis_codebook,
+        trellis_rate_granularity=plan.trellis_rate_granularity,
+        trellis_pair_kinds=(
+            None
+            if plan.trellis_pair_kinds is None
+            else tuple(sorted(plan.trellis_pair_kinds))
+        ),
+        intermediate_hadamard_blocks=plan.intermediate_hadamard_blocks,
     )
 
 
@@ -342,7 +353,7 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
         plan.required_weight_layout("w4a16") if "w4a16" in plan.quant_modes else None
     )
     return {
-        "quant_modes": tuple(plan.quant_modes),
+        "quant_modes": tuple(sorted(plan.quant_modes)),
         "csf_inline_scales": plan.csf_inline_scales,
         "source_format": plan.source_format,
         "activation": plan.activation,
@@ -359,7 +370,7 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
         "trellis_rate_granularity": plan.trellis_rate_granularity,
         "trellis_pair_kinds": None
         if plan.trellis_pair_kinds is None
-        else tuple(plan.trellis_pair_kinds),
+        else tuple(sorted(plan.trellis_pair_kinds)),
         "intermediate_hadamard_blocks": plan.intermediate_hadamard_blocks,
     }
 

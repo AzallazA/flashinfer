@@ -6,6 +6,7 @@ from b12x._lib.quant.block_codec import BLOCK_CODECS
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
 from b12x.moe._shared.trellis_codebooks import LUT_FP16
 from b12x.moe._shared.trellis_codebooks import MCG
+from b12x.moe._shared.trellis_codebooks import MUL1
 from b12x.moe._shared.trellis_codebooks import PROCEDURAL_NPK
 from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import Uint32
@@ -160,7 +161,7 @@ _TRELLIS256_BITS = (2, 3, 4, 5, 6)
 # widens the E4M3 codes to fp16 and applies that plane per K32 block
 # (``TRELLIS256_BLOCK_SCALE_CODEBOOKS``); the other ids keep their existing
 # no-block-scale arithmetic.
-_TRELLIS256_CODEBOOKS = {MCG, LUT_E4M3, LUT_FP16, PROCEDURAL_NPK}
+_TRELLIS256_CODEBOOKS = {MCG, MUL1, LUT_E4M3, LUT_FP16, PROCEDURAL_NPK}
 
 #: Codebooks whose released weights carry a UE8M0/K32 block-scale plane.
 TRELLIS256_BLOCK_SCALE_CODEBOOKS = frozenset({PROCEDURAL_NPK})

@@ -852,6 +852,9 @@ class TPMoEPlan:
     dynamic_task_capacity: int | None = None
     reserve_sms: int = 0
     skip_zero_scatter: bool = False
+    trellis_bits: int | None = None
+    trellis_codebook: str | None = None
+    trellis_tile_config: tuple[int, int, int, int] | None = None
 
     @property
     def deterministic_output(self) -> bool:
@@ -5241,7 +5244,11 @@ def _plan_core_workspace(
                 )
             if int(trellis_bits) not in (2, 3, 4, 5, 6):
                 raise ValueError("trellis_bits must be one of 2, 3, 4, 5, 6")
-            trellis_tile_config = trellis_tile_config or (64, 256, 64, 256)
+            trellis_tile_config = trellis_tile_config or (
+                (64, 256, 64, 256)
+                if (int(k) % 256 == 0 and int(n) % 256 == 0)
+                else (64, 128, 64, 128)
+            )
             if trellis_pair_kinds and (int(trellis_bits) != 3 or int(n) != 256):
                 raise ValueError(
                     "per-expert-pair exl3 extents require n=256 and trellis_bits=3"
@@ -6459,6 +6466,9 @@ def _alloc_workspace(
     prequantized_input: bool = False,
     w4a8_repacked: bool = False,
     source_format: str = "modelopt_nvfp4",
+    trellis_bits: int | None = None,
+    trellis_codebook: str | None = None,
+    trellis_tile_config: tuple[int, int, int, int] | None = None,
     pool: TPMoEWorkspacePool | None = None,
     storage_key: tuple | None = None,
 ) -> TPMoEWorkspace | TPW4A16Workspace:
@@ -6491,6 +6501,9 @@ def _alloc_workspace(
         prequantized_input=prequantized_input,
         w4a8_repacked=w4a8_repacked,
         source_format=source_format,
+        trellis_bits=trellis_bits if trellis_bits is not None else 3,
+        trellis_codebook=trellis_codebook,
+        trellis_tile_config=trellis_tile_config,
     )
     if pool is not None:
         if storage_key is None:
@@ -9335,11 +9348,20 @@ def prepare_b12x_trellis_v2_weights(
     }.get(plan.io_dtype)
     if params_dtype is None:
         raise TypeError(f"unsupported trellis activation dtype {plan.io_dtype!r}")
+    effective_params_dtype = (
+        rotation_dtype
+        if rotation_dtype is not None
+        else (
+            torch.float16
+            if source.config.transform.projection.kind != "none"
+            else params_dtype
+        )
+    )
     value = prepare_trellis_weights(
         source,
         weights,
         activation=plan.activation,
-        params_dtype=rotation_dtype or params_dtype,
+        params_dtype=effective_params_dtype,
         num_experts=plan.num_experts,
         hidden_size=plan.hidden_size,
         intermediate_size=plan.intermediate_size,
@@ -10280,6 +10302,11 @@ def plan_tp_moe_execution(
         decode_config=decode_config,
         reserve_sms=reserve_sms,
         skip_zero_scatter=bool(skip_zero_scatter),
+        trellis_bits=weight_plan.trellis_bits,
+        trellis_codebook=_derive_trellis_codebook(
+            weight_plan.source_format, weight_plan.trellis_codebook
+        ),
+        trellis_tile_config=weight_plan.trellis_tile_config,
     )
 
 
@@ -10491,6 +10518,9 @@ def _workspace_pool_key(
     device: torch.device,
     dtype: torch.dtype,
     source_format: str = "modelopt_nvfp4",
+    trellis_bits: int | None = None,
+    trellis_codebook: str | None = None,
+    trellis_tile_config: tuple[int, int, int, int] | None = None,
 ) -> tuple:
     # Pool-backed workspaces are capacity-based. Avoid
     # exact-shape keys here or long-tail prompt lengths will accumulate one
@@ -10512,6 +10542,11 @@ def _workspace_pool_key(
         dtype,
         # Scratch buffer sets and sizes depend on the source format.
         source_format,
+        (int(trellis_bits) if trellis_bits is not None else 0)
+        if implementation == "w4a16"
+        else 0,
+        (trellis_codebook or "") if implementation == "w4a16" else "",
+        trellis_tile_config if implementation == "w4a16" else None,
     )
 
 
@@ -10801,6 +10836,9 @@ def _resolve_workspace(
         quant_mode=plan.quant_mode,
         activation=plan.activation,
         source_format=plan.spec.source_format,
+        trellis_bits=plan.trellis_bits,
+        trellis_codebook=plan.trellis_codebook,
+        trellis_tile_config=plan.trellis_tile_config,
     )
     resolved = workspace.workspaces.get(key)
     if resolved is None and torch.cuda.is_current_stream_capturing():
@@ -10850,6 +10888,9 @@ def _resolve_workspace(
             prequantized_input=prequantized_input,
             w4a8_repacked=w4a8_repacked,
             source_format=plan.spec.source_format,
+            trellis_bits=plan.trellis_bits,
+            trellis_codebook=plan.trellis_codebook,
+            trellis_tile_config=plan.trellis_tile_config,
             pool=workspace,
             storage_key=key,
         )
@@ -10980,6 +11021,9 @@ def _resolve_workspace(
             prequantized_input=prequantized_input,
             w4a8_repacked=w4a8_repacked,
             source_format=plan.spec.source_format,
+            trellis_bits=plan.trellis_bits,
+            trellis_codebook=plan.trellis_codebook,
+            trellis_tile_config=plan.trellis_tile_config,
             pool=workspace,
             storage_key=key,
         )
@@ -12574,6 +12618,7 @@ def _prewarm_w4a16_planned_launches(
                         w13_layout=w13_layout,
                         collect_activation_amax=False,
                         trellis_bits=workspace.trellis_bits,
+                        trellis_codebook=workspace.trellis_codebook or LUT_E4M3,
                         fc1_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                         fc2_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                         force_tile_config=workspace.trellis_tile_config,
@@ -12845,6 +12890,9 @@ def materialize_tp_moe_arena_workspaces(
             device=plan.device,
             dtype=plan.dtype,
             source_format=plan.spec.source_format,
+            trellis_bits=plan.trellis_bits,
+            trellis_codebook=plan.trellis_codebook,
+            trellis_tile_config=plan.trellis_tile_config,
         )
         existing_selection = selected.get(key)
         if existing_selection is None or required_nbytes > existing_selection[2]:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
-from b12x.moe._shared.trellis_codebooks import LUT_E4M3
+from b12x.moe._shared.trellis_codebooks import LUT_E4M3, codebook_requires_lut
 from b12x.moe._shared.kernels.w4a16.route_pack import (
     pack_topk_routes_by_expert as _pack_topk_routes_by_expert,
 )
@@ -405,7 +405,7 @@ def _run_trellis256_dense_current_device(
     tile_n = int(launch.kernel.tile_n)
     n_tiles = size_n // tile_n
     grid_x = min(int(grid_cap), max(route_blocks * n_tiles, 1))
-    if trellis_codebook != "mcg" and execution_lut is None:
+    if codebook_requires_lut(trellis_codebook) and execution_lut is None:
         raise ValueError("prepared Trellis decoder is missing its execution LUT")
     stream = current_cuda_stream() if stream is None else stream
     dummy_i32 = prepared_dense.workspace[:1]
@@ -437,8 +437,8 @@ def _run_trellis256_dense_current_device(
         prepared_dense.global_scale,
         launch.c_tmp,
         prepared_dense.workspace,
-        # MCG kernels never dereference the LUT ABI slot.
-        dummy_i32 if trellis_codebook == "mcg" else execution_lut,
+        # Table-free trellis kernels (mcg, mul1) never dereference the LUT ABI slot.
+        dummy_i32 if not codebook_requires_lut(trellis_codebook) else execution_lut,
         m,
         grid_x,
         stream,

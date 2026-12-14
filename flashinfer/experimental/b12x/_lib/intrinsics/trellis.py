@@ -37,6 +37,10 @@ def _trellis_mcg_asm_constants(asm: str) -> str:
     )
 
 
+def _trellis_mul1_asm_constants(asm: str) -> str:
+    return asm.replace("__MUL1__", f"{_TRELLIS_MUL1:#010x}")
+
+
 @dsl_user_op
 def trellis_align_stream_u32x2(z0, z1, z2, shift, word_delta, *, loc=None, ip=None):
     """Align two words from a two- or three-word circular Trellis span.
@@ -717,6 +721,165 @@ def packed_dequant_trellis_stream_to_half2x4(
 
 
 @dsl_user_op
+def packed_dequant_mul1_to_half2x4(win_a, win_b, bits: int = 3, *, loc=None, ip=None):
+    """Decode eight EXL3 MUL1 trellis windows to four fp16x2 fragments.
+
+    Matches ExLlamaV3 ``codebook.cuh`` ``cb == 2`` (multiplier ``0x83DCD12D``,
+    unsigned byte-sum via ``dp4a`` biased by ``0x6400`` to produce exact FP16
+    ``1024 + byte_sum``, followed by ``fma.rn.f16x2`` with ``0x1eee`` and
+    ``0xc931``). Uses the same window and output lane ordering as
+    ``packed_dequant_trellis_to_half2x4``.
+    """
+    bits = int(bits)
+    if bits not in (2, 3, 4, 5):
+        raise ValueError(
+            f"unsupported 32-bit window MUL1 bitrate {bits}; expected 2, 3, 4, or 5 "
+            "(6-bit requires packed_dequant_mul1_stream_*)"
+        )
+    asm = """
+        {
+            .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, h, M, ones, acc, kinv, kbias;
+            mov.b32 M, __MUL1__;
+            mov.b32 ones, 0x01010101;
+            mov.b32 acc, 0x00006400;
+            mov.b32 kinv, 0x1eee1eee;
+            mov.b32 kbias, 0xc931c931;
+            and.b32 w7, $4, 0xffff;
+            shr.u32 w6, $4, __B1__;  and.b32 w6, w6, 0xffff;
+            shr.u32 w5, $4, __B2__;  and.b32 w5, w5, 0xffff;
+            shr.u32 w4, $4, __B3__;  and.b32 w4, w4, 0xffff;
+            and.b32 w3, $5, 0xffff;
+            shr.u32 w2, $5, __B1__;  and.b32 w2, w2, 0xffff;
+            shr.u32 w1, $5, __B2__;  and.b32 w1, w1, 0xffff;
+            shr.u32 w0, $5, __B3__;  and.b32 w0, w0, 0xffff;
+            mul.lo.u32 w0, w0, M;  dp4a.u32.u32 w0, w0, ones, acc;
+            mul.lo.u32 w1, w1, M;  dp4a.u32.u32 w1, w1, ones, acc;
+            mul.lo.u32 w2, w2, M;  dp4a.u32.u32 w2, w2, ones, acc;
+            mul.lo.u32 w3, w3, M;  dp4a.u32.u32 w3, w3, ones, acc;
+            mul.lo.u32 w4, w4, M;  dp4a.u32.u32 w4, w4, ones, acc;
+            mul.lo.u32 w5, w5, M;  dp4a.u32.u32 w5, w5, ones, acc;
+            mul.lo.u32 w6, w6, M;  dp4a.u32.u32 w6, w6, ones, acc;
+            mul.lo.u32 w7, w7, M;  dp4a.u32.u32 w7, w7, ones, acc;
+            prmt.b32 h, w0, w1, 0x5410;  fma.rn.f16x2 $0, h, kinv, kbias;
+            prmt.b32 h, w2, w3, 0x5410;  fma.rn.f16x2 $1, h, kinv, kbias;
+            prmt.b32 h, w4, w5, 0x5410;  fma.rn.f16x2 $2, h, kinv, kbias;
+            prmt.b32 h, w6, w7, 0x5410;  fma.rn.f16x2 $3, h, kinv, kbias;
+        }
+        """
+    asm = _trellis_mul1_asm_constants(
+        asm.replace("__B1__", str(bits))
+        .replace("__B2__", str(2 * bits))
+        .replace("__B3__", str(3 * bits))
+    )
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(win_a).ir_value(loc=loc, ip=ip),
+            Uint32(win_b).ir_value(loc=loc, ip=ip),
+        ],
+        asm,
+        "=r,=r,=r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    o0 = llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)
+    o1 = llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)
+    o2 = llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)
+    o3 = llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)
+    return Uint32(o0), Uint32(o1), Uint32(o2), Uint32(o3)
+
+
+@dsl_user_op
+def packed_dequant_mul1_stream_to_half2x4(
+    stream_lo, stream_hi, bits: int, *, loc=None, ip=None
+):
+    """Decode eight MUL1 windows from a bitrate-strided 64-bit aligned stream.
+
+    Required at 6 bpw, where four 16-bit windows span 34 bits and cannot be
+    represented by one 32-bit funnel window.
+    """
+    bits = int(bits)
+    if bits not in (2, 3, 4, 5, 6):
+        raise ValueError(
+            f"unsupported trellis bitrate {bits}; expected 2, 3, 4, 5, or 6"
+        )
+    asm = """
+        {
+            .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, h, M, ones, acc, kinv, kbias;
+            mov.b32 M, __MUL1__;
+            mov.b32 ones, 0x01010101;
+            mov.b32 acc, 0x00006400;
+            mov.b32 kinv, 0x1eee1eee;
+            mov.b32 kbias, 0xc931c931;
+            and.b32 w7, $4, 0xffff;
+            __I6__
+            __I5__
+            __I4__
+            __I3__
+            __I2__
+            __I1__
+            __I0__
+            mul.lo.u32 w0, w0, M;  dp4a.u32.u32 w0, w0, ones, acc;
+            mul.lo.u32 w1, w1, M;  dp4a.u32.u32 w1, w1, ones, acc;
+            mul.lo.u32 w2, w2, M;  dp4a.u32.u32 w2, w2, ones, acc;
+            mul.lo.u32 w3, w3, M;  dp4a.u32.u32 w3, w3, ones, acc;
+            mul.lo.u32 w4, w4, M;  dp4a.u32.u32 w4, w4, ones, acc;
+            mul.lo.u32 w5, w5, M;  dp4a.u32.u32 w5, w5, ones, acc;
+            mul.lo.u32 w6, w6, M;  dp4a.u32.u32 w6, w6, ones, acc;
+            mul.lo.u32 w7, w7, M;  dp4a.u32.u32 w7, w7, ones, acc;
+            prmt.b32 h, w0, w1, 0x5410;  fma.rn.f16x2 $0, h, kinv, kbias;
+            prmt.b32 h, w2, w3, 0x5410;  fma.rn.f16x2 $1, h, kinv, kbias;
+            prmt.b32 h, w4, w5, 0x5410;  fma.rn.f16x2 $2, h, kinv, kbias;
+            prmt.b32 h, w6, w7, 0x5410;  fma.rn.f16x2 $3, h, kinv, kbias;
+        }
+        """
+    for name, register, multiple in (
+        ("__I6__", "w6", 1),
+        ("__I5__", "w5", 2),
+        ("__I4__", "w4", 3),
+        ("__I3__", "w3", 4),
+        ("__I2__", "w2", 5),
+        ("__I1__", "w1", 6),
+        ("__I0__", "w0", 7),
+    ):
+        shift = multiple * bits
+        if shift < 32:
+            instruction = (
+                f"shf.r.wrap.b32 {register}, $4, $5, {shift}; "
+                f"and.b32 {register}, {register}, 0xffff;"
+            )
+        else:
+            instruction = (
+                f"shr.u32 {register}, $5, {shift - 32}; "
+                f"and.b32 {register}, {register}, 0xffff;"
+            )
+        asm = asm.replace(name, instruction)
+    asm = _trellis_mul1_asm_constants(asm)
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(stream_lo).ir_value(loc=loc, ip=ip),
+            Uint32(stream_hi).ir_value(loc=loc, ip=ip),
+        ],
+        asm,
+        "=r,=r,=r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    o0 = llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)
+    o1 = llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)
+    o2 = llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)
+    o3 = llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)
+    return Uint32(o0), Uint32(o1), Uint32(o2), Uint32(o3)
+
+
+@dsl_user_op
 def packed_dequant_trellis3_to_half2x4(win_a, win_b, *, loc=None, ip=None):
     """Compatibility wrapper for the original 3-bpw primitive."""
     return packed_dequant_trellis_to_half2x4(win_a, win_b, 3, loc=loc, ip=ip)
@@ -1182,6 +1345,34 @@ def packed_dequant_trellis_stream_to_bfloat2x4(
 ):
     """Diagnostic bf16 conversion of the 64-bit-stream trellis decode."""
     h0, h1, h2, h3 = packed_dequant_trellis_stream_to_half2x4(
+        stream_lo, stream_hi, bits, loc=loc, ip=ip
+    )
+    return (
+        _f16x2_to_bf16x2(h0, loc=loc, ip=ip),
+        _f16x2_to_bf16x2(h1, loc=loc, ip=ip),
+        _f16x2_to_bf16x2(h2, loc=loc, ip=ip),
+        _f16x2_to_bf16x2(h3, loc=loc, ip=ip),
+    )
+
+
+@dsl_user_op
+def packed_dequant_mul1_to_bfloat2x4(win_a, win_b, bits: int = 3, *, loc=None, ip=None):
+    """Convert the FP16 MUL1 decode output to packed bf16x2 fragments."""
+    h0, h1, h2, h3 = packed_dequant_mul1_to_half2x4(win_a, win_b, bits, loc=loc, ip=ip)
+    return (
+        _f16x2_to_bf16x2(h0, loc=loc, ip=ip),
+        _f16x2_to_bf16x2(h1, loc=loc, ip=ip),
+        _f16x2_to_bf16x2(h2, loc=loc, ip=ip),
+        _f16x2_to_bf16x2(h3, loc=loc, ip=ip),
+    )
+
+
+@dsl_user_op
+def packed_dequant_mul1_stream_to_bfloat2x4(
+    stream_lo, stream_hi, bits: int, *, loc=None, ip=None
+):
+    """Convert the 64-bit-stream FP16 MUL1 decode output to packed bf16x2."""
+    h0, h1, h2, h3 = packed_dequant_mul1_stream_to_half2x4(
         stream_lo, stream_hi, bits, loc=loc, ip=ip
     )
     return (

@@ -9,6 +9,7 @@ import torch
 
 from b12x.moe._shared.trellis_codebooks import (
     MCG,
+    MUL1,
     LUT_E4M3,
     PROCEDURAL_NPK,
     normalize_codebook,
@@ -294,6 +295,7 @@ class PreparedTrellis256DenseWeight:
     # required record-major storage order.
     trellis_pair_kind: str | None = None
     trellis_rate_axis: str | None = None
+    mul1: torch.Tensor | None = None
 
 
 def _make_workspace(
@@ -1966,9 +1968,7 @@ def prepare_trellis256_moe_weights(
                 f"tensor with shape (4,), got {tuple(dummy_scale.shape)}"
             )
     if int(dummy_scale.data_ptr()) % 16 != 0:
-        raise ValueError(
-            "trellis_t256 dummy_scale must be at least 16-byte aligned"
-        )
+        raise ValueError("trellis_t256 dummy_scale must be at least 16-byte aligned")
 
     have_w13_block_scale = w13_block_scale is not None
     have_w2_block_scale = w2_block_scale is not None
@@ -2044,24 +2044,40 @@ def prepare_trellis256_moe_weights(
 def _trellis256_marker_codebook(
     *,
     mcg: torch.Tensor | None,
-    mul1_e4m3: torch.Tensor | None,
+    mul1: torch.Tensor | None = None,
+    mul1_e4m3: torch.Tensor | None = None,
     codebook: str | None,
 ) -> str:
     if mul1_e4m3 is not None:
         raise ValueError(
-            "the MUL1 runtime marker is not supported; use the mcg or lut_e4m3 codebook"
+            "the mul1_e4m3 runtime marker is not supported; use mul1, mcg, or lut_e4m3"
+        )
+    if mcg is not None and mul1 is not None:
+        raise ValueError(
+            "trellis256 codebook markers mcg and mul1 are mutually exclusive"
         )
     marker_codebook: str | None = None
-    if mcg is not None:
-        if not isinstance(mcg, torch.Tensor):
-            marker_value = int(mcg) & 0xFFFFFFFF
+    for marker_name, marker, expected_codebook in (
+        ("mcg", mcg, MCG),
+        ("mul1", mul1, MUL1),
+    ):
+        if marker is None:
+            continue
+        if not isinstance(marker, torch.Tensor):
+            marker_value = int(marker) & 0xFFFFFFFF
         else:
-            if mcg.numel() != 1 or mcg.dtype not in (torch.int32, torch.uint32):
+            if marker.numel() != 1 or marker.dtype not in (torch.int32, torch.uint32):
                 raise ValueError(
-                    "trellis256 mcg marker must be a scalar int32/uint32 tensor"
+                    f"trellis256 {marker_name} marker must be a scalar int32/uint32 tensor"
                 )
-            marker_value = int(mcg.item()) & 0xFFFFFFFF
-        marker_codebook = _normalize_trellis256_codebook(marker_value)
+            marker_value = int(marker.item()) & 0xFFFFFFFF
+        resolved = _normalize_trellis256_codebook(marker_value)
+        if resolved != expected_codebook:
+            raise ValueError(
+                f"trellis256 {marker_name} marker sentinel {marker_value:#010x} "
+                f"resolves to {resolved!r}, expected {expected_codebook!r}"
+            )
+        marker_codebook = resolved
     explicit = None if codebook is None else _normalize_trellis256_codebook(codebook)
     if (
         marker_codebook is not None
@@ -2075,7 +2091,7 @@ def _trellis256_marker_codebook(
     normalized = marker_codebook or explicit
     if normalized is None:
         raise ValueError(
-            "trellis256 dense preparation requires mcg= or explicit codebook="
+            "trellis256 dense preparation requires mcg=, mul1=, or explicit codebook="
         )
     return normalized
 
@@ -2086,6 +2102,7 @@ def prepare_trellis256_dense_weight(
     svh: torch.Tensor,
     *,
     mcg: torch.Tensor | None = None,
+    mul1: torch.Tensor | None = None,
     mul1_e4m3: torch.Tensor | None = None,
     codebook: str | None = None,
     params_dtype: torch.dtype = torch.float16,
@@ -2156,6 +2173,7 @@ def prepare_trellis256_dense_weight(
             raise ValueError(f"trellis_t256 dense {name} must be contiguous")
     normalized_codebook = _trellis256_marker_codebook(
         mcg=mcg,
+        mul1=mul1,
         mul1_e4m3=mul1_e4m3,
         codebook=codebook,
     )
@@ -2191,6 +2209,7 @@ def prepare_trellis256_dense_weight(
         trellis_bits=trellis_bits,
         trellis_codebook=normalized_codebook,
         mcg=mcg,
+        mul1=mul1,
         mul1_e4m3=mul1_e4m3,
     )
 
@@ -2203,6 +2222,7 @@ def prepare_trellis256_pair_dense_weight(
     pair_kind: str,
     rate_axis: str,
     mcg: torch.Tensor | int | None = None,
+    mul1: torch.Tensor | int | None = None,
     mul1_e4m3: torch.Tensor | int | None = None,
     codebook: str | None = LUT_E4M3,
     params_dtype: torch.dtype = torch.float16,
@@ -2307,6 +2327,15 @@ def prepare_trellis256_pair_dense_weight(
                 else torch.tensor(mcg, dtype=torch.uint32, device=device)
             )
         ),
+        mul1=(
+            mul1
+            if isinstance(mul1, torch.Tensor)
+            else (
+                None
+                if mul1 is None
+                else torch.tensor(mul1, dtype=torch.uint32, device=device)
+            )
+        ),
         mul1_e4m3=(
             mul1_e4m3
             if isinstance(mul1_e4m3, torch.Tensor)
@@ -2345,6 +2374,7 @@ def prepare_trellis256_pair_dense_weight(
         trellis_bits=3,
         trellis_codebook=normalized_codebook,
         mcg=mcg if isinstance(mcg, torch.Tensor) else None,
+        mul1=mul1 if isinstance(mul1, torch.Tensor) else None,
         mul1_e4m3=(mul1_e4m3 if isinstance(mul1_e4m3, torch.Tensor) else None),
         trellis_pair_kind=pair_kind,
         trellis_rate_axis=rate_axis,
