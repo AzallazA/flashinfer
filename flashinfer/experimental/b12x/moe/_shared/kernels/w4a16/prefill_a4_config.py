@@ -9,7 +9,87 @@ from __future__ import annotations
 import math
 import os
 
+DEFAULT_MAX_SHARED_MEM = 101_376
 BLOCK_M = 128
+TILE_K = 64
+DEFAULT_STAGES = 4
+B_STAGE_BYTES = (TILE_K // 16) * 4 * 512
+S_STAGE_BYTES = (TILE_K // 16) * 4 * 64
+# The epilogue stages a [128, 256] BF16 tile with padded rows.
+EPI_ROW_BYTES = 256 * 2 + 16
+
+
+def a4_prefill_shared_bytes(
+    phase: str,
+    *,
+    hidden_size: int,
+    intermediate_size: int,
+    block_m: int,
+    terms: int = 1,
+    csf_inline_scales: bool = False,
+    fused_topk_sum: bool = False,
+    stages: int = DEFAULT_STAGES,
+) -> int:
+    """Return static shared memory in bytes for an A4 prefill phase kernel."""
+    if phase not in ("fc1", "fc2"):
+        raise ValueError(f"unknown A4 prefill phase {phase!r}")
+    fc1 = phase == "fc1"
+    h = int(hidden_size)
+    inter = int(intermediate_size)
+    bm = int(block_m)
+    size_k = h if fc1 else inter
+    k_tiles = size_k // TILE_K
+    plane_stage_bytes = bm * 32 + bm * 4
+    route_bytes = bm * 4
+    if csf_inline_scales:
+        fc1_half_slab = fc1 and (inter % 128 != 0)
+        csf_row_groups = 3 if fc1_half_slab else 2
+        s_stage_bytes = csf_row_groups * 512
+        csf_bounds_bytes = ((csf_row_groups * k_tiles * 8 + 15) // 16) * 16
+    else:
+        s_stage_bytes = S_STAGE_BYTES
+        csf_bounds_bytes = 0
+    stage_bytes = int(terms) * plane_stage_bytes + B_STAGE_BYTES + s_stage_bytes
+    pipeline_bytes = int(stages) * stage_bytes
+    epi_end = max(pipeline_bytes, bm * EPI_ROW_BYTES)
+    route_off = epi_end + route_bytes if (fused_topk_sum and not fc1) else epi_end
+    return route_off + route_bytes + csf_bounds_bytes
+
+
+def a4_prefill_csf_inline_fits_smem(
+    *,
+    tokens: int,
+    topk: int,
+    num_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    terms: int = 1,
+    fused_topk_sum: bool = False,
+    max_shared_mem: int = DEFAULT_MAX_SHARED_MEM,
+    block_m: int | None = None,
+    stages: int = DEFAULT_STAGES,
+) -> bool:
+    """Return whether both FC1 and FC2 A4 prefill inline-CSF kernels fit in SMEM."""
+    resolved_block_m = (
+        a4_prefill_block_m(tokens, topk, num_experts)
+        if block_m is None
+        else int(block_m)
+    )
+    limit = int(max_shared_mem)
+    for phase in ("fc1", "fc2"):
+        smem = a4_prefill_shared_bytes(
+            phase,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            block_m=resolved_block_m,
+            terms=terms,
+            csf_inline_scales=True,
+            fused_topk_sum=(fused_topk_sum and phase == "fc2"),
+            stages=stages,
+        )
+        if smem > limit:
+            return False
+    return True
 
 
 def a4_prefill_block_m(tokens: int, topk: int, num_experts: int) -> int:
@@ -179,9 +259,17 @@ def validate_prequant_a4_inputs(
 
 __all__ = [
     "BLOCK_M",
+    "B_STAGE_BYTES",
+    "DEFAULT_MAX_SHARED_MEM",
+    "DEFAULT_STAGES",
+    "EPI_ROW_BYTES",
+    "S_STAGE_BYTES",
+    "TILE_K",
     "a4_prefill_block_m",
+    "a4_prefill_csf_inline_fits_smem",
     "a4_prefill_enabled",
     "a4_prefill_fused_sum_enabled",
+    "a4_prefill_shared_bytes",
     "a4_prefill_supported",
     "a4_prefill_terms",
     "a4_prefill_warps",

@@ -707,3 +707,214 @@ def test_sm121_w4a8_nvfp4_narrow_intermediate_stays_on_m64():
         top_k=8,
     )
     assert TUNING.default_config(q_narrow_mod, GB10).dynamic_tile_m == 64
+
+
+def test_w4a8_nvfp4_gated_requires_h256_for_paired_small_tiles() -> None:
+    """Gated W4A8-NVFP4 small tiles (M16/M32) require hidden_size % 256 == 0."""
+    for num_tokens in (8, 64, 256, 384, 512, 1024):
+        for effort in ("off", "default"):
+            q = _moe_query(
+                quant_mode="w4a8_nvfp4",
+                activation="silu",
+                num_experts=64,
+                hidden_size=4224,
+                intermediate_size=512,
+                top_k=8,
+                num_tokens=num_tokens,
+                autotune_effort=effort,
+            )
+            for dev in (GB10, SM120):
+                cfg = _assert_contract(q, dev)
+                if cfg.backend == "dynamic":
+                    assert cfg.dynamic_tile_m in (64, 128)
+                for choice in TUNING.choices(q, dev):
+                    cand = (
+                        choice[0]
+                        if isinstance(choice[0], MoeDecodeConfig)
+                        else choice[1]
+                    )
+                    if cand.backend == "dynamic":
+                        assert cand.dynamic_tile_m not in (16, 32)
+                for bad_tile in (16, 32):
+                    with pytest.raises(ValueError, match="hidden_size % 256 == 0"):
+                        validate_moe_decode_config(
+                            q,
+                            replace(cfg, backend="dynamic", dynamic_tile_m=bad_tile),
+                            dev,
+                        )
+
+    # H % 256 == 0 keeps SM121 M32 default unchanged.
+    q_h4096 = _moe_query(
+        quant_mode="w4a8_nvfp4",
+        activation="silu",
+        num_experts=64,
+        hidden_size=4096,
+        intermediate_size=512,
+        top_k=8,
+        num_tokens=512,
+        autotune_effort="off",
+    )
+    assert _assert_contract(q_h4096, GB10).dynamic_tile_m == 32
+
+
+@torch.inference_mode()
+def test_sm121_w4a8_nvfp4_h4224_default_no_oob_and_parity() -> None:
+    """H=4224 gated W4A8-NVFP4 stays on M64, writes no OOB canary bytes, and matches M128."""
+    device = require_b12x()
+    identity = detect_device(device).identity
+    if identity.compute_capability != (12, 1):
+        pytest.skip("SM121 default CUDA parity test requires compute capability 12.1")
+
+    num_experts, hidden, inter, top_k, tokens = 64, 4224, 512, 8, 512
+    gen = torch.Generator(device=device).manual_seed(20261213)
+    w13 = torch.randint(
+        0,
+        256,
+        (num_experts, 2 * inter, hidden // 2),
+        dtype=torch.uint8,
+        device=device,
+        generator=gen,
+    )
+    w2 = torch.randint(
+        0,
+        256,
+        (num_experts, hidden, inter // 2),
+        dtype=torch.uint8,
+        device=device,
+        generator=gen,
+    )
+    w13_s = torch.full(
+        (num_experts, 2 * inter, hidden // 16), 0x38, dtype=torch.uint8, device=device
+    ).view(torch.float8_e4m3fn)
+    w2_s = torch.full(
+        (num_experts, hidden, inter // 16), 0x38, dtype=torch.uint8, device=device
+    ).view(torch.float8_e4m3fn)
+    a1 = torch.ones((num_experts,), dtype=torch.float32, device=device) * 0.02
+    a2 = torch.ones((num_experts,), dtype=torch.float32, device=device) * 0.02
+    in1 = torch.ones((1,), dtype=torch.float32, device=device)
+    in2 = torch.ones((1,), dtype=torch.float32, device=device)
+
+    wp = moe.plan_weights(
+        source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=moe.ActivationSpec(
+            mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(
+            num_experts=num_experts, hidden_size=hidden, intermediate_size=inter
+        ),
+    )
+    experts = moe.prepare_weights(
+        plan=wp,
+        weights=moe.PackedWeights(
+            w13=w13,
+            w2=w2,
+            w13_block_scales=w13_s,
+            w2_block_scales=w2_s,
+            w13_global_scales=a1,
+            w2_global_scales=a2,
+            input_scale=in1,
+            intermediate_scale=in2,
+        ),
+    )
+    x = (
+        torch.randn(
+            (tokens, hidden), dtype=torch.bfloat16, device=device, generator=gen
+        )
+        * 0.1
+    )
+    topk_ids = torch.randint(
+        0, num_experts, (tokens, top_k), dtype=torch.int32, device=device, generator=gen
+    )
+    topk_w = torch.full(
+        (tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=device
+    )
+
+    ep_def = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+    )
+    def_cfg = TUNING.default_config(ep_def.query, identity)
+    assert def_cfg.backend == "dynamic"
+    assert def_cfg.dynamic_tile_m == 64
+
+    ref_cfg = replace(def_cfg, dynamic_tile_m=128)
+    ep_ref = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+        override=ref_cfg,
+    )
+
+    def make_prep(state):
+        to = torch.empty_like(x)
+        sc = tuple(
+            torch.empty(sp.shape, dtype=sp.dtype, device=device)
+            for sp in state.scratch.scratch_specs()
+        )
+        b = state.bind(
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_w,
+            output=to,
+            scratch=sc,
+            input_scales_static=True,
+        )
+        return PreparedCall(run=lambda: state.run(b), output=to, owners=(sc, b))
+
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        sess.prepare(
+            (
+                ep_def.request(name="h4224-def", prepare_call=make_prep),
+                ep_ref.request(name="h4224-ref", prepare_call=make_prep),
+            )
+        )
+        st_def = ep_def.prepared.state
+        st_ref = ep_ref.prepared.state
+        assert st_def.config.dynamic_tile_m == 64
+        assert st_ref.config.dynamic_tile_m == 128
+
+        backing = torch.full(
+            (tokens * hidden + 4096,), 123.0, dtype=torch.bfloat16, device=device
+        )
+        out_def = backing[: tokens * hidden].view(tokens, hidden)
+        out_def.fill_(float("nan"))
+        canary = backing[tokens * hidden :]
+        out_ref = torch.full_like(x, float("nan"))
+
+        sc_def = tuple(
+            torch.empty(sp.shape, dtype=sp.dtype, device=device)
+            for sp in st_def.scratch.scratch_specs()
+        )
+        sc_ref = tuple(
+            torch.empty(sp.shape, dtype=sp.dtype, device=device)
+            for sp in st_ref.scratch.scratch_specs()
+        )
+        b_def = st_def.bind(
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_w,
+            output=out_def,
+            scratch=sc_def,
+            input_scales_static=True,
+        )
+        b_ref = st_ref.bind(
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_w,
+            output=out_ref,
+            scratch=sc_ref,
+            input_scales_static=True,
+        )
+        st_def.run(b_def)
+        st_ref.run(b_ref)
+        torch.cuda.synchronize()
+
+        assert int((canary != 123.0).sum().item()) == 0
+        assert torch.isfinite(out_def).all()
+        assert torch.isfinite(out_ref).all()
+        cos = torch.nn.functional.cosine_similarity(
+            out_def.float().flatten(), out_ref.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.9995, f"H=4224 M64 vs M128 cosine too low: {cos}"
+        torch.testing.assert_close(
+            out_def.float(), out_ref.float(), atol=3e-2, rtol=5e-2
+        )

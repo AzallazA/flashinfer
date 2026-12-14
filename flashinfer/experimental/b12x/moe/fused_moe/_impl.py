@@ -4458,9 +4458,26 @@ def _heuristic_moe_decode_config(
             # N64 Phase 1 and K64 Phase 2) once average expert occupancy reaches
             # >= 48 rows. On SM121, M128 beats both M16 and M64 once average
             # expert occupancy reaches >= 16 routed rows/expert for both BF16
-            # and pre-quantized MXFP8 inputs.
+            # and pre-quantized MXFP8 inputs, unless an explicit external route
+            # plan request on BF16 input requires M16.
+            keep_compact_m16_external_route_plan = bool(
+                not query.prequantized_input
+                and query.controls.get("dynamic_external_route_plan")
+                and _dynamic_external_route_plan_supported(
+                    quant_mode=query.quant_mode,
+                    activation=query.activation,
+                    routed_rows=query.routed_rows,
+                    planned_tile_m=16,
+                    dynamic_route_mode="grouped",
+                    deterministic_output=bool(query.deterministic_output),
+                    w4a8_n64_repacked=True,
+                    prequantized_input=False,
+                    work_source=query.controls.get("dynamic_work_source"),
+                )
+            )
             if (
                 sm121_w4a8_mx_m128_eligible
+                and not keep_compact_m16_external_route_plan
                 and query.num_tokens > 128
                 and query.routed_rows >= 16 * query.num_experts
             ):
@@ -4494,6 +4511,14 @@ def _heuristic_moe_decode_config(
                 ),
                 separate_w13_halves=separate_w13_halves,
             )[0]
+            if (
+                query.quant_mode == "w4a8_nvfp4"
+                and is_gated_moe_activation(query.activation)
+                and query.hidden_size % 256 != 0
+                and dynamic_tile_m in (16, 32)
+            ):
+                # Paired small-tile gated W4A8 FC2 requires hidden_size % 256 == 0.
+                dynamic_tile_m = 64
             if query.prequantized_input and dynamic_tile_m == 16:
                 dynamic_tile_m = 32
             if (
@@ -14117,6 +14142,11 @@ class _DynamicMoEW4A8Launch:
     def __init__(
         self, kernel, k, n, w1_n, num_topk, *, materialize_intermediate_n=True
     ):
+        if getattr(kernel, "w4a8_fc2_pair", False) and int(k) % 256 != 0:
+            raise ValueError(
+                "paired W4A8 FC2 dynamic kernel requires hidden_size % 256 == 0, "
+                f"got hidden_size={int(k)}"
+            )
         self._kernel = kernel
         self._k = k
         self._n = n

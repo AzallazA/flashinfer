@@ -776,6 +776,31 @@ def _csf_inline_eligible(query, config):
         )
     if query.csf_inline_scales and config.backend == "w4a16":
         a4_active = _w4a16_a4_prefill_active(query)
+        if a4_active:
+            from b12x.moe._shared.kernels.w4a16.host import (
+                route_pack_token_capacity,
+            )
+            from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
+                a4_prefill_csf_inline_fits_smem,
+            )
+
+            a4_terms = int(query.controls.get("w4a16_a4_prefill_terms", 1))
+            a4_fused_sum = bool(
+                query.controls.get("w4a16_a4_prefill_fused_sum", False)
+                and query.deterministic_output is False
+                and not query.controls.get("w4a16_fp32_topk_weights", False)
+            )
+            bucketed_tokens = route_pack_token_capacity(query.num_tokens, query.top_k)
+            if not a4_prefill_csf_inline_fits_smem(
+                tokens=bucketed_tokens,
+                topk=query.top_k,
+                num_experts=query.num_experts,
+                hidden_size=query.hidden_size,
+                intermediate_size=query.intermediate_size,
+                terms=a4_terms,
+                fused_topk_sum=a4_fused_sum,
+            ):
+                return False
         return bool(
             query.quant_mode == "w4a16"
             and query.source_format in {"modelopt_nvfp4", "fp4_e8m0_k32"}
@@ -851,6 +876,28 @@ def _compact_n64_w4a8_query(query):
 def _compact_w4a8_query(query):
     """SiLU-only compact-N64 paths (compact micro, inline CSF, launch ladder)."""
     return _compact_n64_w4a8_query(query) and query.activation == "silu"
+
+
+def _compact_n64_external_route_plan_requires_m16(query: MoeDecodeQuery) -> bool:
+    if (
+        query.prequantized_input
+        or not query.controls.get("dynamic_external_route_plan")
+        or not _compact_n64_w4a8_query(query)
+    ):
+        return False
+    from ._impl import _dynamic_external_route_plan_supported
+
+    return _dynamic_external_route_plan_supported(
+        quant_mode=query.quant_mode,
+        activation=query.activation,
+        routed_rows=query.routed_rows,
+        planned_tile_m=16,
+        dynamic_route_mode="grouped",
+        deterministic_output=bool(query.deterministic_output),
+        w4a8_n64_repacked=True,
+        prequantized_input=False,
+        work_source=query.controls.get("dynamic_work_source"),
+    )
 
 
 def _compact_input_quantization_eligible(query, config):
@@ -1125,6 +1172,14 @@ def validate_moe_decode_config(
         raise ValueError(
             "compact N64 W4A8 dynamic execution requires grouped M16, M64, or M128 routing"
         )
+    if (
+        config.backend == "dynamic"
+        and _compact_n64_external_route_plan_requires_m16(query)
+        and config.dynamic_tile_m != 16
+    ):
+        raise ValueError(
+            "compact N64 W4A8 external route planning on BF16 inputs requires dynamic_tile_m=16"
+        )
     if config.backend not in {"micro", "dynamic", "w4a16"}:
         raise ValueError(f"unsupported MoE backend {config.backend!r}")
     if query.prequantized_input:
@@ -1279,6 +1334,19 @@ def validate_moe_decode_config(
     if config.backend == "dynamic":
         if config.dynamic_tile_m not in {16, 32, 64, 128}:
             raise ValueError("dynamic_tile_m must be one of 16, 32, 64, 128")
+        if (
+            query.quant_mode == "w4a8_nvfp4"
+            and is_gated_moe_activation(query.activation)
+            and config.dynamic_tile_m in {16, 32}
+            and query.hidden_size % 256 != 0
+        ):
+            # Gated small-tile (M16/M32) W4A8 dynamic kernels stage and scatter
+            # FC2 weights in pairs of N128 tiles (256 output columns per step)
+            # without a second-tile column guard.
+            raise ValueError(
+                "paired small-tile gated W4A8-NVFP4 dynamic execution requires "
+                "hidden_size % 256 == 0"
+            )
         if str(
             query.source_format
         ).lower() == "trellismx" and config.dynamic_tile_m not in {16, 32}:
@@ -1587,7 +1655,11 @@ def _sm121_nvfp4_prefill_tile_m(
         if config.dynamic_tile_m == 64:
             if n >= 384 and rows >= 256 * experts:
                 return 128
-            if 256 <= n <= 640 and 36 * experts <= rows < 96 * experts:
+            if (
+                query.hidden_size % 256 == 0
+                and 256 <= n <= 640
+                and 36 * experts <= rows < 96 * experts
+            ):
                 return 32
     return None
 
@@ -2000,6 +2072,8 @@ def _tuning_parameters(query, device):
                 extra_values["max_active_clusters"] = (None,)
     elif not query.csf_inline_scales:
         extra_values["csf_inline_phase2"] = (False,)
+    if _compact_n64_external_route_plan_requires_m16(launch_query):
+        extra_values["dynamic_tile_m"] = (16,)
     return ParameterSpace.create(
         space.knobs,
         values=extra_values,

@@ -1003,3 +1003,192 @@ def test_sm121_csf_inline_defaults_cuda_graph_parity(case: str) -> None:
         atol=atol,
         rtol=rtol,
     )
+
+
+def test_w4a16_a4_prefill_inline_csf_respects_smem_limit() -> None:
+    """Wide A4 prefill geometries exceeding 101,376 B SMEM keep expanded scales."""
+    from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
+        a4_prefill_csf_inline_fits_smem,
+        a4_prefill_shared_bytes,
+    )
+
+    # FC1 overflow repro: H=73728, I=192 (half-slab -> 3 CSF row groups), terms=2 -> 103,936 B.
+    fc1_bytes = a4_prefill_shared_bytes(
+        "fc1",
+        hidden_size=73728,
+        intermediate_size=192,
+        block_m=128,
+        terms=2,
+        csf_inline_scales=True,
+    )
+    assert fc1_bytes == 103_936
+    assert not a4_prefill_csf_inline_fits_smem(
+        tokens=384,
+        topk=2,
+        num_experts=8,
+        hidden_size=73728,
+        intermediate_size=192,
+        terms=2,
+    )
+
+    # FC2 overflow: huge intermediate_size pushes FC2 CSF bounds past 101,376 B.
+    assert not a4_prefill_csf_inline_fits_smem(
+        tokens=384,
+        topk=2,
+        num_experts=8,
+        hidden_size=4096,
+        intermediate_size=131072,
+        terms=2,
+    )
+
+    for hidden, inter in ((73728, 192), (4096, 131072)):
+        q = _make_query(
+            quant_mode="w4a16",
+            source_format="modelopt_nvfp4",
+            activation="silu",
+            w4a16_weight_layout="packed",
+            w4a16_scale_format="e4m3_k16",
+            num_experts=8,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            top_k=2,
+            num_tokens=384,
+            a4_prefill=True,
+            csf_inline_scales=True,
+            controls={"w4a16_a4_prefill_enabled": True, "w4a16_a4_prefill_terms": 2},
+        )
+        cfg = _assert_contract_fast(q, SM121)
+        assert cfg.csf_inline_scales is False
+        with pytest.raises(ValueError, match="Inline scales"):
+            validate_moe_decode_config(q, replace(cfg, csf_inline_scales=True), SM121)
+        for choice in TUNING.choices(q, SM121):
+            cand = choice[0] if isinstance(choice[0], MoeDecodeConfig) else choice[1]
+            assert cand.csf_inline_scales is False
+
+
+def test_w4a16_a4_prefill_inline_csf_uses_bucketed_token_capacity() -> None:
+    """Non-power-of-two token counts crossing block_m 64->128 after W4A16 bucketing reject inline CSF."""
+    from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
+        a4_prefill_block_m,
+        a4_prefill_csf_inline_fits_smem,
+        a4_prefill_shared_bytes,
+    )
+
+    # Raw 384 * 2 <= 64 * 12 selects block_m=64 (85,248 B <= 101,376 B),
+    # while W4A16 power-of-two bucketing rounds 384 -> 512 (block_m=128, 103,936 B > 101,376 B).
+    assert a4_prefill_block_m(384, 2, 12) == 64
+    assert a4_prefill_block_m(512, 2, 12) == 128
+    assert (
+        a4_prefill_shared_bytes(
+            "fc1",
+            hidden_size=73728,
+            intermediate_size=192,
+            block_m=64,
+            terms=2,
+            csf_inline_scales=True,
+        )
+        == 85_248
+    )
+    assert a4_prefill_csf_inline_fits_smem(
+        tokens=384,
+        topk=2,
+        num_experts=12,
+        hidden_size=73728,
+        intermediate_size=192,
+        terms=2,
+    )
+    assert not a4_prefill_csf_inline_fits_smem(
+        tokens=512,
+        topk=2,
+        num_experts=12,
+        hidden_size=73728,
+        intermediate_size=192,
+        terms=2,
+    )
+
+    for dev in (SM121, SM120):
+        for effort in ("off", "default", "audit"):
+            q = _make_query(
+                quant_mode="w4a16",
+                source_format="modelopt_nvfp4",
+                activation="silu",
+                w4a16_weight_layout="packed",
+                w4a16_scale_format="e4m3_k16",
+                num_experts=12,
+                hidden_size=73728,
+                intermediate_size=192,
+                top_k=2,
+                num_tokens=384,
+                a4_prefill=True,
+                csf_inline_scales=True,
+                autotune_effort=effort,
+                controls={
+                    "w4a16_a4_prefill_enabled": True,
+                    "w4a16_a4_prefill_terms": 2,
+                },
+            )
+            cfg = _assert_contract_fast(q, dev)
+            assert cfg.csf_inline_scales is False
+            with pytest.raises(ValueError, match="Inline scales"):
+                validate_moe_decode_config(q, replace(cfg, csf_inline_scales=True), dev)
+            for choice in TUNING.choices(q, dev):
+                cand = (
+                    choice[0] if isinstance(choice[0], MoeDecodeConfig) else choice[1]
+                )
+                assert cand.csf_inline_scales is False
+
+
+def test_prefill_a4_config_is_cutlass_free_and_matches_kernel_smem() -> None:
+    """prefill_a4_config stays cutlass-free on CPU and matches A4PackedPrefillGemm.shared_bytes."""
+    import ast
+    from pathlib import Path
+
+    from b12x.moe._shared.kernels.w4a16 import prefill_a4_config
+
+    tree = ast.parse(Path(prefill_a4_config.__file__).read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    assert not any(
+        mod.startswith(("cutlass", "cuda", "b12x.moe._shared.kernels.w4a16.kernel"))
+        for mod in imported
+    )
+
+    try:
+        from b12x.moe._shared.kernels.w4a16.prefill_a4 import A4PackedPrefillGemm
+    except ImportError:
+        return
+
+    for phase in ("fc1", "fc2"):
+        for hidden_size, intermediate_size in ((4096, 192), (4096, 256), (73728, 192)):
+            for block_m in (64, 128):
+                for terms in (1, 2):
+                    for csf_inline in (False, True):
+                        for fused_sum in (False, True):
+                            if phase == "fc1" and fused_sum:
+                                continue
+                            kernel = A4PackedPrefillGemm(
+                                phase=phase,
+                                hidden_size=hidden_size,
+                                intermediate_size=intermediate_size,
+                                top_k=2,
+                                terms=terms,
+                                block_m=block_m,
+                                csf_inline_scales=csf_inline,
+                                num_experts=8 if csf_inline else 0,
+                                fused_topk_sum=fused_sum,
+                            )
+                            assert kernel.shared_bytes == (
+                                prefill_a4_config.a4_prefill_shared_bytes(
+                                    phase,
+                                    hidden_size=hidden_size,
+                                    intermediate_size=intermediate_size,
+                                    block_m=block_m,
+                                    terms=terms,
+                                    csf_inline_scales=csf_inline,
+                                    fused_topk_sum=fused_sum,
+                                )
+                            )

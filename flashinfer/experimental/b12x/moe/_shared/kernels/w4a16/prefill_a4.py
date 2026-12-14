@@ -83,8 +83,14 @@ from b12x._lib.intrinsics.quantization import (
 )
 from b12x.moe._shared.kernels.w4a16.kernel.config import _DEFAULT_MAX_SHARED_MEM
 from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
+    B_STAGE_BYTES,
     BLOCK_M,
+    DEFAULT_STAGES,
+    EPI_ROW_BYTES,
+    S_STAGE_BYTES,
+    TILE_K,
     a4_prefill_block_m,
+    a4_prefill_shared_bytes,
     a4_prefill_enabled,
     a4_prefill_fused_sum_enabled,
     a4_prefill_supported,
@@ -101,20 +107,15 @@ WORD_ORDER = (0, 4, 1, 5, 2, 6, 3, 7)
 # Global scale of the W4A16 packed weights: g * 2**119 / f (BF16 activations).
 PACKED_GLOBAL_LIFT = 2.0**-119
 
-TILE_K = 64
 NUM_WARPS = 8
 A_STAGE_BYTES = BLOCK_M * 32
 SFA_STAGE_BYTES = BLOCK_M * 4
 # One activation plane per stage: payload rows then their scale words.
 PLANE_STAGE_BYTES = A_STAGE_BYTES + SFA_STAGE_BYTES
-B_STAGE_BYTES = (TILE_K // 16) * 4 * 512
-S_STAGE_BYTES = (TILE_K // 16) * 4 * 64
 ROUTE_BYTES = BLOCK_M * 4
 # E2M1 magnitudes in half units, bytes [0, 1, 2, 3] and [4, 6, 8, 12].
 _E2M1_HALF_LO = 0x03020100
 _E2M1_HALF_HI = 0x0C080604
-# The epilogue stages a [128, 256] BF16 tile with padded rows.
-EPI_ROW_BYTES = 256 * 2 + 16
 
 
 @dsl_user_op
@@ -373,7 +374,7 @@ class A4PackedPrefillGemm:
         hidden_size: int,
         intermediate_size: int,
         top_k: int,
-        stages: int = 4,
+        stages: int = DEFAULT_STAGES,
         fast_math: bool = True,
         fast_quant: bool = False,
         terms: int = 1,
@@ -1748,37 +1749,33 @@ def compile_w4a16_a4_prefill(
         if block_m is None
         else int(block_m)
     )
+    fc1_smem = a4_prefill_shared_bytes(
+        "fc1",
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        block_m=resolved_block_m,
+        terms=terms,
+        csf_inline_scales=csf_inline_scales,
+        fused_topk_sum=False,
+        stages=DEFAULT_STAGES,
+    )
+    fc2_smem = a4_prefill_shared_bytes(
+        "fc2",
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        block_m=resolved_block_m,
+        terms=terms,
+        csf_inline_scales=csf_inline_scales,
+        fused_topk_sum=fused_topk_sum,
+        stages=DEFAULT_STAGES,
+    )
+    max_smem = max(fc1_smem, fc2_smem)
+    if max_smem > int(max_shared_mem):
+        raise ValueError(
+            f"W4A16 A4 prefill shared memory ({max_smem} B; fc1={fc1_smem} B, "
+            f"fc2={fc2_smem} B) exceeds device limit ({int(max_shared_mem)} B)"
+        )
     if min_blocks_per_mp is None:
-        fc1_probe = A4PackedPrefillGemm(
-            phase="fc1",
-            hidden_size=hidden_size,
-            intermediate_size=intermediate_size,
-            top_k=topk,
-            fast_math=fast_math,
-            terms=terms,
-            warps=warps,
-            swiglu_limit=swiglu_limit,
-            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
-            block_m=resolved_block_m,
-            csf_inline_scales=csf_inline_scales,
-            num_experts=num_experts,
-        )
-        fc2_probe = A4PackedPrefillGemm(
-            phase="fc2",
-            hidden_size=hidden_size,
-            intermediate_size=intermediate_size,
-            top_k=topk,
-            fast_math=fast_math,
-            terms=terms,
-            warps=warps,
-            swiglu_limit=swiglu_limit,
-            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
-            block_m=resolved_block_m,
-            csf_inline_scales=csf_inline_scales,
-            num_experts=num_experts,
-            fused_topk_sum=fused_topk_sum,
-        )
-        max_smem = max(fc1_probe.shared_bytes, fc2_probe.shared_bytes)
         # Account for SM120 1 KiB CTA SMEM allocation granularity + 1 KiB driver reservation.
         smem_per_cta_aligned = ((int(max_smem) + 1023) // 1024) * 1024 + 1024
         resolved_min_blocks = (

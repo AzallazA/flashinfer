@@ -915,3 +915,90 @@ def test_sm121_w4a8_mx_m128_cudagraph_live_mutation(intermediate_size: int) -> N
             torch.cuda.synchronize()
             assert torch.isfinite(out_graph).all()
             torch.testing.assert_close(out_graph, out_eager, rtol=0.0, atol=0.0)
+
+
+def test_sm121_compact_w4a8_mx_preserves_explicit_external_route_plan() -> None:
+    """Exclude grouped M64/M128 on BF16 compact-N64 when external_route_plan is requested."""
+    for dev in (_SM121, _SM120, _SM103):
+        for effort in ("off", "default", "audit"):
+            q_ext = replace(
+                _make_query(
+                    num_experts=16,
+                    hidden_size=4096,
+                    intermediate_size=320,
+                    top_k=1,
+                    num_tokens=256,
+                    prequantized_input=False,
+                    controls={"dynamic_external_route_plan": True},
+                ),
+                autotune_effort=effort,
+            )
+            cfg_ext = TUNING.default_config(q_ext, dev)
+            validate_moe_decode_config(q_ext, cfg_ext, dev)
+            assert cfg_ext.backend == "dynamic"
+            assert cfg_ext.dynamic_tile_m == 16
+
+            # Grouped M64/M128 cannot use external route planning on BF16 compact-N64.
+            for bad_tile_m in (64, 128):
+                bad_cfg = replace(
+                    cfg_ext,
+                    dynamic_tile_m=bad_tile_m,
+                    route_planner="internal",
+                )
+                with pytest.raises(ValueError, match="external route planning"):
+                    validate_moe_decode_config(q_ext, bad_cfg, dev)
+
+            choices = [
+                c[0] if isinstance(c[0], MoeDecodeConfig) else c[1]
+                for c in TUNING.choices(q_ext, dev)
+            ]
+            assert cfg_ext in choices
+            dynamic_tiles = {
+                c.dynamic_tile_m for c in choices if c.backend == "dynamic"
+            }
+            assert dynamic_tiles == {16}
+
+    # Without explicit external_route_plan, SM121 still promotes to M128 and admits M64/M128.
+    q_default = replace(
+        _make_query(
+            num_experts=16,
+            hidden_size=4096,
+            intermediate_size=320,
+            top_k=1,
+            num_tokens=256,
+            prequantized_input=False,
+            controls={"dynamic_external_route_plan": False},
+        ),
+        autotune_effort="default",
+    )
+    cfg_default = TUNING.default_config(q_default, _SM121)
+    assert cfg_default.dynamic_tile_m == 128
+    default_choices = [
+        c[0] if isinstance(c[0], MoeDecodeConfig) else c[1]
+        for c in TUNING.choices(q_default, _SM121)
+    ]
+    assert {c.dynamic_tile_m for c in default_choices if c.backend == "dynamic"} == {
+        16,
+        64,
+        128,
+    }
+
+    # Prequantized M128 supports external route planning, so promotion and M64/M128 remain valid.
+    q_prequant = replace(
+        _make_query(
+            num_experts=16,
+            hidden_size=4096,
+            intermediate_size=320,
+            top_k=1,
+            num_tokens=256,
+            prequantized_input=True,
+            controls={"dynamic_external_route_plan": True},
+        ),
+        autotune_effort="default",
+    )
+    cfg_prequant = TUNING.default_config(q_prequant, _SM121)
+    validate_moe_decode_config(q_prequant, cfg_prequant, _SM121)
+    assert cfg_prequant.dynamic_tile_m == 128
+    validate_moe_decode_config(
+        q_prequant, replace(cfg_prequant, dynamic_tile_m=64), _SM121
+    )
