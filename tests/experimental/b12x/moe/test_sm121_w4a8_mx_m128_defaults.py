@@ -107,7 +107,7 @@ def _make_query(
         swiglu_alpha=1.702,
         swiglu_beta=1.0,
         w13_layout="w13",
-        weight_layouts=("w13",),
+        weight_layouts=("qmma_repacked",),
         w4a16_weight_layout=None,
         w4a16_scale_format=None,
         w4a16_block_size_m=None,
@@ -172,40 +172,51 @@ def test_sm121_non_compact_w4a8_mx_prefill_selects_m128(
     validate_moe_decode_config(query, cfg, _SM121)
 
 
-def test_sm121_non_compact_w4a8_mx_below_36_rows_per_expert_preserves_m32_and_m16(
+def test_sm121_non_compact_w4a8_mx_below_12_rows_per_expert_preserves_m16_and_csf_m32(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
 
-    # r/e = 32 (< 36) keeps M32 on SM121.
-    q_m32 = _make_query(num_experts=128, intermediate_size=768, num_tokens=512, top_k=8)
-    cfg_m32 = TUNING.default_config(q_m32, _SM121)
-    assert cfg_m32.backend == "dynamic"
-    assert cfg_m32.dynamic_tile_m == 32
-
-    # Exact crossover r/e = 36 promotes to M128 on SM121.
-    q_m128 = _make_query(
-        num_experts=128, intermediate_size=768, num_tokens=576, top_k=8
-    )
-    cfg_m128 = TUNING.default_config(q_m128, _SM121)
-    assert cfg_m128.backend == "dynamic"
-    assert cfg_m128.dynamic_tile_m == 128
-
-    # Sparse decode r/e = 16 stays M16 for BF16 input.
-    q_m16 = _make_query(num_experts=128, intermediate_size=768, num_tokens=256, top_k=8)
+    # Non-CSF r/e = 8 (< 12) stays on M16 for BF16 input on SM121.
+    q_m16 = _make_query(num_experts=128, intermediate_size=768, num_tokens=128, top_k=8)
     cfg_m16 = TUNING.default_config(q_m16, _SM121)
     assert cfg_m16.backend == "dynamic"
     assert cfg_m16.dynamic_tile_m == 16
 
+    # Non-CSF r/e = 12, 16, 32, and 36 promote to M128 on SM121.
+    for tokens in (192, 256, 512, 576):
+        q_m128 = _make_query(
+            num_experts=128, intermediate_size=768, num_tokens=tokens, top_k=8
+        )
+        cfg_m128 = TUNING.default_config(q_m128, _SM121)
+        assert cfg_m128.backend == "dynamic"
+        assert cfg_m128.dynamic_tile_m == 128
 
-@pytest.mark.parametrize("num_tokens", [1024, 2048, 4096, 8192])
+    # CSF r/e = 32 (< 36) retains M32 inline-CSF on SM121.
+    q_csf_m32 = _make_query(
+        num_experts=128,
+        intermediate_size=768,
+        num_tokens=512,
+        top_k=8,
+        csf_inline_scales=True,
+    )
+    cfg_csf_m32 = TUNING.default_config(q_csf_m32, _SM121)
+    assert cfg_csf_m32.backend == "dynamic"
+    assert cfg_csf_m32.dynamic_tile_m == 32
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "expected_noncsf_tile_m"),
+    [(1024, 128), (2048, 128), (4096, 32), (8192, 32)],
+)
 @pytest.mark.parametrize("prequantized_input", [False, True])
-def test_sm121_dsv4_tp2_preserves_fused_m32(
+def test_sm121_dsv4_tp2_noncsf_promotes_m128_and_csf_preserves_m32(
     monkeypatch: pytest.MonkeyPatch,
     num_tokens: int,
+    expected_noncsf_tile_m: int,
     prequantized_input: bool,
 ) -> None:
-    """DSV4 TP2 (E=256, I=1024, silu) keeps its SM121 fused-M32 specialization."""
+    """DSV4 TP2 (E=256, I=1024, silu) promotes non-CSF prefill through M=2048 to M128 while M>2048 and CSF preserve M32."""
     monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
     query = _make_query(
         num_experts=256,
@@ -218,8 +229,14 @@ def test_sm121_dsv4_tp2_preserves_fused_m32(
     )
     cfg = TUNING.default_config(query, _SM121)
     assert cfg.backend == "dynamic"
-    assert cfg.dynamic_tile_m == 32
+    assert cfg.dynamic_tile_m == expected_noncsf_tile_m
     validate_moe_decode_config(query, cfg, _SM121)
+
+    q_csf = replace(query, csf_inline_scales=True)
+    cfg_csf = TUNING.default_config(q_csf, _SM121)
+    assert cfg_csf.backend == "dynamic"
+    assert cfg_csf.dynamic_tile_m == 32
+    validate_moe_decode_config(q_csf, cfg_csf, _SM121)
 
 
 @pytest.mark.parametrize(
@@ -282,13 +299,14 @@ def test_sm121_compact_n64_boundaries_below_threshold_preserved(
         assert cfg.backend == "dynamic"
         assert cfg.dynamic_tile_m == 16
 
-    # num_tokens > 128 but r/e = 8 (< 16) preserves M16 (BF16) and M64 (prequantized).
+    # num_tokens > 128 with r/e = 6 (< 8) preserves M16 (BF16) and M64 (prequantized),
+    # while r/e = 8 promotes non-CSF compact-N64 prefill to M128 on SM121.
     q_bf16_sparse = _make_query(
         num_experts=384,
         hidden_size=5120,
         intermediate_size=576,
         top_k=6,
-        num_tokens=512,
+        num_tokens=384,
         prequantized_input=False,
     )
     assert TUNING.default_config(q_bf16_sparse, _SM121).dynamic_tile_m == 16
@@ -298,10 +316,21 @@ def test_sm121_compact_n64_boundaries_below_threshold_preserved(
         hidden_size=5120,
         intermediate_size=576,
         top_k=6,
-        num_tokens=512,
+        num_tokens=384,
         prequantized_input=True,
     )
     assert TUNING.default_config(q_pq_sparse, _SM121).dynamic_tile_m == 64
+
+    for prequant in (False, True):
+        q_re8 = _make_query(
+            num_experts=384,
+            hidden_size=5120,
+            intermediate_size=576,
+            top_k=6,
+            num_tokens=512,
+            prequantized_input=prequant,
+        )
+        assert TUNING.default_config(q_re8, _SM121).dynamic_tile_m == 128
 
 
 def test_sm121_exclusions_and_explicit_overrides(

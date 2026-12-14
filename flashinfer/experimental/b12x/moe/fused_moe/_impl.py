@@ -2220,11 +2220,11 @@ def _select_dynamic_tile_mn(
             and 384 <= routed_rows <= 2304
         ):
             return (32, _LEVEL_TILE_N)
-        # GB10 has only 48 SMs and substantially less memory bandwidth than
-        # desktop SM120 parts.  Its fused M32 specialization keeps FC1/FC2 in
-        # one persistent kernel and wins through the measured DSV4 TP2 prefill
-        # band; the M64/M128 tactics split routing, FC1, and FC2 into three
-        # launches and lose 16--36% here.  Keep the SM120 crossover unchanged.
+        # On SM121 (GB10, 48 SMs), keep the fused M32 specialization here for
+        # E=256, I=1024 as the base tile for inline-CSF plans and large batches
+        # above M=2048 (where M128 regressed vs M32). Non-CSF prefill through
+        # M=2048 is promoted to split-materialized M128 in
+        # _sm121_w4a8_mx_default_config (_tuning.py). Keep SM120 unchanged.
         if (
             compute_capability == (12, 1)
             and quant_mode == "w4a8_mx"
@@ -4438,8 +4438,11 @@ def _heuristic_moe_decode_config(
             and query.quant_mode == "w4a8_mx"
             and query.source_format == "fp4_e8m0_k32"
             and query.activation in {"silu", SITU}
+            and query.io_dtype == "bfloat16"
             and query.output_layout == "token"
             and not query.apply_router_weight_on_input
+            and not query.split_fc1_scales
+            and not query.collect_activation_amax
             and not (
                 query.csf_inline_scales
                 and compact_n64_pipeline
@@ -4449,6 +4452,9 @@ def _heuristic_moe_decode_config(
             and query.intermediate_size % 32 == 0
             and query.controls.get("dynamic_tile_mn") is None
             and query.controls.get("dynamic_work_source") != "ready_queue"
+            and query.controls.get("dynamic_w4a8_materialized") is not False
+            and query.controls.get("dynamic_w4a8_repacked") is not False
+            and query.controls.get("dynamic_w4a8_share_input") is not False
         )
         if compact_n64_pipeline:
             # Larger compact launches use the split-materialized M16 kernels
