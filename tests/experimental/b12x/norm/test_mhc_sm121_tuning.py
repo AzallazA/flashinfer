@@ -707,3 +707,1116 @@ def test_sm121_default_plan_fused_finalize_mxfp8_parity(hidden, rows, expected_k
         )
         torch.testing.assert_close(pre_mx, pre_ref, rtol=2e-5, atol=4e-5)
         assert torch.isfinite(fp8_vals.float()).all()
+
+
+@pytest.mark.parametrize("tokens", (8, 16))
+@pytest.mark.parametrize("effort", ("off", "default", "audit"))
+def test_explicit_decode_controls_preserve_native_route_on_sm121(
+    tokens: int, effort: str
+) -> None:
+    from b12x.norm.mhc._preparation import _lower_native
+
+    # Explicit B12X_MHC_DECODE_SPLITS + B12X_MHC_DECODE_TILE_N keep the native decode route.
+    q_both = MhcQuery(
+        dtype="bfloat16",
+        max_tokens=tokens,
+        hidden_size=4096,
+        split_k=64,
+        operation="post_pre",
+        has_norm_weight=False,
+        lagged_mix=False,
+        smem_limit=101376,
+        controls=FrozenMapping(
+            {
+                "B12X_AUTOTUNE_EFFORT": effort,
+                "B12X_MHC_DECODE_SPLITS": "4",
+                "B12X_MHC_DECODE_TILE_N": "3",
+            }
+        ),
+    )
+    cfg = TUNING.default_config(q_both, _SM121)
+    assert cfg.backend == "native"
+    TUNING.validate_config(q_both, cfg, _SM121)
+    choices = [c for _, c in TUNING.choices(q_both, _SM121)]
+    assert cfg in choices
+    assert all(c.backend == "native" for c in choices)
+    launch = _lower_native(q_both, cfg, SimpleNamespace(identity=_SM121))
+    assert launch.route == "decode"
+    assert launch.source_splits == 4
+    assert launch.decode_tile_n == 3
+
+    # Explicit B12X_MHC_DECODE_TILE_N alone also preserves native decode and overrides tile_n.
+    q_tile_only = MhcQuery(
+        dtype="bfloat16",
+        max_tokens=tokens,
+        hidden_size=4096,
+        split_k=64,
+        operation="post_pre",
+        has_norm_weight=False,
+        lagged_mix=False,
+        smem_limit=101376,
+        controls=FrozenMapping(
+            {
+                "B12X_AUTOTUNE_EFFORT": effort,
+                "B12X_MHC_DECODE_TILE_N": "3",
+            }
+        ),
+    )
+    cfg_tile = TUNING.default_config(q_tile_only, _SM121)
+    assert cfg_tile.backend == "native"
+    launch_tile = _lower_native(q_tile_only, cfg_tile, SimpleNamespace(identity=_SM121))
+    assert launch_tile.route == "decode"
+    assert launch_tile.source_splits == (8 if tokens >= 10 else 4)
+    assert launch_tile.decode_tile_n == 3
+
+    # Without explicit decode controls, SM121 retains tf32_fused promotion.
+    q_default = MhcQuery(
+        dtype="bfloat16",
+        max_tokens=tokens,
+        hidden_size=4096,
+        split_k=64,
+        operation="post_pre",
+        has_norm_weight=False,
+        lagged_mix=False,
+        smem_limit=101376,
+        controls=FrozenMapping({"B12X_AUTOTUNE_EFFORT": effort}),
+    )
+    assert TUNING.default_config(q_default, _SM121).backend == "tf32_fused"
+
+
+@pytest.mark.parametrize(
+    ("tokens", "splits", "expect_bf16x2"),
+    [(8, 4, False), (16, 4, True), (16, 16, False)],
+)
+def test_explicit_decode_controls_live_execution_parity_on_sm121(
+    tokens: int, splits: int, expect_bf16x2: bool, monkeypatch
+) -> None:
+    from b12x.norm.mhc._preparation import _lower_native
+
+    device = _require_sm121()
+    hidden = 4096
+    residual, x, fn, scale, bias = make_inputs(
+        tokens=tokens, hidden_size=hidden, seed=1400 + tokens, device=device
+    )
+    _, prev_post, prev_comb = pre_reference(
+        residual, fn, scale, bias, rms_eps=1e-6, hc_eps=1e-6, sinkhorn_iters=20
+    )
+    args = (
+        x,
+        residual,
+        prev_post.contiguous(),
+        prev_comb.contiguous(),
+        fn,
+        scale,
+        bias,
+    )
+    options = dict(
+        norm_weight=None,
+        norm_eps=0.0,
+        rms_eps=1e-6,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+    )
+    with monkeypatch.context() as controls:
+        controls.setenv("B12X_AUTOTUNE_EFFORT", "off")
+        controls.setenv("B12X_MHC_DECODE_SPLITS", str(splits))
+        controls.setenv("B12X_MHC_DECODE_TILE_N", "3")
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=4
+        ) as session:
+            plan = prepare(session, "post_pre", args, options)
+            cfg = plan.prepared.selection.config
+            assert cfg.backend == "native"
+            launch = _lower_native(plan.query, cfg, plan.prepared.device)
+            assert launch.route == "decode"
+            assert launch.source_splits == splits
+            assert launch.decode_tile_n == 3
+            assert launch.decode_bf16x2 is expect_bf16x2
+            session.freeze()
+
+            binding = bind(plan)
+            binding.y.fill_(float("nan"))
+            binding.post_buffer.fill_(float("nan"))
+            binding.comb_buffer.fill_(float("nan"))
+            next_residual, next_post, next_comb, y = mhc.run_post_pre(
+                *args, binding=binding, **options
+            )
+            torch.cuda.synchronize(device)
+            ref_next_res = post_reference(
+                x, residual, prev_post.contiguous(), prev_comb.contiguous()
+            )
+            ref_y, ref_post, ref_comb = pre_reference(
+                ref_next_res,
+                fn,
+                scale,
+                bias,
+                rms_eps=1e-6,
+                hc_eps=1e-6,
+                sinkhorn_iters=20,
+            )
+            assert torch.isfinite(y).all()
+            assert torch.isfinite(next_residual).all()
+            torch.testing.assert_close(
+                next_residual.float(), ref_next_res.float(), atol=5e-2, rtol=2e-2
+            )
+            torch.testing.assert_close(y.float(), ref_y.float(), atol=5e-2, rtol=2e-2)
+            torch.testing.assert_close(
+                next_post.float(), ref_post.float(), atol=2e-2, rtol=2e-2
+            )
+            torch.testing.assert_close(
+                next_comb.float(), ref_comb.float(), atol=2e-2, rtol=2e-2
+            )
+
+
+def test_explicit_decode_controls_preserve_decode_route_lagged_and_m96_cpu() -> None:
+    """Explicit decode controls keep lagged_prepare=False on lagged_mix=True M=8 and route=decode on has_norm_weight=True M=96."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from b12x.norm.mhc._preparation import _lower_native
+    from b12x.norm.mhc._tuning import TUNING, MhcQuery
+
+    fake_dev = SimpleNamespace(identity=_SM121)
+    pinned_controls = FrozenMapping(
+        {
+            "B12X_MHC_DECODE_SPLITS": "4",
+            "B12X_MHC_DECODE_TILE_N": "3",
+        }
+    )
+
+    # Case 1: lagged_mix=True, M=8, H=4096 -> every candidate has lagged_prepare=False and lowers to decode (4, 3).
+    for effort in ("off", "default", "audit"):
+        q_lag = MhcQuery(
+            operation="post_pre",
+            dtype="bfloat16",
+            max_tokens=8,
+            hidden_size=4096,
+            split_k=64,
+            lagged_mix=True,
+            has_norm_weight=False,
+            smem_limit=101376,
+            controls=FrozenMapping(
+                {
+                    **dict(pinned_controls),
+                    "B12X_AUTOTUNE_EFFORT": effort,
+                }
+            ),
+        )
+        cfg_lag = TUNING.default_config(q_lag, _SM121)
+        assert cfg_lag.backend == "native"
+        assert cfg_lag.lagged_prepare is False
+        TUNING.validate_config(q_lag, cfg_lag, _SM121)
+        with pytest.raises(ValueError, match="lagged_prepare=False"):
+            TUNING.validate_config(q_lag, replace(cfg_lag, lagged_prepare=True), _SM121)
+        choices_lag = [c for _, c in TUNING.choices(q_lag, _SM121)]
+        assert cfg_lag in choices_lag
+        assert all(c.backend == "native" and not c.lagged_prepare for c in choices_lag)
+        for c in choices_lag:
+            launch = _lower_native(q_lag, c, fake_dev)
+            assert launch.route == "decode"
+            assert launch.source_splits == 4
+            assert launch.decode_tile_n == 3
+
+    # Case 2: has_norm_weight=True at M=96 (block_m threshold) and M=384 with
+    # has_fn_bf16=True (bf16_tma / bf16_mma threshold) -> native lowering preserves
+    # decode (4, 3) ahead of all native prefill routes.
+    for max_tokens, has_fn_bf16, extra_controls in (
+        (96, False, {}),
+        (384, True, {}),
+        (384, True, {"B12X_MHC_PREFILL_BF16_TMA": "0"}),
+    ):
+        for effort in ("off", "default", "audit"):
+            q_prefill = MhcQuery(
+                operation="post_pre",
+                dtype="bfloat16",
+                max_tokens=max_tokens,
+                hidden_size=4096,
+                split_k=64,
+                lagged_mix=False,
+                has_norm_weight=True,
+                has_fn_bf16=has_fn_bf16,
+                smem_limit=101376,
+                controls=FrozenMapping(
+                    {
+                        **dict(pinned_controls),
+                        **extra_controls,
+                        "B12X_AUTOTUNE_EFFORT": effort,
+                    }
+                ),
+            )
+            cfg_prefill = TUNING.default_config(q_prefill, _SM121)
+            assert cfg_prefill.backend == "native"
+            TUNING.validate_config(q_prefill, cfg_prefill, _SM121)
+            choices_prefill = [c for _, c in TUNING.choices(q_prefill, _SM121)]
+            assert cfg_prefill in choices_prefill
+            for c in choices_prefill:
+                launch = _lower_native(q_prefill, c, fake_dev)
+                assert launch.route == "decode"
+                assert launch.source_splits == 4
+                assert launch.decode_tile_n == 3
+
+
+def test_explicit_decode_controls_zero_splits_and_tile_only_lagged_h5120_cross_arch_cpu() -> (
+    None
+):
+    """DECODE_SPLITS=0 pins native decode across architectures; tile-only DECODE_TILE_N=3 pins only on SM121 H=4096 M>=8."""
+    from b12x.norm.mhc._preparation import _lower_native
+
+    control_variants = [
+        {"B12X_MHC_DECODE_SPLITS": "0"},
+        {"B12X_MHC_DECODE_TILE_N": "3"},
+        {"B12X_MHC_DECODE_SPLITS": "0", "B12X_MHC_DECODE_TILE_N": "3"},
+    ]
+    shapes = (
+        (5120, 80, 8),
+        (4096, 64, 4),
+        (4096, 64, 8),
+    )
+    for dev in (_SM121, _SM120, _SM103, None):
+        fake_dev = SimpleNamespace(identity=dev) if dev is not None else None
+        for hidden_size, split_k, max_tokens in shapes:
+            is_sm121_split_n = dev == _SM121 and hidden_size == 4096 and max_tokens >= 8
+            for controls in control_variants:
+                pins_native_decode = (
+                    "B12X_MHC_DECODE_SPLITS" in controls or is_sm121_split_n
+                )
+                for has_norm in (False, True):
+                    for effort in ("off", "default", "audit"):
+                        q = MhcQuery(
+                            operation="post_pre",
+                            dtype="bfloat16",
+                            max_tokens=max_tokens,
+                            hidden_size=hidden_size,
+                            split_k=split_k,
+                            lagged_mix=True,
+                            has_norm_weight=has_norm,
+                            smem_limit=101376,
+                            controls=FrozenMapping(
+                                {
+                                    **controls,
+                                    "B12X_AUTOTUNE_EFFORT": effort,
+                                }
+                            ),
+                        )
+                        cfg = TUNING.configure(q, device=dev).default
+                        choices = [c for _, c in TUNING.choices(q, dev)]
+                        assert cfg in choices
+                        if effort == "off":
+                            assert choices == [cfg]
+                        if pins_native_decode:
+                            assert cfg.backend == "native"
+                            assert cfg.lagged_prepare is False
+                            assert all(
+                                c.backend == "native" and not c.lagged_prepare
+                                for c in choices
+                            )
+                            if fake_dev is not None:
+                                launch = _lower_native(q, cfg, fake_dev)
+                                assert launch.route == "decode"
+                                if (
+                                    is_sm121_split_n
+                                    and "B12X_MHC_DECODE_SPLITS" not in controls
+                                ):
+                                    assert launch.source_splits == 4
+                                    assert launch.decode_tile_n == 3
+                                else:
+                                    assert launch.source_splits == 0
+                                    assert launch.decode_tile_n == 0
+                        else:
+                            q_unpinned = MhcQuery(
+                                operation="post_pre",
+                                dtype="bfloat16",
+                                max_tokens=max_tokens,
+                                hidden_size=hidden_size,
+                                split_k=split_k,
+                                lagged_mix=True,
+                                has_norm_weight=has_norm,
+                                smem_limit=101376,
+                                controls=FrozenMapping(
+                                    {"B12X_AUTOTUNE_EFFORT": effort}
+                                ),
+                            )
+                            cfg_unpinned = TUNING.configure(
+                                q_unpinned, device=dev
+                            ).default
+                            choices_unpinned = [
+                                c for _, c in TUNING.choices(q_unpinned, dev)
+                            ]
+                            assert cfg == cfg_unpinned
+                            assert choices == choices_unpinned
+                            assert cfg.backend == "tf32_fused"
+
+
+def test_decode_controls_combined_with_tf32_and_bf16_pins_on_lagged_post_pre_cpu() -> (
+    None
+):
+    """B12X_MHC_PREFILL_TF32_MMA and B12X_MHC_PREFILL_BF16_MMA combine consistently with decode controls."""
+    from dataclasses import replace
+
+    from b12x.norm.mhc._preparation import _lower_native
+
+    fake_sm121 = SimpleNamespace(identity=_SM121)
+    decode_variants = (
+        ({"B12X_MHC_DECODE_SPLITS": "4", "B12X_MHC_DECODE_TILE_N": "3"}, 4, 3),
+        ({"B12X_MHC_DECODE_SPLITS": "0"}, 0, 0),
+        ({"B12X_MHC_DECODE_TILE_N": "3"}, 4, 3),
+    )
+    # Disabling TF32/BF16 MMA alongside active decode controls still pins lagged_prepare=False.
+    for pin_name in ("B12X_MHC_PREFILL_TF32_MMA", "B12X_MHC_PREFILL_BF16_MMA"):
+        for decode_controls, want_splits, want_tile in decode_variants:
+            for has_norm in (False, True):
+                for effort in ("off", "default", "audit"):
+                    q = MhcQuery(
+                        operation="post_pre",
+                        dtype="bfloat16",
+                        max_tokens=8,
+                        hidden_size=4096,
+                        split_k=64,
+                        lagged_mix=True,
+                        has_norm_weight=has_norm,
+                        smem_limit=101376,
+                        controls=FrozenMapping(
+                            {
+                                pin_name: "0",
+                                **decode_controls,
+                                "B12X_AUTOTUNE_EFFORT": effort,
+                            }
+                        ),
+                    )
+                    cfg = TUNING.configure(q, device=_SM121).default
+                    assert cfg.backend == "native"
+                    assert cfg.lagged_prepare is False
+                    with pytest.raises(ValueError, match="lagged_prepare=False"):
+                        TUNING.validate_config(
+                            q, replace(cfg, lagged_prepare=True), _SM121
+                        )
+                    choices = [c for _, c in TUNING.choices(q, _SM121)]
+                    assert cfg in choices
+                    assert all(
+                        c.backend == "native" and not c.lagged_prepare for c in choices
+                    )
+                    launch = _lower_native(q, cfg, fake_sm121)
+                    assert launch.route == "decode"
+                    assert launch.source_splits == want_splits
+                    assert launch.decode_tile_n == want_tile
+
+    # Explicit TF32 pin="1" wins on TF32-eligible queries (has_norm_weight=True)
+    # and falls back to pinned native decode when TF32 is ineligible (has_norm_weight=False).
+    for decode_controls, want_splits, want_tile in decode_variants:
+        for effort in ("off", "default", "audit"):
+            q_eligible = MhcQuery(
+                operation="post_pre",
+                dtype="bfloat16",
+                max_tokens=8,
+                hidden_size=4096,
+                split_k=64,
+                lagged_mix=True,
+                has_norm_weight=True,
+                smem_limit=101376,
+                controls=FrozenMapping(
+                    {
+                        "B12X_MHC_PREFILL_TF32_MMA": "1",
+                        **decode_controls,
+                        "B12X_AUTOTUNE_EFFORT": effort,
+                    }
+                ),
+            )
+            cfg_el = TUNING.configure(q_eligible, device=_SM121).default
+            assert cfg_el.backend == "tf32_tma"
+            choices_el = [c for _, c in TUNING.choices(q_eligible, _SM121)]
+            assert cfg_el in choices_el
+            assert all(c.backend == "tf32_tma" for c in choices_el)
+            assert _lower_native(q_eligible, cfg_el, fake_sm121).route == "tf32"
+
+            q_ineligible = MhcQuery(
+                operation="post_pre",
+                dtype="bfloat16",
+                max_tokens=8,
+                hidden_size=4096,
+                split_k=64,
+                lagged_mix=True,
+                has_norm_weight=False,
+                smem_limit=101376,
+                controls=FrozenMapping(
+                    {
+                        "B12X_MHC_PREFILL_TF32_MMA": "1",
+                        **decode_controls,
+                        "B12X_AUTOTUNE_EFFORT": effort,
+                    }
+                ),
+            )
+            cfg_in = TUNING.configure(q_ineligible, device=_SM121).default
+            assert cfg_in.backend == "native"
+            assert cfg_in.lagged_prepare is False
+            choices_in = [c for _, c in TUNING.choices(q_ineligible, _SM121)]
+            assert cfg_in in choices_in
+            assert all(
+                c.backend == "native" and not c.lagged_prepare for c in choices_in
+            )
+            launch_in = _lower_native(q_ineligible, cfg_in, fake_sm121)
+            assert launch_in.route == "decode"
+            assert launch_in.source_splits == want_splits
+            assert launch_in.decode_tile_n == want_tile
+
+
+def test_decode_tile_n_only_outside_sm121_band_preserves_routes_and_validates_values_cpu() -> (
+    None
+):
+    """DECODE_TILE_N alone outside SM121 H=4096 M>=8 preserves lagged/TF32/prefill routes, while invalid values fail everywhere."""
+    from b12x.norm.mhc._preparation import _lower_native
+
+    # Outside SM121 H=4096 M>=8, DECODE_TILE_N="3" alone preserves lagged_prepare=True
+    # when TF32 is disabled and preserves native bf16_tma prefill at M=384.
+    for dev, hidden_size, split_k, max_tokens in (
+        (_SM120, 4096, 64, 8),
+        (_SM103, 4096, 64, 8),
+        (_SM121, 5120, 80, 8),
+        (_SM121, 4096, 64, 4),
+    ):
+        q_lag = MhcQuery(
+            operation="post_pre",
+            dtype="bfloat16",
+            max_tokens=max_tokens,
+            hidden_size=hidden_size,
+            split_k=split_k,
+            lagged_mix=True,
+            has_norm_weight=False,
+            smem_limit=101376,
+            controls=FrozenMapping(
+                {
+                    "B12X_MHC_PREFILL_TF32_MMA": "0",
+                    "B12X_MHC_DECODE_TILE_N": "3",
+                }
+            ),
+        )
+        cfg_lag = TUNING.configure(q_lag, device=dev).default
+        assert cfg_lag.backend == "native"
+        assert cfg_lag.lagged_prepare is True
+        assert (
+            _lower_native(q_lag, cfg_lag, SimpleNamespace(identity=dev)).route
+            == "post_pre"
+        )
+
+    q_prefill = MhcQuery(
+        operation="post_pre",
+        dtype="bfloat16",
+        max_tokens=384,
+        hidden_size=4096,
+        split_k=64,
+        lagged_mix=False,
+        has_norm_weight=True,
+        has_fn_bf16=True,
+        smem_limit=101376,
+        controls=FrozenMapping(
+            {
+                "B12X_MHC_PREFILL_TF32_MMA": "0",
+                "B12X_MHC_DECODE_TILE_N": "3",
+            }
+        ),
+    )
+    cfg_prefill = TUNING.configure(q_prefill, device=_SM120).default
+    assert cfg_prefill.backend == "native"
+    assert (
+        _lower_native(q_prefill, cfg_prefill, SimpleNamespace(identity=_SM120)).route
+        == "bf16_tma"
+    )
+
+    # Malformed B12X_MHC_DECODE_TILE_N fails consistently across all shapes, architectures, and SPLITS=0.
+    for bad_val in ("5", "abc", "0", "-3"):
+        for dev, hidden_size, split_k, max_tokens, extra in (
+            (_SM121, 4096, 64, 8, {}),
+            (_SM121, 5120, 80, 8, {}),
+            (_SM121, 4096, 64, 4, {}),
+            (_SM120, 4096, 64, 8, {}),
+            (_SM103, 4096, 64, 8, {}),
+            (None, 4096, 64, 8, {}),
+            (_SM121, 4096, 64, 8, {"B12X_MHC_DECODE_SPLITS": "0"}),
+        ):
+            q_bad = MhcQuery(
+                operation="post_pre",
+                dtype="bfloat16",
+                max_tokens=max_tokens,
+                hidden_size=hidden_size,
+                split_k=split_k,
+                lagged_mix=False,
+                has_norm_weight=False,
+                smem_limit=101376,
+                controls=FrozenMapping(
+                    {
+                        **extra,
+                        "B12X_MHC_DECODE_TILE_N": bad_val,
+                    }
+                ),
+            )
+            with pytest.raises(ValueError, match="decode tile_n must divide 24"):
+                TUNING.configure(q_bad, device=dev)
+            cfg_native = TUNING.default_config(
+                MhcQuery(
+                    operation="post_pre",
+                    dtype="bfloat16",
+                    max_tokens=max_tokens,
+                    hidden_size=hidden_size,
+                    split_k=split_k,
+                    lagged_mix=False,
+                    has_norm_weight=False,
+                    smem_limit=101376,
+                    controls=FrozenMapping({"B12X_MHC_PREFILL_TF32_MMA": "0"}),
+                ),
+                dev,
+            )
+            with pytest.raises(ValueError, match="decode tile_n must divide 24"):
+                _lower_native(q_bad, cfg_native, SimpleNamespace(identity=dev))
+
+
+def test_decode_split_geometry_validation_and_bf16x2_alignment_cpu() -> None:
+    """Split-N validation rejects unconstructible/malformed splits at query time and disables automatic bf16x2 when slice width is 256."""
+    from b12x.norm.mhc._kernels import MHCPostPreDecodeSplitNPartialKernel
+    from b12x.norm.mhc._preparation import _lower_native
+
+    fake_sm121 = SimpleNamespace(identity=_SM121)
+
+    # H=4096, M=16, splits=16 has 256 elements/split: legal scalar split-N, disables auto bf16x2.
+    for effort in ("off", "default", "audit"):
+        q_s16 = MhcQuery(
+            operation="post_pre",
+            dtype="bfloat16",
+            max_tokens=16,
+            hidden_size=4096,
+            split_k=64,
+            lagged_mix=False,
+            has_norm_weight=False,
+            smem_limit=101376,
+            controls=FrozenMapping(
+                {
+                    "B12X_MHC_DECODE_SPLITS": "16",
+                    "B12X_AUTOTUNE_EFFORT": effort,
+                }
+            ),
+        )
+        cfg = TUNING.configure(q_s16, device=_SM121).default
+        assert cfg.backend == "native"
+        choices = [c for _, c in TUNING.choices(q_s16, _SM121)]
+        assert cfg in choices
+        if effort == "off":
+            assert choices == [cfg]
+        launch = _lower_native(q_s16, cfg, fake_sm121)
+        assert launch.route == "decode"
+        assert launch.source_splits == 16
+        assert launch.decode_tile_n == 3
+        assert launch.decode_bf16x2 is False
+        MHCPostPreDecodeSplitNPartialKernel(
+            hidden_size=4096,
+            split_k=64,
+            source_splits=launch.source_splits,
+            tile_n=launch.decode_tile_n,
+            bf16x2=launch.decode_bf16x2,
+            compute_gram=False,
+        )
+
+    # Explicit B12X_MHC_DECODE_BF16X2="1" with 256-aligned splits=16 fails at query validation and lowering.
+    q_s16_bf16x2 = MhcQuery(
+        operation="post_pre",
+        dtype="bfloat16",
+        max_tokens=16,
+        hidden_size=4096,
+        split_k=64,
+        lagged_mix=False,
+        has_norm_weight=False,
+        smem_limit=101376,
+        controls=FrozenMapping(
+            {
+                "B12X_MHC_DECODE_SPLITS": "16",
+                "B12X_MHC_DECODE_BF16X2": "1",
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="divisible by 512"):
+        TUNING.configure(q_s16_bf16x2, device=_SM121)
+    cfg_native = TUNING.default_config(
+        MhcQuery(
+            operation="post_pre",
+            dtype="bfloat16",
+            max_tokens=16,
+            hidden_size=4096,
+            split_k=64,
+            lagged_mix=False,
+            has_norm_weight=False,
+            smem_limit=101376,
+            controls=FrozenMapping({"B12X_MHC_PREFILL_TF32_MMA": "0"}),
+        ),
+        _SM121,
+    )
+    with pytest.raises(ValueError, match="divisible by 512"):
+        _lower_native(q_s16_bf16x2, cfg_native, fake_sm121)
+
+    # Unconstructible and malformed B12X_MHC_DECODE_SPLITS fail consistently at query validation and lowering.
+    bad_cases = (
+        (4096, 64, "32"),
+        (5120, 80, "8"),
+        (7168, 112, "8"),
+        (4096, 64, "abc"),
+        (4096, 64, "-1"),
+        (4096, 64, "33"),
+        (4096, 64, "3"),
+    )
+    for hidden_size, split_k, bad_splits in bad_cases:
+        for dev in (_SM121, _SM120, _SM103, None):
+            q_bad = MhcQuery(
+                operation="post_pre",
+                dtype="bfloat16",
+                max_tokens=8,
+                hidden_size=hidden_size,
+                split_k=split_k,
+                lagged_mix=False,
+                has_norm_weight=False,
+                smem_limit=101376,
+                controls=FrozenMapping({"B12X_MHC_DECODE_SPLITS": bad_splits}),
+            )
+            with pytest.raises(ValueError, match="decode source splits"):
+                TUNING.configure(q_bad, device=dev)
+            with pytest.raises(ValueError, match="decode source splits"):
+                _lower_native(q_bad, cfg_native, SimpleNamespace(identity=dev))
+
+    from b12x.norm.mhc._kernels import MHCFinalizeGramKernel
+    from b12x.norm.mhc._preparation import _finalize_options
+
+    # Exhaustive sweep over splits 0..33 x all divisors of 24 across H in {4096, 5120, 7168}:
+    # every accepted split/tile geometry constructs both partial and finalize kernels cleanly.
+    tile_divisors = (1, 2, 3, 4, 6, 8, 12, 24)
+    for hidden_size, split_k in ((4096, 64), (5120, 80), (7168, 112)):
+        for has_norm_weight in (False, True):
+            for tokens in (1, 8, 16):
+                for splits in range(0, 34):
+                    valid_split = splits == 0 or (
+                        1 <= splits <= 32
+                        and hidden_size % splits == 0
+                        and (hidden_size // splits) % 256 == 0
+                    )
+                    for tile_n in tile_divisors:
+                        q = MhcQuery(
+                            operation="post_pre",
+                            dtype="bfloat16",
+                            max_tokens=tokens,
+                            hidden_size=hidden_size,
+                            split_k=split_k,
+                            lagged_mix=False,
+                            has_norm_weight=has_norm_weight,
+                            norm_weight_dtype="bfloat16" if has_norm_weight else None,
+                            smem_limit=101376,
+                            controls=FrozenMapping(
+                                {
+                                    "B12X_MHC_DECODE_SPLITS": str(splits),
+                                    "B12X_MHC_DECODE_TILE_N": str(tile_n),
+                                    "B12X_AUTOTUNE_EFFORT": "off",
+                                }
+                            ),
+                        )
+                        if not valid_split:
+                            with pytest.raises(
+                                ValueError, match="decode source splits"
+                            ):
+                                TUNING.configure(q, device=_SM121)
+                            continue
+                        cfg = TUNING.configure(q, device=_SM121).default
+                        launch = _lower_native(q, cfg, fake_sm121)
+                        assert launch.route == "decode"
+                        assert launch.source_splits == splits
+                        if splits > 0:
+                            assert launch.decode_tile_n == tile_n
+                            MHCPostPreDecodeSplitNPartialKernel(
+                                hidden_size=hidden_size,
+                                split_k=split_k,
+                                source_splits=launch.source_splits,
+                                tile_n=launch.decode_tile_n,
+                                bf16x2=launch.decode_bf16x2,
+                                compute_gram=has_norm_weight,
+                            )
+                        else:
+                            assert launch.decode_tile_n == 0
+                        fin_opts = _finalize_options(q, cfg, launch)
+                        fin_threads = fin_opts.pop("single_cta_threads")
+                        MHCFinalizeGramKernel(
+                            hidden_size=hidden_size,
+                            split_k=split_k,
+                            single_cta=fin_threads > 0,
+                            single_cta_threads=fin_threads if fin_threads > 0 else 512,
+                            **fin_opts,
+                        )
+
+
+def test_decode_finalize_geometry_validation_and_group_selection_cpu() -> None:
+    """Single-CTA finalizer rejects <64 threads when normalized, picks valid automatic groups, and rejects fractional controls."""
+    from b12x.norm.mhc._kernels import (
+        MHCPostPreDecodeSplitNPartialKernel,
+        MHCFinalizeGramKernel,
+    )
+    from b12x.norm.mhc._preparation import _finalize_options, _lower_native
+
+    fake_sm121 = SimpleNamespace(identity=_SM121)
+    cfg_native = TUNING.default_config(
+        MhcQuery(
+            operation="post_pre",
+            dtype="bfloat16",
+            max_tokens=16,
+            hidden_size=4096,
+            split_k=64,
+            lagged_mix=False,
+            has_norm_weight=False,
+            smem_limit=101376,
+            controls=FrozenMapping({"B12X_MHC_PREFILL_TF32_MMA": "0"}),
+        ),
+        _SM121,
+    )
+
+    # 1. Normalized single-CTA finalization with 32 threads is rejected across tuning, lowering, and kernel construction.
+    for effort in ("off", "default", "audit"):
+        q_norm_t32 = MhcQuery(
+            operation="post_pre",
+            dtype="bfloat16",
+            max_tokens=16,
+            hidden_size=4096,
+            split_k=64,
+            lagged_mix=False,
+            has_norm_weight=True,
+            norm_weight_dtype="bfloat16",
+            smem_limit=101376,
+            controls=FrozenMapping(
+                {
+                    "B12X_MHC_DECODE_SPLITS": "16",
+                    "B12X_MHC_DECODE_FINALIZE_THREADS": "32",
+                    "B12X_AUTOTUNE_EFFORT": effort,
+                }
+            ),
+        )
+        with pytest.raises(ValueError, match="at least 64 threads"):
+            TUNING.configure(q_norm_t32, device=_SM121)
+        with pytest.raises(ValueError, match="at least 64 threads"):
+            _lower_native(
+                q_norm_t32,
+                cfg_native,
+                fake_sm121,
+            )
+
+    with pytest.raises(ValueError, match="single_cta_threads >= 64"):
+        MHCFinalizeGramKernel(
+            hidden_size=4096,
+            split_k=64,
+            rms_eps=1e-6,
+            hc_eps=1e-6,
+            sinkhorn_iters=20,
+            norm_eps=1e-6,
+            fuse_norm=True,
+            single_cta=True,
+            single_cta_threads=32,
+            single_cta_groups=1,
+            active_source_splits=16,
+        )
+
+    # Unnormalized single-CTA finalization with 32 threads remains valid and constructible.
+    q_unnorm_t32 = MhcQuery(
+        operation="post_pre",
+        dtype="bfloat16",
+        max_tokens=16,
+        hidden_size=4096,
+        split_k=64,
+        lagged_mix=False,
+        has_norm_weight=False,
+        smem_limit=101376,
+        controls=FrozenMapping(
+            {
+                "B12X_MHC_DECODE_SPLITS": "16",
+                "B12X_MHC_DECODE_FINALIZE_THREADS": "32",
+                "B12X_AUTOTUNE_EFFORT": "off",
+            }
+        ),
+    )
+    cfg_t32 = TUNING.configure(q_unnorm_t32, device=_SM121).default
+    launch_t32 = _lower_native(q_unnorm_t32, cfg_t32, fake_sm121)
+    assert launch_t32.finalize_threads == 32
+    assert launch_t32.finalize_groups == 1
+    assert launch_t32.decode_bf16x2 is False
+    MHCPostPreDecodeSplitNPartialKernel(
+        hidden_size=4096,
+        split_k=64,
+        source_splits=launch_t32.source_splits,
+        tile_n=launch_t32.decode_tile_n,
+        bf16x2=launch_t32.decode_bf16x2,
+        compute_gram=False,
+    )
+    fin_opts = _finalize_options(q_unnorm_t32, cfg_t32, launch_t32)
+    fin_threads = fin_opts.pop("single_cta_threads")
+    MHCFinalizeGramKernel(
+        hidden_size=4096,
+        split_k=64,
+        single_cta=True,
+        single_cta_threads=fin_threads,
+        **fin_opts,
+    )
+
+    # 2. Automatic group selection for THREADS=128 at M=16 selects 8 for H=4096 and 4 for H=5120/7168.
+    for hidden_size, split_k, expected_groups in (
+        (4096, 64, 8),
+        (5120, 80, 4),
+        (7168, 112, 4),
+    ):
+        for has_norm_weight in (False, True):
+            for effort in ("off", "default", "audit"):
+                q = MhcQuery(
+                    operation="post_pre",
+                    dtype="bfloat16",
+                    max_tokens=16,
+                    hidden_size=hidden_size,
+                    split_k=split_k,
+                    lagged_mix=False,
+                    has_norm_weight=has_norm_weight,
+                    norm_weight_dtype="bfloat16" if has_norm_weight else None,
+                    smem_limit=101376,
+                    controls=FrozenMapping(
+                        {
+                            "B12X_MHC_DECODE_SPLITS": "4",
+                            "B12X_MHC_DECODE_FINALIZE_THREADS": "128",
+                            "B12X_AUTOTUNE_EFFORT": effort,
+                        }
+                    ),
+                )
+                cfg = TUNING.configure(q, device=_SM121).default
+                launch = _lower_native(q, cfg, fake_sm121)
+                assert launch.route == "decode"
+                assert launch.finalize_threads == 128
+                assert launch.finalize_groups == expected_groups
+                MHCPostPreDecodeSplitNPartialKernel(
+                    hidden_size=hidden_size,
+                    split_k=split_k,
+                    source_splits=launch.source_splits,
+                    tile_n=launch.decode_tile_n,
+                    bf16x2=launch.decode_bf16x2,
+                    compute_gram=has_norm_weight,
+                )
+                fin_opts = _finalize_options(q, cfg, launch)
+                fin_threads = fin_opts.pop("single_cta_threads")
+                MHCFinalizeGramKernel(
+                    hidden_size=hidden_size,
+                    split_k=split_k,
+                    single_cta=True,
+                    single_cta_threads=fin_threads,
+                    **fin_opts,
+                )
+
+    # 3. Explicit incompatible combined threads * groups fails consistently before compilation.
+    for hidden_size, split_k in ((5120, 80), (7168, 112)):
+        for effort in ("off", "default", "audit"):
+            q_bad_groups = MhcQuery(
+                operation="post_pre",
+                dtype="bfloat16",
+                max_tokens=16,
+                hidden_size=hidden_size,
+                split_k=split_k,
+                lagged_mix=False,
+                has_norm_weight=True,
+                norm_weight_dtype="bfloat16",
+                smem_limit=101376,
+                controls=FrozenMapping(
+                    {
+                        "B12X_MHC_DECODE_SPLITS": "4",
+                        "B12X_MHC_DECODE_FINALIZE_THREADS": "128",
+                        "B12X_MHC_DECODE_FINALIZE_CTAS": "8",
+                        "B12X_AUTOTUNE_EFFORT": effort,
+                    }
+                ),
+            )
+            with pytest.raises(ValueError, match=r"2 \* finalizer threads \* groups"):
+                TUNING.configure(q_bad_groups, device=_SM121)
+            with pytest.raises(ValueError, match=r"2 \* finalizer threads \* groups"):
+                _lower_native(
+                    q_bad_groups,
+                    cfg_native,
+                    fake_sm121,
+                )
+
+    # 4. Programmatic fractional and boolean values are rejected across decode controls.
+    for bad_value in (4.9, 1.0, True, False):
+        for key, match in (
+            ("B12X_MHC_DECODE_SPLITS", "decode source splits"),
+            ("B12X_MHC_DECODE_TILE_N", "decode tile_n"),
+            ("B12X_MHC_DECODE_FINALIZE_THREADS", "finalizer threads"),
+            ("B12X_MHC_DECODE_FINALIZE_CTAS", "finalizer CTA groups"),
+        ):
+            controls_dict = {key: bad_value}
+            if key == "B12X_MHC_DECODE_FINALIZE_CTAS":
+                controls_dict["B12X_MHC_DECODE_FINALIZE_THREADS"] = "128"
+            q_bad_ctrl = MhcQuery(
+                operation="post_pre",
+                dtype="bfloat16",
+                max_tokens=16,
+                hidden_size=4096,
+                split_k=64,
+                lagged_mix=False,
+                has_norm_weight=False,
+                smem_limit=101376,
+                controls=FrozenMapping(controls_dict),
+            )
+            with pytest.raises(ValueError, match=match):
+                TUNING.configure(q_bad_ctrl, device=_SM121)
+
+    # 5. Finalizer thread override sweep across hidden sizes, norm modes, and token counts.
+    for hidden_size, split_k in ((4096, 64), (5120, 80), (7168, 112)):
+        for has_norm_weight in (False, True):
+            for tokens in (1, 10, 16):
+                for threads in (0, 32, 64, 128, 256, 512, 1024):
+                    valid_threads = threads == 0 or (
+                        hidden_size % (2 * threads) == 0
+                        and (not has_norm_weight or threads >= 64)
+                    )
+                    q = MhcQuery(
+                        operation="post_pre",
+                        dtype="bfloat16",
+                        max_tokens=tokens,
+                        hidden_size=hidden_size,
+                        split_k=split_k,
+                        lagged_mix=False,
+                        has_norm_weight=has_norm_weight,
+                        norm_weight_dtype="bfloat16" if has_norm_weight else None,
+                        smem_limit=101376,
+                        controls=FrozenMapping(
+                            {
+                                "B12X_MHC_DECODE_SPLITS": "4",
+                                "B12X_MHC_DECODE_FINALIZE_THREADS": str(threads),
+                                "B12X_AUTOTUNE_EFFORT": "off",
+                            }
+                        ),
+                    )
+                    if not valid_threads:
+                        with pytest.raises(ValueError):
+                            TUNING.configure(q, device=_SM121)
+                        with pytest.raises(ValueError):
+                            _lower_native(
+                                q,
+                                cfg_native,
+                                fake_sm121,
+                            )
+                        continue
+                    cfg = TUNING.configure(q, device=_SM121).default
+                    launch = _lower_native(q, cfg, fake_sm121)
+                    assert launch.finalize_threads == threads
+                    fin_opts = _finalize_options(q, cfg, launch)
+                    fin_threads = fin_opts.pop("single_cta_threads")
+                    MHCFinalizeGramKernel(
+                        hidden_size=hidden_size,
+                        split_k=split_k,
+                        single_cta=fin_threads > 0,
+                        single_cta_threads=fin_threads if fin_threads > 0 else 512,
+                        **fin_opts,
+                    )
+
+
+@pytest.mark.parametrize(
+    ("hidden", "expected_groups"),
+    [
+        (5120, 4),
+        (7168, 4),
+    ],
+)
+def test_decode_finalize_auto_groups_live_execution_parity_on_sm121(
+    hidden: int, expected_groups: int, monkeypatch
+) -> None:
+    """B12X_MHC_DECODE_FINALIZE_THREADS=128 selects 4 groups on H=5120/7168 and matches FP32 reference."""
+    from b12x.norm.mhc._preparation import _lower_native
+
+    device = _require_sm121()
+    tokens = 16
+    residual, x, fn, scale, bias = make_inputs(
+        tokens=tokens, hidden_size=hidden, seed=1700 + hidden, device=device
+    )
+    norm_weight = torch.randn(hidden, device=device, dtype=torch.bfloat16)
+    _, prev_post, prev_comb = pre_reference(
+        residual, fn, scale, bias, rms_eps=1e-6, hc_eps=1e-6, sinkhorn_iters=20
+    )
+    args = (
+        x,
+        residual,
+        prev_post.contiguous(),
+        prev_comb.contiguous(),
+        fn,
+        scale,
+        bias,
+    )
+    options = dict(
+        norm_weight=norm_weight,
+        norm_eps=1e-6,
+        rms_eps=1e-6,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+    )
+    with monkeypatch.context() as controls:
+        controls.setenv("B12X_AUTOTUNE_EFFORT", "off")
+        controls.setenv("B12X_MHC_DECODE_SPLITS", "4")
+        controls.setenv("B12X_MHC_DECODE_FINALIZE_THREADS", "128")
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=4
+        ) as session:
+            plan = prepare(session, "post_pre", args, options)
+            cfg = plan.prepared.selection.config
+            assert cfg.backend == "native"
+            launch = _lower_native(plan.query, cfg, plan.prepared.device)
+            assert launch.route == "decode"
+            assert launch.source_splits == 4
+            assert launch.finalize_threads == 128
+            assert launch.finalize_groups == expected_groups
+            session.freeze()
+
+            binding = bind(plan)
+            binding.y.fill_(float("nan"))
+            binding.post_buffer.fill_(float("nan"))
+            binding.comb_buffer.fill_(float("nan"))
+            next_residual, next_post, next_comb, y = mhc.run_post_pre(
+                *args, binding=binding, **options
+            )
+            torch.cuda.synchronize(device)
+            ref_next_res = post_reference(
+                x, residual, prev_post.contiguous(), prev_comb.contiguous()
+            )
+            ref_mixed, ref_post, ref_comb = pre_reference(
+                ref_next_res,
+                fn,
+                scale,
+                bias,
+                rms_eps=1e-6,
+                hc_eps=1e-6,
+                sinkhorn_iters=20,
+            )
+            inv_rms = torch.rsqrt(
+                ref_mixed.float().square().mean(dim=-1, keepdim=True) + 1e-6
+            )
+            ref_y = (ref_mixed.float() * inv_rms * norm_weight.float()).to(
+                torch.bfloat16
+            )
+            assert torch.isfinite(y).all()
+            assert torch.isfinite(next_residual).all()
+            torch.testing.assert_close(
+                next_residual.float(), ref_next_res.float(), atol=5e-2, rtol=2e-2
+            )
+            torch.testing.assert_close(y.float(), ref_y.float(), atol=5e-2, rtol=2e-2)
+            torch.testing.assert_close(
+                next_post.float(), ref_post.float(), atol=2e-2, rtol=2e-2
+            )
+            torch.testing.assert_close(
+                next_comb.float(), ref_comb.float(), atol=2e-2, rtol=2e-2
+            )
+
+
+def test_mhc_finalize_gram_kernel_rejects_zero_single_cta_threads_cpu() -> None:
+    """Direct MHCFinalizeGramKernel construction with single_cta=True and single_cta_threads=0 raises ValueError, not ZeroDivisionError."""
+    from b12x.norm.mhc._kernels import MHCFinalizeGramKernel
+
+    for bad_threads in (0, -32, 16, 1056):
+        with pytest.raises(ValueError, match="single_cta_threads"):
+            MHCFinalizeGramKernel(
+                hidden_size=4096,
+                rms_eps=1e-6,
+                hc_eps=1e-6,
+                sinkhorn_iters=20,
+                norm_eps=1e-6,
+                single_cta=True,
+                single_cta_threads=bad_threads,
+                single_cta_groups=1,
+            )

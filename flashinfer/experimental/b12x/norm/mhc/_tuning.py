@@ -16,6 +16,7 @@ from b12x.preparation.tuning import (
 
 _MHC_MULT = 4
 _MIXES = 24
+_DECODE_SPLIT_THREADS = 256
 # Off-effort fallback only. The native/TF32 crossover is measured by the race
 # at default and audit effort, so this single-part constant never decides a
 # tuned plan; it exists for `effort=off`, which runs no race at all.
@@ -155,7 +156,14 @@ def _projection_default_config(
     tokens = int(query.max_tokens)
     eligible = _tf32_eligible(query)
     pin = _tf32_pin(query)
-    tf32 = eligible and (pin is True or (pin is None and tokens >= _TF32_MIN_TOKENS))
+    tf32 = eligible and (
+        pin is True
+        or (
+            pin is None
+            and not _native_decode_pinned(query, device)
+            and tokens >= _TF32_MIN_TOKENS
+        )
+    )
     if not tf32:
         return _tf32_config(
             backend="native",
@@ -264,7 +272,11 @@ def _sm121_fused_default_config(
 
 
 def _default_config(query, device):
-    if _fused_eligible(query) and _tf32_pin(query) is None:
+    if (
+        _fused_eligible(query)
+        and _tf32_pin(query) is None
+        and not _native_decode_pinned(query, device)
+    ):
         if _is_sm121(device):
             if query.lagged_mix or query.max_tokens >= _SM121_FUSED_MIN_TOKENS:
                 return _sm121_fused_default_config(query, device)
@@ -294,14 +306,8 @@ def _default_config(query, device):
         prepared = prepared and (
             not query.has_norm_weight or query.max_tokens < threshold
         )
-        splits = query.controls.get("B12X_MHC_DECODE_SPLITS")
-        if splits not in (None, ""):
-            prepared = prepared and int(splits) == 0
-        elif (
-            device is not None
-            and device.compute_capability == (12, 1)
-            and query.hidden_size == 4096
-            and query.max_tokens >= 8
+        if _native_decode_pinned(query, device) or _has_sm121_default_decode_splits(
+            query, device
         ):
             prepared = False
     partials = 4
@@ -328,7 +334,7 @@ def _encode(query: MhcQuery) -> dict[str, object]:
 def _validate(
     query: MhcQuery,
     config: MhcConfig,
-    _device: DeviceIdentity | None,
+    device: DeviceIdentity | None,
 ) -> None:
     if not isinstance(config, MhcConfig):
         raise TypeError("config must be MhcConfig")
@@ -387,6 +393,10 @@ def _validate(
             raise ValueError("fused TF32 requires post_pre or expanded pre mHC")
         return
     if config.backend == "native":
+        if config.lagged_prepare and _native_decode_pinned(query, device):
+            raise ValueError(
+                "explicit MHC decode controls require lagged_prepare=False"
+            )
         return
     if not _tf32_eligible(query):
         raise ValueError(
@@ -509,6 +519,142 @@ def _tf32_pin(query):
     return None if value is None else value != "0"
 
 
+def _has_sm121_default_decode_splits(
+    query: MhcQuery, device: DeviceIdentity | None
+) -> bool:
+    return _is_sm121(device) and query.hidden_size == 4096 and query.max_tokens >= 8
+
+
+def _parse_int_control(raw, message: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(message)
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise ValueError(message) from exc
+    raise ValueError(message)
+
+
+def _parse_decode_splits(controls: FrozenMapping, hidden_size: int) -> int | None:
+    raw = controls.get("B12X_MHC_DECODE_SPLITS")
+    if raw in (None, ""):
+        return None
+    message = (
+        "decode source splits must be 0 or divide hidden size with "
+        "256-aligned slices in [1, 32]"
+    )
+    splits = _parse_int_control(raw, message)
+    if splits == 0:
+        return 0
+    if (
+        splits < 0
+        or splits > 32
+        or hidden_size % splits != 0
+        or (hidden_size // splits) % _DECODE_SPLIT_THREADS != 0
+    ):
+        raise ValueError(message)
+    return splits
+
+
+def _parse_decode_tile_n(controls: FrozenMapping) -> int | None:
+    raw = controls.get("B12X_MHC_DECODE_TILE_N")
+    if raw in (None, ""):
+        return None
+    tile_n = _parse_int_control(raw, "decode tile_n must divide 24")
+    if tile_n <= 0 or _MIXES % tile_n:
+        raise ValueError("decode tile_n must divide 24")
+    return tile_n
+
+
+def _default_decode_finalize_groups(
+    hidden_size: int, threads: int, max_tokens: int
+) -> int:
+    if threads == 128 and max_tokens >= 10:
+        for groups in (8, 4, 2, 1):
+            if hidden_size % (2 * threads * groups) == 0:
+                return groups
+    return 1
+
+
+def _resolve_decode_finalize_geometry(
+    controls: FrozenMapping,
+    *,
+    hidden_size: int,
+    max_tokens: int,
+    has_norm_weight: bool,
+    capability: tuple[int, int] | None,
+) -> tuple[int, int]:
+    raw_threads = controls.get("B12X_MHC_DECODE_FINALIZE_THREADS")
+    if raw_threads not in (None, ""):
+        threads = _parse_int_control(
+            raw_threads,
+            "finalizer threads must evenly vectorize hidden size",
+        )
+    elif capability == (12, 1) and hidden_size == 4096:
+        threads = (
+            128
+            if max_tokens >= 16
+            else 512
+            if max_tokens >= 13
+            else 128
+            if max_tokens >= 10
+            else 512
+            if max_tokens >= 8
+            else 0
+        )
+    else:
+        threads = 0
+    if threads and (
+        threads <= 0 or threads > 1024 or threads % 32 or hidden_size % (2 * threads)
+    ):
+        raise ValueError("finalizer threads must evenly vectorize hidden size")
+    if threads and has_norm_weight and threads < 64:
+        raise ValueError("normalized single-CTA finalizer requires at least 64 threads")
+    raw_groups = controls.get("B12X_MHC_DECODE_FINALIZE_CTAS")
+    if not threads:
+        if raw_groups not in (None, ""):
+            groups = _parse_int_control(
+                raw_groups, "finalizer CTA groups must be a positive integer"
+            )
+            if groups <= 0:
+                raise ValueError("finalizer CTA groups must be a positive integer")
+        return 0, 1
+    if raw_groups not in (None, ""):
+        groups = _parse_int_control(
+            raw_groups, "finalizer CTA groups must be a positive integer"
+        )
+        if groups <= 0:
+            raise ValueError("finalizer CTA groups must be a positive integer")
+        if hidden_size % (2 * threads * groups) != 0:
+            raise ValueError(
+                f"hidden_size={hidden_size} must be divisible by "
+                f"2 * finalizer threads * groups={2 * threads * groups}"
+            )
+        return threads, groups
+    return threads, _default_decode_finalize_groups(hidden_size, threads, max_tokens)
+
+
+def _native_decode_pinned(query: MhcQuery, device: DeviceIdentity | None) -> bool:
+    """Return True when explicit decode controls apply to the native decode route.
+
+    Explicit TF32 pins (`B12X_MHC_PREFILL_TF32_MMA` or `B12X_MHC_PREFILL_BF16_MMA`
+    set to a nonzero value) take precedence on TF32-eligible queries; whenever the
+    native backend is selected, active decode controls require
+    `lagged_prepare=False` and lower to the native decode kernel.
+    """
+    if query.operation != "post_pre":
+        return False
+    if query.controls.get("B12X_MHC_DECODE_SPLITS") not in (None, ""):
+        return True
+    return query.controls.get("B12X_MHC_DECODE_TILE_N") not in (
+        None,
+        "",
+    ) and _has_sm121_default_decode_splits(query, device)
+
+
 def _validate_query(query, device):
     if not isinstance(query, MhcQuery):
         raise TypeError("query must be MhcQuery")
@@ -571,6 +717,28 @@ def _validate_query(query, device):
         raise ValueError("expanded pre layout only applies to the pre operation")
     if query.lagged_mix and query.operation not in ("pre", "post_pre"):
         raise ValueError("lagged MHC supports only pre and post_pre operations")
+    _parse_decode_tile_n(query.controls)
+    if query.operation == "post_pre":
+        splits = _parse_decode_splits(query.controls, query.hidden_size)
+        raw_bf16x2 = query.controls.get("B12X_MHC_DECODE_BF16X2")
+        if (
+            splits is not None
+            and splits > 0
+            and raw_bf16x2 not in (None, "", "0")
+            and query.bf16x2_eligible
+            and (query.hidden_size // splits) % (2 * _DECODE_SPLIT_THREADS) != 0
+        ):
+            raise ValueError(
+                "decode bf16x2 requires hidden_size/source_splits divisible by 512"
+            )
+    if query.operation in ("pre", "post_pre") and not query.lagged_mix:
+        _resolve_decode_finalize_geometry(
+            query.controls,
+            hidden_size=query.hidden_size,
+            max_tokens=query.max_tokens,
+            has_norm_weight=query.has_norm_weight,
+            capability=None if device is None else device.compute_capability,
+        )
 
 
 def _autotune_effort(query: MhcQuery) -> AutotuneEffort:
@@ -583,8 +751,9 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
     total_k = _MHC_MULT * query.hidden_size
     tf32 = _tf32_eligible(query)
     pin = _tf32_pin(query)
+    decode_pin = _native_decode_pinned(query, device)
     gram_proj_ok = _gram_proj_eligible(query)
-    if _fused_eligible(query) and pin is None:
+    if _fused_eligible(query) and pin is None and not decode_pin:
         if query.lagged_mix:
             backends = ("tf32_fused",)
             if tf32 and query.max_tokens >= _LAGGED_TMA_MIN_TOKENS:
@@ -620,6 +789,8 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
                 )
             else:
                 backends = ("native",)
+        elif decode_pin:
+            backends = ("native",)
     partials = query.controls.get("B12X_MHC_PARTIALS_PER_CTA")
     values = {
         "backend": backends,
@@ -635,7 +806,9 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             )
         ),
         "fused_k_splits": _fused_k_splits_candidates(query, device),
-        "lagged_prepare": (False, True) if query.lagged_mix else (False,),
+        "lagged_prepare": (
+            (False, True) if (query.lagged_mix and not decode_pin) else (False,)
+        ),
         "partials_per_cta": (int(partials),)
         if partials not in (None, "")
         else (4, 9, 13, 25),

@@ -19,7 +19,17 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation._efficiency import capture_autotune_effort
-from ._tuning import MhcConfig, MhcQuery, TUNING
+from ._tuning import (
+    MhcConfig,
+    MhcQuery,
+    TUNING,
+    _DECODE_SPLIT_THREADS,
+    _has_sm121_default_decode_splits,
+    _native_decode_pinned,
+    _parse_decode_splits,
+    _parse_decode_tile_n,
+    _resolve_decode_finalize_geometry,
+)
 
 _CONTROL_NAMES = (
     "B12X_AUTOTUNE_EFFORT",
@@ -78,7 +88,13 @@ class _NativeLaunch:
 
 def _lower_native(query, config, device):
     controls = query.controls
+    parsed_tile_n = _parse_decode_tile_n(controls)
     tokens, hidden = query.max_tokens, query.hidden_size
+    parsed_splits = (
+        _parse_decode_splits(controls, hidden)
+        if query.operation == "post_pre"
+        else None
+    )
     capability = None if device.identity is None else device.identity.compute_capability
     route = query.operation
     if config.backend == "tf32_fused":
@@ -97,6 +113,8 @@ def _lower_native(query, config, device):
         bf16_threshold = int(controls.get("B12X_MHC_PREFILL_BF16_MIN_TOKENS", "384"))
         if config.backend == "tf32_tma":
             route = "tf32"
+        elif _native_decode_pinned(query, device.identity):
+            route = "decode"
         elif (
             query.has_norm_weight
             and query.has_fn_bf16
@@ -126,29 +144,33 @@ def _lower_native(query, config, device):
     partials = 4
     bf16x2 = False
     if route == "decode":
-        raw = controls.get("B12X_MHC_DECODE_SPLITS")
-        if raw is not None and raw != "":
-            source_splits = int(raw)
+        if parsed_splits is not None:
+            source_splits = parsed_splits
             tile_n = (
-                int(controls.get("B12X_MHC_DECODE_TILE_N", "3")) if source_splits else 0
+                parsed_tile_n
+                if source_splits and parsed_tile_n is not None
+                else (3 if source_splits else 0)
             )
-        elif capability == (12, 1) and hidden == 4096 and tokens >= 8:
-            source_splits, tile_n = (8, 6) if tokens >= 10 else (4, 6)
-        if source_splits and (
-            source_splits <= 0 or source_splits > 32 or hidden % source_splits
-        ):
-            raise ValueError(
-                "decode source splits must divide hidden size and be in [1, 32]"
-            )
+        elif _has_sm121_default_decode_splits(query, device.identity):
+            source_splits = 8 if tokens >= 10 else 4
+            tile_n = parsed_tile_n if parsed_tile_n is not None else 6
         if source_splits and (tile_n <= 0 or 24 % tile_n):
             raise ValueError("decode tile_n must divide 24")
         raw = controls.get("B12X_MHC_DECODE_BF16X2")
+        bf16x2_aligned = (
+            source_splits > 0
+            and (hidden // source_splits) % (2 * _DECODE_SPLIT_THREADS) == 0
+        )
         bf16x2 = (
             raw != "0"
-            if raw is not None
-            else tokens == 16 and hidden == 4096 and source_splits > 0
+            if raw not in (None, "")
+            else tokens == 16 and hidden == 4096 and bf16x2_aligned
         )
         bf16x2 = bf16x2 and query.bf16x2_eligible
+        if bf16x2 and source_splits > 0 and not bf16x2_aligned:
+            raise ValueError(
+                "decode bf16x2 requires hidden_size/source_splits divisible by 512"
+            )
     threads, groups = 0, 1
     if route in ("pre", "decode", "post_pre"):
         raw = controls.get("B12X_MHC_PARTIALS_PER_CTA")
@@ -161,35 +183,14 @@ def _lower_native(query, config, device):
         from ._kernels import _validate_post_pre_partials_per_cta
 
         partials = _validate_post_pre_partials_per_cta(partials)
-    if route in ("pre", "decode"):
-        raw = controls.get("B12X_MHC_DECODE_FINALIZE_THREADS")
-        if raw is not None and raw != "":
-            threads = int(raw)
-        elif capability == (12, 1) and hidden == 4096:
-            threads = (
-                128
-                if tokens >= 16
-                else 512
-                if tokens >= 13
-                else 128
-                if tokens >= 10
-                else 512
-                if tokens >= 8
-                else 0
-            )
-        if threads and (
-            threads <= 0 or threads > 1024 or threads % 32 or hidden % (2 * threads)
-        ):
-            raise ValueError("finalizer threads must evenly vectorize hidden size")
-        if threads:
-            raw = controls.get("B12X_MHC_DECODE_FINALIZE_CTAS")
-            groups = (
-                int(raw)
-                if raw is not None
-                else 8
-                if threads == 128 and tokens >= 10
-                else 1
-            )
+    if route in ("pre", "decode") and not query.lagged_mix:
+        threads, groups = _resolve_decode_finalize_geometry(
+            controls,
+            hidden_size=hidden,
+            max_tokens=tokens,
+            has_norm_weight=query.has_norm_weight,
+            capability=capability,
+        )
     return _NativeLaunch(
         route,
         source_splits,

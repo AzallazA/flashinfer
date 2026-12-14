@@ -4962,6 +4962,14 @@ class MHCFinalizeGramKernel:
             if self.single_cta
             else _GRAM_BLOCK_H
         )
+        if self.single_cta and (
+            self.num_threads <= 0
+            or self.num_threads > 1024
+            or self.num_threads % 32 != 0
+        ):
+            raise ValueError(
+                "single_cta_threads must be a positive multiple of 32 in [32, 1024]"
+            )
         self.pack_iters = (self.total_packs + self.num_threads - 1) // self.num_threads
         self.block_h = self.num_threads
         if not self.lagged_y_ready and self.hidden_size % self.block_h != 0:
@@ -5013,6 +5021,10 @@ class MHCFinalizeGramKernel:
         self.lagged_mix = bool(lagged_mix)
         self.lagged_norm = bool(fuse_norm) and self.lagged_mix
         self.fuse_norm = bool(fuse_norm) and not self.lagged_mix
+        if self.single_cta and self.fuse_norm and self.num_threads < 64:
+            raise ValueError(
+                "normalized single-CTA finalizer requires single_cta_threads >= 64"
+            )
         self.compact_partials = bool(compact_partials)
         self.compact_projection_splits = int(compact_projection_splits)
         self.compact_gram_splits = int(compact_gram_splits)
