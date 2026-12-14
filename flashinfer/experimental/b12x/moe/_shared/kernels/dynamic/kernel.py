@@ -182,18 +182,13 @@ def _compute_dynamic_frontend_clusters(
     w4a8_repacked: bool = False,
     w4a8_n64_repacked: bool = False,
     tile_m: int = 128,
-    trellis_codebook: str = LUT_E4M3,
-    w4a8_packed_m32: bool = False,
     external_materialized_fc1: bool = False,
-    external_full_route_plan: bool = False,
 ) -> int:
-    """Host-side mirror of ``MoEDynamicKernelBackend.__call__`` cooperative-frontend clamping."""
+    """Host-side mirror of ``MoEDynamicKernelBackend.__call__`` reserve clamping."""
     ctas_per_sm = _dynamic_reserve_ctas_per_sm(
         w4a8_repacked=w4a8_repacked,
         w4a8_n64_repacked=w4a8_n64_repacked,
         tile_m=tile_m,
-        trellis_codebook=trellis_codebook,
-        w4a8_packed_m32=w4a8_packed_m32,
     )
     scaled_reserve = (0 if reserve_sms is None else int(reserve_sms)) * ctas_per_sm
     if scaled_reserve > 0:
@@ -201,7 +196,6 @@ def _compute_dynamic_frontend_clusters(
     if (
         scaled_reserve == 0
         and external_materialized_fc1
-        and not external_full_route_plan
         and int(max_active_clusters) > 8
     ):
         return int(max_active_clusters) - 8
@@ -2895,11 +2889,7 @@ class MoEDynamicKernelBackend:
                 # applied to max_active_clusters and must not trigger the -8 fallback.
                 if max_active_clusters > Int32(8):
                     frontend_clusters = max_active_clusters - Int32(8)
-        phase2_clusters = (
-            max_active_clusters
-            if cutlass.const_expr(self.split_phase_launch == 2)
-            else phase1_clusters
-        )
+        phase2_clusters = phase1_clusters
         if cutlass.const_expr(
             not self.external_full_route_plan and self.split_phase_launch != 2
         ):

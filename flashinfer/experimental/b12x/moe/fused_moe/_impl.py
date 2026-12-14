@@ -745,7 +745,6 @@ class B12XTopKRouting:
     router_logits: torch.Tensor | None = None
     flat_ids: torch.Tensor | None = None
     flat_weights: torch.Tensor | None = None
-    precomputed_cta_counts: torch.Tensor | None = None
 
 
 @dataclass(kw_only=True)
@@ -3018,6 +3017,29 @@ class _SmemPrequantRoutePrefixScatterKernel:
                 cute.arch.griddepcontrol_launch_dependents()
 
 
+def _fused_router_cta_counts_view(
+    buf: torch.Tensor | None,
+    *,
+    num_tokens: int,
+    num_experts: int,
+) -> torch.Tensor | None:
+    """Return a 16B-aligned int32 ``[hist_grid_x, num_experts]`` view of ``buf``."""
+    if buf is None or int(num_tokens) <= 0:
+        return None
+    from b12x.moe._shared.routing import fused_router_hist_grid_x
+
+    hist_grid_x = fused_router_hist_grid_x(int(num_tokens))
+    need_bytes = hist_grid_x * int(num_experts) * 4
+    if buf.numel() * buf.element_size() >= need_bytes and int(buf.data_ptr()) % 16 == 0:
+        return (
+            buf.view(torch.uint8)
+            .reshape(-1)[:need_bytes]
+            .view(torch.int32)
+            .view(hist_grid_x, int(num_experts))
+        )
+    return None
+
+
 def _launch_smem_prequant_route(
     *,
     flat_ids: torch.Tensor,
@@ -3043,7 +3065,6 @@ def _launch_smem_prequant_route(
     ids_is_i32: bool,
     cta_counts_buffer: torch.Tensor | None = None,
     precomputed_cta_counts: bool = False,
-    precomputed_hist_grid_x: int = 0,
     emit_pdl_launch_dependents: bool = False,
 ) -> None:
     """Launch SMEM-privatized CuTeDSL prequant route histogram and scatter."""
@@ -3051,14 +3072,25 @@ def _launch_smem_prequant_route(
 
     device = flat_ids.device
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    use_precomputed = bool(precomputed_cta_counts and precomputed_hist_grid_x > 0)
+    use_precomputed = bool(precomputed_cta_counts)
     if use_precomputed:
         if int(live_routes) % int(num_topk) != 0:
             raise ValueError(
                 f"precomputed_cta_counts requires live_routes ({live_routes}) "
                 f"divisible by num_topk ({num_topk})"
             )
-        hist_grid_x = int(precomputed_hist_grid_x)
+        num_tokens = int(live_routes) // int(num_topk)
+        cta_counts = _fused_router_cta_counts_view(
+            cta_counts_buffer,
+            num_tokens=num_tokens,
+            num_experts=int(num_experts),
+        )
+        if cta_counts is None:
+            raise ValueError(
+                "precomputed_cta_counts requires a 16B-aligned cta_counts_buffer "
+                f"with sufficient capacity for {num_tokens} tokens and {num_experts} experts"
+            )
+        hist_grid_x = int(cta_counts.shape[0])
     else:
         hist_grid_x = max(
             1,
@@ -3068,29 +3100,25 @@ def _launch_smem_prequant_route(
                 // _SMEM_PREQUANT_ROUTES_PER_CTA,
             ),
         )
-    need_bytes = hist_grid_x * int(num_experts) * 4
-    if (
-        cta_counts_buffer is not None
-        and cta_counts_buffer.numel() * cta_counts_buffer.element_size() >= need_bytes
-        and int(cta_counts_buffer.data_ptr()) % 16 == 0
-    ):
-        cta_counts = (
-            cta_counts_buffer.view(torch.uint8)
-            .reshape(-1)[:need_bytes]
-            .view(torch.int32)
-            .view(hist_grid_x, int(num_experts))
-        )
-    elif use_precomputed:
-        raise ValueError(
-            "precomputed_cta_counts requires a 16B-aligned cta_counts_buffer "
-            f"with at least {need_bytes} bytes"
-        )
-    else:
-        cta_counts = torch.empty(
-            (hist_grid_x, int(num_experts)),
-            dtype=torch.int32,
-            device=device,
-        )
+        need_bytes = hist_grid_x * int(num_experts) * 4
+        if (
+            cta_counts_buffer is not None
+            and cta_counts_buffer.numel() * cta_counts_buffer.element_size()
+            >= need_bytes
+            and int(cta_counts_buffer.data_ptr()) % 16 == 0
+        ):
+            cta_counts = (
+                cta_counts_buffer.view(torch.uint8)
+                .reshape(-1)[:need_bytes]
+                .view(torch.int32)
+                .view(hist_grid_x, int(num_experts))
+            )
+        else:
+            cta_counts = torch.empty(
+                (hist_grid_x, int(num_experts)),
+                dtype=torch.int32,
+                device=device,
+            )
     launch_grid_x = hist_grid_x if full_route_plan else 1
     ids_dtype = cutlass.Int32 if ids_is_i32 else cutlass.Int64
     ids_align = 4 if ids_is_i32 else 8
@@ -13792,26 +13820,23 @@ def _resolve_dynamic_launch_cluster_args(
     trellis_codebook: str = LUT_E4M3,
     w4a8_packed_m32: bool = False,
     reserve_sms: int = 0,
-    split_phase_launch: int = 0,
 ) -> tuple[int, int]:
     """Resolve ``(launch_mac, launch_reserve_sms)`` passed to ``compiled(...)``.
 
     Passing the un-reserved cluster budget alongside the applied SM reserve
     lets ``MoEDynamicKernelBackend.__call__`` honor ``reserve_sms`` once on
-    cooperative-frontend, Phase-1, and fused Phase-2 launches without
-    double-subtracting the cooperative ``-8`` fallback, while launching solo
-    Phase-2 (``split_phase_launch == 2``) at full ``unreserved_mac`` width even
-    when host-side reservation clamped or produced a non-multiple cluster delta.
+    cooperative-frontend, Phase-1, and Phase-2 launches without
+    double-subtracting the cooperative ``-8`` fallback. Post-join solo Phase-2
+    launches pass ``reserve_sms=0`` explicitly so they run at full
+    ``unreserved_mac`` width while sequential ``split_dynamic_csf`` splits
+    preserve the caller's ``reserve_sms``.
 
-    When ``split_phase_launch != 2`` and ``reserve_sms > 0`` was explicitly
-    requested (or host reservation was already applied) and ``unreserved_mac``
-    was clamped or ``cluster_delta`` is not an exact multiple of
-    ``ctas_per_sm``, returns ``(effective_mac, -1)`` so the kernel uses
-    ``effective_mac`` directly without falling into the cooperative ``-8``
-    double-subtraction branch.
+    When ``reserve_sms > 0`` was explicitly requested (or host reservation was
+    already applied) and ``unreserved_mac`` was clamped or ``cluster_delta`` is
+    not an exact multiple of ``ctas_per_sm``, returns ``(effective_mac, -1)`` so
+    the kernel uses ``effective_mac`` directly without falling into the
+    cooperative ``-8`` double-subtraction branch.
     """
-    if int(split_phase_launch) == 2:
-        return int(unreserved_mac), 0
     from b12x.moe._shared.kernels.dynamic.kernel import _dynamic_reserve_ctas_per_sm
 
     ctas_per_sm = _dynamic_reserve_ctas_per_sm(
@@ -13837,6 +13862,7 @@ def _w4a8_packed_m32_enabled(
     trellis_bits: int,
     materialize_intermediate: bool,
     tile_m: int,
+    tile_n: int = 128,
     activation: str,
     packed_m32: bool,
 ) -> bool:
@@ -13848,6 +13874,7 @@ def _w4a8_packed_m32_enabled(
         and int(trellis_bits) == 0
         and materialize_intermediate
         and int(tile_m) == 32
+        and int(tile_n) == 128
         and normalize_moe_activation(activation) in ("silu", SITU)
         and packed_m32
     )
@@ -13861,6 +13888,7 @@ def _smem_prequant_route_pdl_ld_enabled(
     trellis_bits: int,
     materialize_intermediate: bool,
     tile_m: int,
+    tile_n: int = 128,
     activation: str,
     packed_m32: bool,
     split_phase_pdl: bool,
@@ -13880,6 +13908,7 @@ def _smem_prequant_route_pdl_ld_enabled(
         trellis_bits=trellis_bits,
         materialize_intermediate=materialize_intermediate,
         tile_m=tile_m,
+        tile_n=tile_n,
         activation=activation,
         packed_m32=packed_m32,
     )
@@ -15029,6 +15058,7 @@ def _get_dynamic_kernel(
         trellis_bits=trellis_bits,
         materialize_intermediate=materialize_intermediate,
         tile_m=int(mma_tiler_mn[0]),
+        tile_n=int(mma_tiler_mn[1]),
         activation=activation_spec.activation,
         packed_m32=packed_m32,
     )
@@ -15721,7 +15751,7 @@ def _launch_dynamic_flat(
     separate_w13_halves = (
         sfb_w13_mx.dtype == torch.float8_e4m3fn if quant_mode == "nvfp4" else None
     )
-    selected_tile_m = _select_dynamic_tile_mn(
+    selected_tile_m, selected_tile_n = _select_dynamic_tile_mn(
         m * num_topk,
         n,
         quant_mode,
@@ -15729,7 +15759,7 @@ def _launch_dynamic_flat(
         activation=activation,
         planned_tile_m=planned_tile_m,
         separate_w13_halves=separate_w13_halves,
-    )[0]
+    )
     materialize_intermediate = not raw_routes and (
         _w4a8_dynamic_materialized_enabled(
             quant_mode=quant_mode,
@@ -15790,6 +15820,7 @@ def _launch_dynamic_flat(
         trellis_bits=trellis_bits,
         materialize_intermediate=materialize_intermediate,
         tile_m=selected_tile_m,
+        tile_n=selected_tile_n,
         activation=activation,
         packed_m32=packed_m32,
     )
@@ -15885,7 +15916,6 @@ def _launch_dynamic_flat(
         trellis_codebook=trellis_codebook,
         w4a8_packed_m32=w4a8_packed_m32,
         reserve_sms=reserve_sms,
-        split_phase_launch=split_phase_launch,
     )
     use_pdl = _dynamic_pdl_enabled(
         a.device,
@@ -15977,8 +16007,6 @@ def _launch_dynamic_flat(
                 and topk_ids_are_i32
             )
             if _smem_prequant_route_supported(E) or use_precomputed_cta_counts:
-                from b12x.moe._shared.routing import fused_router_hist_grid_x
-
                 gate_tile_cnt = (
                     (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
                     if full_route_plan
@@ -15991,6 +16019,7 @@ def _launch_dynamic_flat(
                     trellis_bits=trellis_bits,
                     materialize_intermediate=materialize_intermediate,
                     tile_m=selected_tile_m,
+                    tile_n=selected_tile_n,
                     activation=activation,
                     packed_m32=packed_m32,
                     split_phase_pdl=split_phase_pdl,
@@ -16024,9 +16053,6 @@ def _launch_dynamic_flat(
                         else None
                     ),
                     precomputed_cta_counts=use_precomputed_cta_counts,
-                    precomputed_hist_grid_x=(
-                        fused_router_hist_grid_x(m) if use_precomputed_cta_counts else 0
-                    ),
                     emit_pdl_launch_dependents=emit_pdl_ld,
                 )
             else:
@@ -19113,7 +19139,12 @@ def b12x_moe_fp4(
                     resolved_pre_phase2_stream, device=a.device
                 )
                 torch.cuda.current_stream(a.device).wait_stream(aux_stream)
-            _launch_dynamic(**dynamic_launch_kwargs, split_phase_launch=2)
+            phase2_kwargs = (
+                {**dynamic_launch_kwargs, "reserve_sms": 0}
+                if split_for_pre_phase2
+                else dynamic_launch_kwargs
+            )
+            _launch_dynamic(**phase2_kwargs, split_phase_launch=2)
         else:
             _launch_dynamic(**dynamic_launch_kwargs)
         if raw_routes:
@@ -19741,7 +19772,6 @@ def b12x_route_experts_fast(
         router_logits=router_logits,
         flat_ids=topk_ids.view(-1),
         flat_weights=topk_weights.view(-1),
-        precomputed_cta_counts=out_cta_counts,
     )
 
 
@@ -19770,14 +19800,11 @@ def _resolve_fused_router_cta_counts(
         _CUTE_ROUTE_HIST_MAX_TOKENS,
         _CUTE_ROUTE_MIN_TOKENS,
         _can_use_cute_route_topk,
-        fused_router_hist_grid_x,
     )
 
     num_toks = int(hidden_states.shape[0])
     if num_toks < _CUTE_ROUTE_MIN_TOKENS or num_toks >= _CUTE_ROUTE_HIST_MAX_TOKENS:
         return None
-    hist_grid_x = fused_router_hist_grid_x(num_toks)
-    need_bytes = hist_grid_x * 384 * 4
     logits_ok = (
         _can_use_cute_route_topk(
             router_logits,
@@ -19811,18 +19838,11 @@ def _resolve_fused_router_cta_counts(
             )
         )
     )
-    if (
-        logits_ok
-        and materialized_intermediate.is_cuda
-        and materialized_intermediate.numel() * materialized_intermediate.element_size()
-        >= need_bytes
-        and int(materialized_intermediate.data_ptr()) % 16 == 0
-    ):
-        return (
-            materialized_intermediate.view(torch.uint8)
-            .reshape(-1)[:need_bytes]
-            .view(torch.int32)
-            .view(hist_grid_x, 384)
+    if logits_ok and materialized_intermediate.is_cuda:
+        return _fused_router_cta_counts_view(
+            materialized_intermediate,
+            num_tokens=num_toks,
+            num_experts=384,
         )
     return None
 
@@ -19979,7 +19999,7 @@ def b12x_sparse_moe_fp4(
         activation_amax=activation_amax,
         layer_idx=layer_idx,
         decode_config=config,
-        precomputed_cta_counts=selected.precomputed_cta_counts is not None,
+        precomputed_cta_counts=(routing is None and route_cta_counts is not None),
     )
     routed_output = b12x_moe_fp4(binding=moe_binding)
     if routing is not None and routed_scaling_factor != 1.0:
