@@ -19,6 +19,7 @@ from .tile_policy import select_tile
 __all__ = [
     "P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE",
     "P8ProgramSpec",
+    "arm_capabilities",
     "arm_key",
     "grouped_m32_uses_m16_1plane",
     "launch_spec",
@@ -315,6 +316,43 @@ def grouped_m32_uses_m16_1plane(spec: P8ProgramSpec) -> bool:
         per_expert_rates=len(getattr(spec, "rate_set", ()) or ()) > 1,
         intermediate=int(getattr(spec, "intermediate", 0)),
     )
+
+
+def arm_capabilities(
+    spec: P8ProgramSpec,
+    *,
+    small_m: bool,
+    materialized: bool,
+    tile_m: int,
+) -> tuple[bool, bool, bool]:
+    """Return ``(is_rp2, is_m16_1plane, is_m64_prefill)`` for a P8 arm."""
+
+    per_expert_rates = len(getattr(spec, "rate_set", ()) or ()) > 1
+    is_rp2 = bool(
+        small_m
+        and spec.full_coupled
+        and spec.p8_input_rowpack
+        and spec.fc1_broadcast_a
+        and per_expert_rates
+        and tile_m == 16
+    )
+    is_m16_1plane = bool(
+        not small_m
+        and materialized
+        and tile_m == 32
+        and grouped_m32_uses_m16_1plane(spec)
+    )
+    is_m64_prefill = bool(
+        not small_m
+        and materialized
+        and tile_m == 64
+        and spec.full_coupled
+        and per_expert_rates
+        and spec.deterministic_output
+        and not spec.p8_down_remainder
+        and spec.compact_input_storage
+    )
+    return is_rp2, is_m16_1plane, is_m64_prefill
 
 
 def arm_key(

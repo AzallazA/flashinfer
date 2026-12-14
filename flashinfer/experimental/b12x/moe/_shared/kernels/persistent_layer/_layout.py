@@ -78,11 +78,17 @@ def materialize_default_executor(compiled: Any) -> None:
     """Eagerly materialize CUDA module on the active device for multi-GPU launches.
 
     Prevents lazy ``cuModuleLoadData`` context serialization behind an already-spinning
-    peer Push-v2 kernel while staying a no-op during compile planning (``DeferredCuTeKernel``)
-    and resilient across DSL versions where ``_default_executor`` or ``.to(None)`` may differ.
+    peer Push-v2 kernel. Unwraps and materializes resolved ``DeferredCuTeKernel`` handles
+    outside ``planning()``, remaining a no-op during ``planning()`` or when ``_resolved``
+    is ``None``, and staying resilient across DSL versions where ``_default_executor`` or
+    ``.to(None)`` may differ.
     """
-    if planning() or isinstance(compiled, DeferredCuTeKernel):
+    if planning():
         return
+    if isinstance(compiled, DeferredCuTeKernel):
+        compiled = getattr(compiled, "_resolved", None)
+        if compiled is None:
+            return
     if not hasattr(compiled, "to"):
         return
     inner = getattr(compiled, "_executable", compiled)

@@ -17,8 +17,8 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-_OP_MODULES = ("fused_moe", "ep_moe", "situ_moe")
-_SUBMODULES = (*_OP_MODULES, "persistent")
+_OP_MODULES = ("fused_moe", "ep_moe", "situ_moe", "persistent")
+_SUBMODULES = _OP_MODULES
 
 
 def __getattr__(name: str) -> Any:

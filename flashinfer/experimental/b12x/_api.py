@@ -66,6 +66,7 @@ _OPS: tuple[str, ...] = (
     "moe.fused_moe",
     "moe.ep_moe",
     "moe.situ_moe",
+    "moe.persistent",
     "norm.hyperconnection",
     "norm.mhc",
     "quantization.mla_norm_mxfp8",

@@ -30,13 +30,13 @@ from b12x._lib.device_constants import allocate_constant, copy_to_device_constan
 from .launch import P8LaunchConfig
 from .plan import (
     P8ProgramSpec,
+    arm_capabilities,
     arm_key as _arm_key,
     launch_spec,
     p8_capacity_launch_rows,
     p8_capacity_scratch_nbytes,
     p8_scratch_layout_for,
     select_arm as _select_arm,
-    supports_grouped_m16_1plane,
     use_fp16_route_output as _use_fp16_route_output,
 )
 from .rates import (
@@ -1515,37 +1515,12 @@ class P8NativeTPMoE:
         tile_m: int,
     ) -> tuple[bool, bool, bool]:
         """Return ``(is_rp2, is_m16_1plane, is_m64_prefill)`` for an arm."""
-        is_rp2 = bool(
-            small_m
-            and self.full_coupled
-            and self.p8_input_rowpack
-            and self.fc1_broadcast_a
-            and self.per_expert_rates
-            and tile_m == 16
+        return arm_capabilities(
+            self.program_spec,
+            small_m=small_m,
+            materialized=materialized,
+            tile_m=tile_m,
         )
-        is_m16_1plane = bool(
-            not small_m
-            and materialized
-            and tile_m == 32
-            and supports_grouped_m16_1plane(
-                full_coupled=self.full_coupled,
-                deterministic_output=self.deterministic_output,
-                p8_down_remainder=self.p8_down_remainder,
-                per_expert_rates=self.per_expert_rates,
-                intermediate=self.intermediate,
-            )
-        )
-        is_m64_prefill = bool(
-            not small_m
-            and materialized
-            and tile_m == 64
-            and self.full_coupled
-            and self.per_expert_rates
-            and self.deterministic_output
-            and not self.p8_down_remainder
-            and self.compact_input_storage
-        )
-        return is_rp2, is_m16_1plane, is_m64_prefill
 
     def scratch_views(
         self,

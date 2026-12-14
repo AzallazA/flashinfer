@@ -317,6 +317,23 @@ def test_public_boundary_exports_persistent():
     from b12x.moe import persistent
 
     expected_persistent = (
+        "META",
+        "Binding",
+        "PERSISTENT_KINDS",
+        "PersistentConfig",
+        "PersistentQuery",
+        "Plan",
+        "bind",
+        "clear_caches",
+        "describe_p8_persistent_contract",
+        "inbox_nbytes_for_query",
+        "is_supported",
+        "plan",
+        "prepared_trellismx_ffn_out",
+        "prepared_w4a8_ffn_out",
+        "run",
+        "supports",
+        "workspace_nbytes_for_query",
         "PERSISTENT_FFN_HIDDEN",
         "PERSISTENT_FFN_MAX_ROWS",
         "PERSISTENT_FFN_SUPPORTED_INTERS",
