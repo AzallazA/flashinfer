@@ -380,6 +380,14 @@ def test_decode_split_swa_and_q_angles_plumbing():
     )
 
     # _PreparedCompressedSparseMla.uses_swa_history & run() guard missing/unexpected history.
+    import torch
+
+    stub_binding = SimpleNamespace(
+        q=torch.empty((8, 24, 512), dtype=torch.bfloat16),
+        q_angles=None,
+    )
+    stub_q_angles = torch.empty((8, 64), dtype=torch.float32)
+
     prepared_on = _PreparedCompressedSparseMla(
         query=p.query,
         config=cfg,
@@ -391,10 +399,10 @@ def test_decode_split_swa_and_q_angles_plumbing():
     assert prepared_on.uses_swa_history is True
     with pytest.raises(ValueError, match="requires swa_history and swa_history_rows"):
         prepared_on.run(
-            SimpleNamespace(q_angles=None),
+            stub_binding,
             swa_k_cache=None,
             indexed_k_cache=object(),
-            q_angles=object(),
+            q_angles=stub_q_angles,
         )
 
     p_no_hist = mla.plan(
@@ -417,10 +425,10 @@ def test_decode_split_swa_and_q_angles_plumbing():
     assert prepared_off.uses_swa_history is False
     with pytest.raises(ValueError, match="swa_history_present=True"):
         prepared_off.run(
-            SimpleNamespace(q_angles=None),
+            stub_binding,
             swa_k_cache=None,
             indexed_k_cache=object(),
-            q_angles=object(),
+            q_angles=stub_q_angles,
             swa_history=object(),
             swa_history_rows=object(),
         )
