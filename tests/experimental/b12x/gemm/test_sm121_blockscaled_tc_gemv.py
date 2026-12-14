@@ -465,3 +465,124 @@ def test_sm121_blockscaled_tc_gemv_tuned_defaults_cuda_graph_parity(
                     assert_close(out, ref)
             finally:
                 graph.reset()
+
+
+def test_mxfp8_tc_gemv_swiglu_workspace_accounting_deducts_activation_staging() -> None:
+    from dataclasses import replace
+
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import mxfp8_tc_gemv_workspace_bytes
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledQuery,
+        TUNING,
+        mxfp8_a16_tc_gemv_splits,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+    # Exact #348 geometry: split_k=4 needs 263,168 B plus 24,576 B SwiGLU staging = 287,744 B.
+    split4_bytes = mxfp8_tc_gemv_workspace_bytes(8, 2048, 4, 16)
+    activation_bytes = ((8 * 1536 * 2 + 255) // 256) * 256
+    assert split4_bytes == 263168
+    assert activation_bytes == 24576
+
+    base = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        in_features=1536,
+        padded_in_features=1536,
+        out_features=2048,
+        activation_mode="a16",
+        source_activation="swiglu_bf16",
+        workspace_form="provided",
+        workspace_nbytes=split4_bytes,
+        autotune_effort="off",
+    )
+
+    # At workspace_nbytes=263,168, split_k=4 cannot fit alongside SwiGLU staging.
+    assert 4 not in mxfp8_a16_tc_gemv_splits(base, 16, device=sm121)
+    assert 4 not in mxfp8_a16_tc_gemv_splits(base, 16, device=sm120)
+    for effort in ("off", "default", "audit"):
+        q = replace(base, autotune_effort=effort)
+        cfg = TUNING.default_config(q, sm121)
+        TUNING.validate_config(q, cfg, sm121)
+        assert cfg.mode == "a16"
+        assert cfg.a16_backend == "tc_gemv"
+        assert cfg.tile_n == 16
+        assert cfg.split_k == 1
+        choices = {c for _, c in TUNING.choices(q, sm121)}
+        assert cfg in choices
+        assert all(c.split_k != 4 for c in choices if c.a16_backend == "tc_gemv")
+        if effort == "off":
+            assert choices == {cfg}
+
+    # One byte short of activation_bytes + split4_bytes still excludes split_k=4.
+    q_short = replace(base, workspace_nbytes=activation_bytes + split4_bytes - 1)
+    assert TUNING.default_config(q_short, sm121).split_k == 1
+    TUNING.validate_config(q_short, TUNING.default_config(q_short, sm121), sm121)
+
+    # Exact combined budget admits split_k=4 cleanly.
+    q_exact = replace(base, workspace_nbytes=activation_bytes + split4_bytes)
+    cfg_exact = TUNING.default_config(q_exact, sm121)
+    TUNING.validate_config(q_exact, cfg_exact, sm121)
+    assert cfg_exact.split_k == 4
+    assert cfg_exact in {c for _, c in TUNING.choices(q_exact, sm121)}
+
+    # Identity activation (0 B staging) retains split_k=4 at workspace_nbytes=263,168.
+    q_ident = replace(base, source_activation="identity")
+    cfg_ident = TUNING.default_config(q_ident, sm121)
+    TUNING.validate_config(q_ident, cfg_ident, sm121)
+    assert cfg_ident.split_k == 4
+
+
+def test_sm121_mxfp8_tc_gemv_swiglu_provided_workspace_cuda_graph_parity() -> None:
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device) != (12, 1):
+        pytest.skip("SM121 default-path GPU parity test")
+    torch.manual_seed(34801)
+    m, n, k = 8, 2048, 1536
+    weight, decoded, _ = make_weight("mxfp8", n, k)
+    source = torch.randn(m, 2 * k, device=device, dtype=torch.bfloat16) * 0.25
+    out = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    ws = torch.full((263168,), 255, device=device, dtype=torch.uint8)
+
+    with prepared_execution(
+        source,
+        weight,
+        activation_mode="a16",
+        source_activation="swiglu_bf16",
+        out=out,
+        workspace=ws,
+    ) as (_, plan):
+        cfg = plan.selection.config
+        assert cfg.mode == "a16"
+        assert cfg.a16_backend == "tc_gemv"
+        assert cfg.tile_n == 16
+        assert cfg.split_k == 1
+
+        graph = torch.cuda.CUDAGraph()
+        with kernel_resolution_guard("sm121 mxfp8 tc_gemv swiglu tight workspace"):
+            with torch.cuda.graph(graph):
+                blockscaled.mm(
+                    source,
+                    weight,
+                    out=out,
+                    workspace=ws,
+                    plan=plan,
+                )
+            try:
+                for _ in range(3):
+                    source.normal_(std=0.25)
+                    out.fill_(float("nan"))
+                    ws.fill_(255)
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    assert torch.isfinite(out).all()
+                    gate, up = source[:, :k].float(), source[:, k:].float()
+                    silu = (gate * torch.sigmoid(gate)).to(torch.bfloat16).float()
+                    act = (silu * up).to(torch.bfloat16).float()
+                    ref = act @ decoded.T
+                    assert_close(out, ref)
+            finally:
+                graph.reset()

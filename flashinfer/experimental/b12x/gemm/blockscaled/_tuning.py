@@ -751,6 +751,12 @@ def mxfp8_a16_tc_gemv_eligible(query, device):
     )
 
 
+def _tc_gemv_activation_staging_bytes(query) -> int:
+    if query.source_activation == "swiglu_bf16":
+        return ((query.num_tokens * query.in_features * 2 + 255) // 256) * 256
+    return 0
+
+
 def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
     from ._mxfp8_tc_gemv import (
         mxfp8_tc_gemv_active_k,
@@ -760,6 +766,7 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
     n_per_cta = int(n_per_cta)
     n_blocks = (query.out_features + n_per_cta - 1) // n_per_cta
     chunks = mxfp8_tc_gemv_active_k(query.in_features, query.padded_in_features) // 64
+    activation_bytes = _tc_gemv_activation_staging_bytes(query)
     sm121_dsmem = (
         device is not None and device.compute_capability == (12, 1) and n_per_cta == 16
     )
@@ -770,7 +777,7 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
         if chunks % sk != 0:
             continue
         if query.workspace_nbytes is not None:
-            needed = mxfp8_tc_gemv_workspace_bytes(
+            needed = activation_bytes + mxfp8_tc_gemv_workspace_bytes(
                 query.num_tokens, query.out_features, sk, n_per_cta
             )
             if query.workspace_nbytes < needed:
@@ -815,11 +822,7 @@ def nvfp4_a16_tc_gemv_splits(query, n_per_cta: int = 16):
     n_per_cta = int(n_per_cta)
     n_blocks = (query.out_features + n_per_cta - 1) // n_per_cta
     chunks = query.padded_in_features // 64
-    activation_bytes = (
-        ((query.num_tokens * query.in_features * 2 + 255) // 256) * 256
-        if query.source_activation == "swiglu_bf16"
-        else 0
-    )
+    activation_bytes = _tc_gemv_activation_staging_bytes(query)
     cands = []
     if n_blocks >= 48 or chunks <= 2:
         cands.append(1)
@@ -925,11 +928,7 @@ def _validate_config(query, config, device):
                 f"invalid {query.recipe.upper()} TC-GEMV A16 configuration"
             )
         if query.workspace_nbytes is not None:
-            activation_bytes = (
-                ((query.num_tokens * query.in_features * 2 + 255) // 256) * 256
-                if query.source_activation == "swiglu_bf16"
-                else 0
-            )
+            activation_bytes = _tc_gemv_activation_staging_bytes(query)
             needed = activation_bytes + ws_fn(
                 query.num_tokens, query.out_features, config.split_k, config.tile_n
             )
@@ -1544,7 +1543,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=75,
+    candidate_contract_version=76,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
