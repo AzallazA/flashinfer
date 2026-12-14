@@ -465,6 +465,41 @@ def _validate_config(q, c, device):
         raise ValueError("invalid token-scaled NVFP4 tile configuration")
 
 
+def _is_sm121(device) -> bool:
+    if device is None:
+        return False
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        cap = getattr(getattr(device, "identity", None), "compute_capability", None)
+    return cap == (12, 1)
+
+
+def _default_config(q: Query, device=None) -> Config:
+    if (
+        _is_sm121(device)
+        and 1 <= q.tokens <= 8192
+        and q.hidden >= 2048
+        and q.intermediate >= 256
+        and q.top_k * (q.intermediate // 128) >= 16
+    ):
+        # On SM121 (48 SMs, 273 GB/s LPDDR5X), widening the tile to block_n=128
+        # and block_k=256 cuts weight-scale and activation reloads across FC1
+        # and FC2 once each active token wave exposes at least 16 N-tiles
+        # (top_k * (intermediate // 128) >= 16). Keeping block_m=16 at M <= 16
+        # avoids half-empty M tiles during low-batch decode, while block_m=32
+        # at M > 16 halves weight reloads on active experts under uniform and
+        # skewed routing.
+        return Config(
+            block_m=16 if q.tokens <= 16 else 32,
+            block_n=128,
+            block_k=256,
+            warps=4,
+            fuse_routing=False,
+            fuse_tasks=False,
+        )
+    return Config()
+
+
 TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=5,
@@ -477,7 +512,7 @@ TUNING = TuningContract(
     decode_config=lambda p: Config(**p),
     validate_query=_validate_query,
     validate_config=_validate_config,
-    default_config=lambda q, d: Config(),
+    default_config=_default_config,
     knobs=(
         Knob(name="block_m", values=(16, 32)),
         Knob(name="block_n", values=(64, 128)),
