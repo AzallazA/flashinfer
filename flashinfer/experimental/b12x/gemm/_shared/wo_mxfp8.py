@@ -215,6 +215,11 @@ class WOProjectionScratchCaps:
             )
         _check_mxfp8_k(self.group_width)
         _check_mxfp8_k(self.rank * self.groups)
+        if self.groups > 1 and (self.rank * self.dtype.itemsize) % 16 != 0:
+            raise ValueError(
+                "grouped WO-A requires a 16-byte-aligned rank row stride "
+                f"(rank % 8 == 0 for {self.dtype}); got groups={self.groups}, rank={self.rank}"
+            )
 
 
 @dataclass(frozen=True)

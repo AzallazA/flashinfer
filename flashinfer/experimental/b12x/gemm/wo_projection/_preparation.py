@@ -771,6 +771,48 @@ class _WOScratchWithStreamK:
         return buf.view(torch.float32)
 
 
+def _validate_inv_rope_aux_tensors(
+    *,
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    tokens: int,
+    nope_dim: int,
+    rope_dim: int,
+    require_a16_alignment: bool = True,
+) -> None:
+    if (
+        positions.device != o.device
+        or positions.ndim != 1
+        or not positions.is_contiguous()
+        or positions.shape[0] < tokens
+    ):
+        raise ValueError(
+            "WO inverse-RoPE positions must be a contiguous 1D tensor on the input device with at least tokens entries"
+        )
+    if (
+        cos_sin_cache.device != o.device
+        or cos_sin_cache.ndim != 2
+        or cos_sin_cache.shape[0] <= 0
+        or cos_sin_cache.shape[1] < rope_dim
+        or cos_sin_cache.stride(1) != 1
+        or (
+            require_a16_alignment
+            and (
+                cos_sin_cache.data_ptr() % 16 != 0
+                or (cos_sin_cache.stride(0) * cos_sin_cache.element_size()) % 16 != 0
+                or rope_dim % 8 != 0
+                or nope_dim % 8 != 0
+            )
+        )
+    ):
+        raise ValueError(
+            "WO inverse-RoPE cos_sin_cache must be a non-empty 16-byte aligned 2D tensor with unit inner stride and 16-byte aligned row stride on the input device"
+            if require_a16_alignment
+            else "WO inverse-RoPE cos_sin_cache must be a non-empty 2D tensor with unit inner stride and at least rope_dim columns on the input device"
+        )
+
+
 class _A16WOScratchState:
     """Minimal scratch state for the A16 TC-GEMV WO backend."""
 
@@ -892,8 +934,16 @@ class _A16WOScratchState:
             _validate_wo_projection_inputs,
         )
 
+        from ._tc_gemv import validate_a16_tc_gemv_source_strides
+
         self._check_caps(weights)
         tokens = _validate_wo_projection_inputs(source_tgd, weights)
+        validate_a16_tc_gemv_source_strides(
+            source_tgd,
+            groups=weights.groups,
+            group_width=weights.group_width,
+            fuse_inv_rope=False,
+        )
         tmp, splitk_scratch, splitk_flags, output = self._slice_scratch(
             scratch, tokens, out
         )
@@ -929,6 +979,8 @@ class _A16WOScratchState:
         )
 
         self._check_caps(weights)
+        from ._tc_gemv import validate_a16_tc_gemv_source_strides
+
         tokens = _validate_wo_projection_inv_rope_inputs(
             o=o,
             weights=weights,
@@ -936,28 +988,22 @@ class _A16WOScratchState:
             nope_dim=nope_dim,
             rope_dim=rope_dim,
         )
-        if (
-            positions.device != o.device
-            or positions.ndim != 1
-            or not positions.is_contiguous()
-            or positions.shape[0] < tokens
-        ):
-            raise ValueError(
-                "WO inverse-RoPE positions must be a contiguous 1D tensor on the input device with at least tokens entries"
-            )
-        if (
-            cos_sin_cache.device != o.device
-            or cos_sin_cache.ndim != 2
-            or cos_sin_cache.shape[1] < rope_dim
-            or cos_sin_cache.stride(1) != 1
-            or cos_sin_cache.data_ptr() % 16 != 0
-            or (cos_sin_cache.stride(0) * cos_sin_cache.element_size()) % 16 != 0
-            or rope_dim % 8 != 0
-            or nope_dim % 8 != 0
-        ):
-            raise ValueError(
-                "WO inverse-RoPE cos_sin_cache must be a 16-byte aligned 2D tensor with unit inner stride and 16-byte aligned row stride on the input device"
-            )
+        validate_a16_tc_gemv_source_strides(
+            o,
+            groups=weights.groups,
+            group_width=weights.group_width,
+            fuse_inv_rope=True,
+            head_dim=int(nope_dim) + int(rope_dim),
+        )
+        _validate_inv_rope_aux_tensors(
+            o=o,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            tokens=tokens,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            require_a16_alignment=True,
+        )
         tmp, splitk_scratch, splitk_flags, output = self._slice_scratch(
             scratch, tokens, out
         )
@@ -1478,8 +1524,20 @@ class _PreparedWO:
         """Run ONLY WO-A (plus input quantization / quantize_b) into ``scratch``."""
         if self.query.operation != "plain":
             raise ValueError("inverse-RoPE declaration requires run_inv_rope_wo_a")
+        expected_device = self._scratch_state.scratch_specs()[0].device
+        if source_tgd.device != expected_device:
+            raise ValueError("WO source device differs from declaration")
         if str(source_tgd.dtype).removeprefix("torch.") != self.query.dtype:
             raise ValueError("WO source dtype differs from declaration")
+        if source_tgd.ndim != 3 or tuple(source_tgd.shape[1:]) != (
+            self.query.groups,
+            self.query.group_width,
+        ):
+            raise ValueError(
+                "WO source shape must match prepared geometry "
+                f"(tokens, {self.query.groups}, {self.query.group_width}), "
+                f"got {tuple(source_tgd.shape)}"
+            )
         tokens = int(source_tgd.shape[0])
         self._check_tokens(tokens)
         self._check_wo_a(wo_a)
@@ -1545,6 +1603,13 @@ class _PreparedWO:
             self.query.rope_dim,
         ):
             raise ValueError("inverse-RoPE WO invocation differs from declaration")
+        expected_device = self._scratch_state.scratch_specs()[0].device
+        if (
+            o.device != expected_device
+            or positions.device != expected_device
+            or cos_sin_cache.device != expected_device
+        ):
+            raise ValueError("inverse-RoPE WO tensor devices differ from declaration")
         if (
             str(o.dtype).removeprefix("torch.") != self.query.dtype
             or str(positions.dtype).removeprefix("torch.") != self.query.positions_dtype
@@ -1552,9 +1617,25 @@ class _PreparedWO:
             != self.query.cos_sin_dtype
         ):
             raise ValueError("inverse-RoPE WO tensor dtypes differ from declaration")
+        head_dim = int(nope_dim) + int(rope_dim)
+        expected_heads = self.query.groups * int(heads_per_group)
+        if o.ndim != 3 or tuple(o.shape[1:]) != (expected_heads, head_dim):
+            raise ValueError(
+                "inverse-RoPE WO source shape must match prepared geometry "
+                f"(tokens, {expected_heads}, {head_dim}), got {tuple(o.shape)}"
+            )
         tokens = int(o.shape[0])
         self._check_tokens(tokens)
         self._check_wo_a(wo_a)
+        _validate_inv_rope_aux_tensors(
+            o=o,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            tokens=tokens,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            require_a16_alignment=self.a16_wo_a is not None,
+        )
         if self.a16_wo_a is not None:
             from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
 

@@ -227,6 +227,8 @@ class GroupedWoaTCGemvKernel:
         scratch: cute.Pointer,
         flags: cute.Pointer,
         rows: Int32,
+        x_row_bytes: Int64,
+        x_group_bytes: Int64,
         cos_sin_stride: Int64,
         stream: cuda.CUstream,
     ):
@@ -240,6 +242,8 @@ class GroupedWoaTCGemvKernel:
             scratch,
             flags,
             rows,
+            x_row_bytes,
+            x_group_bytes,
             cos_sin_stride,
         )
         if cutlass.const_expr(self.use_dsmem):
@@ -270,6 +274,8 @@ class GroupedWoaTCGemvKernel:
         scratch: cute.Pointer,
         flags: cute.Pointer,
         rows: Int32,
+        x_row_bytes: Int64,
+        x_group_bytes: Int64,
         cos_sin_stride: Int64,
     ):
         tid, _, _ = cute.arch.thread_idx()
@@ -287,8 +293,7 @@ class GroupedWoaTCGemvKernel:
 
         w_base = Int64(w_u8.toint()) + Int64(g_idx) * Int64(self.w_group_bytes)
         s_base = Int64(s_u8.toint()) + Int64(g_idx) * Int64(self.s_group_bytes)
-        x_base = Int64(x.toint()) + Int64(g_idx) * Int64(self.k * 2)
-        x_row_bytes = Int64(self.groups * self.k * 2)
+        x_base = Int64(x.toint()) + Int64(g_idx) * x_group_bytes
         cs_base = Int64(cos_sin.toint())
 
         acc = cute.make_rmem_tensor((self.max_m_tiles, 4), Float32)
@@ -782,10 +787,12 @@ def _compile_grouped_woa_tc_gemv_cached(
             kernel,
             *fake,
             Int32(1),
+            Int64(groups * group_width * 2),
+            Int64(group_width * 2),
             Int64(rope_dim),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.wo_projection.grouped_woa_tc_gemv", 10, key
+                "gemm.wo_projection.grouped_woa_tc_gemv", 11, key
             ),
         )
 
@@ -804,6 +811,14 @@ def _compile_grouped_woa_tc_gemv_cached(
         flags,
         stream,
     ):
+        x_row_bytes, x_group_bytes = validate_a16_tc_gemv_source_strides(
+            source,
+            groups=groups,
+            group_width=group_width,
+            fuse_inv_rope=fuse_inv_rope,
+            head_dim=head_dim,
+            max_tokens=max_m_tiles * 8,
+        )
         cu_stream = cuda_stream_from_int_or_current(stream)
         if split_k > 1 and not use_dsmem:
             if scratch is None:
@@ -889,6 +904,8 @@ def _compile_grouped_woa_tc_gemv_cached(
                 sc_ptr,
                 fl_ptr,
                 Int32(source.shape[0]),
+                Int64(x_row_bytes),
+                Int64(x_group_bytes),
                 cs_stride,
                 cu_stream,
             ),
@@ -921,6 +938,78 @@ def grouped_woa_auto_dsmem(
         max_rows_for_split4=None,
         env_var="B12X_TC_GEMV_DSMEM_SPLIT",
     )
+
+
+def validate_a16_tc_gemv_source_strides(
+    source: torch.Tensor,
+    *,
+    groups: int,
+    group_width: int,
+    fuse_inv_rope: bool = False,
+    head_dim: int = 0,
+    max_tokens: int | None = None,
+) -> tuple[int, int]:
+    """Validate A16 TC-GEMV source layout and return ``(x_row_bytes, x_group_bytes)``."""
+    elem_bytes = int(source.element_size())
+    if source.ndim != 3:
+        raise ValueError(
+            f"WO A16 TC-GEMV source must be 3D, got shape {tuple(source.shape)}"
+        )
+    tokens = int(source.shape[0])
+    if tokens <= 0 or (max_tokens is not None and tokens > int(max_tokens)):
+        raise ValueError(
+            f"WO A16 TC-GEMV source token count {tokens} out of range (1..{max_tokens})"
+        )
+    if int(source.stride(2)) != 1:
+        raise ValueError(
+            "WO A16 TC-GEMV source requires unit innermost stride, "
+            f"got strides {tuple(source.stride())}"
+        )
+    if int(source.data_ptr()) % 16 != 0:
+        raise ValueError("WO A16 TC-GEMV source data pointer must be 16-byte aligned")
+    x_row_bytes = int(source.stride(0)) * elem_bytes
+    if tokens > 1 and x_row_bytes % 16 != 0:
+        raise ValueError(
+            "WO A16 TC-GEMV source token stride must be 16-byte aligned, "
+            f"got {x_row_bytes} bytes (strides={tuple(source.stride())})"
+        )
+    is_grouped_shape = int(source.shape[1]) == int(groups) and int(
+        source.shape[2]
+    ) == int(group_width)
+    if is_grouped_shape:
+        x_group_bytes = int(source.stride(1)) * elem_bytes
+    elif fuse_inv_rope:
+        hdim = int(head_dim)
+        if hdim <= 0 or int(group_width) % hdim != 0:
+            raise ValueError(
+                "WO A16 TC-GEMV inverse-RoPE requires positive head_dim dividing "
+                f"group_width={int(group_width)}, got head_dim={hdim}"
+            )
+        expected_heads = int(groups) * (int(group_width) // hdim)
+        if int(source.shape[1]) != expected_heads or int(source.shape[2]) != hdim:
+            raise ValueError(
+                "WO A16 TC-GEMV inverse-RoPE source shape must be "
+                f"({tokens}, {int(groups)}, {int(group_width)}) or "
+                f"({tokens}, {expected_heads}, {hdim}), got {tuple(source.shape)}"
+            )
+        if int(source.stride(1)) != hdim:
+            raise ValueError(
+                "WO A16 TC-GEMV inverse-RoPE source must be contiguous across heads "
+                f"within each token (expected stride(1)={hdim}, "
+                f"got {tuple(source.stride())})"
+            )
+        x_group_bytes = int(group_width) * elem_bytes
+    else:
+        raise ValueError(
+            "WO A16 TC-GEMV source shape must match prepared geometry "
+            f"({tokens}, {int(groups)}, {int(group_width)}), got {tuple(source.shape)}"
+        )
+    if int(groups) > 1 and x_group_bytes % 16 != 0:
+        raise ValueError(
+            "WO A16 TC-GEMV source group stride must be 16-byte aligned, "
+            f"got {x_group_bytes} bytes (strides={tuple(source.stride())})"
+        )
+    return x_row_bytes, x_group_bytes
 
 
 def compile_grouped_woa_tc_gemv(

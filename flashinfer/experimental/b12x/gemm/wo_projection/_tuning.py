@@ -128,7 +128,9 @@ def _dense_autotune_geometry(query, device):
         and query.group_width % 128 == 0
         and (query.groups * query.rank) % 128 == 0
         and query.rank >= 64
+        and query.rank % 8 == 0
         and query.hidden >= 64
+        and query.hidden % 8 == 0
     ):
         return None
     import cutlass
@@ -404,6 +406,11 @@ def _validate_query(query, device):
         raise ValueError("tiled WO-A requires four packed 1024-by-4096 weight groups")
     if query.wo_b_tiled and (query.hidden, query.groups * query.rank) != (4096, 4096):
         raise ValueError("tiled WO-B requires the packed 4096-by-4096 weight layout")
+    if query.groups > 1 and (query.rank * 2) % 16 != 0:
+        raise ValueError(
+            "grouped WO-A requires a 16-byte-aligned rank row stride "
+            f"(rank % 8 == 0 for {query.dtype}); got groups={query.groups}, rank={query.rank}"
+        )
     if query.operation not in ("plain", "inv_rope", "prequantized"):
         raise ValueError("WO operation must be plain, inv_rope, or prequantized")
     if query.operation == "inv_rope" and (
@@ -421,6 +428,7 @@ def _validate_query(query, device):
 
 
 def _validate(query, config, device):
+    _validate_query(query, device)
     if not isinstance(config, WoProjectionConfig) or config.backend not in (
         "mxfp8",
         "a16_tc_gemv",
@@ -707,7 +715,6 @@ def _sm121_dense_default_config(query, device, dense_geo):
         and query.rank % 32 == 0
         and query.groups * query.rank >= 4096
         and query.hidden >= 3712
-        and query.hidden % 8 == 0
         and a_256_ctas >= 2 * sm_count
         and b_256_ctas >= 2 * sm_count
         and (128, 256) in dense_geo["a_tiles"]
@@ -788,6 +795,7 @@ def _sm121_dense_default_config(query, device, dense_geo):
 
 
 def _default(query, device):
+    _validate_query(query, device)
     use_inv_rope_a16 = (
         _a16_tc_gemv_eligible(query, device)
         and not query.dynamic_tokens
