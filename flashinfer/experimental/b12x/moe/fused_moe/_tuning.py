@@ -576,8 +576,48 @@ def _sm121_csf_small_m_band(query: MoeDecodeQuery, config: MoeDecodeConfig) -> b
         and (
             query.num_tokens >= 8
             or (query.num_tokens >= 2 and query.hidden_size >= 4096)
+            or (
+                query.io_dtype == "bfloat16"
+                and 2048 <= query.hidden_size <= 7168
+                and (
+                    320 <= query.intermediate_size <= 2048
+                    or (query.num_tokens >= 4 and query.intermediate_size == 256)
+                )
+            )
         )
     )
+
+
+def _sm121_w4a16_t256_m8_band(query: MoeDecodeQuery, config: MoeDecodeConfig) -> bool:
+    """SM121 packed NVFP4 m8 decode band preferring 256-thread (128,128,64,256) occ=2.
+
+    Default small-batch W4A16 tile selection omits ``(64, 256, 256)``, so shards
+    with ``intermediate_size % 128 == 64`` fall back to 128-thread
+    ``(64, 128, 64, 128)`` tiles (4 warps/CTA). Likewise, ``intermediate_size ==
+    256`` drops FC2 back from ``(64, 256)`` to ``(128, 128)`` above the 8-token
+    decode override cap. On SM121, explicit packed ``(128, 128, 64, 256)`` with
+    ``block_size_m=8``, 3 stages, and 2 CTAs/SM raises warp occupancy to 16
+    warps/SM and cuts decode latency across the measured bounds below.
+    """
+    if not (
+        config.backend == "w4a16"
+        and query.source_format == "modelopt_nvfp4"
+        and query.io_dtype == "bfloat16"
+        and is_gated_moe_activation(query.activation)
+        and not _w4a16_a4_prefill_active(query)
+        and _w4a16_small_m_occupancy_eligible(query, config)
+        and query.w4a16_block_size_m in (None, 8)
+        and 2048 <= query.hidden_size <= 4096
+        and query.hidden_size % 256 == 0
+    ):
+        return False
+    half_tile_n = (
+        query.intermediate_size % 128 == 64
+        and 320 <= query.intermediate_size <= 704
+        and 4 <= query.num_tokens <= 32
+    )
+    narrow_i256_m16_32 = query.intermediate_size == 256 and 16 <= query.num_tokens <= 32
+    return bool(half_tile_n or narrow_i256_m16_32)
 
 
 def _w4a8_control_enabled(
@@ -1509,10 +1549,22 @@ def _default_config(
             and device.compute_capability == (12, 1)
             and _w4a16_small_m_occupancy_eligible(query, config)
         ):
-            sm121_csf_occ2 = _sm121_csf_small_m_band(query, config)
-            sm121_narrow_occ2 = query.intermediate_size <= 512 and query.num_tokens <= 2
-            if sm121_csf_occ2 or sm121_narrow_occ2:
-                config = replace(config, w4a16_small_m_occupancy=2)
+            if _sm121_w4a16_t256_m8_band(query, config):
+                config = replace(
+                    config,
+                    w4a16_route_mode="packed",
+                    w4a16_tile_config=(128, 128, 64, 256),
+                    w4a16_block_size_m=8,
+                    w4a16_pipeline_stages=3,
+                    w4a16_small_m_occupancy=2,
+                )
+            else:
+                sm121_csf_occ2 = _sm121_csf_small_m_band(query, config)
+                sm121_narrow_occ2 = (
+                    query.intermediate_size <= 512 and query.num_tokens <= 2
+                )
+                if sm121_csf_occ2 or sm121_narrow_occ2:
+                    config = replace(config, w4a16_small_m_occupancy=2)
     config = replace(
         config,
         nvfp4_share_input=bool(

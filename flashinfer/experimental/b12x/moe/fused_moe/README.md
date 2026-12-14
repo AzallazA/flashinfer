@@ -101,9 +101,18 @@ defaults; autotuning retains both supported scale choices, including compact
 N64 inline candidates. On SM121, untuned packed NVFP4 `m8` W4A16 decode defaults
 to `w4a16_small_m_occupancy=2` with `csf_inline_scales=True` for NVFP4+CSF
 non-A4-prefill workloads (`routed_rows <= 16 * num_experts`, `num_tokens <= 32`,
-and `num_tokens >= 8` or `num_tokens >= 2` with `hidden_size >= 4096`), and to
+and `num_tokens >= 8`, `num_tokens >= 2` with `hidden_size >= 4096`, or BF16
+with `2048 <= hidden_size <= 7168` and `320 <= intermediate_size <= 2048` (or
+`intermediate_size == 256` at `num_tokens >= 4`)), and to
 `w4a16_small_m_occupancy=2` for narrow experts (`intermediate_size <= 512`) at
-`num_tokens <= 2`. Across the remaining eligible CSF paths on SM121, untuned
+`num_tokens <= 2`. For gated BF16 packed NVFP4 `m8` non-A4-prefill decode with
+`2048 <= hidden_size <= 4096` (`hidden_size % 256 == 0`) and unpinned
+occupancy, SM121 also defaults to packed 256-thread `(128, 128, 64, 256)` tiles
+(`w4a16_block_size_m=8`, `w4a16_pipeline_stages=3`,
+`w4a16_small_m_occupancy=2`) for half-tile shards
+(`intermediate_size % 128 == 64`, `320 <= intermediate_size <= 704`,
+`4 <= num_tokens <= 32`) and for `intermediate_size == 256` at
+`16 <= num_tokens <= 32`. Across the remaining eligible CSF paths on SM121, untuned
 defaults select `csf_inline_scales=True` for: W4A16 A4 prefill (retaining
 `w4a16_small_m_occupancy=1`) through `128 * num_experts` routed rows from
 `num_tokens >= 16` on explicit A4-prefill plans (`a4_prefill=True`) or

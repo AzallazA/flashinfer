@@ -19,6 +19,7 @@ from b12x.preparation import (
 )
 from b12x.testing.reference.helpers import require_b12x
 
+SM103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
 SM120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
 SM121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
 
@@ -30,8 +31,15 @@ def _w4a16_query(
     hidden_size: int = 4096,
     intermediate_size: int = 1024,
     top_k: int = 8,
+    activation: str = "silu",
+    io_dtype: str = "bfloat16",
     csf_inline_scales: bool = True,
     a4_prefill: bool | None = False,
+    w4a16_block_size_m: int | None = None,
+    deterministic_output: bool = False,
+    collect_activation_amax: bool = False,
+    apply_router_weight_on_input: bool = False,
+    autotune_effort: str = "default",
     controls: dict[str, object] | None = None,
 ) -> MoeDecodeQuery:
     base_controls: dict[str, object] = {
@@ -45,8 +53,8 @@ def _w4a16_query(
         quant_mode="w4a16",
         quant_modes=("w4a16",),
         source_format="modelopt_nvfp4",
-        activation="silu",
-        io_dtype="bfloat16",
+        activation=activation,
+        io_dtype=io_dtype,
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -55,22 +63,23 @@ def _w4a16_query(
         routed_rows=num_tokens * top_k,
         route_num_experts=None,
         route_logits_dtype=None,
-        apply_router_weight_on_input=False,
-        collect_activation_amax=False,
-        deterministic_output=False,
-        swiglu_limit=10.0,
+        apply_router_weight_on_input=apply_router_weight_on_input,
+        collect_activation_amax=collect_activation_amax,
+        deterministic_output=deterministic_output,
+        swiglu_limit=10.0 if activation == "silu" else None,
         swiglu_alpha=None,
         swiglu_beta=None,
         w13_layout="w13",
         weight_layouts=("packed",),
         w4a16_weight_layout="packed",
         w4a16_scale_format="e4m3_k16",
-        w4a16_block_size_m=None,
+        w4a16_block_size_m=w4a16_block_size_m,
         fast_math=True,
         numerical_recipe=None,
         controls=FrozenMapping(base_controls),
         csf_inline_scales=csf_inline_scales,
         a4_prefill=a4_prefill,
+        autotune_effort=autotune_effort,
     )
 
 
@@ -283,8 +292,8 @@ def test_sm121_csf_defaults_glm53_and_dsv41(num_tokens: int) -> None:
 
 
 def test_sm121_narrow_expert_and_a4_prefill_boundaries() -> None:
-    # Narrow experts (Qwen4-35B-A3B: H=2048, I=512, E=128) use occ=2 at M=1,2
-    # and occ=2 + inline CSF at M=8..32.
+    # Narrow experts (Qwen4-35B-A3B: H=2048, I=512, E=128) use occ=2 at M=1,2,
+    # with inline CSF enabled when CSF scale planes are present (I >= 256).
     for csf in (False, True):
         for m in (1, 2):
             q = _w4a16_query(
@@ -298,7 +307,7 @@ def test_sm121_narrow_expert_and_a4_prefill_boundaries() -> None:
             )
             cfg = _assert_default_valid_and_reachable(q, SM121)
             assert cfg.w4a16_small_m_occupancy == 2
-            assert cfg.csf_inline_scales is False
+            assert cfg.csf_inline_scales is csf
 
     for m in (8, 16, 32):
         q = _w4a16_query(
@@ -496,3 +505,520 @@ def test_w4a16_small_m_occupancy_tuning_config_cuda_graph_parity(
         assert differ_frac <= 0.01, f"M={num_tokens}: differ_frac={differ_frac:.4f}"
         assert rel_l2 <= 1e-3, f"M={num_tokens}: rel_l2={rel_l2:.3e}"
         assert cos >= 0.99999, f"M={num_tokens}: cos={cos:.8f}"
+
+
+def test_sm121_csf_small_m_band_extended_bounds_and_arch_isolation() -> None:
+    # Measured SM121 NVFP4+CSF decode wins across H=2048..7168, I=320..2048
+    # (M=1..32) and I=256 (M=4..32).
+    promoted_cases = (
+        (512, 2560, 640, 10, (1, 2, 3, 4, 6, 8, 16, 32)),
+        (512, 2560, 320, 10, (1, 2, 3, 4, 6, 8, 16, 32)),
+        (256, 2176, 320, 8, (1, 2, 3)),
+        (256, 2048, 256, 8, (4, 6, 8, 16, 32)),
+        (256, 2048, 512, 8, (1, 2, 4, 6, 8, 16, 32)),
+        (256, 4096, 1024, 8, (1,)),
+        (384, 5120, 1152, 6, (1,)),
+        (256, 7168, 1024, 8, (1,)),
+        (128, 7168, 2048, 8, (1,)),
+    )
+    for experts, hidden, inter, topk, ms in promoted_cases:
+        for m in ms:
+            q = _w4a16_query(
+                num_tokens=m,
+                num_experts=experts,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                top_k=topk,
+                csf_inline_scales=True,
+                a4_prefill=False,
+            )
+            cfg = _assert_default_valid_and_reachable(q, SM121)
+            assert cfg.w4a16_small_m_occupancy == 2
+            assert cfg.csf_inline_scales is True
+
+            # Verify effort="off" singleton stays legal.
+            q_off = replace(q, autotune_effort="off")
+            off_choices = [c for _, c in TUNING.choices(q_off, SM121)]
+            assert off_choices == [cfg]
+
+            # SM120, SM103, and device=None defaults stay unchanged.
+            for other_dev in (SM120, SM103):
+                cfg_other = _assert_default_valid_and_reachable(q, other_dev)
+                assert cfg_other.w4a16_small_m_occupancy == 1
+                assert cfg_other.w4a16_tile_config is None
+                assert cfg_other.csf_inline_scales is (other_dev == SM120 and m >= 16)
+            if m != 8:
+                cfg_none = TUNING.default_config(q, None)
+                TUNING.validate_config(q, cfg_none, None)
+                assert cfg_none.w4a16_small_m_occupancy == 1
+                assert cfg_none.w4a16_tile_config is None
+                assert cfg_none.csf_inline_scales is False
+
+    # Measured regression and outside-bound exclusions stay expanded on SM121.
+    excluded_cases = (
+        (256, 2048, 128, 8, 1, "bfloat16"),
+        (256, 2048, 128, 8, 2, "bfloat16"),
+        (256, 2048, 128, 8, 4, "bfloat16"),
+        (256, 2048, 128, 8, 6, "bfloat16"),
+        (256, 2048, 256, 8, 1, "bfloat16"),
+        (256, 2048, 256, 8, 2, "bfloat16"),
+        (512, 2560, 192, 10, 1, "bfloat16"),
+        (512, 2560, 192, 10, 2, "bfloat16"),
+        (512, 2560, 192, 10, 4, "bfloat16"),
+        (512, 2560, 192, 10, 6, "bfloat16"),
+        (256, 2048, 192, 8, 4, "bfloat16"),
+        (256, 1920, 512, 8, 4, "bfloat16"),
+        (256, 7296, 1024, 8, 1, "bfloat16"),
+        (128, 7168, 2176, 8, 1, "bfloat16"),
+        (512, 2560, 640, 10, 4, "float16"),
+    )
+    for experts, hidden, inter, topk, m, io_dtype in excluded_cases:
+        q = _w4a16_query(
+            num_tokens=m,
+            num_experts=experts,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            top_k=topk,
+            io_dtype=io_dtype,
+            csf_inline_scales=True,
+            a4_prefill=False,
+        )
+        cfg = _assert_default_valid_and_reachable(q, SM121)
+        assert cfg.csf_inline_scales is False
+
+
+def test_sm121_w4a16_t256_m8_band_exact_bounds_and_fuzz() -> None:
+    # Half-tile I % 128 == 64 (320..704, M=4..32) and narrow I == 256 (M=16..32)
+    # promote to packed (128, 128, 64, 256) m8 3-stage occ=2 on SM121.
+    promoted = (
+        (256, 2048, 320, 8, (4, 8, 16, 32)),
+        (512, 2560, 320, 10, (4, 6, 8, 16, 32)),
+        (256, 2560, 448, 8, (4, 6, 8, 16, 32)),
+        (256, 4096, 576, 8, (4, 8, 16, 32)),
+        (256, 4096, 704, 8, (4, 8, 16, 32)),
+        (256, 2048, 256, 8, (16, 32)),
+        (512, 2560, 256, 10, (16, 32)),
+        (256, 4096, 256, 8, (16, 32)),
+    )
+    for experts, hidden, inter, topk, ms in promoted:
+        for csf in (False, True):
+            for m in ms:
+                q = _w4a16_query(
+                    num_tokens=m,
+                    num_experts=experts,
+                    hidden_size=hidden,
+                    intermediate_size=inter,
+                    top_k=topk,
+                    csf_inline_scales=csf,
+                    a4_prefill=False,
+                )
+                cfg = _assert_default_valid_and_reachable(q, SM121)
+                assert cfg.w4a16_route_mode == "packed"
+                assert cfg.w4a16_tile_config == (128, 128, 64, 256)
+                assert cfg.w4a16_block_size_m == 8
+                assert cfg.w4a16_pipeline_stages == 3
+                assert cfg.w4a16_small_m_occupancy == 2
+                assert cfg.csf_inline_scales is csf
+
+                q_off = replace(q, autotune_effort="off")
+                assert [c for _, c in TUNING.choices(q_off, SM121)] == [cfg]
+
+                # Other architectures keep default tile_config=None and occ=1.
+                for other_dev in (SM120, SM103):
+                    cfg_other = _assert_default_valid_and_reachable(q, other_dev)
+                    assert cfg_other.w4a16_tile_config is None
+                    assert cfg_other.w4a16_small_m_occupancy == 1
+                if m != 8:
+                    cfg_none = TUNING.default_config(q, None)
+                    TUNING.validate_config(q, cfg_none, None)
+                    assert cfg_none.w4a16_tile_config is None
+                    assert cfg_none.w4a16_small_m_occupancy == 1
+
+    # Outside-bound shapes and flags must not promote to explicit T256 tiles.
+    not_promoted = (
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=1,
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=2,
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=33,
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=192,
+            top_k=10,
+            num_tokens=4,
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=192,
+            top_k=10,
+            num_tokens=8,
+        ),
+        dict(
+            num_experts=256,
+            hidden_size=2048,
+            intermediate_size=192,
+            top_k=8,
+            num_tokens=8,
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=3,
+        ),
+        dict(
+            num_experts=256,
+            hidden_size=2048,
+            intermediate_size=256,
+            top_k=8,
+            num_tokens=8,
+        ),
+        dict(
+            num_experts=256,
+            hidden_size=2048,
+            intermediate_size=512,
+            top_k=8,
+            num_tokens=16,
+        ),
+        dict(
+            num_experts=256,
+            hidden_size=4096,
+            intermediate_size=832,
+            top_k=8,
+            num_tokens=8,
+        ),
+        dict(
+            num_experts=256,
+            hidden_size=2176,
+            intermediate_size=320,
+            top_k=8,
+            num_tokens=8,
+        ),
+        dict(
+            num_experts=256,
+            hidden_size=4352,
+            intermediate_size=320,
+            top_k=8,
+            num_tokens=8,
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=8,
+            activation="relu2",
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=8,
+            io_dtype="float16",
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=8,
+            w4a16_block_size_m=16,
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=8,
+            a4_prefill=True,
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=8,
+            a4_prefill=None,
+            controls={"w4a16_a4_prefill_enabled": True},
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=8,
+            controls={
+                "w4a16_small_m_occupancy": 1,
+                "w4a16_small_m_occupancy_pinned": True,
+            },
+        ),
+        dict(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=8,
+            controls={
+                "w4a16_small_m_occupancy": 2,
+                "w4a16_small_m_occupancy_pinned": True,
+            },
+        ),
+    )
+    for kwargs in not_promoted:
+        q = _w4a16_query(csf_inline_scales=False, **kwargs)
+        cfg = _assert_default_valid_and_reachable(q, SM121)
+        assert cfg.w4a16_tile_config is None
+
+    # Fuzz control-flag combinations across gated activations and effort levels.
+    for activation in ("silu", "geglu", "swigluoai_uninterleave"):
+        for det, amax, rw_in in (
+            (False, False, False),
+            (True, False, False),
+            (False, True, False),
+            (False, False, True),
+        ):
+            for effort in ("off", "default"):
+                q = _w4a16_query(
+                    num_tokens=8,
+                    num_experts=512,
+                    hidden_size=2560,
+                    intermediate_size=320,
+                    top_k=10,
+                    activation=activation,
+                    csf_inline_scales=False,
+                    a4_prefill=False,
+                    deterministic_output=det,
+                    collect_activation_amax=amax,
+                    apply_router_weight_on_input=rw_in,
+                    autotune_effort=effort,
+                )
+                cfg = _assert_default_valid_and_reachable(q, SM121)
+                assert cfg.w4a16_tile_config == (128, 128, 64, 256)
+                assert cfg.w4a16_small_m_occupancy == 2
+
+    # Explicit w4a16_block_size_m=8 on high-density small-E stays valid and reachable.
+    for csf in (False, True):
+        q_dense = _w4a16_query(
+            num_tokens=32,
+            num_experts=8,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=8,
+            csf_inline_scales=csf,
+            a4_prefill=False,
+            w4a16_block_size_m=8,
+        )
+        cfg_dense = _assert_default_valid_and_reachable(q_dense, SM121)
+        assert cfg_dense.w4a16_tile_config == (128, 128, 64, 256)
+        assert cfg_dense.w4a16_small_m_occupancy == 2
+        assert cfg_dense.csf_inline_scales is False
+
+
+@pytest.mark.parametrize(
+    ("hidden", "inter", "num_tokens", "use_csf"),
+    [
+        (2560, 320, 4, False),
+        (2560, 320, 4, True),
+        (2560, 320, 6, True),
+        (2560, 320, 8, True),
+        (2048, 256, 16, False),
+    ],
+)
+def test_sm121_w4a16_t256_m8_default_cuda_graph_parity(
+    hidden: int,
+    inter: int,
+    num_tokens: int,
+    use_csf: bool,
+) -> None:
+    device = require_b12x()
+    e, topk = 64, 8
+    rng = np.random.default_rng(19 + num_tokens + inter)
+    gen = torch.Generator(device=device).manual_seed(19 + num_tokens + inter)
+
+    w13 = torch.randint(
+        0,
+        256,
+        (e, 2 * inter, hidden // 2),
+        dtype=torch.uint8,
+        device=device,
+        generator=gen,
+    )
+    w2 = torch.randint(
+        0, 256, (e, hidden, inter // 2), dtype=torch.uint8, device=device, generator=gen
+    )
+
+    def make_scales(rows: int, cols: int) -> torch.Tensor:
+        base = rng.integers(0x28, 0x48, size=(e, rows, 1))
+        raw = (base + rng.integers(0, 14, size=(e, rows, cols))).astype(np.uint8)
+        return torch.from_numpy(raw).to(device).view(torch.float8_e4m3fn)
+
+    s13 = make_scales(2 * inter, hidden // 16)
+    s2 = make_scales(hidden, inter // 16)
+    g13 = torch.ones(e, device=device, dtype=torch.float32) * 0.02
+    g2 = torch.ones(e, device=device, dtype=torch.float32) * 0.02
+    a1g = torch.ones(e, device=device, dtype=torch.float32) * 0.5
+    a2g = torch.ones(e, device=device, dtype=torch.float32) * 0.5
+
+    wplan = moe.plan_weights(
+        source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=moe.ActivationSpec(
+            mode="a16", nonlinearity="silu", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(
+            num_experts=e, hidden_size=hidden, intermediate_size=inter
+        ),
+    )
+    packed = moe.PackedWeights(
+        w13=w13,
+        w2=w2,
+        w13_block_scales=torch.empty_like(s13) if use_csf else s13,
+        w2_block_scales=torch.empty_like(s2) if use_csf else s2,
+        w13_global_scales=g13,
+        w2_global_scales=g2,
+        input_scale=a1g,
+        intermediate_scale=a2g,
+        immutable_input_scales=True,
+    )
+    weights = (
+        moe.Nvfp4CsfWeights(
+            packed=packed,
+            w13_scales=_compress_fixture(s13, 2 * inter, hidden // 16),
+            w2_scales=_compress_fixture(s2, hidden, inter // 16),
+        )
+        if use_csf
+        else packed
+    )
+    experts = moe.prepare_weights(plan=wplan, weights=weights)
+
+    x = torch.randn((num_tokens, hidden), device=device, dtype=torch.bfloat16) * 0.25
+    ids = torch.stack(
+        [
+            torch.randperm(e, generator=gen, device=device)[:topk]
+            for _ in range(num_tokens)
+        ]
+    ).to(torch.int32)
+    route_weights = torch.softmax(
+        torch.randn((num_tokens, topk), device=device, generator=gen), dim=-1
+    ).to(torch.float32)
+    cap = moe.ExecutionCapacity(max_tokens=num_tokens, top_k=topk)
+
+    def run_graph(
+        override: MoeDecodeConfig | None,
+    ) -> tuple[torch.Tensor, MoeDecodeConfig, tuple[int, int, int, int], int]:
+        xp = moe.plan_execution(
+            experts=experts,
+            capacity=cap,
+            invocation={"fast_math": True, "a4_prefill": False},
+            override=override,
+        )
+        meta: dict[str, object] = {}
+
+        def prep(state):
+            sc = tuple(
+                torch.empty(s.shape, dtype=s.dtype, device=device)
+                for s in state.scratch.scratch_specs()
+            )
+            out = torch.full_like(x, float("nan"))
+            bd = state.bind(
+                a=x,
+                topk_ids=ids,
+                topk_weights=route_weights,
+                output=out,
+                scratch=sc,
+                input_scales_static=True,
+            )
+            fl = bd.fused_launch
+            meta["tile"] = (
+                int(fl.fc1_tile_k),
+                int(fl.fc1_tile_n),
+                int(fl.fc2_tile_k),
+                int(fl.fc2_tile_n),
+            )
+            meta["bps"] = int(fl.blocks_per_sm)
+            return PreparedCall(run=lambda: state.run(bd), output=out, owners=(sc, bd))
+
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=1
+        ) as sess:
+            sess.prepare((xp.request(name="moe", prepare_call=prep),))
+            call = prep(xp.prepared.state)
+            sel = xp.prepared.selection.config
+            call.run()
+            torch.cuda.synchronize(device)
+            g = torch.cuda.CUDAGraph()
+            try:
+                with sess.capture(), torch.cuda.graph(g):
+                    call.run()
+                sess.freeze()
+                call.output.fill_(float("nan"))
+                g.replay()
+                torch.cuda.synchronize(device)
+                return call.output.clone(), sel, meta["tile"], meta["bps"]
+            finally:
+                g.reset()
+
+    out_def, sel_def, tile_def, bps_def = run_graph(None)
+    t256_cfg = replace(
+        sel_def,
+        w4a16_route_mode="packed",
+        w4a16_tile_config=(128, 128, 64, 256),
+        w4a16_block_size_m=8,
+        w4a16_pipeline_stages=3,
+        w4a16_small_m_occupancy=2,
+        csf_inline_scales=use_csf,
+    )
+    # Compare against the pre-promotion base default (direct routing for
+    # M <= 6, packed routing for M > 6, with occ=2 + inline CSF for M >= 8
+    # CSF workloads).
+    base_route_mode = "direct" if num_tokens <= 6 else "packed"
+    base_occ = 2 if (use_csf and num_tokens >= 8) else 1
+    base_inline = bool(use_csf and num_tokens >= 8)
+    ref_cfg = replace(
+        sel_def,
+        w4a16_route_mode=base_route_mode,
+        w4a16_tile_config=None,
+        w4a16_block_size_m=None,
+        w4a16_pipeline_stages=None,
+        w4a16_small_m_occupancy=base_occ,
+        csf_inline_scales=base_inline,
+    )
+    if torch.cuda.get_device_capability(device) == (12, 1):
+        assert sel_def == t256_cfg
+        assert tile_def == (128, 128, 64, 256)
+        assert bps_def == 2
+        out_t256 = out_def
+    else:
+        out_t256, _, tile_t256, bps_t256 = run_graph(t256_cfg)
+        assert tile_t256 == (128, 128, 64, 256)
+        assert bps_t256 == 2
+    out_ref, _, _, _ = run_graph(ref_cfg)
+
+    assert torch.isfinite(out_t256).all()
+    assert torch.isfinite(out_ref).all()
+    diff = (out_t256.float() - out_ref.float()).abs()
+    rel_l2 = float(diff.norm().item()) / max(
+        float(out_ref.float().norm().item()), 1e-12
+    )
+    assert rel_l2 < 1e-3, (
+        f"unexpected drift between T256 occ=2 and baseline: rel_l2={rel_l2}"
+    )
