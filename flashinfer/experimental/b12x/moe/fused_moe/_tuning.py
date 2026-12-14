@@ -1724,6 +1724,7 @@ def _sm121_w4a8_mx_default_config(
             and config.dynamic_tile_m in {16, 64}
             and query.num_tokens > 128
             and query.routed_rows >= 8 * query.num_experts
+            and not _compact_n64_external_route_plan_requires_m16(query)
         )
     else:
         non_compact_decode = bool(

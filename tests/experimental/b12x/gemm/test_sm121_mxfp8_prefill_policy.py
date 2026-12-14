@@ -778,7 +778,7 @@ def test_mxfp8_bk64_force_unroll_uses_effective_query_sm_count(
         programmatic_serialization=False,
         evict_first=False,
     )
-    with pytest.raises(ValueError, match="high-SM prefill"):
+    with pytest.raises(ValueError, match="high-SM or SM121 prefill"):
         DENSE_TUNING.validate_config(q, bad_256, dev)
 
 
