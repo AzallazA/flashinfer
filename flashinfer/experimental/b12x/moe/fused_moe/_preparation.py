@@ -2694,10 +2694,27 @@ class _FusedMoeState:
             )
             pool.workspaces[key] = buffers
         route_cta_counts = None
+        launcher_compiled_hist = getattr(self.route_launcher, "compiled_hist", None)
+        launcher_is_bf16 = getattr(self.route_launcher, "is_bf16", None)
+        logits_dtype = (
+            binding.router_logits.dtype
+            if binding.router_logits is not None
+            else (
+                torch.result_type(binding.hidden_states, binding.gate_weight)
+                if binding.gate_weight is not None
+                else None
+            )
+        )
+        launcher_hist_ready = (
+            launcher_compiled_hist is not None
+            and logits_dtype is not None
+            and (logits_dtype == torch.bfloat16) == launcher_is_bf16
+        )
         if (
             binding.routing is None
             and self.scratch.launch_plan.implementation == "dynamic"
             and caps.quant_mode == "w4a8_mx"
+            and launcher_hist_ready
         ):
             core_views = _map_core_workspace_views(
                 self.scratch._core_workspace_plan,
@@ -2735,7 +2752,9 @@ class _FusedMoeState:
             fast_math=fast_math,
             activation_amax=binding.activation_amax,
             layer_idx=binding.layer_idx,
-            precomputed_cta_counts=selected.precomputed_cta_counts is not None,
+            precomputed_cta_counts=(
+                binding.routing is None and route_cta_counts is not None
+            ),
         )
         result = self.run(dense)
         if binding.routing is not None and binding.routed_scaling_factor != 1.0:
@@ -3489,7 +3508,14 @@ def _dynamic_route_plan_payloads(plan, caps):
             ) or w4a8_n64_repacked
             full_route_plan = bool(
                 materialize_intermediate
-                and tile in {16, 64, 128}
+                and (
+                    tile in {16, 64, 128}
+                    or (
+                        tile == 32
+                        and not w4a8_n64_repacked
+                        and dynamic.get("packed_m32", False)
+                    )
+                )
                 and not dynamic["direct_routing"]
                 and not w4a8_trellis
             )

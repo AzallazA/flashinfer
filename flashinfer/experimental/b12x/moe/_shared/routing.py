@@ -1462,25 +1462,19 @@ class _RouteTopKKernelDispatch:
                 has_image_bias=bool(kwargs["HAS_IMAGE_BIAS"]),
                 has_valid_tokens=bool(kwargs["HAS_VALID_TOKENS"]),
             )
-            compiled_hist = (
-                _compile_cute_route_topk_hist(
-                    ordinal,
-                    is_bf16=is_bf16,
-                    score_func=str(kwargs["SCORE_FUNC"]),
-                    renormalize=bool(kwargs["RENORMALIZE"]),
-                    has_correction_bias=bool(kwargs["HAS_CORRECTION_BIAS"]),
-                    has_image_bias=bool(kwargs["HAS_IMAGE_BIAS"]),
-                    has_valid_tokens=bool(kwargs["HAS_VALID_TOKENS"]),
-                )
-                if num_tokens < _CUTE_ROUTE_HIST_MAX_TOKENS
-                else None
+            compiled_hist = _compile_cute_route_topk_hist(
+                ordinal,
+                is_bf16=is_bf16,
+                score_func=str(kwargs["SCORE_FUNC"]),
+                renormalize=bool(kwargs["RENORMALIZE"]),
+                has_correction_bias=bool(kwargs["HAS_CORRECTION_BIAS"]),
+                has_image_bias=bool(kwargs["HAS_IMAGE_BIAS"]),
+                has_valid_tokens=bool(kwargs["HAS_VALID_TOKENS"]),
             )
             launcher = _CuteRouteTopKLauncher(
                 compiled, is_bf16=is_bf16, compiled_hist=compiled_hist
             )
-            if compiled_hist is not None:
-                return attach_programs(launcher, compiled, compiled_hist)
-            return attach_programs(launcher, compiled)
+            return attach_programs(launcher, compiled, compiled_hist)
         return self._triton_kernel.warmup(*args, **kwargs)
 
 
@@ -1811,9 +1805,11 @@ def route_topk(
             or out_cta_counts.shape[1] != num_experts
             or out_cta_counts.shape[0] <= 0
             or out_cta_counts.device != router_logits.device
+            or int(out_cta_counts.data_ptr()) % 16 != 0
         ):
             raise ValueError(
-                "out_cta_counts must be contiguous int32 [hist_grid_x, num_experts] on the logits device"
+                "out_cta_counts must be 16B-aligned contiguous int32 "
+                "[hist_grid_x, num_experts] on the logits device"
             )
         if not _can_use_cute_route_topk(
             router_logits,

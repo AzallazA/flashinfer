@@ -224,7 +224,7 @@ class W4A8MaterializedPhase1Kernel:
         icache_v2: bool = False,
         tma_csf_codes: bool = False,
         p1_tma_first: bool = True,
-        p1_single_fence: bool = True,
+        p1_single_fence: bool = False,
         p1_break_mov_storm: int = 1,
         use_pdl: bool = False,
         pdl_consumer_only: bool = False,

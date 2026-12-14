@@ -176,8 +176,8 @@ class W4A8MaterializedPhase2Kernel:
         tma_csf_codes: bool = False,
         l2_fix: bool = True,
         p2_compact_patch: bool = False,
-        p2_prologue_overlap: bool = True,
-        p2_tma_sfb: bool = True,
+        p2_prologue_overlap: bool | None = None,
+        p2_tma_sfb: bool | None = None,
         direct_routes: bool = False,
         fused_topk: int = 0,
         use_pdl: bool = False,
@@ -329,15 +329,21 @@ class W4A8MaterializedPhase2Kernel:
         )
         self.l2_fix = bool(l2_fix and self.fast_k64_path and self.use_tma_b)
         self.p2_compact_patch = bool(p2_compact_patch and self.fast_k64_path)
+        eff_p2_prologue_overlap = (
+            source_tile_m == 32
+            if p2_prologue_overlap is None
+            else bool(p2_prologue_overlap)
+        )
+        eff_p2_tma_sfb = source_tile_m == 32 if p2_tma_sfb is None else bool(p2_tma_sfb)
         self.p2_prologue_overlap = bool(
-            p2_prologue_overlap
+            eff_p2_prologue_overlap
             and self.fast_k64_path
             and self.use_tma_b
             and self.tma_intermediate
             and self.icache_opt
         )
         self._p2_tma_sfb_req = bool(
-            p2_tma_sfb
+            eff_p2_tma_sfb
             and self.fast_k64_path
             and self.use_tma_b
             and not (self.n64_repacked and self.n64_tail)
