@@ -772,119 +772,119 @@ class MoEMicroKernelBackend:
             eid, router_w, route_active = self._fc2_route(
                 topk_ids, topk_weights, eid_addr, route_expert_limit
             )
-            if cutlass.const_expr(
-                self.w4a16_mode
-                and (not self.is_gated)
-                and cfg.k_dim == 2688
-                and cfg.n == 1856
-            ):
-                scale_lane = router_w
-            else:
-                alpha_fc2 = w2_alphas[eid]
-                scale_lane = alpha_fc2 * router_w
-
-            ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
-            ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
-            ebase_sf_packed_e4m3 = Int64(eid) * Int64((cfg.n // 16) * cfg.k_dim)
-
-            row_rb0 = k_row0 >> Int32(7)
-            row_mode_a0 = (k_row0 >> Int32(5)) & Int32(3)
-            row_mode_32_0 = k_row0 & Int32(31)
-            row_rb1 = k_row1 >> Int32(7)
-            row_mode_a1 = (k_row1 >> Int32(5)) & Int32(3)
-            row_mode_32_1 = k_row1 & Int32(31)
-
-            kk_off = Int32(kk) * Int32(128)
-            if cutlass.const_expr(cfg.n < 256):
-                # The 128-u32 swizzle block pads narrow intermediates to 256
-                # logical values. FC1 writes only n/8 lanes in each 32-lane
-                # plane. Mask the remaining lanes before the dot: their
-                # weights are zero, but stale NaN scratch would make 0*NaN
-                # contaminate the warp reduction.
-                inter_valid = Int32(1) if lane < Int32(cfg.n // 8) else Int32(0)
-                xh0 = (
-                    Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh1 = (
-                    Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh2 = (
-                    Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh3 = (
-                    Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-            else:
-                xh0 = Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
-                xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
-                xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
-                xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-
-            u_packed0 = (
-                ld_global_nc_u32(
-                    w2_base_addr
-                    + ebase_w
-                    + Int64(k_row0) * Int64(cfg.n_half)
-                    + lane_byte_off
-                )
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            if cutlass.const_expr(self.scale_format_e8m0_k32):
-                ebase_w2p = Int64(eid) * Int64((cfg.n // 32) * cfg.k_dim)
-                kb32_i = lane >> Int32(2)
-                bsf_f0 = (
-                    self._ld_e8m0_scale(
-                        w2s_base_addr,
-                        ebase_w2p,
-                        kb32_i,
-                        k_row0,
-                        Int32(cfg.k_dim),
-                        Int32(cfg.n // 32),
-                    )
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
-            elif cutlass.const_expr(self.w4a16_packed_scales):
-                kb16_i = lane >> Int32(1)
-                bsf_f0 = (
-                    self._ld_e4m3_packed_scale_col(
-                        w2s_base_addr,
-                        ebase_sf_packed_e4m3,
-                        kb16_i,
-                        k_col0,
-                        Int32(cfg.k_dim),
-                    )
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
-            else:
-                bsf_off0 = (
-                    Int64(row_rb0) * Int64(sf_cols * 128)
-                    + Int64(lane_cb) * Int64(512)
-                    + Int64(row_mode_32_0) * Int64(16)
-                    + Int64(row_mode_a0) * Int64(4)
-                )
-                sf_word0 = (
-                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
-                    if w_valid > Int32(0)
-                    else Uint32(0)
-                )
-                bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-                bsf_f0 = (
-                    self._scale_byte_to_f32(bsf_byte0)
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
             if route_active > Int32(0):
+                if cutlass.const_expr(
+                    self.w4a16_mode
+                    and (not self.is_gated)
+                    and cfg.k_dim == 2688
+                    and cfg.n == 1856
+                ):
+                    scale_lane = router_w
+                else:
+                    alpha_fc2 = w2_alphas[eid]
+                    scale_lane = alpha_fc2 * router_w
+
+                ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
+                ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
+                ebase_sf_packed_e4m3 = Int64(eid) * Int64((cfg.n // 16) * cfg.k_dim)
+
+                row_rb0 = k_row0 >> Int32(7)
+                row_mode_a0 = (k_row0 >> Int32(5)) & Int32(3)
+                row_mode_32_0 = k_row0 & Int32(31)
+                row_rb1 = k_row1 >> Int32(7)
+                row_mode_a1 = (k_row1 >> Int32(5)) & Int32(3)
+                row_mode_32_1 = k_row1 & Int32(31)
+
+                kk_off = Int32(kk) * Int32(128)
+                if cutlass.const_expr(cfg.n < 256):
+                    # The 128-u32 swizzle block pads narrow intermediates to 256
+                    # logical values. FC1 writes only n/8 lanes in each 32-lane
+                    # plane. Mask the remaining lanes before the dot: their
+                    # weights are zero, but stale NaN scratch would make 0*NaN
+                    # contaminate the warp reduction.
+                    inter_valid = Int32(1) if lane < Int32(cfg.n // 8) else Int32(0)
+                    xh0 = (
+                        Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh1 = (
+                        Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh2 = (
+                        Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh3 = (
+                        Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                else:
+                    xh0 = Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
+                    xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
+                    xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
+                    xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
+
+                u_packed0 = (
+                    ld_global_nc_u32(
+                        w2_base_addr
+                        + ebase_w
+                        + Int64(k_row0) * Int64(cfg.n_half)
+                        + lane_byte_off
+                    )
+                    if w_valid > Int32(0)
+                    else Uint32(0)
+                )
+                if cutlass.const_expr(self.scale_format_e8m0_k32):
+                    ebase_w2p = Int64(eid) * Int64((cfg.n // 32) * cfg.k_dim)
+                    kb32_i = lane >> Int32(2)
+                    bsf_f0 = (
+                        self._ld_e8m0_scale(
+                            w2s_base_addr,
+                            ebase_w2p,
+                            kb32_i,
+                            k_row0,
+                            Int32(cfg.k_dim),
+                            Int32(cfg.n // 32),
+                        )
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
+                elif cutlass.const_expr(self.w4a16_packed_scales):
+                    kb16_i = lane >> Int32(1)
+                    bsf_f0 = (
+                        self._ld_e4m3_packed_scale_col(
+                            w2s_base_addr,
+                            ebase_sf_packed_e4m3,
+                            kb16_i,
+                            k_col0,
+                            Int32(cfg.k_dim),
+                        )
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
+                else:
+                    bsf_off0 = (
+                        Int64(row_rb0) * Int64(sf_cols * 128)
+                        + Int64(lane_cb) * Int64(512)
+                        + Int64(row_mode_32_0) * Int64(16)
+                        + Int64(row_mode_a0) * Int64(4)
+                    )
+                    sf_word0 = (
+                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+                        if w_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                    bsf_f0 = (
+                        self._scale_byte_to_f32(bsf_byte0)
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
                 out_acc0 = (
                     out_acc0
                     + bsf_f0
@@ -892,61 +892,60 @@ class MoEMicroKernelBackend:
                     * scale_lane
                 )
 
-            u_packed1 = (
-                ld_global_nc_u32(
-                    w2_base_addr
-                    + ebase_w
-                    + Int64(k_row1) * Int64(cfg.n_half)
-                    + lane_byte_off
-                )
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            if cutlass.const_expr(self.scale_format_e8m0_k32):
-                bsf_f1 = (
-                    self._ld_e8m0_scale(
-                        w2s_base_addr,
-                        ebase_w2p,
-                        kb32_i,
-                        k_row1,
-                        Int32(cfg.k_dim),
-                        Int32(cfg.n // 32),
+                u_packed1 = (
+                    ld_global_nc_u32(
+                        w2_base_addr
+                        + ebase_w
+                        + Int64(k_row1) * Int64(cfg.n_half)
+                        + lane_byte_off
                     )
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
-            elif cutlass.const_expr(self.w4a16_packed_scales):
-                kb16_i = lane >> Int32(1)
-                bsf_f1 = (
-                    self._ld_e4m3_packed_scale_col(
-                        w2s_base_addr,
-                        ebase_sf_packed_e4m3,
-                        kb16_i,
-                        k_col1,
-                        Int32(cfg.k_dim),
-                    )
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
-            else:
-                bsf_off1 = (
-                    Int64(row_rb1) * Int64(sf_cols * 128)
-                    + Int64(lane_cb) * Int64(512)
-                    + Int64(row_mode_32_1) * Int64(16)
-                    + Int64(row_mode_a1) * Int64(4)
-                )
-                sf_word1 = (
-                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
                     if w_valid > Int32(0)
                     else Uint32(0)
                 )
-                bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-                bsf_f1 = (
-                    self._scale_byte_to_f32(bsf_byte1)
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
-            if route_active > Int32(0):
+                if cutlass.const_expr(self.scale_format_e8m0_k32):
+                    bsf_f1 = (
+                        self._ld_e8m0_scale(
+                            w2s_base_addr,
+                            ebase_w2p,
+                            kb32_i,
+                            k_row1,
+                            Int32(cfg.k_dim),
+                            Int32(cfg.n // 32),
+                        )
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
+                elif cutlass.const_expr(self.w4a16_packed_scales):
+                    kb16_i = lane >> Int32(1)
+                    bsf_f1 = (
+                        self._ld_e4m3_packed_scale_col(
+                            w2s_base_addr,
+                            ebase_sf_packed_e4m3,
+                            kb16_i,
+                            k_col1,
+                            Int32(cfg.k_dim),
+                        )
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
+                else:
+                    bsf_off1 = (
+                        Int64(row_rb1) * Int64(sf_cols * 128)
+                        + Int64(lane_cb) * Int64(512)
+                        + Int64(row_mode_32_1) * Int64(16)
+                        + Int64(row_mode_a1) * Int64(4)
+                    )
+                    sf_word1 = (
+                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+                        if w_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                    bsf_f1 = (
+                        self._scale_byte_to_f32(bsf_byte1)
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
                 out_acc1 = (
                     out_acc1
                     + bsf_f1
@@ -1001,190 +1000,191 @@ class MoEMicroKernelBackend:
             eid, router_w, route_active = self._fc2_route(
                 topk_ids, topk_weights, eid_addr, route_expert_limit
             )
-            if cutlass.const_expr(
-                self.w4a16_mode
-                and (not self.is_gated)
-                and cfg.k_dim == 2688
-                and cfg.n == 1856
-            ):
-                scale_lane = router_w
-            else:
-                alpha_fc2 = w2_alphas[eid]
-                scale_lane = alpha_fc2 * router_w
-
-            ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
-            ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
-            ebase_sf_packed_e4m3 = Int64(eid) * Int64((cfg.n // 16) * cfg.k_dim)
-
-            row_rb0 = k_row0 >> Int32(7)
-            row_mode_a0 = (k_row0 >> Int32(5)) & Int32(3)
-            row_mode_32_0 = k_row0 & Int32(31)
-            row_rb1 = k_row1 >> Int32(7)
-            row_mode_a1 = (k_row1 >> Int32(5)) & Int32(3)
-            row_mode_32_1 = k_row1 & Int32(31)
-
-            for nc in cutlass.range_constexpr(cfg.fc2_n_chunks):
-                chunk_base = Int32(nc) * Int32(128)
-                kk_off = Int32(kk) * n_u32_per_expert + chunk_base
-                cb_idx = Int32(nc) * Int32(4) + lane_cb
-                w_valid = Int32(1) if cb_idx < num_cb else Int32(0)
-                if cutlass.const_expr(cfg.n % 64 != 0):
-                    packed_u32 = Int32(nc * 32) + lane
-                    w_valid = Int32(1) if packed_u32 < Int32(cfg.n // 8) else Int32(0)
-                # If the last 256-value chunk overhangs logical n, lanes past
-                # the exact native row read an unwritten intermediate tail.
-                # The padded scale grid can look full at widths such as n=496,
-                # so its control-block count is not a valid activation bound.
-                # The weight is zero there, but 0 * NaN still poisons the sum.
-                if cutlass.const_expr(cfg.n % 256 != 0):
-                    xh0 = (
-                        Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
-                        if w_valid > Int32(0)
-                        else Uint32(0)
-                    )
-                    xh1 = (
-                        Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
-                        if w_valid > Int32(0)
-                        else Uint32(0)
-                    )
-                    xh2 = (
-                        Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
-                        if w_valid > Int32(0)
-                        else Uint32(0)
-                    )
-                    xh3 = (
-                        Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-                        if w_valid > Int32(0)
-                        else Uint32(0)
-                    )
+            if route_active > Int32(0):
+                if cutlass.const_expr(
+                    self.w4a16_mode
+                    and (not self.is_gated)
+                    and cfg.k_dim == 2688
+                    and cfg.n == 1856
+                ):
+                    scale_lane = router_w
                 else:
-                    xh0 = Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
-                    xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
-                    xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
-                    xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-                u_packed0 = (
-                    ld_global_nc_u32(
-                        w2_base_addr
-                        + ebase_w
-                        + Int64(k_row0) * Int64(cfg.n_half)
-                        + Int64(chunk_base)
-                        + lane_byte_off
-                    )
-                    if w_valid > Int32(0)
-                    else Uint32(0)
-                )
-                if cutlass.const_expr(self.scale_format_e8m0_k32):
-                    ebase_w2p = Int64(eid) * Int64((cfg.n // 32) * cfg.k_dim)
-                    kb32_i = (chunk_base + lane * Int32(4)) >> Int32(4)
-                    bsf_f0 = (
-                        self._ld_e8m0_scale(
-                            w2s_base_addr,
-                            ebase_w2p,
-                            kb32_i,
-                            k_row0,
-                            Int32(cfg.k_dim),
-                            Int32(cfg.n // 32),
+                    alpha_fc2 = w2_alphas[eid]
+                    scale_lane = alpha_fc2 * router_w
+
+                ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
+                ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
+                ebase_sf_packed_e4m3 = Int64(eid) * Int64((cfg.n // 16) * cfg.k_dim)
+
+                row_rb0 = k_row0 >> Int32(7)
+                row_mode_a0 = (k_row0 >> Int32(5)) & Int32(3)
+                row_mode_32_0 = k_row0 & Int32(31)
+                row_rb1 = k_row1 >> Int32(7)
+                row_mode_a1 = (k_row1 >> Int32(5)) & Int32(3)
+                row_mode_32_1 = k_row1 & Int32(31)
+
+                for nc in cutlass.range_constexpr(cfg.fc2_n_chunks):
+                    chunk_base = Int32(nc) * Int32(128)
+                    kk_off = Int32(kk) * n_u32_per_expert + chunk_base
+                    cb_idx = Int32(nc) * Int32(4) + lane_cb
+                    w_valid = Int32(1) if cb_idx < num_cb else Int32(0)
+                    if cutlass.const_expr(cfg.n % 64 != 0):
+                        packed_u32 = Int32(nc * 32) + lane
+                        w_valid = (
+                            Int32(1) if packed_u32 < Int32(cfg.n // 8) else Int32(0)
                         )
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                elif cutlass.const_expr(self.w4a16_packed_scales):
-                    kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
-                    bsf_f0 = (
-                        self._ld_e4m3_packed_scale_col(
-                            w2s_base_addr,
-                            ebase_sf_packed_e4m3,
-                            kb16_i,
-                            k_col0,
-                            Int32(cfg.k_dim),
+                    # If the last 256-value chunk overhangs logical n, lanes past
+                    # the exact native row read an unwritten intermediate tail.
+                    # The padded scale grid can look full at widths such as n=496,
+                    # so its control-block count is not a valid activation bound.
+                    # The weight is zero there, but 0 * NaN still poisons the sum.
+                    if cutlass.const_expr(cfg.n % 256 != 0):
+                        xh0 = (
+                            Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
+                            if w_valid > Int32(0)
+                            else Uint32(0)
                         )
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                else:
-                    bsf_off0 = (
-                        Int64(row_rb0) * Int64(sf_cols * 128)
-                        + Int64(cb_idx) * Int64(512)
-                        + Int64(row_mode_32_0) * Int64(16)
-                        + Int64(row_mode_a0) * Int64(4)
-                    )
-                    sf_word0 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+                        xh1 = (
+                            Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                        xh2 = (
+                            Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                        xh3 = (
+                            Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                    else:
+                        xh0 = Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
+                        xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
+                        xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
+                        xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
+                    u_packed0 = (
+                        ld_global_nc_u32(
+                            w2_base_addr
+                            + ebase_w
+                            + Int64(k_row0) * Int64(cfg.n_half)
+                            + Int64(chunk_base)
+                            + lane_byte_off
+                        )
                         if w_valid > Int32(0)
                         else Uint32(0)
                     )
-                    bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-                    bsf_f0 = (
-                        self._scale_byte_to_f32(bsf_byte0)
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                u_packed1 = (
-                    ld_global_nc_u32(
-                        w2_base_addr
-                        + ebase_w
-                        + Int64(k_row1) * Int64(cfg.n_half)
-                        + Int64(chunk_base)
-                        + lane_byte_off
-                    )
-                    if w_valid > Int32(0)
-                    else Uint32(0)
-                )
-                if cutlass.const_expr(self.scale_format_e8m0_k32):
-                    bsf_f1 = (
-                        self._ld_e8m0_scale(
-                            w2s_base_addr,
-                            ebase_w2p,
-                            kb32_i,
-                            k_row1,
-                            Int32(cfg.k_dim),
-                            Int32(cfg.n // 32),
+                    if cutlass.const_expr(self.scale_format_e8m0_k32):
+                        ebase_w2p = Int64(eid) * Int64((cfg.n // 32) * cfg.k_dim)
+                        kb32_i = (chunk_base + lane * Int32(4)) >> Int32(4)
+                        bsf_f0 = (
+                            self._ld_e8m0_scale(
+                                w2s_base_addr,
+                                ebase_w2p,
+                                kb32_i,
+                                k_row0,
+                                Int32(cfg.k_dim),
+                                Int32(cfg.n // 32),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
                         )
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                elif cutlass.const_expr(self.w4a16_packed_scales):
-                    kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
-                    bsf_f1 = (
-                        self._ld_e4m3_packed_scale_col(
-                            w2s_base_addr,
-                            ebase_sf_packed_e4m3,
-                            kb16_i,
-                            k_col1,
-                            Int32(cfg.k_dim),
+                    elif cutlass.const_expr(self.w4a16_packed_scales):
+                        kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
+                        bsf_f0 = (
+                            self._ld_e4m3_packed_scale_col(
+                                w2s_base_addr,
+                                ebase_sf_packed_e4m3,
+                                kb16_i,
+                                k_col0,
+                                Int32(cfg.k_dim),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
                         )
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                else:
-                    bsf_off1 = (
-                        Int64(row_rb1) * Int64(sf_cols * 128)
-                        + Int64(cb_idx) * Int64(512)
-                        + Int64(row_mode_32_1) * Int64(16)
-                        + Int64(row_mode_a1) * Int64(4)
-                    )
-                    sf_word1 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+                    else:
+                        bsf_off0 = (
+                            Int64(row_rb0) * Int64(sf_cols * 128)
+                            + Int64(cb_idx) * Int64(512)
+                            + Int64(row_mode_32_0) * Int64(16)
+                            + Int64(row_mode_a0) * Int64(4)
+                        )
+                        sf_word0 = (
+                            ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                        bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                        bsf_f0 = (
+                            self._scale_byte_to_f32(bsf_byte0)
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    u_packed1 = (
+                        ld_global_nc_u32(
+                            w2_base_addr
+                            + ebase_w
+                            + Int64(k_row1) * Int64(cfg.n_half)
+                            + Int64(chunk_base)
+                            + lane_byte_off
+                        )
                         if w_valid > Int32(0)
                         else Uint32(0)
                     )
-                    bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-                    bsf_f1 = (
-                        self._scale_byte_to_f32(bsf_byte1)
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                # Issue both independent row loads before consuming either
-                # value. This preserves each row's accumulation order while
-                # exposing sibling-row memory-level parallelism.
-                if route_active > Int32(0):
+                    if cutlass.const_expr(self.scale_format_e8m0_k32):
+                        bsf_f1 = (
+                            self._ld_e8m0_scale(
+                                w2s_base_addr,
+                                ebase_w2p,
+                                kb32_i,
+                                k_row1,
+                                Int32(cfg.k_dim),
+                                Int32(cfg.n // 32),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    elif cutlass.const_expr(self.w4a16_packed_scales):
+                        kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
+                        bsf_f1 = (
+                            self._ld_e4m3_packed_scale_col(
+                                w2s_base_addr,
+                                ebase_sf_packed_e4m3,
+                                kb16_i,
+                                k_col1,
+                                Int32(cfg.k_dim),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    else:
+                        bsf_off1 = (
+                            Int64(row_rb1) * Int64(sf_cols * 128)
+                            + Int64(cb_idx) * Int64(512)
+                            + Int64(row_mode_32_1) * Int64(16)
+                            + Int64(row_mode_a1) * Int64(4)
+                        )
+                        sf_word1 = (
+                            ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                        bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                        bsf_f1 = (
+                            self._scale_byte_to_f32(bsf_byte1)
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    # Issue both independent row loads before consuming either
+                    # value. This preserves each row's accumulation order while
+                    # exposing sibling-row memory-level parallelism.
                     out_acc0 = (
                         out_acc0
                         + bsf_f0
                         * self._fp4_dot4_for_math(u_packed0, xh0, xh1, xh2, xh3)
                         * scale_lane
                     )
-                if route_active > Int32(0):
                     out_acc1 = (
                         out_acc1
                         + bsf_f1
@@ -1256,106 +1256,106 @@ class MoEMicroKernelBackend:
             eid, router_w, route_active = self._fc2_route(
                 topk_ids, topk_weights, eid_addr, route_expert_limit
             )
-            if cutlass.const_expr(
-                self.w4a16_mode
-                and (not self.is_gated)
-                and cfg.k_dim == 2688
-                and cfg.n == 1856
-            ):
-                scale_lane = router_w
-            else:
-                alpha_fc2 = w2_alphas[eid]
-                scale_lane = alpha_fc2 * router_w
-
-            ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
-            ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
-
-            kk_off = token_inter_base + Int32(kk) * Int32(128)
-            if cutlass.const_expr(self.compile_time_phase == 2):
-                # The public FC2-only entry receives ordinary contiguous BF16
-                # rows.  The fused body instead consumes FC1's internal
-                # pair-swizzled layout, where the four adjacent BF16 pairs are
-                # split across four 32-word bands.
-                inter_valid = Int32(1) if lane < Int32(cfg.n // 8) else Int32(0)
-                xh0 = (
-                    Uint32(intermediate[kk_off + lane * Int32(4) + Int32(0)])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh1 = (
-                    Uint32(intermediate[kk_off + lane * Int32(4) + Int32(1)])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh2 = (
-                    Uint32(intermediate[kk_off + lane * Int32(4) + Int32(2)])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh3 = (
-                    Uint32(intermediate[kk_off + lane * Int32(4) + Int32(3)])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-            elif cutlass.const_expr(cfg.n < 256):
-                # FC1 writes only n/8 lanes in each padded 32-lane plane.
-                # Mask the rest before the dot so stale NaN scratch cannot
-                # contaminate a zero-weight lane through 0*NaN.
-                inter_valid = Int32(1) if lane < Int32(cfg.n // 8) else Int32(0)
-                xh0 = (
-                    Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh1 = (
-                    Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh2 = (
-                    Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh3 = (
-                    Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-            else:
-                xh0 = Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
-                xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
-                xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
-                xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-
-            u_packed0 = (
-                ld_global_nc_u32(
-                    w2_base_addr
-                    + ebase_w
-                    + Int64(k_row0) * Int64(cfg.n_half)
-                    + lane_byte_off
-                )
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            bsf_off0 = (
-                Int64(row_rb0) * Int64(sf_cols * 128)
-                + Int64(lane_cb) * Int64(512)
-                + Int64(row_mode_32_0) * Int64(16)
-                + Int64(row_mode_a0) * Int64(4)
-            )
-            sf_word0 = (
-                ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f0 = (
-                self._scale_byte_to_f32(bsf_byte0)
-                if w_valid > Int32(0)
-                else Float32(0.0)
-            )
             if route_active > Int32(0):
+                if cutlass.const_expr(
+                    self.w4a16_mode
+                    and (not self.is_gated)
+                    and cfg.k_dim == 2688
+                    and cfg.n == 1856
+                ):
+                    scale_lane = router_w
+                else:
+                    alpha_fc2 = w2_alphas[eid]
+                    scale_lane = alpha_fc2 * router_w
+
+                ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
+                ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
+
+                kk_off = token_inter_base + Int32(kk) * Int32(128)
+                if cutlass.const_expr(self.compile_time_phase == 2):
+                    # The public FC2-only entry receives ordinary contiguous BF16
+                    # rows.  The fused body instead consumes FC1's internal
+                    # pair-swizzled layout, where the four adjacent BF16 pairs are
+                    # split across four 32-word bands.
+                    inter_valid = Int32(1) if lane < Int32(cfg.n // 8) else Int32(0)
+                    xh0 = (
+                        Uint32(intermediate[kk_off + lane * Int32(4) + Int32(0)])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh1 = (
+                        Uint32(intermediate[kk_off + lane * Int32(4) + Int32(1)])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh2 = (
+                        Uint32(intermediate[kk_off + lane * Int32(4) + Int32(2)])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh3 = (
+                        Uint32(intermediate[kk_off + lane * Int32(4) + Int32(3)])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                elif cutlass.const_expr(cfg.n < 256):
+                    # FC1 writes only n/8 lanes in each padded 32-lane plane.
+                    # Mask the rest before the dot so stale NaN scratch cannot
+                    # contaminate a zero-weight lane through 0*NaN.
+                    inter_valid = Int32(1) if lane < Int32(cfg.n // 8) else Int32(0)
+                    xh0 = (
+                        Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh1 = (
+                        Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh2 = (
+                        Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh3 = (
+                        Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                else:
+                    xh0 = Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
+                    xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
+                    xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
+                    xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
+
+                u_packed0 = (
+                    ld_global_nc_u32(
+                        w2_base_addr
+                        + ebase_w
+                        + Int64(k_row0) * Int64(cfg.n_half)
+                        + lane_byte_off
+                    )
+                    if w_valid > Int32(0)
+                    else Uint32(0)
+                )
+                bsf_off0 = (
+                    Int64(row_rb0) * Int64(sf_cols * 128)
+                    + Int64(lane_cb) * Int64(512)
+                    + Int64(row_mode_32_0) * Int64(16)
+                    + Int64(row_mode_a0) * Int64(4)
+                )
+                sf_word0 = (
+                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+                    if w_valid > Int32(0)
+                    else Uint32(0)
+                )
+                bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                bsf_f0 = (
+                    self._scale_byte_to_f32(bsf_byte0)
+                    if w_valid > Int32(0)
+                    else Float32(0.0)
+                )
                 out_acc0 = (
                     out_acc0
                     + bsf_f0
@@ -1363,34 +1363,33 @@ class MoEMicroKernelBackend:
                     * scale_lane
                 )
 
-            u_packed1 = (
-                ld_global_nc_u32(
-                    w2_base_addr
-                    + ebase_w
-                    + Int64(k_row1) * Int64(cfg.n_half)
-                    + lane_byte_off
+                u_packed1 = (
+                    ld_global_nc_u32(
+                        w2_base_addr
+                        + ebase_w
+                        + Int64(k_row1) * Int64(cfg.n_half)
+                        + lane_byte_off
+                    )
+                    if w_valid > Int32(0)
+                    else Uint32(0)
                 )
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            bsf_off1 = (
-                Int64(row_rb1) * Int64(sf_cols * 128)
-                + Int64(lane_cb) * Int64(512)
-                + Int64(row_mode_32_1) * Int64(16)
-                + Int64(row_mode_a1) * Int64(4)
-            )
-            sf_word1 = (
-                ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f1 = (
-                self._scale_byte_to_f32(bsf_byte1)
-                if w_valid > Int32(0)
-                else Float32(0.0)
-            )
-            if route_active > Int32(0):
+                bsf_off1 = (
+                    Int64(row_rb1) * Int64(sf_cols * 128)
+                    + Int64(lane_cb) * Int64(512)
+                    + Int64(row_mode_32_1) * Int64(16)
+                    + Int64(row_mode_a1) * Int64(4)
+                )
+                sf_word1 = (
+                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+                    if w_valid > Int32(0)
+                    else Uint32(0)
+                )
+                bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                bsf_f1 = (
+                    self._scale_byte_to_f32(bsf_byte1)
+                    if w_valid > Int32(0)
+                    else Float32(0.0)
+                )
                 out_acc1 = (
                     out_acc1
                     + bsf_f1
@@ -1398,34 +1397,33 @@ class MoEMicroKernelBackend:
                     * scale_lane
                 )
 
-            u_packed2 = (
-                ld_global_nc_u32(
-                    w2_base_addr
-                    + ebase_w
-                    + Int64(k_row2) * Int64(cfg.n_half)
-                    + lane_byte_off
+                u_packed2 = (
+                    ld_global_nc_u32(
+                        w2_base_addr
+                        + ebase_w
+                        + Int64(k_row2) * Int64(cfg.n_half)
+                        + lane_byte_off
+                    )
+                    if w_valid > Int32(0)
+                    else Uint32(0)
                 )
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            bsf_off2 = (
-                Int64(row_rb2) * Int64(sf_cols * 128)
-                + Int64(lane_cb) * Int64(512)
-                + Int64(row_mode_32_2) * Int64(16)
-                + Int64(row_mode_a2) * Int64(4)
-            )
-            sf_word2 = (
-                ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off2)
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            bsf_byte2 = (sf_word2 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f2 = (
-                self._scale_byte_to_f32(bsf_byte2)
-                if w_valid > Int32(0)
-                else Float32(0.0)
-            )
-            if route_active > Int32(0):
+                bsf_off2 = (
+                    Int64(row_rb2) * Int64(sf_cols * 128)
+                    + Int64(lane_cb) * Int64(512)
+                    + Int64(row_mode_32_2) * Int64(16)
+                    + Int64(row_mode_a2) * Int64(4)
+                )
+                sf_word2 = (
+                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off2)
+                    if w_valid > Int32(0)
+                    else Uint32(0)
+                )
+                bsf_byte2 = (sf_word2 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                bsf_f2 = (
+                    self._scale_byte_to_f32(bsf_byte2)
+                    if w_valid > Int32(0)
+                    else Float32(0.0)
+                )
                 out_acc2 = (
                     out_acc2
                     + bsf_f2
@@ -1433,34 +1431,33 @@ class MoEMicroKernelBackend:
                     * scale_lane
                 )
 
-            u_packed3 = (
-                ld_global_nc_u32(
-                    w2_base_addr
-                    + ebase_w
-                    + Int64(k_row3) * Int64(cfg.n_half)
-                    + lane_byte_off
+                u_packed3 = (
+                    ld_global_nc_u32(
+                        w2_base_addr
+                        + ebase_w
+                        + Int64(k_row3) * Int64(cfg.n_half)
+                        + lane_byte_off
+                    )
+                    if w_valid > Int32(0)
+                    else Uint32(0)
                 )
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            bsf_off3 = (
-                Int64(row_rb3) * Int64(sf_cols * 128)
-                + Int64(lane_cb) * Int64(512)
-                + Int64(row_mode_32_3) * Int64(16)
-                + Int64(row_mode_a3) * Int64(4)
-            )
-            sf_word3 = (
-                ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off3)
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            bsf_byte3 = (sf_word3 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-            bsf_f3 = (
-                self._scale_byte_to_f32(bsf_byte3)
-                if w_valid > Int32(0)
-                else Float32(0.0)
-            )
-            if route_active > Int32(0):
+                bsf_off3 = (
+                    Int64(row_rb3) * Int64(sf_cols * 128)
+                    + Int64(lane_cb) * Int64(512)
+                    + Int64(row_mode_32_3) * Int64(16)
+                    + Int64(row_mode_a3) * Int64(4)
+                )
+                sf_word3 = (
+                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off3)
+                    if w_valid > Int32(0)
+                    else Uint32(0)
+                )
+                bsf_byte3 = (sf_word3 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                bsf_f3 = (
+                    self._scale_byte_to_f32(bsf_byte3)
+                    if w_valid > Int32(0)
+                    else Float32(0.0)
+                )
                 out_acc3 = (
                     out_acc3
                     + bsf_f3
@@ -1532,115 +1529,115 @@ class MoEMicroKernelBackend:
             eid, router_w, route_active = self._fc2_route(
                 topk_ids, topk_weights, eid_addr, route_expert_limit
             )
-            if cutlass.const_expr(
-                self.w4a16_mode
-                and (not self.is_gated)
-                and cfg.k_dim == 2688
-                and cfg.n == 1856
-            ):
-                scale_lane = router_w
-            else:
-                alpha_fc2 = w2_alphas[eid]
-                scale_lane = alpha_fc2 * router_w
-
-            ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
-            ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
-            ebase_sf_packed_e4m3 = Int64(eid) * Int64((cfg.n // 16) * cfg.k_dim)
-
-            kk_off = token_inter_base + Int32(kk) * Int32(128)
-            if cutlass.const_expr(self.compile_time_phase == 2):
-                xh0 = Uint32(intermediate[kk_off + lane * Int32(4) + Int32(0)])
-                xh1 = Uint32(intermediate[kk_off + lane * Int32(4) + Int32(1)])
-                xh2 = Uint32(intermediate[kk_off + lane * Int32(4) + Int32(2)])
-                xh3 = Uint32(intermediate[kk_off + lane * Int32(4) + Int32(3)])
-            elif cutlass.const_expr(cfg.n < 256):
-                # Match the m==1 path above: the packed 128-u32 swizzle has
-                # unwritten padding whenever the logical intermediate is
-                # narrower than 256 values.
-                inter_valid = Int32(1) if lane < Int32(cfg.n // 8) else Int32(0)
-                xh0 = (
-                    Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh1 = (
-                    Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh2 = (
-                    Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-                xh3 = (
-                    Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-                    if inter_valid > Int32(0)
-                    else Uint32(0)
-                )
-            else:
-                xh0 = Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
-                xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
-                xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
-                xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-
-            u_packed0 = (
-                ld_global_nc_u32(
-                    w2_base_addr
-                    + ebase_w
-                    + Int64(k_row0) * Int64(cfg.n_half)
-                    + lane_byte_off
-                )
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            if cutlass.const_expr(self.scale_format_e8m0_k32):
-                ebase_w2p = Int64(eid) * Int64((cfg.n // 32) * cfg.k_dim)
-                kb32_i = lane >> Int32(2)
-                bsf_f0 = (
-                    self._ld_e8m0_scale(
-                        w2s_base_addr,
-                        ebase_w2p,
-                        kb32_i,
-                        k_row0,
-                        Int32(cfg.k_dim),
-                        Int32(cfg.n // 32),
-                    )
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
-            elif cutlass.const_expr(self.w4a16_packed_scales):
-                kb16_i = lane >> Int32(1)
-                bsf_f0 = (
-                    self._ld_e4m3_packed_scale_col(
-                        w2s_base_addr,
-                        ebase_sf_packed_e4m3,
-                        kb16_i,
-                        k_col0,
-                        Int32(cfg.k_dim),
-                    )
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
-            else:
-                bsf_off0 = (
-                    Int64(row_rb0) * Int64(sf_cols * 128)
-                    + Int64(lane_cb) * Int64(512)
-                    + Int64(row_mode_32_0) * Int64(16)
-                    + Int64(row_mode_a0) * Int64(4)
-                )
-                sf_word0 = (
-                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
-                    if w_valid > Int32(0)
-                    else Uint32(0)
-                )
-                bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-                bsf_f0 = (
-                    self._scale_byte_to_f32(bsf_byte0)
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
             if route_active > Int32(0):
+                if cutlass.const_expr(
+                    self.w4a16_mode
+                    and (not self.is_gated)
+                    and cfg.k_dim == 2688
+                    and cfg.n == 1856
+                ):
+                    scale_lane = router_w
+                else:
+                    alpha_fc2 = w2_alphas[eid]
+                    scale_lane = alpha_fc2 * router_w
+
+                ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
+                ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
+                ebase_sf_packed_e4m3 = Int64(eid) * Int64((cfg.n // 16) * cfg.k_dim)
+
+                kk_off = token_inter_base + Int32(kk) * Int32(128)
+                if cutlass.const_expr(self.compile_time_phase == 2):
+                    xh0 = Uint32(intermediate[kk_off + lane * Int32(4) + Int32(0)])
+                    xh1 = Uint32(intermediate[kk_off + lane * Int32(4) + Int32(1)])
+                    xh2 = Uint32(intermediate[kk_off + lane * Int32(4) + Int32(2)])
+                    xh3 = Uint32(intermediate[kk_off + lane * Int32(4) + Int32(3)])
+                elif cutlass.const_expr(cfg.n < 256):
+                    # Match the m==1 path above: the packed 128-u32 swizzle has
+                    # unwritten padding whenever the logical intermediate is
+                    # narrower than 256 values.
+                    inter_valid = Int32(1) if lane < Int32(cfg.n // 8) else Int32(0)
+                    xh0 = (
+                        Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh1 = (
+                        Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh2 = (
+                        Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    xh3 = (
+                        Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
+                        if inter_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                else:
+                    xh0 = Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
+                    xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
+                    xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
+                    xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
+
+                u_packed0 = (
+                    ld_global_nc_u32(
+                        w2_base_addr
+                        + ebase_w
+                        + Int64(k_row0) * Int64(cfg.n_half)
+                        + lane_byte_off
+                    )
+                    if w_valid > Int32(0)
+                    else Uint32(0)
+                )
+                if cutlass.const_expr(self.scale_format_e8m0_k32):
+                    ebase_w2p = Int64(eid) * Int64((cfg.n // 32) * cfg.k_dim)
+                    kb32_i = lane >> Int32(2)
+                    bsf_f0 = (
+                        self._ld_e8m0_scale(
+                            w2s_base_addr,
+                            ebase_w2p,
+                            kb32_i,
+                            k_row0,
+                            Int32(cfg.k_dim),
+                            Int32(cfg.n // 32),
+                        )
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
+                elif cutlass.const_expr(self.w4a16_packed_scales):
+                    kb16_i = lane >> Int32(1)
+                    bsf_f0 = (
+                        self._ld_e4m3_packed_scale_col(
+                            w2s_base_addr,
+                            ebase_sf_packed_e4m3,
+                            kb16_i,
+                            k_col0,
+                            Int32(cfg.k_dim),
+                        )
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
+                else:
+                    bsf_off0 = (
+                        Int64(row_rb0) * Int64(sf_cols * 128)
+                        + Int64(lane_cb) * Int64(512)
+                        + Int64(row_mode_32_0) * Int64(16)
+                        + Int64(row_mode_a0) * Int64(4)
+                    )
+                    sf_word0 = (
+                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+                        if w_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                    bsf_f0 = (
+                        self._scale_byte_to_f32(bsf_byte0)
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
                 out_acc0 = (
                     out_acc0
                     + bsf_f0
@@ -1648,61 +1645,60 @@ class MoEMicroKernelBackend:
                     * scale_lane
                 )
 
-            u_packed1 = (
-                ld_global_nc_u32(
-                    w2_base_addr
-                    + ebase_w
-                    + Int64(k_row1) * Int64(cfg.n_half)
-                    + lane_byte_off
-                )
-                if w_valid > Int32(0)
-                else Uint32(0)
-            )
-            if cutlass.const_expr(self.scale_format_e8m0_k32):
-                bsf_f1 = (
-                    self._ld_e8m0_scale(
-                        w2s_base_addr,
-                        ebase_w2p,
-                        kb32_i,
-                        k_row1,
-                        Int32(cfg.k_dim),
-                        Int32(cfg.n // 32),
+                u_packed1 = (
+                    ld_global_nc_u32(
+                        w2_base_addr
+                        + ebase_w
+                        + Int64(k_row1) * Int64(cfg.n_half)
+                        + lane_byte_off
                     )
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
-            elif cutlass.const_expr(self.w4a16_packed_scales):
-                kb16_i = lane >> Int32(1)
-                bsf_f1 = (
-                    self._ld_e4m3_packed_scale_col(
-                        w2s_base_addr,
-                        ebase_sf_packed_e4m3,
-                        kb16_i,
-                        k_col1,
-                        Int32(cfg.k_dim),
-                    )
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
-            else:
-                bsf_off1 = (
-                    Int64(row_rb1) * Int64(sf_cols * 128)
-                    + Int64(lane_cb) * Int64(512)
-                    + Int64(row_mode_32_1) * Int64(16)
-                    + Int64(row_mode_a1) * Int64(4)
-                )
-                sf_word1 = (
-                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
                     if w_valid > Int32(0)
                     else Uint32(0)
                 )
-                bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-                bsf_f1 = (
-                    self._scale_byte_to_f32(bsf_byte1)
-                    if w_valid > Int32(0)
-                    else Float32(0.0)
-                )
-            if route_active > Int32(0):
+                if cutlass.const_expr(self.scale_format_e8m0_k32):
+                    bsf_f1 = (
+                        self._ld_e8m0_scale(
+                            w2s_base_addr,
+                            ebase_w2p,
+                            kb32_i,
+                            k_row1,
+                            Int32(cfg.k_dim),
+                            Int32(cfg.n // 32),
+                        )
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
+                elif cutlass.const_expr(self.w4a16_packed_scales):
+                    kb16_i = lane >> Int32(1)
+                    bsf_f1 = (
+                        self._ld_e4m3_packed_scale_col(
+                            w2s_base_addr,
+                            ebase_sf_packed_e4m3,
+                            kb16_i,
+                            k_col1,
+                            Int32(cfg.k_dim),
+                        )
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
+                else:
+                    bsf_off1 = (
+                        Int64(row_rb1) * Int64(sf_cols * 128)
+                        + Int64(lane_cb) * Int64(512)
+                        + Int64(row_mode_32_1) * Int64(16)
+                        + Int64(row_mode_a1) * Int64(4)
+                    )
+                    sf_word1 = (
+                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+                        if w_valid > Int32(0)
+                        else Uint32(0)
+                    )
+                    bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                    bsf_f1 = (
+                        self._scale_byte_to_f32(bsf_byte1)
+                        if w_valid > Int32(0)
+                        else Float32(0.0)
+                    )
                 out_acc1 = (
                     out_acc1
                     + bsf_f1
@@ -1782,233 +1778,253 @@ class MoEMicroKernelBackend:
             eid, router_w, route_active = self._fc2_route(
                 topk_ids, topk_weights, eid_addr, route_expert_limit
             )
-            if cutlass.const_expr(
-                self.w4a16_mode
-                and (not self.is_gated)
-                and cfg.k_dim == 2688
-                and cfg.n == 1856
-            ):
-                scale_lane = router_w
-            else:
-                alpha_fc2 = w2_alphas[eid]
-                scale_lane = alpha_fc2 * router_w
+            if route_active > Int32(0):
+                if cutlass.const_expr(
+                    self.w4a16_mode
+                    and (not self.is_gated)
+                    and cfg.k_dim == 2688
+                    and cfg.n == 1856
+                ):
+                    scale_lane = router_w
+                else:
+                    alpha_fc2 = w2_alphas[eid]
+                    scale_lane = alpha_fc2 * router_w
 
-            ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
-            ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
-            ebase_sf_packed_e4m3 = Int64(eid) * Int64((cfg.n // 16) * cfg.k_dim)
+                ebase_w = Int64(eid) * Int64(cfg.k_dim * cfg.n_half)
+                ebase_sf = Int64(eid) * Int64(cfg.w2_sf_rows * cfg.w2_sf_cols)
+                ebase_sf_packed_e4m3 = Int64(eid) * Int64((cfg.n // 16) * cfg.k_dim)
 
-            for nc in cutlass.range_constexpr(cfg.fc2_n_chunks):
-                chunk_base = Int32(nc) * Int32(128)
-                cb_idx = Int32(nc) * Int32(4) + lane_cb
-                w_valid = Int32(1) if cb_idx < num_cb else Int32(0)
-                if cutlass.const_expr(cfg.n % 64 != 0):
-                    packed_u32 = Int32(nc * 32) + lane
-                    w_valid = Int32(1) if packed_u32 < Int32(cfg.n // 8) else Int32(0)
-                if cutlass.const_expr(nc + 1 < cfg.fc2_n_chunks):
-                    next_cb_idx = Int32(nc + 1) * Int32(4) + lane_cb
-                    next_w_valid = Int32(1) if next_cb_idx < num_cb else Int32(0)
+                for nc in cutlass.range_constexpr(cfg.fc2_n_chunks):
+                    chunk_base = Int32(nc) * Int32(128)
+                    cb_idx = Int32(nc) * Int32(4) + lane_cb
+                    w_valid = Int32(1) if cb_idx < num_cb else Int32(0)
                     if cutlass.const_expr(cfg.n % 64 != 0):
-                        next_packed_u32 = Int32((nc + 1) * 32) + lane
-                        next_w_valid = (
-                            Int32(1)
-                            if next_packed_u32 < Int32(cfg.n // 8)
-                            else Int32(0)
+                        packed_u32 = Int32(nc * 32) + lane
+                        w_valid = (
+                            Int32(1) if packed_u32 < Int32(cfg.n // 8) else Int32(0)
                         )
-                    if next_w_valid > Int32(0):
-                        next_chunk_base = Int32(nc + 1) * Int32(128)
-                        prefetch_global_l2(
-                            w2_base_addr
-                            + ebase_w
-                            + Int64(k_row0) * Int64(cfg.n_half)
-                            + Int64(next_chunk_base)
-                            + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr
-                            + ebase_w
-                            + Int64(k_row1) * Int64(cfg.n_half)
-                            + Int64(next_chunk_base)
-                            + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr
-                            + ebase_w
-                            + Int64(k_row2) * Int64(cfg.n_half)
-                            + Int64(next_chunk_base)
-                            + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr
-                            + ebase_w
-                            + Int64(k_row3) * Int64(cfg.n_half)
-                            + Int64(next_chunk_base)
-                            + lane_byte_off,
-                        )
-                elif cutlass.const_expr(kk + 1 < cfg.num_topk):
-                    next_eid_addr = t * Int32(cfg.num_topk) + Int32(kk + 1)
-                    next_route_eid = Int64(topk_ids[next_eid_addr])
-                    next_eid, _ = self._resolve_route_expert(next_route_eid)
-                    next_ebase_w = Int64(next_eid) * Int64(cfg.k_dim * cfg.n_half)
-                    next_ebase_sf = Int64(next_eid) * Int64(
-                        cfg.w2_sf_rows * cfg.w2_sf_cols
-                    )
-                    next_cb_idx = lane_cb
-                    next_w_valid = Int32(1) if next_cb_idx < num_cb else Int32(0)
-                    if cutlass.const_expr(cfg.n % 64 != 0):
-                        next_w_valid = (
-                            Int32(1) if lane < Int32(cfg.n // 8) else Int32(0)
-                        )
-                    if next_w_valid > Int32(0):
-                        prefetch_global_l2(
-                            w2_base_addr
-                            + next_ebase_w
-                            + Int64(k_row0) * Int64(cfg.n_half)
-                            + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr
-                            + next_ebase_w
-                            + Int64(k_row1) * Int64(cfg.n_half)
-                            + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr
-                            + next_ebase_w
-                            + Int64(k_row2) * Int64(cfg.n_half)
-                            + lane_byte_off,
-                        )
-                        prefetch_global_l2(
-                            w2_base_addr
-                            + next_ebase_w
-                            + Int64(k_row3) * Int64(cfg.n_half)
-                            + lane_byte_off,
-                        )
-                        if cutlass.const_expr(
-                            (not self.w4a16_mode) and (not self.scale_format_e8m0_k32)
+                    if cutlass.const_expr(nc + 1 < cfg.fc2_n_chunks):
+                        next_cb_idx = Int32(nc + 1) * Int32(4) + lane_cb
+                        next_w_valid = Int32(1) if next_cb_idx < num_cb else Int32(0)
+                        if cutlass.const_expr(cfg.n % 64 != 0):
+                            next_packed_u32 = Int32((nc + 1) * 32) + lane
+                            next_w_valid = (
+                                Int32(1)
+                                if next_packed_u32 < Int32(cfg.n // 8)
+                                else Int32(0)
+                            )
+                        if next_w_valid > Int32(0):
+                            next_chunk_base = Int32(nc + 1) * Int32(128)
+                            prefetch_global_l2(
+                                w2_base_addr
+                                + ebase_w
+                                + Int64(k_row0) * Int64(cfg.n_half)
+                                + Int64(next_chunk_base)
+                                + lane_byte_off,
+                            )
+                            prefetch_global_l2(
+                                w2_base_addr
+                                + ebase_w
+                                + Int64(k_row1) * Int64(cfg.n_half)
+                                + Int64(next_chunk_base)
+                                + lane_byte_off,
+                            )
+                            prefetch_global_l2(
+                                w2_base_addr
+                                + ebase_w
+                                + Int64(k_row2) * Int64(cfg.n_half)
+                                + Int64(next_chunk_base)
+                                + lane_byte_off,
+                            )
+                            prefetch_global_l2(
+                                w2_base_addr
+                                + ebase_w
+                                + Int64(k_row3) * Int64(cfg.n_half)
+                                + Int64(next_chunk_base)
+                                + lane_byte_off,
+                            )
+                    elif cutlass.const_expr(kk + 1 < cfg.num_topk):
+                        next_eid_addr = t * Int32(cfg.num_topk) + Int32(kk + 1)
+                        next_route_eid = Int64(topk_ids[next_eid_addr])
+                        next_expert_limit = Int64(cfg.weight_E)
+                        if cutlass.const_expr(self.compile_time_phase == 2):
+                            next_expert_limit = Int64(route_expert_limit)
+                        next_eid = Int32(0)
+                        next_route_active = Int32(0)
+                        if (
+                            next_route_eid >= Int64(0)
+                            and next_route_eid < next_expert_limit
                         ):
-                            next_bsf_off0 = (
-                                Int64(row_rb0) * Int64(sf_cols * 128)
-                                + Int64(next_cb_idx) * Int64(512)
-                                + Int64(row_mode_32_0) * Int64(16)
-                                + Int64(row_mode_a0) * Int64(4)
+                            next_eid = Int32(next_route_eid)
+                            next_route_active = Int32(1)
+                        if next_route_active > Int32(0):
+                            next_ebase_w = Int64(next_eid) * Int64(
+                                cfg.k_dim * cfg.n_half
                             )
-                            next_bsf_off1 = (
-                                Int64(row_rb1) * Int64(sf_cols * 128)
-                                + Int64(next_cb_idx) * Int64(512)
-                                + Int64(row_mode_32_1) * Int64(16)
-                                + Int64(row_mode_a1) * Int64(4)
+                            next_ebase_sf = Int64(next_eid) * Int64(
+                                cfg.w2_sf_rows * cfg.w2_sf_cols
                             )
-                            next_bsf_off2 = (
-                                Int64(row_rb2) * Int64(sf_cols * 128)
-                                + Int64(next_cb_idx) * Int64(512)
-                                + Int64(row_mode_32_2) * Int64(16)
-                                + Int64(row_mode_a2) * Int64(4)
+                            next_cb_idx = lane_cb
+                            next_w_valid = (
+                                Int32(1) if next_cb_idx < num_cb else Int32(0)
                             )
-                            next_bsf_off3 = (
-                                Int64(row_rb3) * Int64(sf_cols * 128)
-                                + Int64(next_cb_idx) * Int64(512)
-                                + Int64(row_mode_32_3) * Int64(16)
-                                + Int64(row_mode_a3) * Int64(4)
-                            )
-                            prefetch_global_l2(
-                                w2s_base_addr + next_ebase_sf + next_bsf_off0
-                            )
-                            prefetch_global_l2(
-                                w2s_base_addr + next_ebase_sf + next_bsf_off1
-                            )
-                            prefetch_global_l2(
-                                w2s_base_addr + next_ebase_sf + next_bsf_off2
-                            )
-                            prefetch_global_l2(
-                                w2s_base_addr + next_ebase_sf + next_bsf_off3
-                            )
-                kk_off = token_inter_base + Int32(kk) * n_u32_per_expert + chunk_base
-                # See _m1_fc2_rowpair_wide: logical n, not the padded scale
-                # grid, determines whether the native intermediate tail is live.
-                if cutlass.const_expr(cfg.n % 256 != 0):
-                    xh0 = (
-                        Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
-                        if w_valid > Int32(0)
-                        else Uint32(0)
+                            if cutlass.const_expr(cfg.n % 64 != 0):
+                                next_w_valid = (
+                                    Int32(1) if lane < Int32(cfg.n // 8) else Int32(0)
+                                )
+                            if next_w_valid > Int32(0):
+                                prefetch_global_l2(
+                                    w2_base_addr
+                                    + next_ebase_w
+                                    + Int64(k_row0) * Int64(cfg.n_half)
+                                    + lane_byte_off,
+                                )
+                                prefetch_global_l2(
+                                    w2_base_addr
+                                    + next_ebase_w
+                                    + Int64(k_row1) * Int64(cfg.n_half)
+                                    + lane_byte_off,
+                                )
+                                prefetch_global_l2(
+                                    w2_base_addr
+                                    + next_ebase_w
+                                    + Int64(k_row2) * Int64(cfg.n_half)
+                                    + lane_byte_off,
+                                )
+                                prefetch_global_l2(
+                                    w2_base_addr
+                                    + next_ebase_w
+                                    + Int64(k_row3) * Int64(cfg.n_half)
+                                    + lane_byte_off,
+                                )
+                                if cutlass.const_expr(
+                                    (not self.w4a16_mode)
+                                    and (not self.scale_format_e8m0_k32)
+                                ):
+                                    next_bsf_off0 = (
+                                        Int64(row_rb0) * Int64(sf_cols * 128)
+                                        + Int64(next_cb_idx) * Int64(512)
+                                        + Int64(row_mode_32_0) * Int64(16)
+                                        + Int64(row_mode_a0) * Int64(4)
+                                    )
+                                    next_bsf_off1 = (
+                                        Int64(row_rb1) * Int64(sf_cols * 128)
+                                        + Int64(next_cb_idx) * Int64(512)
+                                        + Int64(row_mode_32_1) * Int64(16)
+                                        + Int64(row_mode_a1) * Int64(4)
+                                    )
+                                    next_bsf_off2 = (
+                                        Int64(row_rb2) * Int64(sf_cols * 128)
+                                        + Int64(next_cb_idx) * Int64(512)
+                                        + Int64(row_mode_32_2) * Int64(16)
+                                        + Int64(row_mode_a2) * Int64(4)
+                                    )
+                                    next_bsf_off3 = (
+                                        Int64(row_rb3) * Int64(sf_cols * 128)
+                                        + Int64(next_cb_idx) * Int64(512)
+                                        + Int64(row_mode_32_3) * Int64(16)
+                                        + Int64(row_mode_a3) * Int64(4)
+                                    )
+                                    prefetch_global_l2(
+                                        w2s_base_addr + next_ebase_sf + next_bsf_off0
+                                    )
+                                    prefetch_global_l2(
+                                        w2s_base_addr + next_ebase_sf + next_bsf_off1
+                                    )
+                                    prefetch_global_l2(
+                                        w2s_base_addr + next_ebase_sf + next_bsf_off2
+                                    )
+                                    prefetch_global_l2(
+                                        w2s_base_addr + next_ebase_sf + next_bsf_off3
+                                    )
+                    kk_off = (
+                        token_inter_base + Int32(kk) * n_u32_per_expert + chunk_base
                     )
-                    xh1 = (
-                        Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
-                        if w_valid > Int32(0)
-                        else Uint32(0)
-                    )
-                    xh2 = (
-                        Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
-                        if w_valid > Int32(0)
-                        else Uint32(0)
-                    )
-                    xh3 = (
-                        Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-                        if w_valid > Int32(0)
-                        else Uint32(0)
-                    )
-                else:
-                    xh0 = Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
-                    xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
-                    xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
-                    xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-                u_packed0 = (
-                    ld_global_nc_u32(
-                        w2_base_addr
-                        + ebase_w
-                        + Int64(k_row0) * Int64(cfg.n_half)
-                        + Int64(chunk_base)
-                        + lane_byte_off
-                    )
-                    if w_valid > Int32(0)
-                    else Uint32(0)
-                )
-                if cutlass.const_expr(self.scale_format_e8m0_k32):
-                    ebase_w2p = Int64(eid) * Int64((cfg.n // 32) * cfg.k_dim)
-                    kb32_i = (chunk_base + lane * Int32(4)) >> Int32(4)
-                    bsf_f0 = (
-                        self._ld_e8m0_scale(
-                            w2s_base_addr,
-                            ebase_w2p,
-                            kb32_i,
-                            k_row0,
-                            Int32(cfg.k_dim),
-                            Int32(cfg.n // 32),
+                    # See _m1_fc2_rowpair_wide: logical n, not the padded scale
+                    # grid, determines whether the native intermediate tail is live.
+                    if cutlass.const_expr(cfg.n % 256 != 0):
+                        xh0 = (
+                            Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                        xh1 = (
+                            Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                        xh2 = (
+                            Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                        xh3 = (
+                            Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                    else:
+                        xh0 = Uint32(intermediate[kk_off + Int32(0 * 32) + lane])
+                        xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
+                        xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
+                        xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
+                    u_packed0 = (
+                        ld_global_nc_u32(
+                            w2_base_addr
+                            + ebase_w
+                            + Int64(k_row0) * Int64(cfg.n_half)
+                            + Int64(chunk_base)
+                            + lane_byte_off
                         )
                         if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                elif cutlass.const_expr(self.w4a16_packed_scales):
-                    kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
-                    bsf_f0 = (
-                        self._ld_e4m3_packed_scale_col(
-                            w2s_base_addr,
-                            ebase_sf_packed_e4m3,
-                            kb16_i,
-                            k_col0,
-                            Int32(cfg.k_dim),
-                        )
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                else:
-                    bsf_off0 = (
-                        Int64(row_rb0) * Int64(sf_cols * 128)
-                        + Int64(cb_idx) * Int64(512)
-                        + Int64(row_mode_32_0) * Int64(16)
-                        + Int64(row_mode_a0) * Int64(4)
-                    )
-                    sf_word0 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
-                        if w_valid > Int32(0)
                         else Uint32(0)
                     )
-                    bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-                    bsf_f0 = (
-                        self._scale_byte_to_f32(bsf_byte0)
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                if route_active > Int32(0):
+                    if cutlass.const_expr(self.scale_format_e8m0_k32):
+                        ebase_w2p = Int64(eid) * Int64((cfg.n // 32) * cfg.k_dim)
+                        kb32_i = (chunk_base + lane * Int32(4)) >> Int32(4)
+                        bsf_f0 = (
+                            self._ld_e8m0_scale(
+                                w2s_base_addr,
+                                ebase_w2p,
+                                kb32_i,
+                                k_row0,
+                                Int32(cfg.k_dim),
+                                Int32(cfg.n // 32),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    elif cutlass.const_expr(self.w4a16_packed_scales):
+                        kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
+                        bsf_f0 = (
+                            self._ld_e4m3_packed_scale_col(
+                                w2s_base_addr,
+                                ebase_sf_packed_e4m3,
+                                kb16_i,
+                                k_col0,
+                                Int32(cfg.k_dim),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    else:
+                        bsf_off0 = (
+                            Int64(row_rb0) * Int64(sf_cols * 128)
+                            + Int64(cb_idx) * Int64(512)
+                            + Int64(row_mode_32_0) * Int64(16)
+                            + Int64(row_mode_a0) * Int64(4)
+                        )
+                        sf_word0 = (
+                            ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                        bsf_byte0 = (sf_word0 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                        bsf_f0 = (
+                            self._scale_byte_to_f32(bsf_byte0)
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
                     out_acc0 = (
                         out_acc0
                         + bsf_f0
@@ -2016,62 +2032,61 @@ class MoEMicroKernelBackend:
                         * scale_lane
                     )
 
-                u_packed1 = (
-                    ld_global_nc_u32(
-                        w2_base_addr
-                        + ebase_w
-                        + Int64(k_row1) * Int64(cfg.n_half)
-                        + Int64(chunk_base)
-                        + lane_byte_off
-                    )
-                    if w_valid > Int32(0)
-                    else Uint32(0)
-                )
-                if cutlass.const_expr(self.scale_format_e8m0_k32):
-                    bsf_f1 = (
-                        self._ld_e8m0_scale(
-                            w2s_base_addr,
-                            ebase_w2p,
-                            kb32_i,
-                            k_row1,
-                            Int32(cfg.k_dim),
-                            Int32(cfg.n // 32),
+                    u_packed1 = (
+                        ld_global_nc_u32(
+                            w2_base_addr
+                            + ebase_w
+                            + Int64(k_row1) * Int64(cfg.n_half)
+                            + Int64(chunk_base)
+                            + lane_byte_off
                         )
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                elif cutlass.const_expr(self.w4a16_packed_scales):
-                    kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
-                    bsf_f1 = (
-                        self._ld_e4m3_packed_scale_col(
-                            w2s_base_addr,
-                            ebase_sf_packed_e4m3,
-                            kb16_i,
-                            k_col1,
-                            Int32(cfg.k_dim),
-                        )
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                else:
-                    bsf_off1 = (
-                        Int64(row_rb1) * Int64(sf_cols * 128)
-                        + Int64(cb_idx) * Int64(512)
-                        + Int64(row_mode_32_1) * Int64(16)
-                        + Int64(row_mode_a1) * Int64(4)
-                    )
-                    sf_word1 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
                         if w_valid > Int32(0)
                         else Uint32(0)
                     )
-                    bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-                    bsf_f1 = (
-                        self._scale_byte_to_f32(bsf_byte1)
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                if route_active > Int32(0):
+                    if cutlass.const_expr(self.scale_format_e8m0_k32):
+                        bsf_f1 = (
+                            self._ld_e8m0_scale(
+                                w2s_base_addr,
+                                ebase_w2p,
+                                kb32_i,
+                                k_row1,
+                                Int32(cfg.k_dim),
+                                Int32(cfg.n // 32),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    elif cutlass.const_expr(self.w4a16_packed_scales):
+                        kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
+                        bsf_f1 = (
+                            self._ld_e4m3_packed_scale_col(
+                                w2s_base_addr,
+                                ebase_sf_packed_e4m3,
+                                kb16_i,
+                                k_col1,
+                                Int32(cfg.k_dim),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    else:
+                        bsf_off1 = (
+                            Int64(row_rb1) * Int64(sf_cols * 128)
+                            + Int64(cb_idx) * Int64(512)
+                            + Int64(row_mode_32_1) * Int64(16)
+                            + Int64(row_mode_a1) * Int64(4)
+                        )
+                        sf_word1 = (
+                            ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                        bsf_byte1 = (sf_word1 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                        bsf_f1 = (
+                            self._scale_byte_to_f32(bsf_byte1)
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
                     out_acc1 = (
                         out_acc1
                         + bsf_f1
@@ -2079,62 +2094,61 @@ class MoEMicroKernelBackend:
                         * scale_lane
                     )
 
-                u_packed2 = (
-                    ld_global_nc_u32(
-                        w2_base_addr
-                        + ebase_w
-                        + Int64(k_row2) * Int64(cfg.n_half)
-                        + Int64(chunk_base)
-                        + lane_byte_off
-                    )
-                    if w_valid > Int32(0)
-                    else Uint32(0)
-                )
-                if cutlass.const_expr(self.scale_format_e8m0_k32):
-                    bsf_f2 = (
-                        self._ld_e8m0_scale(
-                            w2s_base_addr,
-                            ebase_w2p,
-                            kb32_i,
-                            k_row2,
-                            Int32(cfg.k_dim),
-                            Int32(cfg.n // 32),
+                    u_packed2 = (
+                        ld_global_nc_u32(
+                            w2_base_addr
+                            + ebase_w
+                            + Int64(k_row2) * Int64(cfg.n_half)
+                            + Int64(chunk_base)
+                            + lane_byte_off
                         )
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                elif cutlass.const_expr(self.w4a16_packed_scales):
-                    kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
-                    bsf_f2 = (
-                        self._ld_e4m3_packed_scale_col(
-                            w2s_base_addr,
-                            ebase_sf_packed_e4m3,
-                            kb16_i,
-                            k_col2,
-                            Int32(cfg.k_dim),
-                        )
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                else:
-                    bsf_off2 = (
-                        Int64(row_rb2) * Int64(sf_cols * 128)
-                        + Int64(cb_idx) * Int64(512)
-                        + Int64(row_mode_32_2) * Int64(16)
-                        + Int64(row_mode_a2) * Int64(4)
-                    )
-                    sf_word2 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off2)
                         if w_valid > Int32(0)
                         else Uint32(0)
                     )
-                    bsf_byte2 = (sf_word2 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-                    bsf_f2 = (
-                        self._scale_byte_to_f32(bsf_byte2)
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                if route_active > Int32(0):
+                    if cutlass.const_expr(self.scale_format_e8m0_k32):
+                        bsf_f2 = (
+                            self._ld_e8m0_scale(
+                                w2s_base_addr,
+                                ebase_w2p,
+                                kb32_i,
+                                k_row2,
+                                Int32(cfg.k_dim),
+                                Int32(cfg.n // 32),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    elif cutlass.const_expr(self.w4a16_packed_scales):
+                        kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
+                        bsf_f2 = (
+                            self._ld_e4m3_packed_scale_col(
+                                w2s_base_addr,
+                                ebase_sf_packed_e4m3,
+                                kb16_i,
+                                k_col2,
+                                Int32(cfg.k_dim),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    else:
+                        bsf_off2 = (
+                            Int64(row_rb2) * Int64(sf_cols * 128)
+                            + Int64(cb_idx) * Int64(512)
+                            + Int64(row_mode_32_2) * Int64(16)
+                            + Int64(row_mode_a2) * Int64(4)
+                        )
+                        sf_word2 = (
+                            ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off2)
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                        bsf_byte2 = (sf_word2 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                        bsf_f2 = (
+                            self._scale_byte_to_f32(bsf_byte2)
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
                     out_acc2 = (
                         out_acc2
                         + bsf_f2
@@ -2142,62 +2156,61 @@ class MoEMicroKernelBackend:
                         * scale_lane
                     )
 
-                u_packed3 = (
-                    ld_global_nc_u32(
-                        w2_base_addr
-                        + ebase_w
-                        + Int64(k_row3) * Int64(cfg.n_half)
-                        + Int64(chunk_base)
-                        + lane_byte_off
-                    )
-                    if w_valid > Int32(0)
-                    else Uint32(0)
-                )
-                if cutlass.const_expr(self.scale_format_e8m0_k32):
-                    bsf_f3 = (
-                        self._ld_e8m0_scale(
-                            w2s_base_addr,
-                            ebase_w2p,
-                            kb32_i,
-                            k_row3,
-                            Int32(cfg.k_dim),
-                            Int32(cfg.n // 32),
+                    u_packed3 = (
+                        ld_global_nc_u32(
+                            w2_base_addr
+                            + ebase_w
+                            + Int64(k_row3) * Int64(cfg.n_half)
+                            + Int64(chunk_base)
+                            + lane_byte_off
                         )
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                elif cutlass.const_expr(self.w4a16_packed_scales):
-                    kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
-                    bsf_f3 = (
-                        self._ld_e4m3_packed_scale_col(
-                            w2s_base_addr,
-                            ebase_sf_packed_e4m3,
-                            kb16_i,
-                            k_col3,
-                            Int32(cfg.k_dim),
-                        )
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                else:
-                    bsf_off3 = (
-                        Int64(row_rb3) * Int64(sf_cols * 128)
-                        + Int64(cb_idx) * Int64(512)
-                        + Int64(row_mode_32_3) * Int64(16)
-                        + Int64(row_mode_a3) * Int64(4)
-                    )
-                    sf_word3 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off3)
                         if w_valid > Int32(0)
                         else Uint32(0)
                     )
-                    bsf_byte3 = (sf_word3 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
-                    bsf_f3 = (
-                        self._scale_byte_to_f32(bsf_byte3)
-                        if w_valid > Int32(0)
-                        else Float32(0.0)
-                    )
-                if route_active > Int32(0):
+                    if cutlass.const_expr(self.scale_format_e8m0_k32):
+                        bsf_f3 = (
+                            self._ld_e8m0_scale(
+                                w2s_base_addr,
+                                ebase_w2p,
+                                kb32_i,
+                                k_row3,
+                                Int32(cfg.k_dim),
+                                Int32(cfg.n // 32),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    elif cutlass.const_expr(self.w4a16_packed_scales):
+                        kb16_i = (chunk_base + lane * Int32(4)) >> Int32(3)
+                        bsf_f3 = (
+                            self._ld_e4m3_packed_scale_col(
+                                w2s_base_addr,
+                                ebase_sf_packed_e4m3,
+                                kb16_i,
+                                k_col3,
+                                Int32(cfg.k_dim),
+                            )
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
+                    else:
+                        bsf_off3 = (
+                            Int64(row_rb3) * Int64(sf_cols * 128)
+                            + Int64(cb_idx) * Int64(512)
+                            + Int64(row_mode_32_3) * Int64(16)
+                            + Int64(row_mode_a3) * Int64(4)
+                        )
+                        sf_word3 = (
+                            ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off3)
+                            if w_valid > Int32(0)
+                            else Uint32(0)
+                        )
+                        bsf_byte3 = (sf_word3 >> Uint32(bsf_byte_shift)) & Uint32(0xFF)
+                        bsf_f3 = (
+                            self._scale_byte_to_f32(bsf_byte3)
+                            if w_valid > Int32(0)
+                            else Float32(0.0)
+                        )
                     out_acc3 = (
                         out_acc3
                         + bsf_f3
@@ -2346,7 +2359,8 @@ class MoEMicroKernelBackend:
             cfg.k_segments == 2 and not self.weight_layout_trellis256
         ):
             buf_idx = Int32(0)
-            # Pre-loop: quantize first task into buf[0]
+            buf_t = Int32(-1)
+            # Pre-loop: quantize first active task into buf[0]
             if fc1_task < fc1_task_count:
                 route_idx_0 = fc1_task // Int32(cfg.fc1_chunks * self.trellis_ksplit)
                 t0 = route_idx_0 // Int32(cfg.num_topk)
@@ -2354,121 +2368,17 @@ class MoEMicroKernelBackend:
                     route_idx_0 - t0 * Int32(cfg.num_topk)
                 )
                 route_eid_0 = Int64(topk_ids[eid_addr_0])
-                eid_0, _ = self._resolve_route_expert(route_eid_0)
-                gs_fc1_0 = input_gs[eid_0]
-                in_blk = tidx
-                while in_blk < Int32(cfg.k_dim // _BLOCK_SIZE):
-                    x_base = t0 * Int32(cfg.k_dim) + in_blk * Int32(_BLOCK_SIZE)
-                    pad_off = in_blk // Int32(8)
-                    phys_base = in_blk * Int32(_BLOCK_SIZE // 2) + pad_off
-                    if cutlass.const_expr(self.w4a16_mode):
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                            v0 = Float32(a_input[x_base + Int32(i * 2)])
-                            v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
-                            smem_xh[phys_base + Int32(i)] = pack_f32x2_to_f16x2(v0, v1)
-                    if cutlass.const_expr(self.a8_mx_mode):
-                        # Per-32 UE8M0 + E4M3 quantize-dequant (w4a8 prefill numerics).
-                        blk_peak = Float32(0.0)
-                        pair_delta = (
-                            Int32(1) - Int32(2) * (in_blk & Int32(1))
-                        ) * Int32(_BLOCK_SIZE)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE):
-                            v = Float32(a_input[x_base + Int32(i)])
-                            w = Float32(a_input[x_base + pair_delta + Int32(i)])
-                            blk_peak = fmax_f32(blk_peak, fmax_f32(v, -v))
-                            blk_peak = fmax_f32(blk_peak, fmax_f32(w, -w))
-                        scale32, inv32 = mx_scale_from_amax32(blk_peak)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                            v0 = Float32(a_input[x_base + Int32(i * 2)])
-                            v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
-                            f0, f1 = quant_dequant_e4m3_2(v0, v1, inv32, scale32)
-                            smem_xh[phys_base + Int32(i)] = pack_f32x2_to_f16x2(f0, f1)
+                eid_0, route_active_0 = self._resolve_route_expert(route_eid_0)
+                if route_active_0 > Int32(0):
+                    gs_fc1_0 = Float32(0.0)
                     if cutlass.const_expr(
                         (not self.w4a16_mode) and (not self.a8_mx_mode)
                     ):
-                        blk_peak = Float32(0.0)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE):
-                            v = Float32(a_input[x_base + Int32(i)])
-                            abs_v = v
-                            if v < Float32(0.0):
-                                abs_v = -v
-                            if abs_v > blk_peak:
-                                blk_peak = abs_v
-                        q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc1_0)
-                        if q_scale > Float32(_FP8_E4M3_MAX):
-                            q_scale = Float32(_FP8_E4M3_MAX)
-                        sf_val = self._scale_byte_to_f32(cvt_f32_to_e4m3(q_scale))
-                        eff_scale = Float32(0.0)
-                        if gs_fc1_0 != Float32(0.0):
-                            eff_scale = sf_val / gs_fc1_0
-                        if eff_scale < Float32(1e-30):
-                            eff_scale = Float32(1e-30)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                            v0 = Float32(a_input[x_base + Int32(i * 2)])
-                            v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
-                            f0, f1 = quant_dequant_2(v0, v1, sf_val, eff_scale)
-                            smem_xh[phys_base + Int32(i)] = pack_f32x2_to_f16x2(f0, f1)
-                    in_blk += Int32(_BLOCK_DIM)
-                cute.arch.sync_threads()
-        else:
-            prev_t = Int32(-1)
-        while fc1_task < fc1_task_count:
-            if cutlass.const_expr(
-                self.w4a16_mode
-                and self.m_const == 9
-                and (not cfg.k_segments_aligned)
-                and cfg.k_segments == 6
-                and cfg.k_blocks == 168
-            ):
-                route_count = m_val * Int32(cfg.num_topk)
-                chunk_idx = fc1_task // route_count
-                route_idx = fc1_task - chunk_idx * route_count
-            elif cutlass.const_expr(self.trellis_ksplit > 1):
-                base_task = fc1_task // Int32(self.trellis_ksplit)
-                tr_split = fc1_task - base_task * Int32(self.trellis_ksplit)
-                route_idx = base_task // Int32(cfg.fc1_chunks)
-                chunk_idx = base_task - route_idx * Int32(cfg.fc1_chunks)
-            else:
-                tr_split = Int32(0)
-                route_idx = fc1_task // Int32(cfg.fc1_chunks)
-                chunk_idx = fc1_task - route_idx * Int32(cfg.fc1_chunks)
-            t = route_idx // Int32(cfg.num_topk)
-            k_idx = route_idx - t * Int32(cfg.num_topk)
-            i_chunk_off = chunk_idx * Int32(cfg.i_chunk)
-
-            eid_addr = t * Int32(cfg.num_topk) + k_idx
-            route_eid = Int64(topk_ids[eid_addr])
-            eid, route_active = self._resolve_route_expert(route_eid)
-            if cutlass.const_expr(
-                self.w4a16_mode
-                and (not self.is_gated)
-                and cfg.k_dim == 2688
-                and cfg.n == 1856
-            ):
-                alpha_fc1 = Float32(1.0)
-                gs_fc1 = Float32(1.0)
-                gs_fc2 = Float32(1.0)
-            else:
-                alpha_fc1 = w1_alphas[eid]
-                gs_fc1 = input_gs[eid]
-                gs_fc2 = down_input_scale[eid]
-                if cutlass.const_expr(self.a8_mx_mode):
-                    # a8_mx activations are self-ranging: fold the calibrated
-                    # input global scale out of the combined nvfp4 alpha.
-                    alpha_fc1 = alpha_fc1 * gs_fc1
-
-            # ---- Input quantization ----
-            if cutlass.const_expr(cfg.k_segments != 2 or self.weight_layout_trellis256):
-                need_quant = Int32(1)
-                if cutlass.const_expr(self.share_input_across_experts):
-                    need_quant = Int32(1) if t != prev_t else Int32(0)
-                if need_quant > Int32(0):
+                        gs_fc1_0 = input_gs[eid_0]
                     in_blk = tidx
                     while in_blk < Int32(cfg.k_dim // _BLOCK_SIZE):
-                        x_base = t * Int32(cfg.k_dim) + in_blk * Int32(_BLOCK_SIZE)
-                        pad_off = (in_blk // Int32(8)) * Int32(
-                            4 if self.fc1_two_ctas else 1
-                        )
+                        x_base = t0 * Int32(cfg.k_dim) + in_blk * Int32(_BLOCK_SIZE)
+                        pad_off = in_blk // Int32(8)
                         phys_base = in_blk * Int32(_BLOCK_SIZE // 2) + pad_off
                         if cutlass.const_expr(self.w4a16_mode):
                             for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
@@ -2507,13 +2417,13 @@ class MoEMicroKernelBackend:
                                     abs_v = -v
                                 if abs_v > blk_peak:
                                     blk_peak = abs_v
-                            q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc1)
+                            q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc1_0)
                             if q_scale > Float32(_FP8_E4M3_MAX):
                                 q_scale = Float32(_FP8_E4M3_MAX)
                             sf_val = self._scale_byte_to_f32(cvt_f32_to_e4m3(q_scale))
                             eff_scale = Float32(0.0)
-                            if gs_fc1 != Float32(0.0):
-                                eff_scale = sf_val / gs_fc1
+                            if gs_fc1_0 != Float32(0.0):
+                                eff_scale = sf_val / gs_fc1_0
                             if eff_scale < Float32(1e-30):
                                 eff_scale = Float32(1e-30)
                             for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
@@ -2525,2451 +2435,2624 @@ class MoEMicroKernelBackend:
                                 )
                         in_blk += Int32(_BLOCK_DIM)
                     if cutlass.const_expr(self.share_input_across_experts):
-                        prev_t = t
-                cute.arch.sync_threads()
+                        buf_t = t0
+                    cute.arch.sync_threads()
+        else:
+            prev_t = Int32(-1)
+        while fc1_task < fc1_task_count:
+            if cutlass.const_expr(
+                self.w4a16_mode
+                and self.m_const == 9
+                and (not cfg.k_segments_aligned)
+                and cfg.k_segments == 6
+                and cfg.k_blocks == 168
+            ):
+                route_count = m_val * Int32(cfg.num_topk)
+                chunk_idx = fc1_task // route_count
+                route_idx = fc1_task - chunk_idx * route_count
+            elif cutlass.const_expr(self.trellis_ksplit > 1):
+                base_task = fc1_task // Int32(self.trellis_ksplit)
+                tr_split = fc1_task - base_task * Int32(self.trellis_ksplit)
+                route_idx = base_task // Int32(cfg.fc1_chunks)
+                chunk_idx = base_task - route_idx * Int32(cfg.fc1_chunks)
+            else:
+                tr_split = Int32(0)
+                route_idx = fc1_task // Int32(cfg.fc1_chunks)
+                chunk_idx = fc1_task - route_idx * Int32(cfg.fc1_chunks)
+            t = route_idx // Int32(cfg.num_topk)
+            k_idx = route_idx - t * Int32(cfg.num_topk)
+            i_chunk_off = chunk_idx * Int32(cfg.i_chunk)
 
-            if cutlass.const_expr(self.weight_layout_trellis256):
-                # Trellis FC1: sixteen warps cover eight N16 tiles by two K
-                # halves. Each lane decodes eight values per (k16, n16)
-                # window through the t256 ring and dots them against the
-                # staged f16 activations; quad shuffles close each output
-                # row, shared memory merges the two K halves, and warp 0
-                # runs the H128 activation boundary before the plain
-                # intermediate store.
-                tr_bits = self.trellis_bits
-                tr_tu = 8 * tr_bits
-                tr_k16_cnt = cfg.k_dim // 16
-                tr_n16_cnt = cfg.n // 16
-                tr_span = (tr_k16_cnt + self.trellis_ksplit - 1) // self.trellis_ksplit
-                tr_k16_half = (tr_span + 1) // 2
-                tr_eu = tr_k16_cnt * tr_n16_cnt * tr_tu
-                tr_row_stride = tr_n16_cnt * tr_tu
-                tr_n16_local = warp_id & Int32(7)
-                tr_khalf = warp_id >> Int32(3)
-                tr_n16g = (i_chunk_off >> Int32(4)) + tr_n16_local
-                tr_r = lane & Int32(3)
-                tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(lane, tr_bits)
-                tr_lut_addr = trellis_lut_smem_addr
-                tr_base_g = Int64(eid) * Int64(tr_eu) + Int64(tr_n16g) * Int64(tr_tu)
-                tr_base_u = tr_base_g + Int64(cfg.weight_E) * Int64(tr_eu)
-                pg_lo = Float32(0.0)
-                pg_hi = Float32(0.0)
-                pu_lo = Float32(0.0)
-                pu_hi = Float32(0.0)
-                tr_k16_hi = tr_split * Int32(tr_span) + Int32(tr_span)
-                if tr_k16_hi > Int32(tr_k16_cnt):
-                    tr_k16_hi = Int32(tr_k16_cnt)
-                tr_k16 = tr_split * Int32(tr_span) + tr_khalf * Int32(tr_k16_half)
-                tr_k16_end = tr_k16 + Int32(tr_k16_half)
-                if tr_k16_end > tr_k16_hi:
-                    tr_k16_end = tr_k16_hi
-                while tr_k16 < tr_k16_end:
-                    # Issue both projections' ring words and the shared
-                    # activation pairs up front so the two decodes overlap.
-                    tr_xb = tr_k16 * Int32(8) + tr_k16 // Int32(8)
-                    tr_off_g = tr_base_g + Int64(tr_k16) * Int64(tr_row_stride)
-                    tr_off_u = tr_base_u + Int64(tr_k16) * Int64(tr_row_stride)
-                    ga = ld_global_nc_u32(
-                        w1_base_addr + ((tr_off_g + Int64(tr_ia)) << Int64(2))
-                    )
-                    gb = ld_global_nc_u32(
-                        w1_base_addr + ((tr_off_g + Int64(tr_ib)) << Int64(2))
-                    )
-                    ua = ld_global_nc_u32(
-                        w1_base_addr + ((tr_off_u + Int64(tr_ia)) << Int64(2))
-                    )
-                    ub = ld_global_nc_u32(
-                        w1_base_addr + ((tr_off_u + Int64(tr_ib)) << Int64(2))
-                    )
-                    x01 = Uint32(smem_xh[tr_xb + tr_r])
-                    x89 = Uint32(smem_xh[tr_xb + tr_r + Int32(4)])
-                    merged = (Int64(ga) << Int64(32)) | Int64(gb)
-                    win_a = Uint32(merged >> Int64(tr_s2))
-                    win_b = Uint32(merged >> Int64(tr_s2 + Int32(4 * tr_bits)))
-                    merged_u = (Int64(ua) << Int64(32)) | Int64(ub)
-                    win_ua = Uint32(merged_u >> Int64(tr_s2))
-                    win_ub = Uint32(merged_u >> Int64(tr_s2 + Int32(4 * tr_bits)))
-                    g_lo, g_hi = packed_decode_lut_e4m3_to_e4m3x8(
-                        win_a, win_b, tr_lut_addr, tr_bits, value_table_in_shared=True
-                    )
-                    u_lo, u_hi = packed_decode_lut_e4m3_to_e4m3x8(
-                        win_ua, win_ub, tr_lut_addr, tr_bits, value_table_in_shared=True
-                    )
-                    g01, g23 = fp8x4_e4m3_to_half2x2(g_lo)
-                    gh01, gh23 = fp8x4_e4m3_to_half2x2(g_hi)
-                    u01, u23 = fp8x4_e4m3_to_half2x2(u_lo)
-                    uh01, uh23 = fp8x4_e4m3_to_half2x2(u_hi)
-                    pg_lo += _f16x2_dot_sum_f32acc(g01, x01)
-                    pg_lo += _f16x2_dot_sum_f32acc(g23, x89)
-                    pg_hi += _f16x2_dot_sum_f32acc(gh01, x01)
-                    pg_hi += _f16x2_dot_sum_f32acc(gh23, x89)
-                    pu_lo += _f16x2_dot_sum_f32acc(u01, x01)
-                    pu_lo += _f16x2_dot_sum_f32acc(u23, x89)
-                    pu_hi += _f16x2_dot_sum_f32acc(uh01, x01)
-                    pu_hi += _f16x2_dot_sum_f32acc(uh23, x89)
-                    tr_k16 += Int32(1)
-                # Close the K quarters of each output row within the quad.
-                pg_lo += Float32(cute.arch.shuffle_sync_bfly(pg_lo, offset=1))
-                pg_lo += Float32(cute.arch.shuffle_sync_bfly(pg_lo, offset=2))
-                pg_hi += Float32(cute.arch.shuffle_sync_bfly(pg_hi, offset=1))
-                pg_hi += Float32(cute.arch.shuffle_sync_bfly(pg_hi, offset=2))
-                pu_lo += Float32(cute.arch.shuffle_sync_bfly(pu_lo, offset=1))
-                pu_lo += Float32(cute.arch.shuffle_sync_bfly(pu_lo, offset=2))
-                pu_hi += Float32(cute.arch.shuffle_sync_bfly(pu_hi, offset=1))
-                pu_hi += Float32(cute.arch.shuffle_sync_bfly(pu_hi, offset=2))
-                tr_n0 = Int32(2) * (lane >> Int32(3)) + ((lane >> Int32(2)) & Int32(1))
-                tr_row_lo = tr_n16_local * Int32(16) + tr_n0
-                tr_row_hi = tr_row_lo + Int32(8)
-                tr_leader = (lane & Int32(3)) == Int32(0)
-                # Two-phase K-half merge through the staging tile, then the
-                # merged raw projections (alpha applied) land in
-                # trellis_red[[0:i), [i:2i)).
-                if tr_khalf == Int32(1) and tr_leader:
-                    trellis_red[tr_row_lo] = pg_lo
-                    trellis_red[tr_row_hi] = pg_hi
-                    trellis_red[Int32(cfg.i_chunk) + tr_row_lo] = pu_lo
-                    trellis_red[Int32(cfg.i_chunk) + tr_row_hi] = pu_hi
-                cute.arch.sync_threads()
-                if cutlass.const_expr(self.trellis_ksplit > 1):
-                    # K-split merge: this CTA holds only its K16 range's
-                    # partial sums, so keep them raw (alpha waits for the
-                    # full sum), reduce them into the task's global scratch
-                    # block, and let the last-arriving CTA read the merged
-                    # values back, restore the scratch to zero, and run the
-                    # boundary.
-                    if tr_khalf == Int32(0) and tr_leader:
-                        trellis_red[tr_row_lo] = trellis_red[tr_row_lo] + pg_lo
-                        trellis_red[tr_row_hi] = trellis_red[tr_row_hi] + pg_hi
-                        trellis_red[Int32(cfg.i_chunk) + tr_row_lo] = (
-                            trellis_red[Int32(cfg.i_chunk) + tr_row_lo] + pu_lo
-                        )
-                        trellis_red[Int32(cfg.i_chunk) + tr_row_hi] = (
-                            trellis_red[Int32(cfg.i_chunk) + tr_row_hi] + pu_hi
-                        )
-                    cute.arch.sync_threads()
-                    tr_task_scr = route_idx * Int32(cfg.fc1_chunks) + chunk_idx
-                    tr_scr_word = (
-                        m_val * Int32(cfg.inter_u32)
-                        + tr_task_scr * Int32(2 * cfg.i_chunk)
-                        + tidx
-                    )
-                    if tidx < Int32(2 * cfg.i_chunk):
-                        red_add_global_f32(
-                            get_ptr_as_int64(intermediate, tr_scr_word),
-                            Float32(trellis_red[tidx]),
-                        )
-                    threadfence()
-                    cute.arch.sync_threads()
-                    tr_cnt_word = (
-                        m_val
-                        * Int32(
-                            cfg.inter_u32
-                            + cfg.num_topk * cfg.fc1_chunks * 2 * cfg.i_chunk
-                        )
-                        + tr_task_scr
-                    )
-                    if tidx == Int32(0):
-                        arrived = atomic_add_global_i32(
-                            get_ptr_as_int64(intermediate, tr_cnt_word),
-                            Int32(1),
-                        )
-                        tr_flag = Float32(0.0)
-                        if arrived == Int32(self.trellis_ksplit - 1):
-                            tr_flag = Float32(1.0)
-                        reduce_scratch[0] = tr_flag
-                    cute.arch.sync_threads()
-                    tr_final = Int32(0)
-                    if Float32(reduce_scratch[0]) > Float32(0.5):
-                        tr_final = Int32(1)
-                    if tr_final > Int32(0):
-                        threadfence()
-                        if tidx < Int32(2 * cfg.i_chunk):
-                            tr_sum = ld_global_cg_f32(
-                                get_ptr_as_int64(intermediate, tr_scr_word)
-                            )
-                            trellis_red[tidx] = alpha_fc1 * tr_sum
-                            st_global_f32(
-                                get_ptr_as_int64(intermediate, tr_scr_word),
-                                Float32(0.0),
-                            )
-                        if tidx == Int32(0):
-                            st_global_i32(
-                                get_ptr_as_int64(intermediate, tr_cnt_word),
-                                Int32(0),
-                            )
-                    cute.arch.sync_threads()
+            eid_addr = t * Int32(cfg.num_topk) + k_idx
+            route_eid = Int64(topk_ids[eid_addr])
+            eid, route_active = self._resolve_route_expert(route_eid)
+            alpha_fc1 = Float32(0.0)
+            gs_fc1 = Float32(0.0)
+            gs_fc2 = Float32(0.0)
+            if route_active > Int32(0):
+                if cutlass.const_expr(
+                    self.w4a16_mode
+                    and (not self.is_gated)
+                    and cfg.k_dim == 2688
+                    and cfg.n == 1856
+                ):
+                    alpha_fc1 = Float32(1.0)
+                    gs_fc1 = Float32(1.0)
+                    gs_fc2 = Float32(1.0)
                 else:
-                    tr_final = Int32(1)
-                    if tr_khalf == Int32(0) and tr_leader:
-                        trellis_red[tr_row_lo] = alpha_fc1 * (
-                            trellis_red[tr_row_lo] + pg_lo
-                        )
-                        trellis_red[tr_row_hi] = alpha_fc1 * (
-                            trellis_red[tr_row_hi] + pg_hi
-                        )
-                        trellis_red[Int32(cfg.i_chunk) + tr_row_lo] = alpha_fc1 * (
-                            trellis_red[Int32(cfg.i_chunk) + tr_row_lo] + pu_lo
-                        )
-                        trellis_red[Int32(cfg.i_chunk) + tr_row_hi] = alpha_fc1 * (
-                            trellis_red[Int32(cfg.i_chunk) + tr_row_hi] + pu_hi
-                        )
+                    alpha_fc1 = w1_alphas[eid]
+                    gs_fc1 = input_gs[eid]
+                    gs_fc2 = down_input_scale[eid]
+                    if cutlass.const_expr(self.a8_mx_mode):
+                        # a8_mx activations are self-ranging: fold the calibrated
+                        # input global scale out of the combined nvfp4 alpha.
+                        alpha_fc1 = alpha_fc1 * gs_fc1
+
+                # ---- Input quantization ----
+                if cutlass.const_expr(
+                    cfg.k_segments != 2 or self.weight_layout_trellis256
+                ):
+                    need_quant = Int32(1)
+                    if cutlass.const_expr(self.share_input_across_experts):
+                        need_quant = Int32(1) if t != prev_t else Int32(0)
+                    if need_quant > Int32(0):
+                        in_blk = tidx
+                        while in_blk < Int32(cfg.k_dim // _BLOCK_SIZE):
+                            x_base = t * Int32(cfg.k_dim) + in_blk * Int32(_BLOCK_SIZE)
+                            pad_off = (in_blk // Int32(8)) * Int32(
+                                4 if self.fc1_two_ctas else 1
+                            )
+                            phys_base = in_blk * Int32(_BLOCK_SIZE // 2) + pad_off
+                            if cutlass.const_expr(self.w4a16_mode):
+                                for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                    v0 = Float32(a_input[x_base + Int32(i * 2)])
+                                    v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
+                                    smem_xh[phys_base + Int32(i)] = pack_f32x2_to_f16x2(
+                                        v0, v1
+                                    )
+                            if cutlass.const_expr(self.a8_mx_mode):
+                                # Per-32 UE8M0 + E4M3 quantize-dequant (w4a8 prefill numerics).
+                                blk_peak = Float32(0.0)
+                                pair_delta = (
+                                    Int32(1) - Int32(2) * (in_blk & Int32(1))
+                                ) * Int32(_BLOCK_SIZE)
+                                for i in cutlass.range_constexpr(_BLOCK_SIZE):
+                                    v = Float32(a_input[x_base + Int32(i)])
+                                    w = Float32(a_input[x_base + pair_delta + Int32(i)])
+                                    blk_peak = fmax_f32(blk_peak, fmax_f32(v, -v))
+                                    blk_peak = fmax_f32(blk_peak, fmax_f32(w, -w))
+                                scale32, inv32 = mx_scale_from_amax32(blk_peak)
+                                for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                    v0 = Float32(a_input[x_base + Int32(i * 2)])
+                                    v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
+                                    f0, f1 = quant_dequant_e4m3_2(
+                                        v0, v1, inv32, scale32
+                                    )
+                                    smem_xh[phys_base + Int32(i)] = pack_f32x2_to_f16x2(
+                                        f0, f1
+                                    )
+                            if cutlass.const_expr(
+                                (not self.w4a16_mode) and (not self.a8_mx_mode)
+                            ):
+                                blk_peak = Float32(0.0)
+                                for i in cutlass.range_constexpr(_BLOCK_SIZE):
+                                    v = Float32(a_input[x_base + Int32(i)])
+                                    abs_v = v
+                                    if v < Float32(0.0):
+                                        abs_v = -v
+                                    if abs_v > blk_peak:
+                                        blk_peak = abs_v
+                                q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc1)
+                                if q_scale > Float32(_FP8_E4M3_MAX):
+                                    q_scale = Float32(_FP8_E4M3_MAX)
+                                sf_val = self._scale_byte_to_f32(
+                                    cvt_f32_to_e4m3(q_scale)
+                                )
+                                eff_scale = Float32(0.0)
+                                if gs_fc1 != Float32(0.0):
+                                    eff_scale = sf_val / gs_fc1
+                                if eff_scale < Float32(1e-30):
+                                    eff_scale = Float32(1e-30)
+                                for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                    v0 = Float32(a_input[x_base + Int32(i * 2)])
+                                    v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
+                                    f0, f1 = quant_dequant_2(v0, v1, sf_val, eff_scale)
+                                    smem_xh[phys_base + Int32(i)] = pack_f32x2_to_f16x2(
+                                        f0, f1
+                                    )
+                            in_blk += Int32(_BLOCK_DIM)
+                        if cutlass.const_expr(self.share_input_across_experts):
+                            prev_t = t
                     cute.arch.sync_threads()
-                if tr_final > Int32(0) and warp_id == Int32(0):
-                    # H128 activation boundary (ordinary or intermediate Hadamard), then
-                    # per-32 a8 quantize-dequantize and the plain f16-pair
-                    # intermediate store for the trellis FC2 arm.
-                    tr_isz = Int32(cfg.n)
-                    tr_col = i_chunk_off + lane * Int32(4)
-                    if cutlass.const_expr(self.trellis_intermediate_hadamard):
-                        # Intermediate-Hadamard interleaved boundary over the six-segment
-                        # per-expert rotations: each 64-neuron block forms
-                        # the pre window [g[a:a+32], u[a:a+32], g[a+32:],
-                        # u[a+32:]], then H128 -> U_A -> H128 -> presign ->
-                        # pairwise gated activation; a warp re-gather closes
-                        # the interleave and U_B -> H128 -> down scale ->
-                        # H128 lands the chunk. Index formulas mirror the
-                        # dynamic-kernel intermediate-Hadamard epilogue.
-                        tr_rot6 = eid * (Int32(6) * tr_isz)
-                        tr_chunk = lane >> Int32(3)
-                        tr_chunk_lane = lane & Int32(7)
-                        tr_slot = tr_chunk & Int32(1)
-                        aa0 = Float32(0.0)
-                        aa1 = Float32(0.0)
-                        bb0 = Float32(0.0)
-                        bb1 = Float32(0.0)
-                        for _pb in cutlass.range_constexpr(2):
-                            tr_ci = (
-                                Int32(_pb * 64)
-                                + ((tr_chunk >> Int32(1)) << Int32(5))
-                                + tr_chunk_lane * Int32(4)
+
+                if cutlass.const_expr(self.weight_layout_trellis256):
+                    # Trellis FC1: sixteen warps cover eight N16 tiles by two K
+                    # halves. Each lane decodes eight values per (k16, n16)
+                    # window through the t256 ring and dots them against the
+                    # staged f16 activations; quad shuffles close each output
+                    # row, shared memory merges the two K halves, and warp 0
+                    # runs the H128 activation boundary before the plain
+                    # intermediate store.
+                    tr_bits = self.trellis_bits
+                    tr_tu = 8 * tr_bits
+                    tr_k16_cnt = cfg.k_dim // 16
+                    tr_n16_cnt = cfg.n // 16
+                    tr_span = (
+                        tr_k16_cnt + self.trellis_ksplit - 1
+                    ) // self.trellis_ksplit
+                    tr_k16_half = (tr_span + 1) // 2
+                    tr_eu = tr_k16_cnt * tr_n16_cnt * tr_tu
+                    tr_row_stride = tr_n16_cnt * tr_tu
+                    tr_n16_local = warp_id & Int32(7)
+                    tr_khalf = warp_id >> Int32(3)
+                    tr_n16g = (i_chunk_off >> Int32(4)) + tr_n16_local
+                    tr_r = lane & Int32(3)
+                    tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(lane, tr_bits)
+                    tr_lut_addr = trellis_lut_smem_addr
+                    tr_base_g = Int64(eid) * Int64(tr_eu) + Int64(tr_n16g) * Int64(
+                        tr_tu
+                    )
+                    tr_base_u = tr_base_g + Int64(cfg.weight_E) * Int64(tr_eu)
+                    pg_lo = Float32(0.0)
+                    pg_hi = Float32(0.0)
+                    pu_lo = Float32(0.0)
+                    pu_hi = Float32(0.0)
+                    tr_k16_hi = tr_split * Int32(tr_span) + Int32(tr_span)
+                    if tr_k16_hi > Int32(tr_k16_cnt):
+                        tr_k16_hi = Int32(tr_k16_cnt)
+                    tr_k16 = tr_split * Int32(tr_span) + tr_khalf * Int32(tr_k16_half)
+                    tr_k16_end = tr_k16 + Int32(tr_k16_half)
+                    if tr_k16_end > tr_k16_hi:
+                        tr_k16_end = tr_k16_hi
+                    while tr_k16 < tr_k16_end:
+                        # Issue both projections' ring words and the shared
+                        # activation pairs up front so the two decodes overlap.
+                        tr_xb = tr_k16 * Int32(8) + tr_k16 // Int32(8)
+                        tr_off_g = tr_base_g + Int64(tr_k16) * Int64(tr_row_stride)
+                        tr_off_u = tr_base_u + Int64(tr_k16) * Int64(tr_row_stride)
+                        ga = ld_global_nc_u32(
+                            w1_base_addr + ((tr_off_g + Int64(tr_ia)) << Int64(2))
+                        )
+                        gb = ld_global_nc_u32(
+                            w1_base_addr + ((tr_off_g + Int64(tr_ib)) << Int64(2))
+                        )
+                        ua = ld_global_nc_u32(
+                            w1_base_addr + ((tr_off_u + Int64(tr_ia)) << Int64(2))
+                        )
+                        ub = ld_global_nc_u32(
+                            w1_base_addr + ((tr_off_u + Int64(tr_ib)) << Int64(2))
+                        )
+                        x01 = Uint32(smem_xh[tr_xb + tr_r])
+                        x89 = Uint32(smem_xh[tr_xb + tr_r + Int32(4)])
+                        merged = (Int64(ga) << Int64(32)) | Int64(gb)
+                        win_a = Uint32(merged >> Int64(tr_s2))
+                        win_b = Uint32(merged >> Int64(tr_s2 + Int32(4 * tr_bits)))
+                        merged_u = (Int64(ua) << Int64(32)) | Int64(ub)
+                        win_ua = Uint32(merged_u >> Int64(tr_s2))
+                        win_ub = Uint32(merged_u >> Int64(tr_s2 + Int32(4 * tr_bits)))
+                        g_lo, g_hi = packed_decode_lut_e4m3_to_e4m3x8(
+                            win_a,
+                            win_b,
+                            tr_lut_addr,
+                            tr_bits,
+                            value_table_in_shared=True,
+                        )
+                        u_lo, u_hi = packed_decode_lut_e4m3_to_e4m3x8(
+                            win_ua,
+                            win_ub,
+                            tr_lut_addr,
+                            tr_bits,
+                            value_table_in_shared=True,
+                        )
+                        g01, g23 = fp8x4_e4m3_to_half2x2(g_lo)
+                        gh01, gh23 = fp8x4_e4m3_to_half2x2(g_hi)
+                        u01, u23 = fp8x4_e4m3_to_half2x2(u_lo)
+                        uh01, uh23 = fp8x4_e4m3_to_half2x2(u_hi)
+                        pg_lo += _f16x2_dot_sum_f32acc(g01, x01)
+                        pg_lo += _f16x2_dot_sum_f32acc(g23, x89)
+                        pg_hi += _f16x2_dot_sum_f32acc(gh01, x01)
+                        pg_hi += _f16x2_dot_sum_f32acc(gh23, x89)
+                        pu_lo += _f16x2_dot_sum_f32acc(u01, x01)
+                        pu_lo += _f16x2_dot_sum_f32acc(u23, x89)
+                        pu_hi += _f16x2_dot_sum_f32acc(uh01, x01)
+                        pu_hi += _f16x2_dot_sum_f32acc(uh23, x89)
+                        tr_k16 += Int32(1)
+                    # Close the K quarters of each output row within the quad.
+                    pg_lo += Float32(cute.arch.shuffle_sync_bfly(pg_lo, offset=1))
+                    pg_lo += Float32(cute.arch.shuffle_sync_bfly(pg_lo, offset=2))
+                    pg_hi += Float32(cute.arch.shuffle_sync_bfly(pg_hi, offset=1))
+                    pg_hi += Float32(cute.arch.shuffle_sync_bfly(pg_hi, offset=2))
+                    pu_lo += Float32(cute.arch.shuffle_sync_bfly(pu_lo, offset=1))
+                    pu_lo += Float32(cute.arch.shuffle_sync_bfly(pu_lo, offset=2))
+                    pu_hi += Float32(cute.arch.shuffle_sync_bfly(pu_hi, offset=1))
+                    pu_hi += Float32(cute.arch.shuffle_sync_bfly(pu_hi, offset=2))
+                    tr_n0 = Int32(2) * (lane >> Int32(3)) + (
+                        (lane >> Int32(2)) & Int32(1)
+                    )
+                    tr_row_lo = tr_n16_local * Int32(16) + tr_n0
+                    tr_row_hi = tr_row_lo + Int32(8)
+                    tr_leader = (lane & Int32(3)) == Int32(0)
+                    # Two-phase K-half merge through the staging tile, then the
+                    # merged raw projections (alpha applied) land in
+                    # trellis_red[[0:i), [i:2i)).
+                    if tr_khalf == Int32(1) and tr_leader:
+                        trellis_red[tr_row_lo] = pg_lo
+                        trellis_red[tr_row_hi] = pg_hi
+                        trellis_red[Int32(cfg.i_chunk) + tr_row_lo] = pu_lo
+                        trellis_red[Int32(cfg.i_chunk) + tr_row_hi] = pu_hi
+                    cute.arch.sync_threads()
+                    if cutlass.const_expr(self.trellis_ksplit > 1):
+                        # K-split merge: this CTA holds only its K16 range's
+                        # partial sums, so keep them raw (alpha waits for the
+                        # full sum), reduce them into the task's global scratch
+                        # block, and let the last-arriving CTA read the merged
+                        # values back, restore the scratch to zero, and run the
+                        # boundary.
+                        if tr_khalf == Int32(0) and tr_leader:
+                            trellis_red[tr_row_lo] = trellis_red[tr_row_lo] + pg_lo
+                            trellis_red[tr_row_hi] = trellis_red[tr_row_hi] + pg_hi
+                            trellis_red[Int32(cfg.i_chunk) + tr_row_lo] = (
+                                trellis_red[Int32(cfg.i_chunk) + tr_row_lo] + pu_lo
                             )
-                            tr_src = tr_slot * Int32(cfg.i_chunk) + tr_ci
-                            p0 = Float32(trellis_red[tr_src])
-                            p1 = Float32(trellis_red[tr_src + Int32(1)])
-                            p2 = Float32(trellis_red[tr_src + Int32(2)])
-                            p3 = Float32(trellis_red[tr_src + Int32(3)])
-                            h0, h1, h2, h3 = _w4a8_had128_quad(p0, p1, p2, p3, lane)
-                            tr_scale = tr_rot6 + tr_slot * tr_isz + i_chunk_off + tr_ci
-                            h0 = h0 * Float32(trellis_rotations[tr_scale])
-                            h1 = h1 * Float32(trellis_rotations[tr_scale + Int32(1)])
-                            h2 = h2 * Float32(trellis_rotations[tr_scale + Int32(2)])
-                            h3 = h3 * Float32(trellis_rotations[tr_scale + Int32(3)])
-                            h0, h1, h2, h3 = _w4a8_had128_quad(h0, h1, h2, h3, lane)
-                            tr_sign = (
-                                tr_rot6
-                                + Int32(3) * tr_isz
-                                + i_chunk_off
-                                + i_chunk_off
-                                + Int32(_pb * 128)
-                                + lane * Int32(4)
+                            trellis_red[Int32(cfg.i_chunk) + tr_row_hi] = (
+                                trellis_red[Int32(cfg.i_chunk) + tr_row_hi] + pu_hi
                             )
-                            h0 = h0 * Float32(trellis_rotations[tr_sign])
-                            h1 = h1 * Float32(trellis_rotations[tr_sign + Int32(1)])
-                            h2 = h2 * Float32(trellis_rotations[tr_sign + Int32(2)])
-                            h3 = h3 * Float32(trellis_rotations[tr_sign + Int32(3)])
-                            s0 = self._trellis_gated_value(h0, h1)
-                            s1 = self._trellis_gated_value(h2, h3)
-                            if cutlass.const_expr(_pb == 0):
-                                aa0 = s0
-                                aa1 = s1
-                            else:
-                                bb0 = s0
-                                bb1 = s1
-                        # Re-gather: lane owns h positions lane*4..+3 of the
-                        # chunk; window 0 pairs live two-per-lane on lanes
-                        # 0..31 (aa), window 1 on the same lanes (bb).
-                        src0 = (lane & Int32(15)) << Int32(1)
-                        src1 = src0 + Int32(1)
-                        av0 = Float32(cute.arch.shuffle_sync(aa0, src0))
-                        av1 = Float32(cute.arch.shuffle_sync(aa1, src0))
-                        av2 = Float32(cute.arch.shuffle_sync(aa0, src1))
-                        av3 = Float32(cute.arch.shuffle_sync(aa1, src1))
-                        bv0 = Float32(cute.arch.shuffle_sync(bb0, src0))
-                        bv1 = Float32(cute.arch.shuffle_sync(bb1, src0))
-                        bv2 = Float32(cute.arch.shuffle_sync(bb0, src1))
-                        bv3 = Float32(cute.arch.shuffle_sync(bb1, src1))
-                        v0 = av0
-                        v1 = av1
-                        v2 = av2
-                        v3 = av3
-                        if lane >= Int32(16):
-                            v0 = bv0
-                            v1 = bv1
-                            v2 = bv2
-                            v3 = bv3
-                        tr_ub = tr_rot6 + Int32(5) * tr_isz + tr_col
-                        v0 = v0 * Float32(trellis_rotations[tr_ub])
-                        v1 = v1 * Float32(trellis_rotations[tr_ub + Int32(1)])
-                        v2 = v2 * Float32(trellis_rotations[tr_ub + Int32(2)])
-                        v3 = v3 * Float32(trellis_rotations[tr_ub + Int32(3)])
-                        v0, v1, v2, v3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
-                        tr_dn = tr_rot6 + Int32(2) * tr_isz + tr_col
-                        v0 = v0 * Float32(trellis_rotations[tr_dn])
-                        v1 = v1 * Float32(trellis_rotations[tr_dn + Int32(1)])
-                        v2 = v2 * Float32(trellis_rotations[tr_dn + Int32(2)])
-                        v3 = v3 * Float32(trellis_rotations[tr_dn + Int32(3)])
-                        o0, o1, o2, o3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+                        cute.arch.sync_threads()
+                        tr_task_scr = route_idx * Int32(cfg.fc1_chunks) + chunk_idx
+                        tr_scr_word = (
+                            m_val * Int32(cfg.inter_u32)
+                            + tr_task_scr * Int32(2 * cfg.i_chunk)
+                            + tidx
+                        )
+                        if tidx < Int32(2 * cfg.i_chunk):
+                            red_add_global_f32(
+                                get_ptr_as_int64(intermediate, tr_scr_word),
+                                Float32(trellis_red[tidx]),
+                            )
+                        threadfence()
+                        cute.arch.sync_threads()
+                        tr_cnt_word = (
+                            m_val
+                            * Int32(
+                                cfg.inter_u32
+                                + cfg.num_topk * cfg.fc1_chunks * 2 * cfg.i_chunk
+                            )
+                            + tr_task_scr
+                        )
+                        if tidx == Int32(0):
+                            arrived = atomic_add_global_i32(
+                                get_ptr_as_int64(intermediate, tr_cnt_word),
+                                Int32(1),
+                            )
+                            tr_flag = Float32(0.0)
+                            if arrived == Int32(self.trellis_ksplit - 1):
+                                tr_flag = Float32(1.0)
+                            reduce_scratch[0] = tr_flag
+                        cute.arch.sync_threads()
+                        tr_final = Int32(0)
+                        if Float32(reduce_scratch[0]) > Float32(0.5):
+                            tr_final = Int32(1)
+                        if tr_final > Int32(0):
+                            threadfence()
+                            if tidx < Int32(2 * cfg.i_chunk):
+                                tr_sum = ld_global_cg_f32(
+                                    get_ptr_as_int64(intermediate, tr_scr_word)
+                                )
+                                trellis_red[tidx] = alpha_fc1 * tr_sum
+                                st_global_f32(
+                                    get_ptr_as_int64(intermediate, tr_scr_word),
+                                    Float32(0.0),
+                                )
+                            if tidx == Int32(0):
+                                st_global_i32(
+                                    get_ptr_as_int64(intermediate, tr_cnt_word),
+                                    Int32(0),
+                                )
+                        cute.arch.sync_threads()
                     else:
-                        tr_rot = eid * (Int32(3) * tr_isz) + tr_col
-                        bg0 = Float32(trellis_red[lane * Int32(4)])
-                        bg1 = Float32(trellis_red[lane * Int32(4) + Int32(1)])
-                        bg2 = Float32(trellis_red[lane * Int32(4) + Int32(2)])
-                        bg3 = Float32(trellis_red[lane * Int32(4) + Int32(3)])
-                        bu0 = Float32(trellis_red[Int32(cfg.i_chunk) + lane * Int32(4)])
-                        bu1 = Float32(
-                            trellis_red[Int32(cfg.i_chunk) + lane * Int32(4) + Int32(1)]
-                        )
-                        bu2 = Float32(
-                            trellis_red[Int32(cfg.i_chunk) + lane * Int32(4) + Int32(2)]
-                        )
-                        bu3 = Float32(
-                            trellis_red[Int32(cfg.i_chunk) + lane * Int32(4) + Int32(3)]
-                        )
-                        hg0, hg1, hg2, hg3 = _w4a8_had128_quad(bg0, bg1, bg2, bg3, lane)
-                        hu0, hu1, hu2, hu3 = _w4a8_had128_quad(bu0, bu1, bu2, bu3, lane)
-                        rg0 = Float32(trellis_rotations[tr_rot])
-                        rg1 = Float32(trellis_rotations[tr_rot + Int32(1)])
-                        rg2 = Float32(trellis_rotations[tr_rot + Int32(2)])
-                        rg3 = Float32(trellis_rotations[tr_rot + Int32(3)])
-                        ru0 = Float32(trellis_rotations[tr_rot + tr_isz])
-                        ru1 = Float32(trellis_rotations[tr_rot + tr_isz + Int32(1)])
-                        ru2 = Float32(trellis_rotations[tr_rot + tr_isz + Int32(2)])
-                        ru3 = Float32(trellis_rotations[tr_rot + tr_isz + Int32(3)])
-                        sd0 = Float32(trellis_rotations[tr_rot + Int32(2) * tr_isz])
-                        sd1 = Float32(
-                            trellis_rotations[tr_rot + Int32(2) * tr_isz + Int32(1)]
-                        )
-                        sd2 = Float32(
-                            trellis_rotations[tr_rot + Int32(2) * tr_isz + Int32(2)]
-                        )
-                        sd3 = Float32(
-                            trellis_rotations[tr_rot + Int32(2) * tr_isz + Int32(3)]
-                        )
-                        a0 = self._trellis_gated_value(hg0 * rg0, hu0 * ru0) * sd0
-                        a1 = self._trellis_gated_value(hg1 * rg1, hu1 * ru1) * sd1
-                        a2 = self._trellis_gated_value(hg2 * rg2, hu2 * ru2) * sd2
-                        a3 = self._trellis_gated_value(hg3 * rg3, hu3 * ru3) * sd3
-                        o0, o1, o2, o3 = _w4a8_had128_quad(a0, a1, a2, a3, lane)
-                    # Per-32 UE8M0 amax across the octet owning each block.
-                    blk_peak = fmax_f32(
-                        fmax_f32(fmax_f32(o0, -o0), fmax_f32(o1, -o1)),
-                        fmax_f32(fmax_f32(o2, -o2), fmax_f32(o3, -o3)),
-                    )
-                    for _st in cutlass.range_constexpr(3):
-                        peer = Float32(
-                            cute.arch.shuffle_sync_bfly(blk_peak, offset=1 << _st)
-                        )
-                        blk_peak = fmax_f32(blk_peak, peer)
-                    scale32, inv32 = mx_scale_from_amax32(blk_peak)
-                    f0, f1 = quant_dequant_e4m3_2(o0, o1, inv32, scale32)
-                    f2, f3 = quant_dequant_e4m3_2(o2, o3, inv32, scale32)
-                    tr_word = (
-                        t * Int32(cfg.inter_u32)
-                        + k_idx * Int32(cfg.n // 2)
-                        + (i_chunk_off >> Int32(1))
-                        + lane * Int32(2)
-                    )
-                    intermediate[tr_word] = pack_f32x2_to_f16x2(f0, f1)
-                    intermediate[tr_word + Int32(1)] = pack_f32x2_to_f16x2(f2, f3)
-                cute.arch.sync_threads()
-            if cutlass.const_expr(not self.weight_layout_trellis256):
-                # ---- FC1 weight load + dot product ----
-                ebase_w = Int64(eid) * Int64(cfg.two_n) * Int64(cfg.k_half)
-                ebase_sf = Int64(eid) * Int64(cfg.w1_sf_rows * cfg.w1_sf_cols)
-                e8m0_w1_n_cols = _align_up(cfg.two_n, 64)
-                ebase_sf_packed = Int64(eid) * Int64((cfg.k_dim // 32) * e8m0_w1_n_cols)
-                ebase_sf_packed_e4m3 = Int64(eid) * Int64(
-                    (cfg.k_dim // 16) * _align_up(cfg.two_n, 64)
-                )
-                thread_byte_off = Int64(lane) * Int64(cfg.k_half // 32)
-                xh_buf_base = Int32(0)
-                if cutlass.const_expr(cfg.k_segments == 2):
-                    xh_buf_base = buf_idx * Int32(cfg.smem_xh_size)
-                lane_seg_base = lane * Int32(cfg.k_segments)
-                lane_pad_base = lane_seg_base // Int32(8)
-                xh_base_t = (
-                    xh_buf_base
-                    + lane_seg_base * Int32(_BLOCK_SIZE // 2)
-                    + lane_pad_base
-                )
-
-                # The FC1 activation lives in smem with a lane-segmented, padded
-                # layout that depends only on the lane (and input token), not on the
-                # FC1 output row. The k_segments==8 gated path computes
-                # rows_per_warp_fc1 (=4) output rows per warp, and each row's eight
-                # paired fp4_dot8 calls re-read the SAME 64 activation words from
-                # smem. Hoist those reads ONCE per warp-task into registers so the
-                # per-row dots consume them from register, removing 3x of the smem
-                # activation traffic on the issue-bound decode loop. Scoped to the
-                # k_segments==8 aligned gated path (the TP=2 DeepSeek-V4-Flash shape);
-                # every other FC1 variant keeps reading from smem unchanged.
-                hoist_xh = cutlass.const_expr(
-                    cfg.k_segments_aligned and cfg.k_segments == 8 and self.is_gated
-                )
-                if cutlass.const_expr(hoist_xh):
-                    xa0 = Uint32(smem_xh[xh_base_t + Int32(0)])
-                    xa1 = Uint32(smem_xh[xh_base_t + Int32(1)])
-                    xa2 = Uint32(smem_xh[xh_base_t + Int32(2)])
-                    xa3 = Uint32(smem_xh[xh_base_t + Int32(3)])
-                    xa4 = Uint32(smem_xh[xh_base_t + Int32(4)])
-                    xa5 = Uint32(smem_xh[xh_base_t + Int32(5)])
-                    xa6 = Uint32(smem_xh[xh_base_t + Int32(6)])
-                    xa7 = Uint32(smem_xh[xh_base_t + Int32(7)])
-                    xa8 = Uint32(smem_xh[xh_base_t + Int32(8)])
-                    xa9 = Uint32(smem_xh[xh_base_t + Int32(9)])
-                    xa10 = Uint32(smem_xh[xh_base_t + Int32(10)])
-                    xa11 = Uint32(smem_xh[xh_base_t + Int32(11)])
-                    xa12 = Uint32(smem_xh[xh_base_t + Int32(12)])
-                    xa13 = Uint32(smem_xh[xh_base_t + Int32(13)])
-                    xa14 = Uint32(smem_xh[xh_base_t + Int32(14)])
-                    xa15 = Uint32(smem_xh[xh_base_t + Int32(15)])
-                    xa16 = Uint32(smem_xh[xh_base_t + Int32(16)])
-                    xa17 = Uint32(smem_xh[xh_base_t + Int32(17)])
-                    xa18 = Uint32(smem_xh[xh_base_t + Int32(18)])
-                    xa19 = Uint32(smem_xh[xh_base_t + Int32(19)])
-                    xa20 = Uint32(smem_xh[xh_base_t + Int32(20)])
-                    xa21 = Uint32(smem_xh[xh_base_t + Int32(21)])
-                    xa22 = Uint32(smem_xh[xh_base_t + Int32(22)])
-                    xa23 = Uint32(smem_xh[xh_base_t + Int32(23)])
-                    xa24 = Uint32(smem_xh[xh_base_t + Int32(24)])
-                    xa25 = Uint32(smem_xh[xh_base_t + Int32(25)])
-                    xa26 = Uint32(smem_xh[xh_base_t + Int32(26)])
-                    xa27 = Uint32(smem_xh[xh_base_t + Int32(27)])
-                    xa28 = Uint32(smem_xh[xh_base_t + Int32(28)])
-                    xa29 = Uint32(smem_xh[xh_base_t + Int32(29)])
-                    xa30 = Uint32(smem_xh[xh_base_t + Int32(30)])
-                    xa31 = Uint32(smem_xh[xh_base_t + Int32(31)])
-                    xa32 = Uint32(smem_xh[xh_base_t + Int32(32)])
-                    xa33 = Uint32(smem_xh[xh_base_t + Int32(33)])
-                    xa34 = Uint32(smem_xh[xh_base_t + Int32(34)])
-                    xa35 = Uint32(smem_xh[xh_base_t + Int32(35)])
-                    xa36 = Uint32(smem_xh[xh_base_t + Int32(36)])
-                    xa37 = Uint32(smem_xh[xh_base_t + Int32(37)])
-                    xa38 = Uint32(smem_xh[xh_base_t + Int32(38)])
-                    xa39 = Uint32(smem_xh[xh_base_t + Int32(39)])
-                    xa40 = Uint32(smem_xh[xh_base_t + Int32(40)])
-                    xa41 = Uint32(smem_xh[xh_base_t + Int32(41)])
-                    xa42 = Uint32(smem_xh[xh_base_t + Int32(42)])
-                    xa43 = Uint32(smem_xh[xh_base_t + Int32(43)])
-                    xa44 = Uint32(smem_xh[xh_base_t + Int32(44)])
-                    xa45 = Uint32(smem_xh[xh_base_t + Int32(45)])
-                    xa46 = Uint32(smem_xh[xh_base_t + Int32(46)])
-                    xa47 = Uint32(smem_xh[xh_base_t + Int32(47)])
-                    xa48 = Uint32(smem_xh[xh_base_t + Int32(48)])
-                    xa49 = Uint32(smem_xh[xh_base_t + Int32(49)])
-                    xa50 = Uint32(smem_xh[xh_base_t + Int32(50)])
-                    xa51 = Uint32(smem_xh[xh_base_t + Int32(51)])
-                    xa52 = Uint32(smem_xh[xh_base_t + Int32(52)])
-                    xa53 = Uint32(smem_xh[xh_base_t + Int32(53)])
-                    xa54 = Uint32(smem_xh[xh_base_t + Int32(54)])
-                    xa55 = Uint32(smem_xh[xh_base_t + Int32(55)])
-                    xa56 = Uint32(smem_xh[xh_base_t + Int32(56)])
-                    xa57 = Uint32(smem_xh[xh_base_t + Int32(57)])
-                    xa58 = Uint32(smem_xh[xh_base_t + Int32(58)])
-                    xa59 = Uint32(smem_xh[xh_base_t + Int32(59)])
-                    xa60 = Uint32(smem_xh[xh_base_t + Int32(60)])
-                    xa61 = Uint32(smem_xh[xh_base_t + Int32(61)])
-                    xa62 = Uint32(smem_xh[xh_base_t + Int32(62)])
-                    xa63 = Uint32(smem_xh[xh_base_t + Int32(63)])
-
-                for r_iter in cutlass.range_constexpr(cfg.rows_per_warp_fc1):
-                    i_local = warp_id * Int32(cfg.rows_per_warp_fc1) + Int32(r_iter)
-                    i = i_chunk_off + i_local
-
-                    if cutlass.const_expr(self.is_gated):
-                        # Physical FC1-half rows for output channel i. "w13" (up_gate)
-                        # keeps up in the first half; "w31" (gate_up) swaps them.
-                        if cutlass.const_expr(self.w13_gate_first):
-                            row_u = Int32(cfg.n) + i
-                            row_g = i
+                        tr_final = Int32(1)
+                        if tr_khalf == Int32(0) and tr_leader:
+                            trellis_red[tr_row_lo] = alpha_fc1 * (
+                                trellis_red[tr_row_lo] + pg_lo
+                            )
+                            trellis_red[tr_row_hi] = alpha_fc1 * (
+                                trellis_red[tr_row_hi] + pg_hi
+                            )
+                            trellis_red[Int32(cfg.i_chunk) + tr_row_lo] = alpha_fc1 * (
+                                trellis_red[Int32(cfg.i_chunk) + tr_row_lo] + pu_lo
+                            )
+                            trellis_red[Int32(cfg.i_chunk) + tr_row_hi] = alpha_fc1 * (
+                                trellis_red[Int32(cfg.i_chunk) + tr_row_hi] + pu_hi
+                            )
+                        cute.arch.sync_threads()
+                    if tr_final > Int32(0) and warp_id == Int32(0):
+                        # H128 activation boundary (ordinary or intermediate Hadamard), then
+                        # per-32 a8 quantize-dequantize and the plain f16-pair
+                        # intermediate store for the trellis FC2 arm.
+                        tr_isz = Int32(cfg.n)
+                        tr_col = i_chunk_off + lane * Int32(4)
+                        if cutlass.const_expr(self.trellis_intermediate_hadamard):
+                            # Intermediate-Hadamard interleaved boundary over the six-segment
+                            # per-expert rotations: each 64-neuron block forms
+                            # the pre window [g[a:a+32], u[a:a+32], g[a+32:],
+                            # u[a+32:]], then H128 -> U_A -> H128 -> presign ->
+                            # pairwise gated activation; a warp re-gather closes
+                            # the interleave and U_B -> H128 -> down scale ->
+                            # H128 lands the chunk. Index formulas mirror the
+                            # dynamic-kernel intermediate-Hadamard epilogue.
+                            tr_rot6 = eid * (Int32(6) * tr_isz)
+                            tr_chunk = lane >> Int32(3)
+                            tr_chunk_lane = lane & Int32(7)
+                            tr_slot = tr_chunk & Int32(1)
+                            aa0 = Float32(0.0)
+                            aa1 = Float32(0.0)
+                            bb0 = Float32(0.0)
+                            bb1 = Float32(0.0)
+                            for _pb in cutlass.range_constexpr(2):
+                                tr_ci = (
+                                    Int32(_pb * 64)
+                                    + ((tr_chunk >> Int32(1)) << Int32(5))
+                                    + tr_chunk_lane * Int32(4)
+                                )
+                                tr_src = tr_slot * Int32(cfg.i_chunk) + tr_ci
+                                p0 = Float32(trellis_red[tr_src])
+                                p1 = Float32(trellis_red[tr_src + Int32(1)])
+                                p2 = Float32(trellis_red[tr_src + Int32(2)])
+                                p3 = Float32(trellis_red[tr_src + Int32(3)])
+                                h0, h1, h2, h3 = _w4a8_had128_quad(p0, p1, p2, p3, lane)
+                                tr_scale = (
+                                    tr_rot6 + tr_slot * tr_isz + i_chunk_off + tr_ci
+                                )
+                                h0 = h0 * Float32(trellis_rotations[tr_scale])
+                                h1 = h1 * Float32(
+                                    trellis_rotations[tr_scale + Int32(1)]
+                                )
+                                h2 = h2 * Float32(
+                                    trellis_rotations[tr_scale + Int32(2)]
+                                )
+                                h3 = h3 * Float32(
+                                    trellis_rotations[tr_scale + Int32(3)]
+                                )
+                                h0, h1, h2, h3 = _w4a8_had128_quad(h0, h1, h2, h3, lane)
+                                tr_sign = (
+                                    tr_rot6
+                                    + Int32(3) * tr_isz
+                                    + i_chunk_off
+                                    + i_chunk_off
+                                    + Int32(_pb * 128)
+                                    + lane * Int32(4)
+                                )
+                                h0 = h0 * Float32(trellis_rotations[tr_sign])
+                                h1 = h1 * Float32(trellis_rotations[tr_sign + Int32(1)])
+                                h2 = h2 * Float32(trellis_rotations[tr_sign + Int32(2)])
+                                h3 = h3 * Float32(trellis_rotations[tr_sign + Int32(3)])
+                                s0 = self._trellis_gated_value(h0, h1)
+                                s1 = self._trellis_gated_value(h2, h3)
+                                if cutlass.const_expr(_pb == 0):
+                                    aa0 = s0
+                                    aa1 = s1
+                                else:
+                                    bb0 = s0
+                                    bb1 = s1
+                            # Re-gather: lane owns h positions lane*4..+3 of the
+                            # chunk; window 0 pairs live two-per-lane on lanes
+                            # 0..31 (aa), window 1 on the same lanes (bb).
+                            src0 = (lane & Int32(15)) << Int32(1)
+                            src1 = src0 + Int32(1)
+                            av0 = Float32(cute.arch.shuffle_sync(aa0, src0))
+                            av1 = Float32(cute.arch.shuffle_sync(aa1, src0))
+                            av2 = Float32(cute.arch.shuffle_sync(aa0, src1))
+                            av3 = Float32(cute.arch.shuffle_sync(aa1, src1))
+                            bv0 = Float32(cute.arch.shuffle_sync(bb0, src0))
+                            bv1 = Float32(cute.arch.shuffle_sync(bb1, src0))
+                            bv2 = Float32(cute.arch.shuffle_sync(bb0, src1))
+                            bv3 = Float32(cute.arch.shuffle_sync(bb1, src1))
+                            v0 = av0
+                            v1 = av1
+                            v2 = av2
+                            v3 = av3
+                            if lane >= Int32(16):
+                                v0 = bv0
+                                v1 = bv1
+                                v2 = bv2
+                                v3 = bv3
+                            tr_ub = tr_rot6 + Int32(5) * tr_isz + tr_col
+                            v0 = v0 * Float32(trellis_rotations[tr_ub])
+                            v1 = v1 * Float32(trellis_rotations[tr_ub + Int32(1)])
+                            v2 = v2 * Float32(trellis_rotations[tr_ub + Int32(2)])
+                            v3 = v3 * Float32(trellis_rotations[tr_ub + Int32(3)])
+                            v0, v1, v2, v3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+                            tr_dn = tr_rot6 + Int32(2) * tr_isz + tr_col
+                            v0 = v0 * Float32(trellis_rotations[tr_dn])
+                            v1 = v1 * Float32(trellis_rotations[tr_dn + Int32(1)])
+                            v2 = v2 * Float32(trellis_rotations[tr_dn + Int32(2)])
+                            v3 = v3 * Float32(trellis_rotations[tr_dn + Int32(3)])
+                            o0, o1, o2, o3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
                         else:
-                            row_u = i
-                            row_g = Int32(cfg.n) + i
-                        up_byte_addr = (
+                            tr_rot = eid * (Int32(3) * tr_isz) + tr_col
+                            bg0 = Float32(trellis_red[lane * Int32(4)])
+                            bg1 = Float32(trellis_red[lane * Int32(4) + Int32(1)])
+                            bg2 = Float32(trellis_red[lane * Int32(4) + Int32(2)])
+                            bg3 = Float32(trellis_red[lane * Int32(4) + Int32(3)])
+                            bu0 = Float32(
+                                trellis_red[Int32(cfg.i_chunk) + lane * Int32(4)]
+                            )
+                            bu1 = Float32(
+                                trellis_red[
+                                    Int32(cfg.i_chunk) + lane * Int32(4) + Int32(1)
+                                ]
+                            )
+                            bu2 = Float32(
+                                trellis_red[
+                                    Int32(cfg.i_chunk) + lane * Int32(4) + Int32(2)
+                                ]
+                            )
+                            bu3 = Float32(
+                                trellis_red[
+                                    Int32(cfg.i_chunk) + lane * Int32(4) + Int32(3)
+                                ]
+                            )
+                            hg0, hg1, hg2, hg3 = _w4a8_had128_quad(
+                                bg0, bg1, bg2, bg3, lane
+                            )
+                            hu0, hu1, hu2, hu3 = _w4a8_had128_quad(
+                                bu0, bu1, bu2, bu3, lane
+                            )
+                            rg0 = Float32(trellis_rotations[tr_rot])
+                            rg1 = Float32(trellis_rotations[tr_rot + Int32(1)])
+                            rg2 = Float32(trellis_rotations[tr_rot + Int32(2)])
+                            rg3 = Float32(trellis_rotations[tr_rot + Int32(3)])
+                            ru0 = Float32(trellis_rotations[tr_rot + tr_isz])
+                            ru1 = Float32(trellis_rotations[tr_rot + tr_isz + Int32(1)])
+                            ru2 = Float32(trellis_rotations[tr_rot + tr_isz + Int32(2)])
+                            ru3 = Float32(trellis_rotations[tr_rot + tr_isz + Int32(3)])
+                            sd0 = Float32(trellis_rotations[tr_rot + Int32(2) * tr_isz])
+                            sd1 = Float32(
+                                trellis_rotations[tr_rot + Int32(2) * tr_isz + Int32(1)]
+                            )
+                            sd2 = Float32(
+                                trellis_rotations[tr_rot + Int32(2) * tr_isz + Int32(2)]
+                            )
+                            sd3 = Float32(
+                                trellis_rotations[tr_rot + Int32(2) * tr_isz + Int32(3)]
+                            )
+                            a0 = self._trellis_gated_value(hg0 * rg0, hu0 * ru0) * sd0
+                            a1 = self._trellis_gated_value(hg1 * rg1, hu1 * ru1) * sd1
+                            a2 = self._trellis_gated_value(hg2 * rg2, hu2 * ru2) * sd2
+                            a3 = self._trellis_gated_value(hg3 * rg3, hu3 * ru3) * sd3
+                            o0, o1, o2, o3 = _w4a8_had128_quad(a0, a1, a2, a3, lane)
+                        # Per-32 UE8M0 amax across the octet owning each block.
+                        blk_peak = fmax_f32(
+                            fmax_f32(fmax_f32(o0, -o0), fmax_f32(o1, -o1)),
+                            fmax_f32(fmax_f32(o2, -o2), fmax_f32(o3, -o3)),
+                        )
+                        for _st in cutlass.range_constexpr(3):
+                            peer = Float32(
+                                cute.arch.shuffle_sync_bfly(blk_peak, offset=1 << _st)
+                            )
+                            blk_peak = fmax_f32(blk_peak, peer)
+                        scale32, inv32 = mx_scale_from_amax32(blk_peak)
+                        f0, f1 = quant_dequant_e4m3_2(o0, o1, inv32, scale32)
+                        f2, f3 = quant_dequant_e4m3_2(o2, o3, inv32, scale32)
+                        tr_word = (
+                            t * Int32(cfg.inter_u32)
+                            + k_idx * Int32(cfg.n // 2)
+                            + (i_chunk_off >> Int32(1))
+                            + lane * Int32(2)
+                        )
+                        intermediate[tr_word] = pack_f32x2_to_f16x2(f0, f1)
+                        intermediate[tr_word + Int32(1)] = pack_f32x2_to_f16x2(f2, f3)
+                    cute.arch.sync_threads()
+                if cutlass.const_expr(not self.weight_layout_trellis256):
+                    # ---- FC1 weight load + dot product ----
+                    ebase_w = Int64(eid) * Int64(cfg.two_n) * Int64(cfg.k_half)
+                    ebase_sf = Int64(eid) * Int64(cfg.w1_sf_rows * cfg.w1_sf_cols)
+                    e8m0_w1_n_cols = _align_up(cfg.two_n, 64)
+                    ebase_sf_packed = Int64(eid) * Int64(
+                        (cfg.k_dim // 32) * e8m0_w1_n_cols
+                    )
+                    ebase_sf_packed_e4m3 = Int64(eid) * Int64(
+                        (cfg.k_dim // 16) * _align_up(cfg.two_n, 64)
+                    )
+                    thread_byte_off = Int64(lane) * Int64(cfg.k_half // 32)
+                    xh_buf_base = Int32(0)
+                    if cutlass.const_expr(cfg.k_segments == 2):
+                        xh_buf_base = buf_idx * Int32(cfg.smem_xh_size)
+                    lane_seg_base = lane * Int32(cfg.k_segments)
+                    lane_pad_base = lane_seg_base // Int32(8)
+                    xh_base_t = (
+                        xh_buf_base
+                        + lane_seg_base * Int32(_BLOCK_SIZE // 2)
+                        + lane_pad_base
+                    )
+
+                    # The FC1 activation lives in smem with a lane-segmented, padded
+                    # layout that depends only on the lane (and input token), not on the
+                    # FC1 output row. The k_segments==8 gated path computes
+                    # rows_per_warp_fc1 (=4) output rows per warp, and each row's eight
+                    # paired fp4_dot8 calls re-read the SAME 64 activation words from
+                    # smem. Hoist those reads ONCE per warp-task into registers so the
+                    # per-row dots consume them from register, removing 3x of the smem
+                    # activation traffic on the issue-bound decode loop. Scoped to the
+                    # k_segments==8 aligned gated path (the TP=2 DeepSeek-V4-Flash shape);
+                    # every other FC1 variant keeps reading from smem unchanged.
+                    hoist_xh = cutlass.const_expr(
+                        cfg.k_segments_aligned and cfg.k_segments == 8 and self.is_gated
+                    )
+                    if cutlass.const_expr(hoist_xh):
+                        xa0 = Uint32(smem_xh[xh_base_t + Int32(0)])
+                        xa1 = Uint32(smem_xh[xh_base_t + Int32(1)])
+                        xa2 = Uint32(smem_xh[xh_base_t + Int32(2)])
+                        xa3 = Uint32(smem_xh[xh_base_t + Int32(3)])
+                        xa4 = Uint32(smem_xh[xh_base_t + Int32(4)])
+                        xa5 = Uint32(smem_xh[xh_base_t + Int32(5)])
+                        xa6 = Uint32(smem_xh[xh_base_t + Int32(6)])
+                        xa7 = Uint32(smem_xh[xh_base_t + Int32(7)])
+                        xa8 = Uint32(smem_xh[xh_base_t + Int32(8)])
+                        xa9 = Uint32(smem_xh[xh_base_t + Int32(9)])
+                        xa10 = Uint32(smem_xh[xh_base_t + Int32(10)])
+                        xa11 = Uint32(smem_xh[xh_base_t + Int32(11)])
+                        xa12 = Uint32(smem_xh[xh_base_t + Int32(12)])
+                        xa13 = Uint32(smem_xh[xh_base_t + Int32(13)])
+                        xa14 = Uint32(smem_xh[xh_base_t + Int32(14)])
+                        xa15 = Uint32(smem_xh[xh_base_t + Int32(15)])
+                        xa16 = Uint32(smem_xh[xh_base_t + Int32(16)])
+                        xa17 = Uint32(smem_xh[xh_base_t + Int32(17)])
+                        xa18 = Uint32(smem_xh[xh_base_t + Int32(18)])
+                        xa19 = Uint32(smem_xh[xh_base_t + Int32(19)])
+                        xa20 = Uint32(smem_xh[xh_base_t + Int32(20)])
+                        xa21 = Uint32(smem_xh[xh_base_t + Int32(21)])
+                        xa22 = Uint32(smem_xh[xh_base_t + Int32(22)])
+                        xa23 = Uint32(smem_xh[xh_base_t + Int32(23)])
+                        xa24 = Uint32(smem_xh[xh_base_t + Int32(24)])
+                        xa25 = Uint32(smem_xh[xh_base_t + Int32(25)])
+                        xa26 = Uint32(smem_xh[xh_base_t + Int32(26)])
+                        xa27 = Uint32(smem_xh[xh_base_t + Int32(27)])
+                        xa28 = Uint32(smem_xh[xh_base_t + Int32(28)])
+                        xa29 = Uint32(smem_xh[xh_base_t + Int32(29)])
+                        xa30 = Uint32(smem_xh[xh_base_t + Int32(30)])
+                        xa31 = Uint32(smem_xh[xh_base_t + Int32(31)])
+                        xa32 = Uint32(smem_xh[xh_base_t + Int32(32)])
+                        xa33 = Uint32(smem_xh[xh_base_t + Int32(33)])
+                        xa34 = Uint32(smem_xh[xh_base_t + Int32(34)])
+                        xa35 = Uint32(smem_xh[xh_base_t + Int32(35)])
+                        xa36 = Uint32(smem_xh[xh_base_t + Int32(36)])
+                        xa37 = Uint32(smem_xh[xh_base_t + Int32(37)])
+                        xa38 = Uint32(smem_xh[xh_base_t + Int32(38)])
+                        xa39 = Uint32(smem_xh[xh_base_t + Int32(39)])
+                        xa40 = Uint32(smem_xh[xh_base_t + Int32(40)])
+                        xa41 = Uint32(smem_xh[xh_base_t + Int32(41)])
+                        xa42 = Uint32(smem_xh[xh_base_t + Int32(42)])
+                        xa43 = Uint32(smem_xh[xh_base_t + Int32(43)])
+                        xa44 = Uint32(smem_xh[xh_base_t + Int32(44)])
+                        xa45 = Uint32(smem_xh[xh_base_t + Int32(45)])
+                        xa46 = Uint32(smem_xh[xh_base_t + Int32(46)])
+                        xa47 = Uint32(smem_xh[xh_base_t + Int32(47)])
+                        xa48 = Uint32(smem_xh[xh_base_t + Int32(48)])
+                        xa49 = Uint32(smem_xh[xh_base_t + Int32(49)])
+                        xa50 = Uint32(smem_xh[xh_base_t + Int32(50)])
+                        xa51 = Uint32(smem_xh[xh_base_t + Int32(51)])
+                        xa52 = Uint32(smem_xh[xh_base_t + Int32(52)])
+                        xa53 = Uint32(smem_xh[xh_base_t + Int32(53)])
+                        xa54 = Uint32(smem_xh[xh_base_t + Int32(54)])
+                        xa55 = Uint32(smem_xh[xh_base_t + Int32(55)])
+                        xa56 = Uint32(smem_xh[xh_base_t + Int32(56)])
+                        xa57 = Uint32(smem_xh[xh_base_t + Int32(57)])
+                        xa58 = Uint32(smem_xh[xh_base_t + Int32(58)])
+                        xa59 = Uint32(smem_xh[xh_base_t + Int32(59)])
+                        xa60 = Uint32(smem_xh[xh_base_t + Int32(60)])
+                        xa61 = Uint32(smem_xh[xh_base_t + Int32(61)])
+                        xa62 = Uint32(smem_xh[xh_base_t + Int32(62)])
+                        xa63 = Uint32(smem_xh[xh_base_t + Int32(63)])
+
+                    for r_iter in cutlass.range_constexpr(cfg.rows_per_warp_fc1):
+                        i_local = warp_id * Int32(cfg.rows_per_warp_fc1) + Int32(r_iter)
+                        i = i_chunk_off + i_local
+
+                        if cutlass.const_expr(self.is_gated):
+                            # Physical FC1-half rows for output channel i. "w13" (up_gate)
+                            # keeps up in the first half; "w31" (gate_up) swaps them.
+                            if cutlass.const_expr(self.w13_gate_first):
+                                row_u = Int32(cfg.n) + i
+                                row_g = i
+                            else:
+                                row_u = i
+                                row_g = Int32(cfg.n) + i
+                            up_byte_addr = (
+                                w1_base_addr
+                                + ebase_w
+                                + Int64(row_u) * Int64(cfg.k_half)
+                                + thread_byte_off
+                            )
+                            rb_u = row_u >> Int32(7)
+                            mode_a_u = (row_u >> Int32(5)) & Int32(3)
+                            mode_32_u = row_u & Int32(31)
+                            bsf_base_u = Int64(rb_u) * Int64(
+                                cfg.w1_sf_cols * 128
+                            ) + Int64(mode_32_u * Int32(16) + mode_a_u * Int32(4))
+                            rb_g = row_g >> Int32(7)
+                            mode_a_g = (row_g >> Int32(5)) & Int32(3)
+                            mode_32_g = row_g & Int32(31)
+                            bsf_base_g = Int64(rb_g) * Int64(
+                                cfg.w1_sf_cols * 128
+                            ) + Int64(mode_32_g * Int32(16) + mode_a_g * Int32(4))
+                            scale_row_u = row_u
+                            scale_row_g = row_g
+                            if cutlass.const_expr(
+                                self.w4a16_packed_scales and (not self.w13_gate_first)
+                            ):
+                                # Main W4A16 scales are packed in kernel-native gate/up
+                                # order. ModelOpt "w13" weights remain up/gate, so only
+                                # the scale rows need the half swap in the micro path.
+                                scale_row_u = row_g
+                                scale_row_g = row_u
+                        else:
+                            row_g = i
+                            rb_g = row_g >> Int32(7)
+                            mode_a_g = (row_g >> Int32(5)) & Int32(3)
+                            mode_32_g = row_g & Int32(31)
+                            bsf_base_g = Int64(rb_g) * Int64(
+                                cfg.w1_sf_cols * 128
+                            ) + Int64(mode_32_g * Int32(16) + mode_a_g * Int32(4))
+                            scale_row_g = row_g
+                        scale_col_g = Int32(0)
+                        if cutlass.const_expr(self.w4a16_packed_scales):
+                            scale_col_g = self._packed_e4m3_scale_col(scale_row_g)
+                        if cutlass.const_expr(self.is_gated):
+                            scale_col_u = Int32(0)
+                            if cutlass.const_expr(self.w4a16_packed_scales):
+                                scale_col_u = self._packed_e4m3_scale_col(scale_row_u)
+                        gate_byte_addr = (
                             w1_base_addr
                             + ebase_w
-                            + Int64(row_u) * Int64(cfg.k_half)
+                            + Int64(row_g) * Int64(cfg.k_half)
                             + thread_byte_off
                         )
-                        rb_u = row_u >> Int32(7)
-                        mode_a_u = (row_u >> Int32(5)) & Int32(3)
-                        mode_32_u = row_u & Int32(31)
-                        bsf_base_u = Int64(rb_u) * Int64(cfg.w1_sf_cols * 128) + Int64(
-                            mode_32_u * Int32(16) + mode_a_u * Int32(4)
-                        )
-                        rb_g = row_g >> Int32(7)
-                        mode_a_g = (row_g >> Int32(5)) & Int32(3)
-                        mode_32_g = row_g & Int32(31)
-                        bsf_base_g = Int64(rb_g) * Int64(cfg.w1_sf_cols * 128) + Int64(
-                            mode_32_g * Int32(16) + mode_a_g * Int32(4)
-                        )
-                        scale_row_u = row_u
-                        scale_row_g = row_g
-                        if cutlass.const_expr(
-                            self.w4a16_packed_scales and (not self.w13_gate_first)
-                        ):
-                            # Main W4A16 scales are packed in kernel-native gate/up
-                            # order. ModelOpt "w13" weights remain up/gate, so only
-                            # the scale rows need the half swap in the micro path.
-                            scale_row_u = row_g
-                            scale_row_g = row_u
-                    else:
-                        row_g = i
-                        rb_g = row_g >> Int32(7)
-                        mode_a_g = (row_g >> Int32(5)) & Int32(3)
-                        mode_32_g = row_g & Int32(31)
-                        bsf_base_g = Int64(rb_g) * Int64(cfg.w1_sf_cols * 128) + Int64(
-                            mode_32_g * Int32(16) + mode_a_g * Int32(4)
-                        )
-                        scale_row_g = row_g
-                    scale_col_g = Int32(0)
-                    if cutlass.const_expr(self.w4a16_packed_scales):
-                        scale_col_g = self._packed_e4m3_scale_col(scale_row_g)
-                    if cutlass.const_expr(self.is_gated):
-                        scale_col_u = Int32(0)
-                        if cutlass.const_expr(self.w4a16_packed_scales):
-                            scale_col_u = self._packed_e4m3_scale_col(scale_row_u)
-                    gate_byte_addr = (
-                        w1_base_addr
-                        + ebase_w
-                        + Int64(row_g) * Int64(cfg.k_half)
-                        + thread_byte_off
-                    )
-                    col_blk_off = Int64(lane) * Int64((cfg.k_segments // 4) * 512)
+                        col_blk_off = Int64(lane) * Int64((cfg.k_segments // 4) * 512)
 
-                    if cutlass.const_expr(
-                        cfg.k_segments_aligned and cfg.k_segments == 8
-                    ):
-                        if cutlass.const_expr(self.is_gated):
-                            uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
-                                up_byte_addr
+                        if cutlass.const_expr(
+                            cfg.k_segments_aligned and cfg.k_segments == 8
+                        ):
+                            if cutlass.const_expr(self.is_gated):
+                                uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
+                                    up_byte_addr
+                                )
+                                uw_b0, uw_b1, uw_b2, uw_b3 = ld_global_nc_v4_u32(
+                                    up_byte_addr + Int64(16)
+                                )
+                                uw_c0, uw_c1, uw_c2, uw_c3 = ld_global_nc_v4_u32(
+                                    up_byte_addr + Int64(32)
+                                )
+                                uw_d0, uw_d1, uw_d2, uw_d3 = ld_global_nc_v4_u32(
+                                    up_byte_addr + Int64(48)
+                                )
+
+                                if cutlass.const_expr(self.scale_format_e8m0_k32):
+                                    kbb = (lane * Int32(cfg.k_segments)) >> Int32(1)
+                                    nc1 = Int32(e8m0_w1_n_cols)
+                                    u_k0 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb + Int32(0),
+                                        row_u,
+                                        nc1,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    u_k1 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb + Int32(1),
+                                        row_u,
+                                        nc1,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    u_k2 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb + Int32(2),
+                                        row_u,
+                                        nc1,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    u_k3 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb + Int32(3),
+                                        row_u,
+                                        nc1,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    sf_u0 = u_k0
+                                    sf_u1 = u_k0
+                                    sf_u2 = u_k1
+                                    sf_u3 = u_k1
+                                    sf_u4 = u_k2
+                                    sf_u5 = u_k2
+                                    sf_u6 = u_k3
+                                    sf_u7 = u_k3
+                                elif cutlass.const_expr(self.w4a16_packed_scales):
+                                    k16_u = lane * Int32(cfg.k_segments)
+                                    sf_u0 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(0),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u1 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(1),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u2 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(2),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u3 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(3),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u4 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(4),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u5 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(5),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u6 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(6),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u7 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(7),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                else:
+                                    bsf_addr_u_a = (
+                                        w1s_base_addr
+                                        + ebase_sf
+                                        + bsf_base_u
+                                        + col_blk_off
+                                    )
+                                    bsf_addr_u_b = bsf_addr_u_a + Int64(512)
+                                    sf_u0, sf_u1, sf_u2, sf_u3 = (
+                                        self._scale_word_to_f32x4(
+                                            ld_global_nc_u32(bsf_addr_u_a)
+                                        )
+                                    )
+                                    sf_u4, sf_u5, sf_u6, sf_u7 = (
+                                        self._scale_word_to_f32x4(
+                                            ld_global_nc_u32(bsf_addr_u_b)
+                                        )
+                                    )
+
+                            gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(
+                                gate_byte_addr
                             )
-                            uw_b0, uw_b1, uw_b2, uw_b3 = ld_global_nc_v4_u32(
-                                up_byte_addr + Int64(16)
+                            gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
+                                gate_byte_addr + Int64(16)
                             )
-                            uw_c0, uw_c1, uw_c2, uw_c3 = ld_global_nc_v4_u32(
-                                up_byte_addr + Int64(32)
+                            gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
+                                gate_byte_addr + Int64(32)
                             )
-                            uw_d0, uw_d1, uw_d2, uw_d3 = ld_global_nc_v4_u32(
-                                up_byte_addr + Int64(48)
+                            gw_d0, gw_d1, gw_d2, gw_d3 = ld_global_nc_v4_u32(
+                                gate_byte_addr + Int64(48)
                             )
 
                             if cutlass.const_expr(self.scale_format_e8m0_k32):
-                                kbb = (lane * Int32(cfg.k_segments)) >> Int32(1)
-                                nc1 = Int32(e8m0_w1_n_cols)
-                                u_k0 = self._ld_e8m0_scale(
+                                kbbg = (lane * Int32(cfg.k_segments)) >> Int32(1)
+                                nc1g = Int32(e8m0_w1_n_cols)
+                                g_k0 = self._ld_e8m0_scale(
                                     w1s_base_addr,
                                     ebase_sf_packed,
-                                    kbb + Int32(0),
-                                    row_u,
-                                    nc1,
+                                    kbbg + Int32(0),
+                                    row_g,
+                                    nc1g,
                                     Int32(cfg.k_dim // 32),
                                 )
-                                u_k1 = self._ld_e8m0_scale(
+                                g_k1 = self._ld_e8m0_scale(
                                     w1s_base_addr,
                                     ebase_sf_packed,
-                                    kbb + Int32(1),
-                                    row_u,
-                                    nc1,
+                                    kbbg + Int32(1),
+                                    row_g,
+                                    nc1g,
                                     Int32(cfg.k_dim // 32),
                                 )
-                                u_k2 = self._ld_e8m0_scale(
+                                g_k2 = self._ld_e8m0_scale(
                                     w1s_base_addr,
                                     ebase_sf_packed,
-                                    kbb + Int32(2),
-                                    row_u,
-                                    nc1,
+                                    kbbg + Int32(2),
+                                    row_g,
+                                    nc1g,
                                     Int32(cfg.k_dim // 32),
                                 )
-                                u_k3 = self._ld_e8m0_scale(
+                                g_k3 = self._ld_e8m0_scale(
                                     w1s_base_addr,
                                     ebase_sf_packed,
-                                    kbb + Int32(3),
-                                    row_u,
-                                    nc1,
+                                    kbbg + Int32(3),
+                                    row_g,
+                                    nc1g,
                                     Int32(cfg.k_dim // 32),
                                 )
-                                sf_u0 = u_k0
-                                sf_u1 = u_k0
-                                sf_u2 = u_k1
-                                sf_u3 = u_k1
-                                sf_u4 = u_k2
-                                sf_u5 = u_k2
-                                sf_u6 = u_k3
-                                sf_u7 = u_k3
+                                sf_g0 = g_k0
+                                sf_g1 = g_k0
+                                sf_g2 = g_k1
+                                sf_g3 = g_k1
+                                sf_g4 = g_k2
+                                sf_g5 = g_k2
+                                sf_g6 = g_k3
+                                sf_g7 = g_k3
                             elif cutlass.const_expr(self.w4a16_packed_scales):
-                                k16_u = lane * Int32(cfg.k_segments)
-                                sf_u0 = self._ld_e4m3_packed_scale_col(
+                                k16_g = lane * Int32(cfg.k_segments)
+                                sf_g0 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
-                                    k16_u + Int32(0),
-                                    scale_col_u,
+                                    k16_g + Int32(0),
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u1 = self._ld_e4m3_packed_scale_col(
+                                sf_g1 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
-                                    k16_u + Int32(1),
-                                    scale_col_u,
+                                    k16_g + Int32(1),
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u2 = self._ld_e4m3_packed_scale_col(
+                                sf_g2 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
-                                    k16_u + Int32(2),
-                                    scale_col_u,
+                                    k16_g + Int32(2),
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u3 = self._ld_e4m3_packed_scale_col(
+                                sf_g3 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
-                                    k16_u + Int32(3),
-                                    scale_col_u,
+                                    k16_g + Int32(3),
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u4 = self._ld_e4m3_packed_scale_col(
+                                sf_g4 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
-                                    k16_u + Int32(4),
-                                    scale_col_u,
+                                    k16_g + Int32(4),
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u5 = self._ld_e4m3_packed_scale_col(
+                                sf_g5 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
-                                    k16_u + Int32(5),
-                                    scale_col_u,
+                                    k16_g + Int32(5),
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u6 = self._ld_e4m3_packed_scale_col(
+                                sf_g6 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
-                                    k16_u + Int32(6),
-                                    scale_col_u,
+                                    k16_g + Int32(6),
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u7 = self._ld_e4m3_packed_scale_col(
+                                sf_g7 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
-                                    k16_u + Int32(7),
-                                    scale_col_u,
+                                    k16_g + Int32(7),
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
                             else:
-                                bsf_addr_u_a = (
-                                    w1s_base_addr + ebase_sf + bsf_base_u + col_blk_off
+                                bsf_addr_g_a = (
+                                    w1s_base_addr + ebase_sf + bsf_base_g + col_blk_off
                                 )
-                                bsf_addr_u_b = bsf_addr_u_a + Int64(512)
-                                sf_u0, sf_u1, sf_u2, sf_u3 = self._scale_word_to_f32x4(
-                                    ld_global_nc_u32(bsf_addr_u_a)
+                                bsf_addr_g_b = bsf_addr_g_a + Int64(512)
+                                sf_g0, sf_g1, sf_g2, sf_g3 = self._scale_word_to_f32x4(
+                                    ld_global_nc_u32(bsf_addr_g_a)
                                 )
-                                sf_u4, sf_u5, sf_u6, sf_u7 = self._scale_word_to_f32x4(
-                                    ld_global_nc_u32(bsf_addr_u_b)
+                                sf_g4, sf_g5, sf_g6, sf_g7 = self._scale_word_to_f32x4(
+                                    ld_global_nc_u32(bsf_addr_g_b)
                                 )
 
-                        gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(gate_byte_addr)
-                        gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(16)
-                        )
-                        gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(32)
-                        )
-                        gw_d0, gw_d1, gw_d2, gw_d3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(48)
-                        )
-
-                        if cutlass.const_expr(self.scale_format_e8m0_k32):
-                            kbbg = (lane * Int32(cfg.k_segments)) >> Int32(1)
-                            nc1g = Int32(e8m0_w1_n_cols)
-                            g_k0 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbbg + Int32(0),
-                                row_g,
-                                nc1g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            g_k1 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbbg + Int32(1),
-                                row_g,
-                                nc1g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            g_k2 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbbg + Int32(2),
-                                row_g,
-                                nc1g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            g_k3 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbbg + Int32(3),
-                                row_g,
-                                nc1g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            sf_g0 = g_k0
-                            sf_g1 = g_k0
-                            sf_g2 = g_k1
-                            sf_g3 = g_k1
-                            sf_g4 = g_k2
-                            sf_g5 = g_k2
-                            sf_g6 = g_k3
-                            sf_g7 = g_k3
-                        elif cutlass.const_expr(self.w4a16_packed_scales):
-                            k16_g = lane * Int32(cfg.k_segments)
-                            sf_g0 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(0),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g1 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(1),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g2 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(2),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g3 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(3),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g4 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(4),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g5 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(5),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g6 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(6),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g7 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(7),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                        else:
-                            bsf_addr_g_a = (
-                                w1s_base_addr + ebase_sf + bsf_base_g + col_blk_off
-                            )
-                            bsf_addr_g_b = bsf_addr_g_a + Int64(512)
-                            sf_g0, sf_g1, sf_g2, sf_g3 = self._scale_word_to_f32x4(
-                                ld_global_nc_u32(bsf_addr_g_a)
-                            )
-                            sf_g4, sf_g5, sf_g6, sf_g7 = self._scale_word_to_f32x4(
-                                ld_global_nc_u32(bsf_addr_g_b)
-                            )
-
-                        if cutlass.const_expr(not self.is_gated):
-                            partial_gate = (
-                                sf_g0
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a0, gw_a1, smem_xh, xh_base_t + Int32(0)
+                            if cutlass.const_expr(not self.is_gated):
+                                partial_gate = (
+                                    sf_g0
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a0, gw_a1, smem_xh, xh_base_t + Int32(0)
+                                    )
+                                    + sf_g1
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a2, gw_a3, smem_xh, xh_base_t + Int32(8)
+                                    )
+                                    + sf_g2
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b0, gw_b1, smem_xh, xh_base_t + Int32(16)
+                                    )
+                                    + sf_g3
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b2, gw_b3, smem_xh, xh_base_t + Int32(24)
+                                    )
+                                    + sf_g4
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_c0, gw_c1, smem_xh, xh_base_t + Int32(32)
+                                    )
+                                    + sf_g5
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_c2, gw_c3, smem_xh, xh_base_t + Int32(40)
+                                    )
+                                    + sf_g6
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_d0, gw_d1, smem_xh, xh_base_t + Int32(48)
+                                    )
+                                    + sf_g7
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_d2, gw_d3, smem_xh, xh_base_t + Int32(56)
+                                    )
                                 )
-                                + sf_g1
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a2, gw_a3, smem_xh, xh_base_t + Int32(8)
+                            elif cutlass.const_expr(self.is_gated):
+                                dot_u0, dot_g0 = (
+                                    self._block_dot_hfma2_pair_regs_for_math(
+                                        uw_a0,
+                                        uw_a1,
+                                        gw_a0,
+                                        gw_a1,
+                                        xa0,
+                                        xa1,
+                                        xa2,
+                                        xa3,
+                                        xa4,
+                                        xa5,
+                                        xa6,
+                                        xa7,
+                                    )
                                 )
-                                + sf_g2
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b0, gw_b1, smem_xh, xh_base_t + Int32(16)
+                                dot_u1, dot_g1 = (
+                                    self._block_dot_hfma2_pair_regs_for_math(
+                                        uw_a2,
+                                        uw_a3,
+                                        gw_a2,
+                                        gw_a3,
+                                        xa8,
+                                        xa9,
+                                        xa10,
+                                        xa11,
+                                        xa12,
+                                        xa13,
+                                        xa14,
+                                        xa15,
+                                    )
                                 )
-                                + sf_g3
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b2, gw_b3, smem_xh, xh_base_t + Int32(24)
+                                dot_u2, dot_g2 = (
+                                    self._block_dot_hfma2_pair_regs_for_math(
+                                        uw_b0,
+                                        uw_b1,
+                                        gw_b0,
+                                        gw_b1,
+                                        xa16,
+                                        xa17,
+                                        xa18,
+                                        xa19,
+                                        xa20,
+                                        xa21,
+                                        xa22,
+                                        xa23,
+                                    )
                                 )
-                                + sf_g4
-                                * self._block_dot_hfma2_for_math(
-                                    gw_c0, gw_c1, smem_xh, xh_base_t + Int32(32)
+                                dot_u3, dot_g3 = (
+                                    self._block_dot_hfma2_pair_regs_for_math(
+                                        uw_b2,
+                                        uw_b3,
+                                        gw_b2,
+                                        gw_b3,
+                                        xa24,
+                                        xa25,
+                                        xa26,
+                                        xa27,
+                                        xa28,
+                                        xa29,
+                                        xa30,
+                                        xa31,
+                                    )
                                 )
-                                + sf_g5
-                                * self._block_dot_hfma2_for_math(
-                                    gw_c2, gw_c3, smem_xh, xh_base_t + Int32(40)
+                                dot_u4, dot_g4 = (
+                                    self._block_dot_hfma2_pair_regs_for_math(
+                                        uw_c0,
+                                        uw_c1,
+                                        gw_c0,
+                                        gw_c1,
+                                        xa32,
+                                        xa33,
+                                        xa34,
+                                        xa35,
+                                        xa36,
+                                        xa37,
+                                        xa38,
+                                        xa39,
+                                    )
                                 )
-                                + sf_g6
-                                * self._block_dot_hfma2_for_math(
-                                    gw_d0, gw_d1, smem_xh, xh_base_t + Int32(48)
+                                dot_u5, dot_g5 = (
+                                    self._block_dot_hfma2_pair_regs_for_math(
+                                        uw_c2,
+                                        uw_c3,
+                                        gw_c2,
+                                        gw_c3,
+                                        xa40,
+                                        xa41,
+                                        xa42,
+                                        xa43,
+                                        xa44,
+                                        xa45,
+                                        xa46,
+                                        xa47,
+                                    )
                                 )
-                                + sf_g7
-                                * self._block_dot_hfma2_for_math(
-                                    gw_d2, gw_d3, smem_xh, xh_base_t + Int32(56)
+                                dot_u6, dot_g6 = (
+                                    self._block_dot_hfma2_pair_regs_for_math(
+                                        uw_d0,
+                                        uw_d1,
+                                        gw_d0,
+                                        gw_d1,
+                                        xa48,
+                                        xa49,
+                                        xa50,
+                                        xa51,
+                                        xa52,
+                                        xa53,
+                                        xa54,
+                                        xa55,
+                                    )
                                 )
+                                dot_u7, dot_g7 = (
+                                    self._block_dot_hfma2_pair_regs_for_math(
+                                        uw_d2,
+                                        uw_d3,
+                                        gw_d2,
+                                        gw_d3,
+                                        xa56,
+                                        xa57,
+                                        xa58,
+                                        xa59,
+                                        xa60,
+                                        xa61,
+                                        xa62,
+                                        xa63,
+                                    )
+                                )
+                                partial_up = (
+                                    sf_u0 * dot_u0
+                                    + sf_u1 * dot_u1
+                                    + sf_u2 * dot_u2
+                                    + sf_u3 * dot_u3
+                                    + sf_u4 * dot_u4
+                                    + sf_u5 * dot_u5
+                                    + sf_u6 * dot_u6
+                                    + sf_u7 * dot_u7
+                                )
+                                partial_gate = (
+                                    sf_g0 * dot_g0
+                                    + sf_g1 * dot_g1
+                                    + sf_g2 * dot_g2
+                                    + sf_g3 * dot_g3
+                                    + sf_g4 * dot_g4
+                                    + sf_g5 * dot_g5
+                                    + sf_g6 * dot_g6
+                                    + sf_g7 * dot_g7
+                                )
+                        elif cutlass.const_expr(
+                            cfg.k_segments_aligned and cfg.k_segments == 6
+                        ):
+                            xh_off0 = Int32(0)
+                            xh_off1 = Int32(8) + (
+                                (lane_seg_base + Int32(1)) // Int32(8) - lane_pad_base
                             )
-                        elif cutlass.const_expr(self.is_gated):
-                            dot_u0, dot_g0 = self._block_dot_hfma2_pair_regs_for_math(
-                                uw_a0,
-                                uw_a1,
-                                gw_a0,
-                                gw_a1,
-                                xa0,
-                                xa1,
-                                xa2,
-                                xa3,
-                                xa4,
-                                xa5,
-                                xa6,
-                                xa7,
+                            xh_off2 = Int32(16) + (
+                                (lane_seg_base + Int32(2)) // Int32(8) - lane_pad_base
                             )
-                            dot_u1, dot_g1 = self._block_dot_hfma2_pair_regs_for_math(
-                                uw_a2,
-                                uw_a3,
-                                gw_a2,
-                                gw_a3,
-                                xa8,
-                                xa9,
-                                xa10,
-                                xa11,
-                                xa12,
-                                xa13,
-                                xa14,
-                                xa15,
+                            xh_off3 = Int32(24) + (
+                                (lane_seg_base + Int32(3)) // Int32(8) - lane_pad_base
                             )
-                            dot_u2, dot_g2 = self._block_dot_hfma2_pair_regs_for_math(
-                                uw_b0,
-                                uw_b1,
-                                gw_b0,
-                                gw_b1,
-                                xa16,
-                                xa17,
-                                xa18,
-                                xa19,
-                                xa20,
-                                xa21,
-                                xa22,
-                                xa23,
+                            xh_off4 = Int32(32) + (
+                                (lane_seg_base + Int32(4)) // Int32(8) - lane_pad_base
                             )
-                            dot_u3, dot_g3 = self._block_dot_hfma2_pair_regs_for_math(
-                                uw_b2,
-                                uw_b3,
-                                gw_b2,
-                                gw_b3,
-                                xa24,
-                                xa25,
-                                xa26,
-                                xa27,
-                                xa28,
-                                xa29,
-                                xa30,
-                                xa31,
-                            )
-                            dot_u4, dot_g4 = self._block_dot_hfma2_pair_regs_for_math(
-                                uw_c0,
-                                uw_c1,
-                                gw_c0,
-                                gw_c1,
-                                xa32,
-                                xa33,
-                                xa34,
-                                xa35,
-                                xa36,
-                                xa37,
-                                xa38,
-                                xa39,
-                            )
-                            dot_u5, dot_g5 = self._block_dot_hfma2_pair_regs_for_math(
-                                uw_c2,
-                                uw_c3,
-                                gw_c2,
-                                gw_c3,
-                                xa40,
-                                xa41,
-                                xa42,
-                                xa43,
-                                xa44,
-                                xa45,
-                                xa46,
-                                xa47,
-                            )
-                            dot_u6, dot_g6 = self._block_dot_hfma2_pair_regs_for_math(
-                                uw_d0,
-                                uw_d1,
-                                gw_d0,
-                                gw_d1,
-                                xa48,
-                                xa49,
-                                xa50,
-                                xa51,
-                                xa52,
-                                xa53,
-                                xa54,
-                                xa55,
-                            )
-                            dot_u7, dot_g7 = self._block_dot_hfma2_pair_regs_for_math(
-                                uw_d2,
-                                uw_d3,
-                                gw_d2,
-                                gw_d3,
-                                xa56,
-                                xa57,
-                                xa58,
-                                xa59,
-                                xa60,
-                                xa61,
-                                xa62,
-                                xa63,
-                            )
-                            partial_up = (
-                                sf_u0 * dot_u0
-                                + sf_u1 * dot_u1
-                                + sf_u2 * dot_u2
-                                + sf_u3 * dot_u3
-                                + sf_u4 * dot_u4
-                                + sf_u5 * dot_u5
-                                + sf_u6 * dot_u6
-                                + sf_u7 * dot_u7
-                            )
-                            partial_gate = (
-                                sf_g0 * dot_g0
-                                + sf_g1 * dot_g1
-                                + sf_g2 * dot_g2
-                                + sf_g3 * dot_g3
-                                + sf_g4 * dot_g4
-                                + sf_g5 * dot_g5
-                                + sf_g6 * dot_g6
-                                + sf_g7 * dot_g7
-                            )
-                    elif cutlass.const_expr(
-                        cfg.k_segments_aligned and cfg.k_segments == 6
-                    ):
-                        xh_off0 = Int32(0)
-                        xh_off1 = Int32(8) + (
-                            (lane_seg_base + Int32(1)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off2 = Int32(16) + (
-                            (lane_seg_base + Int32(2)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off3 = Int32(24) + (
-                            (lane_seg_base + Int32(3)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off4 = Int32(32) + (
-                            (lane_seg_base + Int32(4)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off5 = Int32(40) + (
-                            (lane_seg_base + Int32(5)) // Int32(8) - lane_pad_base
-                        )
-
-                        scale_pair_off = Int64(lane_seg_base // Int32(4)) * Int64(512)
-                        scale_lane_mod = lane_seg_base % Int32(4)
-
-                        if cutlass.const_expr(self.is_gated):
-                            uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
-                                up_byte_addr
-                            )
-                            uw_b0, uw_b1, uw_b2, uw_b3 = ld_global_nc_v4_u32(
-                                up_byte_addr + Int64(16)
-                            )
-                            uw_c0, uw_c1, uw_c2, uw_c3 = ld_global_nc_v4_u32(
-                                up_byte_addr + Int64(32)
+                            xh_off5 = Int32(40) + (
+                                (lane_seg_base + Int32(5)) // Int32(8) - lane_pad_base
                             )
 
-                            sf_u0 = Float32(0.0)
-                            sf_u1 = Float32(0.0)
-                            sf_u2 = Float32(0.0)
-                            sf_u3 = Float32(0.0)
-                            sf_u4 = Float32(0.0)
-                            sf_u5 = Float32(0.0)
+                            scale_pair_off = Int64(lane_seg_base // Int32(4)) * Int64(
+                                512
+                            )
+                            scale_lane_mod = lane_seg_base % Int32(4)
+
+                            if cutlass.const_expr(self.is_gated):
+                                uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
+                                    up_byte_addr
+                                )
+                                uw_b0, uw_b1, uw_b2, uw_b3 = ld_global_nc_v4_u32(
+                                    up_byte_addr + Int64(16)
+                                )
+                                uw_c0, uw_c1, uw_c2, uw_c3 = ld_global_nc_v4_u32(
+                                    up_byte_addr + Int64(32)
+                                )
+
+                                sf_u0 = Float32(0.0)
+                                sf_u1 = Float32(0.0)
+                                sf_u2 = Float32(0.0)
+                                sf_u3 = Float32(0.0)
+                                sf_u4 = Float32(0.0)
+                                sf_u5 = Float32(0.0)
+                                if cutlass.const_expr(self.scale_format_e8m0_k32):
+                                    kbb_u = lane_seg_base >> Int32(1)
+                                    nc_u = Int32(e8m0_w1_n_cols)
+                                    u_k0 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb_u + Int32(0),
+                                        row_u,
+                                        nc_u,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    u_k1 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb_u + Int32(1),
+                                        row_u,
+                                        nc_u,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    u_k2 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb_u + Int32(2),
+                                        row_u,
+                                        nc_u,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    sf_u0 = u_k0
+                                    sf_u1 = u_k0
+                                    sf_u2 = u_k1
+                                    sf_u3 = u_k1
+                                    sf_u4 = u_k2
+                                    sf_u5 = u_k2
+                                elif cutlass.const_expr(self.w4a16_packed_scales):
+                                    sf_u0 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base + Int32(0),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u1 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base + Int32(1),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u2 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base + Int32(2),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u3 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base + Int32(3),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u4 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base + Int32(4),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u5 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base + Int32(5),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                else:
+                                    sf_word_u_a = ld_global_nc_u32(
+                                        w1s_base_addr
+                                        + ebase_sf
+                                        + bsf_base_u
+                                        + scale_pair_off
+                                    )
+                                    sf_word_u_b = ld_global_nc_u32(
+                                        w1s_base_addr
+                                        + ebase_sf
+                                        + bsf_base_u
+                                        + scale_pair_off
+                                        + Int64(512)
+                                    )
+                                    if scale_lane_mod == Int32(0):
+                                        sf_u0 = self._scale_byte_to_f32(
+                                            sf_word_u_a & Uint32(0xFF)
+                                        )
+                                        sf_u1 = self._scale_byte_to_f32(
+                                            (sf_word_u_a >> Uint32(8)) & Uint32(0xFF)
+                                        )
+                                        sf_u2 = self._scale_byte_to_f32(
+                                            (sf_word_u_a >> Uint32(16)) & Uint32(0xFF)
+                                        )
+                                        sf_u3 = self._scale_byte_to_f32(
+                                            (sf_word_u_a >> Uint32(24)) & Uint32(0xFF)
+                                        )
+                                        sf_u4 = self._scale_byte_to_f32(
+                                            sf_word_u_b & Uint32(0xFF)
+                                        )
+                                        sf_u5 = self._scale_byte_to_f32(
+                                            (sf_word_u_b >> Uint32(8)) & Uint32(0xFF)
+                                        )
+                                    else:
+                                        sf_u0 = self._scale_byte_to_f32(
+                                            (sf_word_u_a >> Uint32(16)) & Uint32(0xFF)
+                                        )
+                                        sf_u1 = self._scale_byte_to_f32(
+                                            (sf_word_u_a >> Uint32(24)) & Uint32(0xFF)
+                                        )
+                                        sf_u2 = self._scale_byte_to_f32(
+                                            sf_word_u_b & Uint32(0xFF)
+                                        )
+                                        sf_u3 = self._scale_byte_to_f32(
+                                            (sf_word_u_b >> Uint32(8)) & Uint32(0xFF)
+                                        )
+                                        sf_u4 = self._scale_byte_to_f32(
+                                            (sf_word_u_b >> Uint32(16)) & Uint32(0xFF)
+                                        )
+                                        sf_u5 = self._scale_byte_to_f32(
+                                            (sf_word_u_b >> Uint32(24)) & Uint32(0xFF)
+                                        )
+
+                            gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(
+                                gate_byte_addr
+                            )
+                            gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
+                                gate_byte_addr + Int64(16)
+                            )
+                            gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
+                                gate_byte_addr + Int64(32)
+                            )
+
+                            sf_g0 = Float32(0.0)
+                            sf_g1 = Float32(0.0)
+                            sf_g2 = Float32(0.0)
+                            sf_g3 = Float32(0.0)
+                            sf_g4 = Float32(0.0)
+                            sf_g5 = Float32(0.0)
                             if cutlass.const_expr(self.scale_format_e8m0_k32):
-                                kbb_u = lane_seg_base >> Int32(1)
-                                nc_u = Int32(e8m0_w1_n_cols)
-                                u_k0 = self._ld_e8m0_scale(
+                                kbb_g = lane_seg_base >> Int32(1)
+                                nc_g = Int32(e8m0_w1_n_cols)
+                                g_k0 = self._ld_e8m0_scale(
                                     w1s_base_addr,
                                     ebase_sf_packed,
-                                    kbb_u + Int32(0),
-                                    row_u,
-                                    nc_u,
+                                    kbb_g + Int32(0),
+                                    row_g,
+                                    nc_g,
                                     Int32(cfg.k_dim // 32),
                                 )
-                                u_k1 = self._ld_e8m0_scale(
+                                g_k1 = self._ld_e8m0_scale(
                                     w1s_base_addr,
                                     ebase_sf_packed,
-                                    kbb_u + Int32(1),
-                                    row_u,
-                                    nc_u,
+                                    kbb_g + Int32(1),
+                                    row_g,
+                                    nc_g,
                                     Int32(cfg.k_dim // 32),
                                 )
-                                u_k2 = self._ld_e8m0_scale(
+                                g_k2 = self._ld_e8m0_scale(
                                     w1s_base_addr,
                                     ebase_sf_packed,
-                                    kbb_u + Int32(2),
-                                    row_u,
-                                    nc_u,
+                                    kbb_g + Int32(2),
+                                    row_g,
+                                    nc_g,
                                     Int32(cfg.k_dim // 32),
                                 )
-                                sf_u0 = u_k0
-                                sf_u1 = u_k0
-                                sf_u2 = u_k1
-                                sf_u3 = u_k1
-                                sf_u4 = u_k2
-                                sf_u5 = u_k2
+                                sf_g0 = g_k0
+                                sf_g1 = g_k0
+                                sf_g2 = g_k1
+                                sf_g3 = g_k1
+                                sf_g4 = g_k2
+                                sf_g5 = g_k2
                             elif cutlass.const_expr(self.w4a16_packed_scales):
-                                sf_u0 = self._ld_e4m3_packed_scale_col(
+                                sf_g0 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
                                     lane_seg_base + Int32(0),
-                                    scale_col_u,
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u1 = self._ld_e4m3_packed_scale_col(
+                                sf_g1 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
                                     lane_seg_base + Int32(1),
-                                    scale_col_u,
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u2 = self._ld_e4m3_packed_scale_col(
+                                sf_g2 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
                                     lane_seg_base + Int32(2),
-                                    scale_col_u,
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u3 = self._ld_e4m3_packed_scale_col(
+                                sf_g3 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
                                     lane_seg_base + Int32(3),
-                                    scale_col_u,
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u4 = self._ld_e4m3_packed_scale_col(
+                                sf_g4 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
                                     lane_seg_base + Int32(4),
-                                    scale_col_u,
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
-                                sf_u5 = self._ld_e4m3_packed_scale_col(
+                                sf_g5 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
                                     ebase_sf_packed_e4m3,
                                     lane_seg_base + Int32(5),
-                                    scale_col_u,
+                                    scale_col_g,
                                     Int32(cfg.two_n),
                                 )
                             else:
-                                sf_word_u_a = ld_global_nc_u32(
+                                sf_word_g_a = ld_global_nc_u32(
                                     w1s_base_addr
                                     + ebase_sf
-                                    + bsf_base_u
+                                    + bsf_base_g
                                     + scale_pair_off
                                 )
-                                sf_word_u_b = ld_global_nc_u32(
-                                    w1s_base_addr
-                                    + ebase_sf
-                                    + bsf_base_u
-                                    + scale_pair_off
-                                    + Int64(512)
-                                )
-                                if scale_lane_mod == Int32(0):
-                                    sf_u0 = self._scale_byte_to_f32(
-                                        sf_word_u_a & Uint32(0xFF)
-                                    )
-                                    sf_u1 = self._scale_byte_to_f32(
-                                        (sf_word_u_a >> Uint32(8)) & Uint32(0xFF)
-                                    )
-                                    sf_u2 = self._scale_byte_to_f32(
-                                        (sf_word_u_a >> Uint32(16)) & Uint32(0xFF)
-                                    )
-                                    sf_u3 = self._scale_byte_to_f32(
-                                        (sf_word_u_a >> Uint32(24)) & Uint32(0xFF)
-                                    )
-                                    sf_u4 = self._scale_byte_to_f32(
-                                        sf_word_u_b & Uint32(0xFF)
-                                    )
-                                    sf_u5 = self._scale_byte_to_f32(
-                                        (sf_word_u_b >> Uint32(8)) & Uint32(0xFF)
-                                    )
-                                else:
-                                    sf_u0 = self._scale_byte_to_f32(
-                                        (sf_word_u_a >> Uint32(16)) & Uint32(0xFF)
-                                    )
-                                    sf_u1 = self._scale_byte_to_f32(
-                                        (sf_word_u_a >> Uint32(24)) & Uint32(0xFF)
-                                    )
-                                    sf_u2 = self._scale_byte_to_f32(
-                                        sf_word_u_b & Uint32(0xFF)
-                                    )
-                                    sf_u3 = self._scale_byte_to_f32(
-                                        (sf_word_u_b >> Uint32(8)) & Uint32(0xFF)
-                                    )
-                                    sf_u4 = self._scale_byte_to_f32(
-                                        (sf_word_u_b >> Uint32(16)) & Uint32(0xFF)
-                                    )
-                                    sf_u5 = self._scale_byte_to_f32(
-                                        (sf_word_u_b >> Uint32(24)) & Uint32(0xFF)
-                                    )
-
-                        gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(gate_byte_addr)
-                        gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(16)
-                        )
-                        gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(32)
-                        )
-
-                        sf_g0 = Float32(0.0)
-                        sf_g1 = Float32(0.0)
-                        sf_g2 = Float32(0.0)
-                        sf_g3 = Float32(0.0)
-                        sf_g4 = Float32(0.0)
-                        sf_g5 = Float32(0.0)
-                        if cutlass.const_expr(self.scale_format_e8m0_k32):
-                            kbb_g = lane_seg_base >> Int32(1)
-                            nc_g = Int32(e8m0_w1_n_cols)
-                            g_k0 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbb_g + Int32(0),
-                                row_g,
-                                nc_g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            g_k1 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbb_g + Int32(1),
-                                row_g,
-                                nc_g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            g_k2 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbb_g + Int32(2),
-                                row_g,
-                                nc_g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            sf_g0 = g_k0
-                            sf_g1 = g_k0
-                            sf_g2 = g_k1
-                            sf_g3 = g_k1
-                            sf_g4 = g_k2
-                            sf_g5 = g_k2
-                        elif cutlass.const_expr(self.w4a16_packed_scales):
-                            sf_g0 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                lane_seg_base + Int32(0),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g1 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                lane_seg_base + Int32(1),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g2 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                lane_seg_base + Int32(2),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g3 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                lane_seg_base + Int32(3),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g4 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                lane_seg_base + Int32(4),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g5 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                lane_seg_base + Int32(5),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                        else:
-                            sf_word_g_a = ld_global_nc_u32(
-                                w1s_base_addr + ebase_sf + bsf_base_g + scale_pair_off
-                            )
-                            sf_word_g_b = ld_global_nc_u32(
-                                w1s_base_addr
-                                + ebase_sf
-                                + bsf_base_g
-                                + scale_pair_off
-                                + Int64(512)
-                            )
-                            if scale_lane_mod == Int32(0):
-                                sf_g0 = self._scale_byte_to_f32(
-                                    sf_word_g_a & Uint32(0xFF)
-                                )
-                                sf_g1 = self._scale_byte_to_f32(
-                                    (sf_word_g_a >> Uint32(8)) & Uint32(0xFF)
-                                )
-                                sf_g2 = self._scale_byte_to_f32(
-                                    (sf_word_g_a >> Uint32(16)) & Uint32(0xFF)
-                                )
-                                sf_g3 = self._scale_byte_to_f32(
-                                    (sf_word_g_a >> Uint32(24)) & Uint32(0xFF)
-                                )
-                                sf_g4 = self._scale_byte_to_f32(
-                                    sf_word_g_b & Uint32(0xFF)
-                                )
-                                sf_g5 = self._scale_byte_to_f32(
-                                    (sf_word_g_b >> Uint32(8)) & Uint32(0xFF)
-                                )
-                            else:
-                                sf_g0 = self._scale_byte_to_f32(
-                                    (sf_word_g_a >> Uint32(16)) & Uint32(0xFF)
-                                )
-                                sf_g1 = self._scale_byte_to_f32(
-                                    (sf_word_g_a >> Uint32(24)) & Uint32(0xFF)
-                                )
-                                sf_g2 = self._scale_byte_to_f32(
-                                    sf_word_g_b & Uint32(0xFF)
-                                )
-                                sf_g3 = self._scale_byte_to_f32(
-                                    (sf_word_g_b >> Uint32(8)) & Uint32(0xFF)
-                                )
-                                sf_g4 = self._scale_byte_to_f32(
-                                    (sf_word_g_b >> Uint32(16)) & Uint32(0xFF)
-                                )
-                                sf_g5 = self._scale_byte_to_f32(
-                                    (sf_word_g_b >> Uint32(24)) & Uint32(0xFF)
-                                )
-
-                        if cutlass.const_expr(not self.is_gated):
-                            partial_gate = (
-                                sf_g0
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a0, gw_a1, smem_xh, xh_base_t + xh_off0
-                                )
-                                + sf_g1
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a2, gw_a3, smem_xh, xh_base_t + xh_off1
-                                )
-                                + sf_g2
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b0, gw_b1, smem_xh, xh_base_t + xh_off2
-                                )
-                                + sf_g3
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b2, gw_b3, smem_xh, xh_base_t + xh_off3
-                                )
-                                + sf_g4
-                                * self._block_dot_hfma2_for_math(
-                                    gw_c0, gw_c1, smem_xh, xh_base_t + xh_off4
-                                )
-                                + sf_g5
-                                * self._block_dot_hfma2_for_math(
-                                    gw_c2, gw_c3, smem_xh, xh_base_t + xh_off5
-                                )
-                            )
-                        elif cutlass.const_expr(self.is_gated):
-                            dot_u0, dot_g0 = self._block_dot_hfma2_pair_for_math(
-                                uw_a0, uw_a1, gw_a0, gw_a1, smem_xh, xh_base_t + xh_off0
-                            )
-                            dot_u1, dot_g1 = self._block_dot_hfma2_pair_for_math(
-                                uw_a2, uw_a3, gw_a2, gw_a3, smem_xh, xh_base_t + xh_off1
-                            )
-                            dot_u2, dot_g2 = self._block_dot_hfma2_pair_for_math(
-                                uw_b0, uw_b1, gw_b0, gw_b1, smem_xh, xh_base_t + xh_off2
-                            )
-                            dot_u3, dot_g3 = self._block_dot_hfma2_pair_for_math(
-                                uw_b2, uw_b3, gw_b2, gw_b3, smem_xh, xh_base_t + xh_off3
-                            )
-                            dot_u4, dot_g4 = self._block_dot_hfma2_pair_for_math(
-                                uw_c0, uw_c1, gw_c0, gw_c1, smem_xh, xh_base_t + xh_off4
-                            )
-                            dot_u5, dot_g5 = self._block_dot_hfma2_pair_for_math(
-                                uw_c2, uw_c3, gw_c2, gw_c3, smem_xh, xh_base_t + xh_off5
-                            )
-                            partial_up = (
-                                sf_u0 * dot_u0
-                                + sf_u1 * dot_u1
-                                + sf_u2 * dot_u2
-                                + sf_u3 * dot_u3
-                                + sf_u4 * dot_u4
-                                + sf_u5 * dot_u5
-                            )
-                            partial_gate = (
-                                sf_g0 * dot_g0
-                                + sf_g1 * dot_g1
-                                + sf_g2 * dot_g2
-                                + sf_g3 * dot_g3
-                                + sf_g4 * dot_g4
-                                + sf_g5 * dot_g5
-                            )
-                    elif cutlass.const_expr(
-                        cfg.k_segments_aligned and cfg.k_segments == 12
-                    ):
-                        xh_off0 = Int32(0)
-                        xh_off1 = Int32(8) + (
-                            (lane_seg_base + Int32(1)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off2 = Int32(16) + (
-                            (lane_seg_base + Int32(2)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off3 = Int32(24) + (
-                            (lane_seg_base + Int32(3)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off4 = Int32(32) + (
-                            (lane_seg_base + Int32(4)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off5 = Int32(40) + (
-                            (lane_seg_base + Int32(5)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off6 = Int32(48) + (
-                            (lane_seg_base + Int32(6)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off7 = Int32(56) + (
-                            (lane_seg_base + Int32(7)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off8 = Int32(64) + (
-                            (lane_seg_base + Int32(8)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off9 = Int32(72) + (
-                            (lane_seg_base + Int32(9)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off10 = Int32(80) + (
-                            (lane_seg_base + Int32(10)) // Int32(8) - lane_pad_base
-                        )
-                        xh_off11 = Int32(88) + (
-                            (lane_seg_base + Int32(11)) // Int32(8) - lane_pad_base
-                        )
-
-                        if cutlass.const_expr(self.is_gated):
-                            uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
-                                up_byte_addr
-                            )
-                            uw_b0, uw_b1, uw_b2, uw_b3 = ld_global_nc_v4_u32(
-                                up_byte_addr + Int64(16)
-                            )
-                            uw_c0, uw_c1, uw_c2, uw_c3 = ld_global_nc_v4_u32(
-                                up_byte_addr + Int64(32)
-                            )
-                            uw_d0, uw_d1, uw_d2, uw_d3 = ld_global_nc_v4_u32(
-                                up_byte_addr + Int64(48)
-                            )
-                            uw_e0, uw_e1, uw_e2, uw_e3 = ld_global_nc_v4_u32(
-                                up_byte_addr + Int64(64)
-                            )
-                            uw_f0, uw_f1, uw_f2, uw_f3 = ld_global_nc_v4_u32(
-                                up_byte_addr + Int64(80)
-                            )
-
-                            if cutlass.const_expr(self.scale_format_e8m0_k32):
-                                kbb_u = (lane * Int32(cfg.k_segments)) >> Int32(1)
-                                nc_u = Int32(e8m0_w1_n_cols)
-                                u_k0 = self._ld_e8m0_scale(
-                                    w1s_base_addr,
-                                    ebase_sf_packed,
-                                    kbb_u + Int32(0),
-                                    row_u,
-                                    nc_u,
-                                    Int32(cfg.k_dim // 32),
-                                )
-                                u_k1 = self._ld_e8m0_scale(
-                                    w1s_base_addr,
-                                    ebase_sf_packed,
-                                    kbb_u + Int32(1),
-                                    row_u,
-                                    nc_u,
-                                    Int32(cfg.k_dim // 32),
-                                )
-                                u_k2 = self._ld_e8m0_scale(
-                                    w1s_base_addr,
-                                    ebase_sf_packed,
-                                    kbb_u + Int32(2),
-                                    row_u,
-                                    nc_u,
-                                    Int32(cfg.k_dim // 32),
-                                )
-                                u_k3 = self._ld_e8m0_scale(
-                                    w1s_base_addr,
-                                    ebase_sf_packed,
-                                    kbb_u + Int32(3),
-                                    row_u,
-                                    nc_u,
-                                    Int32(cfg.k_dim // 32),
-                                )
-                                u_k4 = self._ld_e8m0_scale(
-                                    w1s_base_addr,
-                                    ebase_sf_packed,
-                                    kbb_u + Int32(4),
-                                    row_u,
-                                    nc_u,
-                                    Int32(cfg.k_dim // 32),
-                                )
-                                u_k5 = self._ld_e8m0_scale(
-                                    w1s_base_addr,
-                                    ebase_sf_packed,
-                                    kbb_u + Int32(5),
-                                    row_u,
-                                    nc_u,
-                                    Int32(cfg.k_dim // 32),
-                                )
-                                sf_u0 = u_k0
-                                sf_u1 = u_k0
-                                sf_u2 = u_k1
-                                sf_u3 = u_k1
-                                sf_u4 = u_k2
-                                sf_u5 = u_k2
-                                sf_u6 = u_k3
-                                sf_u7 = u_k3
-                                sf_u8 = u_k4
-                                sf_u9 = u_k4
-                                sf_u10 = u_k5
-                                sf_u11 = u_k5
-                            elif cutlass.const_expr(self.w4a16_packed_scales):
-                                k16_u = lane * Int32(cfg.k_segments)
-                                sf_u0 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(0),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u1 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(1),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u2 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(2),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u3 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(3),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u4 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(4),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u5 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(5),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u6 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(6),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u7 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(7),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u8 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(8),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u9 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(9),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u10 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(10),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u11 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(11),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                            else:
-                                bsf_addr_u_a = (
-                                    w1s_base_addr + ebase_sf + bsf_base_u + col_blk_off
-                                )
-                                bsf_addr_u_b = bsf_addr_u_a + Int64(512)
-                                bsf_addr_u_c = bsf_addr_u_a + Int64(1024)
-                                sf_u0, sf_u1, sf_u2, sf_u3 = self._scale_word_to_f32x4(
-                                    ld_global_nc_u32(bsf_addr_u_a)
-                                )
-                                sf_u4, sf_u5, sf_u6, sf_u7 = self._scale_word_to_f32x4(
-                                    ld_global_nc_u32(bsf_addr_u_b)
-                                )
-                                sf_u8, sf_u9, sf_u10, sf_u11 = (
-                                    self._scale_word_to_f32x4(
-                                        ld_global_nc_u32(bsf_addr_u_c)
-                                    )
-                                )
-
-                        gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(gate_byte_addr)
-                        gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(16)
-                        )
-                        gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(32)
-                        )
-                        gw_d0, gw_d1, gw_d2, gw_d3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(48)
-                        )
-                        gw_e0, gw_e1, gw_e2, gw_e3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(64)
-                        )
-                        gw_f0, gw_f1, gw_f2, gw_f3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(80)
-                        )
-
-                        if cutlass.const_expr(self.scale_format_e8m0_k32):
-                            kbb_g = (lane * Int32(cfg.k_segments)) >> Int32(1)
-                            nc_g = Int32(e8m0_w1_n_cols)
-                            g_k0 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbb_g + Int32(0),
-                                row_g,
-                                nc_g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            g_k1 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbb_g + Int32(1),
-                                row_g,
-                                nc_g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            g_k2 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbb_g + Int32(2),
-                                row_g,
-                                nc_g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            g_k3 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbb_g + Int32(3),
-                                row_g,
-                                nc_g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            g_k4 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbb_g + Int32(4),
-                                row_g,
-                                nc_g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            g_k5 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                kbb_g + Int32(5),
-                                row_g,
-                                nc_g,
-                                Int32(cfg.k_dim // 32),
-                            )
-                            sf_g0 = g_k0
-                            sf_g1 = g_k0
-                            sf_g2 = g_k1
-                            sf_g3 = g_k1
-                            sf_g4 = g_k2
-                            sf_g5 = g_k2
-                            sf_g6 = g_k3
-                            sf_g7 = g_k3
-                            sf_g8 = g_k4
-                            sf_g9 = g_k4
-                            sf_g10 = g_k5
-                            sf_g11 = g_k5
-                        elif cutlass.const_expr(self.w4a16_packed_scales):
-                            k16_g = lane * Int32(cfg.k_segments)
-                            sf_g0 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(0),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g1 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(1),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g2 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(2),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g3 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(3),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g4 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(4),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g5 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(5),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g6 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(6),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g7 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(7),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g8 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(8),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g9 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(9),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g10 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(10),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g11 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(11),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                        else:
-                            bsf_addr_g_a = (
-                                w1s_base_addr + ebase_sf + bsf_base_g + col_blk_off
-                            )
-                            bsf_addr_g_b = bsf_addr_g_a + Int64(512)
-                            bsf_addr_g_c = bsf_addr_g_a + Int64(1024)
-                            sf_g0, sf_g1, sf_g2, sf_g3 = self._scale_word_to_f32x4(
-                                ld_global_nc_u32(bsf_addr_g_a)
-                            )
-                            sf_g4, sf_g5, sf_g6, sf_g7 = self._scale_word_to_f32x4(
-                                ld_global_nc_u32(bsf_addr_g_b)
-                            )
-                            sf_g8, sf_g9, sf_g10, sf_g11 = self._scale_word_to_f32x4(
-                                ld_global_nc_u32(bsf_addr_g_c)
-                            )
-
-                        if cutlass.const_expr(not self.is_gated):
-                            partial_gate = (
-                                sf_g0
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a0, gw_a1, smem_xh, xh_base_t + xh_off0
-                                )
-                                + sf_g1
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a2, gw_a3, smem_xh, xh_base_t + xh_off1
-                                )
-                                + sf_g2
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b0, gw_b1, smem_xh, xh_base_t + xh_off2
-                                )
-                                + sf_g3
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b2, gw_b3, smem_xh, xh_base_t + xh_off3
-                                )
-                                + sf_g4
-                                * self._block_dot_hfma2_for_math(
-                                    gw_c0, gw_c1, smem_xh, xh_base_t + xh_off4
-                                )
-                                + sf_g5
-                                * self._block_dot_hfma2_for_math(
-                                    gw_c2, gw_c3, smem_xh, xh_base_t + xh_off5
-                                )
-                                + sf_g6
-                                * self._block_dot_hfma2_for_math(
-                                    gw_d0, gw_d1, smem_xh, xh_base_t + xh_off6
-                                )
-                                + sf_g7
-                                * self._block_dot_hfma2_for_math(
-                                    gw_d2, gw_d3, smem_xh, xh_base_t + xh_off7
-                                )
-                                + sf_g8
-                                * self._block_dot_hfma2_for_math(
-                                    gw_e0, gw_e1, smem_xh, xh_base_t + xh_off8
-                                )
-                                + sf_g9
-                                * self._block_dot_hfma2_for_math(
-                                    gw_e2, gw_e3, smem_xh, xh_base_t + xh_off9
-                                )
-                                + sf_g10
-                                * self._block_dot_hfma2_for_math(
-                                    gw_f0, gw_f1, smem_xh, xh_base_t + xh_off10
-                                )
-                                + sf_g11
-                                * self._block_dot_hfma2_for_math(
-                                    gw_f2, gw_f3, smem_xh, xh_base_t + xh_off11
-                                )
-                            )
-                        elif cutlass.const_expr(self.is_gated):
-                            dot_u0, dot_g0 = self._block_dot_hfma2_pair_for_math(
-                                uw_a0, uw_a1, gw_a0, gw_a1, smem_xh, xh_base_t + xh_off0
-                            )
-                            dot_u1, dot_g1 = self._block_dot_hfma2_pair_for_math(
-                                uw_a2, uw_a3, gw_a2, gw_a3, smem_xh, xh_base_t + xh_off1
-                            )
-                            dot_u2, dot_g2 = self._block_dot_hfma2_pair_for_math(
-                                uw_b0, uw_b1, gw_b0, gw_b1, smem_xh, xh_base_t + xh_off2
-                            )
-                            dot_u3, dot_g3 = self._block_dot_hfma2_pair_for_math(
-                                uw_b2, uw_b3, gw_b2, gw_b3, smem_xh, xh_base_t + xh_off3
-                            )
-                            dot_u4, dot_g4 = self._block_dot_hfma2_pair_for_math(
-                                uw_c0, uw_c1, gw_c0, gw_c1, smem_xh, xh_base_t + xh_off4
-                            )
-                            dot_u5, dot_g5 = self._block_dot_hfma2_pair_for_math(
-                                uw_c2, uw_c3, gw_c2, gw_c3, smem_xh, xh_base_t + xh_off5
-                            )
-                            dot_u6, dot_g6 = self._block_dot_hfma2_pair_for_math(
-                                uw_d0, uw_d1, gw_d0, gw_d1, smem_xh, xh_base_t + xh_off6
-                            )
-                            dot_u7, dot_g7 = self._block_dot_hfma2_pair_for_math(
-                                uw_d2, uw_d3, gw_d2, gw_d3, smem_xh, xh_base_t + xh_off7
-                            )
-                            dot_u8, dot_g8 = self._block_dot_hfma2_pair_for_math(
-                                uw_e0, uw_e1, gw_e0, gw_e1, smem_xh, xh_base_t + xh_off8
-                            )
-                            dot_u9, dot_g9 = self._block_dot_hfma2_pair_for_math(
-                                uw_e2, uw_e3, gw_e2, gw_e3, smem_xh, xh_base_t + xh_off9
-                            )
-                            dot_u10, dot_g10 = self._block_dot_hfma2_pair_for_math(
-                                uw_f0,
-                                uw_f1,
-                                gw_f0,
-                                gw_f1,
-                                smem_xh,
-                                xh_base_t + xh_off10,
-                            )
-                            dot_u11, dot_g11 = self._block_dot_hfma2_pair_for_math(
-                                uw_f2,
-                                uw_f3,
-                                gw_f2,
-                                gw_f3,
-                                smem_xh,
-                                xh_base_t + xh_off11,
-                            )
-                            partial_up = (
-                                sf_u0 * dot_u0
-                                + sf_u1 * dot_u1
-                                + sf_u2 * dot_u2
-                                + sf_u3 * dot_u3
-                                + sf_u4 * dot_u4
-                                + sf_u5 * dot_u5
-                                + sf_u6 * dot_u6
-                                + sf_u7 * dot_u7
-                                + sf_u8 * dot_u8
-                                + sf_u9 * dot_u9
-                                + sf_u10 * dot_u10
-                                + sf_u11 * dot_u11
-                            )
-                            partial_gate = (
-                                sf_g0 * dot_g0
-                                + sf_g1 * dot_g1
-                                + sf_g2 * dot_g2
-                                + sf_g3 * dot_g3
-                                + sf_g4 * dot_g4
-                                + sf_g5 * dot_g5
-                                + sf_g6 * dot_g6
-                                + sf_g7 * dot_g7
-                                + sf_g8 * dot_g8
-                                + sf_g9 * dot_g9
-                                + sf_g10 * dot_g10
-                                + sf_g11 * dot_g11
-                            )
-                    elif cutlass.const_expr(
-                        cfg.k_segments_aligned and cfg.k_segments == 2
-                    ):
-                        if cutlass.const_expr(self.is_gated):
-                            uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
-                                up_byte_addr
-                            )
-                        gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(gate_byte_addr)
-
-                        col_blk_off_2 = Int64(lane // Int32(2)) * Int64(512)
-                        sf_shift0 = Uint32((lane % Int32(2)) * Int32(16))
-                        sf_shift1 = sf_shift0 + Uint32(8)
-
-                        if cutlass.const_expr(self.is_gated):
-                            if cutlass.const_expr(self.scale_format_e8m0_k32):
-                                sf_u0 = self._ld_e8m0_scale(
-                                    w1s_base_addr,
-                                    ebase_sf_packed,
-                                    lane,
-                                    row_u,
-                                    Int32(e8m0_w1_n_cols),
-                                    Int32(cfg.k_dim // 32),
-                                )
-                                sf_u1 = sf_u0
-                            elif cutlass.const_expr(self.w4a16_packed_scales):
-                                k16_u = lane * Int32(2)
-                                sf_u0 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(0),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                                sf_u1 = self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    k16_u + Int32(1),
-                                    scale_col_u,
-                                    Int32(cfg.two_n),
-                                )
-                            else:
-                                sf_word_u = ld_global_nc_u32(
-                                    w1s_base_addr
-                                    + ebase_sf
-                                    + bsf_base_u
-                                    + col_blk_off_2
-                                )
-                                sf_u0 = self._scale_byte_to_f32(
-                                    (sf_word_u >> sf_shift0) & Uint32(0xFF)
-                                )
-                                sf_u1 = self._scale_byte_to_f32(
-                                    (sf_word_u >> sf_shift1) & Uint32(0xFF)
-                                )
-                        if cutlass.const_expr(self.scale_format_e8m0_k32):
-                            sf_g0 = self._ld_e8m0_scale(
-                                w1s_base_addr,
-                                ebase_sf_packed,
-                                lane,
-                                row_g,
-                                Int32(e8m0_w1_n_cols),
-                                Int32(cfg.k_dim // 32),
-                            )
-                            sf_g1 = sf_g0
-                        elif cutlass.const_expr(self.w4a16_packed_scales):
-                            k16_g = lane * Int32(2)
-                            sf_g0 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(0),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                            sf_g1 = self._ld_e4m3_packed_scale_col(
-                                w1s_base_addr,
-                                ebase_sf_packed_e4m3,
-                                k16_g + Int32(1),
-                                scale_col_g,
-                                Int32(cfg.two_n),
-                            )
-                        else:
-                            sf_word_g = ld_global_nc_u32(
-                                w1s_base_addr + ebase_sf + bsf_base_g + col_blk_off_2
-                            )
-                            sf_g0 = self._scale_byte_to_f32(
-                                (sf_word_g >> sf_shift0) & Uint32(0xFF)
-                            )
-                            sf_g1 = self._scale_byte_to_f32(
-                                (sf_word_g >> sf_shift1) & Uint32(0xFF)
-                            )
-
-                        seg_blk0 = lane * Int32(2)
-                        seg_blk1 = seg_blk0 + Int32(1)
-                        xh_base0 = (
-                            xh_buf_base + seg_blk0 * Int32(8) + seg_blk0 // Int32(8)
-                        )
-                        xh_base1 = (
-                            xh_buf_base + seg_blk1 * Int32(8) + seg_blk1 // Int32(8)
-                        )
-
-                        if cutlass.const_expr(not self.is_gated):
-                            dot_g0 = self._block_dot_hfma2_for_math(
-                                gw_a0, gw_a1, smem_xh, xh_base0
-                            )
-                            dot_g1 = self._block_dot_hfma2_for_math(
-                                gw_a2, gw_a3, smem_xh, xh_base1
-                            )
-                            partial_gate = sf_g0 * dot_g0 + sf_g1 * dot_g1
-                        elif cutlass.const_expr(self.is_gated):
-                            dot_u0a, dot_g0a = self._block_dot4_pair_for_math(
-                                uw_a0, gw_a0, smem_xh, xh_base0
-                            )
-                            dot_u0b, dot_g0b = self._block_dot4_pair_for_math(
-                                uw_a1, gw_a1, smem_xh, xh_base0 + Int32(4)
-                            )
-                            dot_u1a, dot_g1a = self._block_dot4_pair_for_math(
-                                uw_a2, gw_a2, smem_xh, xh_base1
-                            )
-                            dot_u1b, dot_g1b = self._block_dot4_pair_for_math(
-                                uw_a3, gw_a3, smem_xh, xh_base1 + Int32(4)
-                            )
-                            partial_up = sf_u0 * (dot_u0a + dot_u0b) + sf_u1 * (
-                                dot_u1a + dot_u1b
-                            )
-                            partial_gate = sf_g0 * (dot_g0a + dot_g0b) + sf_g1 * (
-                                dot_g1a + dot_g1b
-                            )
-                    elif cutlass.const_expr(
-                        (not self.is_gated)
-                        and (not cfg.k_segments_aligned)
-                        and cfg.k_segments == 6
-                        and cfg.k_blocks == 168
-                    ):
-                        tail_seg_count = Int32(6)
-                        lane_seg_base_tail = lane * Int32(6)
-                        if lane >= Int32(16):
-                            if lane < Int32(24):
-                                tail_seg_count = Int32(5)
-                                lane_seg_base_tail = Int32(96) + (
-                                    lane - Int32(16)
-                                ) * Int32(5)
-                            else:
-                                tail_seg_count = Int32(4)
-                                lane_seg_base_tail = Int32(136) + (
-                                    lane - Int32(24)
-                                ) * Int32(4)
-                        lane_pad_base_tail = lane_seg_base_tail // Int32(8)
-                        xh_base_tail = (
-                            xh_buf_base
-                            + lane_seg_base_tail * Int32(_BLOCK_SIZE // 2)
-                            + lane_pad_base_tail
-                        )
-                        xh_off0 = Int32(0)
-                        xh_off1 = Int32(8) + (
-                            (lane_seg_base_tail + Int32(1)) // Int32(8)
-                            - lane_pad_base_tail
-                        )
-                        xh_off2 = Int32(16) + (
-                            (lane_seg_base_tail + Int32(2)) // Int32(8)
-                            - lane_pad_base_tail
-                        )
-                        xh_off3 = Int32(24) + (
-                            (lane_seg_base_tail + Int32(3)) // Int32(8)
-                            - lane_pad_base_tail
-                        )
-                        xh_off4 = Int32(32) + (
-                            (lane_seg_base_tail + Int32(4)) // Int32(8)
-                            - lane_pad_base_tail
-                        )
-                        xh_off5 = Int32(40) + (
-                            (lane_seg_base_tail + Int32(5)) // Int32(8)
-                            - lane_pad_base_tail
-                        )
-
-                        gate_row_addr_u6 = (
-                            w1_base_addr + ebase_w + Int64(row_g) * Int64(cfg.k_half)
-                        )
-                        lane_byte_base = Int64(lane_seg_base_tail) * Int64(
-                            _BLOCK_SIZE // 2
-                        )
-                        gw_a0 = Uint32(0)
-                        gw_a1 = Uint32(0)
-                        gw_a2 = Uint32(0)
-                        gw_a3 = Uint32(0)
-                        gw_b0 = Uint32(0)
-                        gw_b1 = Uint32(0)
-                        gw_b2 = Uint32(0)
-                        gw_b3 = Uint32(0)
-                        gw_c0 = Uint32(0)
-                        gw_c1 = Uint32(0)
-                        gw_c2 = Uint32(0)
-                        gw_c3 = Uint32(0)
-                        if tail_seg_count == Int32(5):
-                            gw_a0 = ld_global_nc_u32(gate_row_addr_u6 + lane_byte_base)
-                            gw_a1 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(4)
-                            )
-                            gw_a2 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(8)
-                            )
-                            gw_a3 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(12)
-                            )
-                            gw_b0 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(16)
-                            )
-                            gw_b1 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(20)
-                            )
-                            gw_b2 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(24)
-                            )
-                            gw_b3 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(28)
-                            )
-                            gw_c0 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(32)
-                            )
-                            gw_c1 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(36)
-                            )
-                        else:
-                            gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(
-                                gate_row_addr_u6 + lane_byte_base
-                            )
-                            gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(16)
-                            )
-                        if tail_seg_count == Int32(6):
-                            gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(32)
-                            )
-
-                        scale_pair_off = Int64(lane_seg_base_tail // Int32(4)) * Int64(
-                            512
-                        )
-                        scale_lane_mod = lane_seg_base_tail % Int32(4)
-                        sf_g0 = Float32(0.0)
-                        sf_g1 = Float32(0.0)
-                        sf_g2 = Float32(0.0)
-                        sf_g3 = Float32(0.0)
-                        sf_g4 = Float32(0.0)
-                        sf_g5 = Float32(0.0)
-                        if cutlass.const_expr(self.w4a16_packed_scales):
-                            sf_g0 = (
-                                self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    lane_seg_base_tail + Int32(0),
-                                    scale_col_g,
-                                    Int32(cfg.two_n),
-                                )
-                                if tail_seg_count > Int32(0)
-                                else Float32(0.0)
-                            )
-                            sf_g1 = (
-                                self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    lane_seg_base_tail + Int32(1),
-                                    scale_col_g,
-                                    Int32(cfg.two_n),
-                                )
-                                if tail_seg_count > Int32(1)
-                                else Float32(0.0)
-                            )
-                            sf_g2 = (
-                                self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    lane_seg_base_tail + Int32(2),
-                                    scale_col_g,
-                                    Int32(cfg.two_n),
-                                )
-                                if tail_seg_count > Int32(2)
-                                else Float32(0.0)
-                            )
-                            sf_g3 = (
-                                self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    lane_seg_base_tail + Int32(3),
-                                    scale_col_g,
-                                    Int32(cfg.two_n),
-                                )
-                                if tail_seg_count > Int32(3)
-                                else Float32(0.0)
-                            )
-                            sf_g4 = (
-                                self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    lane_seg_base_tail + Int32(4),
-                                    scale_col_g,
-                                    Int32(cfg.two_n),
-                                )
-                                if tail_seg_count > Int32(4)
-                                else Float32(0.0)
-                            )
-                            sf_g5 = (
-                                self._ld_e4m3_packed_scale_col(
-                                    w1s_base_addr,
-                                    ebase_sf_packed_e4m3,
-                                    lane_seg_base_tail + Int32(5),
-                                    scale_col_g,
-                                    Int32(cfg.two_n),
-                                )
-                                if tail_seg_count > Int32(5)
-                                else Float32(0.0)
-                            )
-                        else:
-                            sf_word_g_a = ld_global_nc_u32(
-                                w1s_base_addr + ebase_sf + bsf_base_g + scale_pair_off
-                            )
-                            sf_word_g_b = (
-                                ld_global_nc_u32(
+                                sf_word_g_b = ld_global_nc_u32(
                                     w1s_base_addr
                                     + ebase_sf
                                     + bsf_base_g
                                     + scale_pair_off
                                     + Int64(512)
                                 )
-                                if tail_seg_count > Int32(4)
-                                else Uint32(0)
-                            )
-                            sf_a0, sf_a1, sf_a2, sf_a3 = self._scale_word_to_f32x4(
-                                sf_word_g_a
-                            )
-                            sf_b0, sf_b1, sf_b2, sf_b3 = self._scale_word_to_f32x4(
-                                sf_word_g_b
-                            )
-                            if tail_seg_count == Int32(6):
                                 if scale_lane_mod == Int32(0):
-                                    sf_g0 = sf_a0
-                                    sf_g1 = sf_a1
-                                    sf_g2 = sf_a2
-                                    sf_g3 = sf_a3
-                                    sf_g4 = sf_b0
-                                    sf_g5 = sf_b1
+                                    sf_g0 = self._scale_byte_to_f32(
+                                        sf_word_g_a & Uint32(0xFF)
+                                    )
+                                    sf_g1 = self._scale_byte_to_f32(
+                                        (sf_word_g_a >> Uint32(8)) & Uint32(0xFF)
+                                    )
+                                    sf_g2 = self._scale_byte_to_f32(
+                                        (sf_word_g_a >> Uint32(16)) & Uint32(0xFF)
+                                    )
+                                    sf_g3 = self._scale_byte_to_f32(
+                                        (sf_word_g_a >> Uint32(24)) & Uint32(0xFF)
+                                    )
+                                    sf_g4 = self._scale_byte_to_f32(
+                                        sf_word_g_b & Uint32(0xFF)
+                                    )
+                                    sf_g5 = self._scale_byte_to_f32(
+                                        (sf_word_g_b >> Uint32(8)) & Uint32(0xFF)
+                                    )
                                 else:
-                                    sf_g0 = sf_a2
-                                    sf_g1 = sf_a3
-                                    sf_g2 = sf_b0
-                                    sf_g3 = sf_b1
-                                    sf_g4 = sf_b2
-                                    sf_g5 = sf_b3
-                            elif tail_seg_count == Int32(5):
-                                if scale_lane_mod == Int32(0):
-                                    sf_g0 = sf_a0
-                                    sf_g1 = sf_a1
-                                    sf_g2 = sf_a2
-                                    sf_g3 = sf_a3
-                                    sf_g4 = sf_b0
-                                elif scale_lane_mod == Int32(1):
-                                    sf_g0 = sf_a1
-                                    sf_g1 = sf_a2
-                                    sf_g2 = sf_a3
-                                    sf_g3 = sf_b0
-                                    sf_g4 = sf_b1
-                                elif scale_lane_mod == Int32(2):
-                                    sf_g0 = sf_a2
-                                    sf_g1 = sf_a3
-                                    sf_g2 = sf_b0
-                                    sf_g3 = sf_b1
-                                    sf_g4 = sf_b2
-                                else:
-                                    sf_g0 = sf_a3
-                                    sf_g1 = sf_b0
-                                    sf_g2 = sf_b1
-                                    sf_g3 = sf_b2
-                                    sf_g4 = sf_b3
-                            else:
-                                sf_g0 = sf_a0
-                                sf_g1 = sf_a1
-                                sf_g2 = sf_a2
-                                sf_g3 = sf_a3
+                                    sf_g0 = self._scale_byte_to_f32(
+                                        (sf_word_g_a >> Uint32(16)) & Uint32(0xFF)
+                                    )
+                                    sf_g1 = self._scale_byte_to_f32(
+                                        (sf_word_g_a >> Uint32(24)) & Uint32(0xFF)
+                                    )
+                                    sf_g2 = self._scale_byte_to_f32(
+                                        sf_word_g_b & Uint32(0xFF)
+                                    )
+                                    sf_g3 = self._scale_byte_to_f32(
+                                        (sf_word_g_b >> Uint32(8)) & Uint32(0xFF)
+                                    )
+                                    sf_g4 = self._scale_byte_to_f32(
+                                        (sf_word_g_b >> Uint32(16)) & Uint32(0xFF)
+                                    )
+                                    sf_g5 = self._scale_byte_to_f32(
+                                        (sf_word_g_b >> Uint32(24)) & Uint32(0xFF)
+                                    )
 
-                        partial_gate = Float32(0.0)
-                        if tail_seg_count == Int32(6):
-                            partial_gate = (
-                                sf_g0
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a0, gw_a1, smem_xh, xh_base_tail + xh_off0
+                            if cutlass.const_expr(not self.is_gated):
+                                partial_gate = (
+                                    sf_g0
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a0, gw_a1, smem_xh, xh_base_t + xh_off0
+                                    )
+                                    + sf_g1
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a2, gw_a3, smem_xh, xh_base_t + xh_off1
+                                    )
+                                    + sf_g2
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b0, gw_b1, smem_xh, xh_base_t + xh_off2
+                                    )
+                                    + sf_g3
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b2, gw_b3, smem_xh, xh_base_t + xh_off3
+                                    )
+                                    + sf_g4
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_c0, gw_c1, smem_xh, xh_base_t + xh_off4
+                                    )
+                                    + sf_g5
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_c2, gw_c3, smem_xh, xh_base_t + xh_off5
+                                    )
                                 )
-                                + sf_g1
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a2, gw_a3, smem_xh, xh_base_tail + xh_off1
+                            elif cutlass.const_expr(self.is_gated):
+                                dot_u0, dot_g0 = self._block_dot_hfma2_pair_for_math(
+                                    uw_a0,
+                                    uw_a1,
+                                    gw_a0,
+                                    gw_a1,
+                                    smem_xh,
+                                    xh_base_t + xh_off0,
                                 )
-                                + sf_g2
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b0, gw_b1, smem_xh, xh_base_tail + xh_off2
+                                dot_u1, dot_g1 = self._block_dot_hfma2_pair_for_math(
+                                    uw_a2,
+                                    uw_a3,
+                                    gw_a2,
+                                    gw_a3,
+                                    smem_xh,
+                                    xh_base_t + xh_off1,
                                 )
-                                + sf_g3
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b2, gw_b3, smem_xh, xh_base_tail + xh_off3
+                                dot_u2, dot_g2 = self._block_dot_hfma2_pair_for_math(
+                                    uw_b0,
+                                    uw_b1,
+                                    gw_b0,
+                                    gw_b1,
+                                    smem_xh,
+                                    xh_base_t + xh_off2,
                                 )
-                                + sf_g4
-                                * self._block_dot_hfma2_for_math(
-                                    gw_c0, gw_c1, smem_xh, xh_base_tail + xh_off4
+                                dot_u3, dot_g3 = self._block_dot_hfma2_pair_for_math(
+                                    uw_b2,
+                                    uw_b3,
+                                    gw_b2,
+                                    gw_b3,
+                                    smem_xh,
+                                    xh_base_t + xh_off3,
                                 )
-                                + sf_g5
-                                * self._block_dot_hfma2_for_math(
-                                    gw_c2, gw_c3, smem_xh, xh_base_tail + xh_off5
+                                dot_u4, dot_g4 = self._block_dot_hfma2_pair_for_math(
+                                    uw_c0,
+                                    uw_c1,
+                                    gw_c0,
+                                    gw_c1,
+                                    smem_xh,
+                                    xh_base_t + xh_off4,
                                 )
+                                dot_u5, dot_g5 = self._block_dot_hfma2_pair_for_math(
+                                    uw_c2,
+                                    uw_c3,
+                                    gw_c2,
+                                    gw_c3,
+                                    smem_xh,
+                                    xh_base_t + xh_off5,
+                                )
+                                partial_up = (
+                                    sf_u0 * dot_u0
+                                    + sf_u1 * dot_u1
+                                    + sf_u2 * dot_u2
+                                    + sf_u3 * dot_u3
+                                    + sf_u4 * dot_u4
+                                    + sf_u5 * dot_u5
+                                )
+                                partial_gate = (
+                                    sf_g0 * dot_g0
+                                    + sf_g1 * dot_g1
+                                    + sf_g2 * dot_g2
+                                    + sf_g3 * dot_g3
+                                    + sf_g4 * dot_g4
+                                    + sf_g5 * dot_g5
+                                )
+                        elif cutlass.const_expr(
+                            cfg.k_segments_aligned and cfg.k_segments == 12
+                        ):
+                            xh_off0 = Int32(0)
+                            xh_off1 = Int32(8) + (
+                                (lane_seg_base + Int32(1)) // Int32(8) - lane_pad_base
                             )
-                        elif tail_seg_count == Int32(5):
-                            partial_gate = (
-                                sf_g0
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a0, gw_a1, smem_xh, xh_base_tail + xh_off0
-                                )
-                                + sf_g1
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a2, gw_a3, smem_xh, xh_base_tail + xh_off1
-                                )
-                                + sf_g2
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b0, gw_b1, smem_xh, xh_base_tail + xh_off2
-                                )
-                                + sf_g3
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b2, gw_b3, smem_xh, xh_base_tail + xh_off3
-                                )
-                                + sf_g4
-                                * self._block_dot_hfma2_for_math(
-                                    gw_c0, gw_c1, smem_xh, xh_base_tail + xh_off4
-                                )
+                            xh_off2 = Int32(16) + (
+                                (lane_seg_base + Int32(2)) // Int32(8) - lane_pad_base
                             )
-                        else:
-                            partial_gate = (
-                                sf_g0
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a0, gw_a1, smem_xh, xh_base_tail + xh_off0
-                                )
-                                + sf_g1
-                                * self._block_dot_hfma2_for_math(
-                                    gw_a2, gw_a3, smem_xh, xh_base_tail + xh_off1
-                                )
-                                + sf_g2
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b0, gw_b1, smem_xh, xh_base_tail + xh_off2
-                                )
-                                + sf_g3
-                                * self._block_dot_hfma2_for_math(
-                                    gw_b2, gw_b3, smem_xh, xh_base_tail + xh_off3
-                                )
+                            xh_off3 = Int32(24) + (
+                                (lane_seg_base + Int32(3)) // Int32(8) - lane_pad_base
                             )
-                    else:
-                        partial_up = Float32(0.0)
-                        partial_gate = Float32(0.0)
-                        if cutlass.const_expr(cfg.k_segments_aligned):
-                            for seg in cutlass.range(
-                                cfg.k_segments,
-                                unroll=2 if self.fc1_two_ctas else cfg.k_segments,
-                            ):
-                                seg_byte_off = Int64(seg * (_BLOCK_SIZE // 2))
-                                scale_col = lane * Int32(cfg.k_segments) + Int32(seg)
-                                sf_group_off = Int64(scale_col // Int32(4)) * Int64(512)
-                                sf_shift = Uint32((scale_col % Int32(4)) * Int32(8))
-                                xh_base = (
-                                    xh_buf_base
-                                    + scale_col * Int32(_BLOCK_SIZE // 2)
-                                    + (scale_col // Int32(8))
-                                    * Int32(4 if self.fc1_two_ctas else 1)
+                            xh_off4 = Int32(32) + (
+                                (lane_seg_base + Int32(4)) // Int32(8) - lane_pad_base
+                            )
+                            xh_off5 = Int32(40) + (
+                                (lane_seg_base + Int32(5)) // Int32(8) - lane_pad_base
+                            )
+                            xh_off6 = Int32(48) + (
+                                (lane_seg_base + Int32(6)) // Int32(8) - lane_pad_base
+                            )
+                            xh_off7 = Int32(56) + (
+                                (lane_seg_base + Int32(7)) // Int32(8) - lane_pad_base
+                            )
+                            xh_off8 = Int32(64) + (
+                                (lane_seg_base + Int32(8)) // Int32(8) - lane_pad_base
+                            )
+                            xh_off9 = Int32(72) + (
+                                (lane_seg_base + Int32(9)) // Int32(8) - lane_pad_base
+                            )
+                            xh_off10 = Int32(80) + (
+                                (lane_seg_base + Int32(10)) // Int32(8) - lane_pad_base
+                            )
+                            xh_off11 = Int32(88) + (
+                                (lane_seg_base + Int32(11)) // Int32(8) - lane_pad_base
+                            )
+
+                            if cutlass.const_expr(self.is_gated):
+                                uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
+                                    up_byte_addr
+                                )
+                                uw_b0, uw_b1, uw_b2, uw_b3 = ld_global_nc_v4_u32(
+                                    up_byte_addr + Int64(16)
+                                )
+                                uw_c0, uw_c1, uw_c2, uw_c3 = ld_global_nc_v4_u32(
+                                    up_byte_addr + Int64(32)
+                                )
+                                uw_d0, uw_d1, uw_d2, uw_d3 = ld_global_nc_v4_u32(
+                                    up_byte_addr + Int64(48)
+                                )
+                                uw_e0, uw_e1, uw_e2, uw_e3 = ld_global_nc_v4_u32(
+                                    up_byte_addr + Int64(64)
+                                )
+                                uw_f0, uw_f1, uw_f2, uw_f3 = ld_global_nc_v4_u32(
+                                    up_byte_addr + Int64(80)
                                 )
 
-                                if cutlass.const_expr(self.fc1_two_ctas):
-                                    gw0, gw1 = ld_global_nc_v2_u32(
-                                        gate_byte_addr + seg_byte_off
-                                    )
-                                else:
-                                    gw0 = ld_global_nc_u32(
-                                        gate_byte_addr + seg_byte_off
-                                    )
-                                    gw1 = ld_global_nc_u32(
-                                        gate_byte_addr + seg_byte_off + Int64(4)
-                                    )
                                 if cutlass.const_expr(self.scale_format_e8m0_k32):
-                                    sf_g = self._ld_e8m0_scale(
+                                    kbb_u = (lane * Int32(cfg.k_segments)) >> Int32(1)
+                                    nc_u = Int32(e8m0_w1_n_cols)
+                                    u_k0 = self._ld_e8m0_scale(
                                         w1s_base_addr,
                                         ebase_sf_packed,
-                                        scale_col >> Int32(1),
-                                        row_g,
-                                        Int32(e8m0_w1_n_cols),
+                                        kbb_u + Int32(0),
+                                        row_u,
+                                        nc_u,
                                         Int32(cfg.k_dim // 32),
                                     )
+                                    u_k1 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb_u + Int32(1),
+                                        row_u,
+                                        nc_u,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    u_k2 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb_u + Int32(2),
+                                        row_u,
+                                        nc_u,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    u_k3 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb_u + Int32(3),
+                                        row_u,
+                                        nc_u,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    u_k4 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb_u + Int32(4),
+                                        row_u,
+                                        nc_u,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    u_k5 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        kbb_u + Int32(5),
+                                        row_u,
+                                        nc_u,
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    sf_u0 = u_k0
+                                    sf_u1 = u_k0
+                                    sf_u2 = u_k1
+                                    sf_u3 = u_k1
+                                    sf_u4 = u_k2
+                                    sf_u5 = u_k2
+                                    sf_u6 = u_k3
+                                    sf_u7 = u_k3
+                                    sf_u8 = u_k4
+                                    sf_u9 = u_k4
+                                    sf_u10 = u_k5
+                                    sf_u11 = u_k5
                                 elif cutlass.const_expr(self.w4a16_packed_scales):
-                                    sf_g = self._ld_e4m3_packed_scale_col(
+                                    k16_u = lane * Int32(cfg.k_segments)
+                                    sf_u0 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
                                         ebase_sf_packed_e4m3,
-                                        scale_col,
-                                        scale_col_g,
+                                        k16_u + Int32(0),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u1 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(1),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u2 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(2),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u3 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(3),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u4 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(4),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u5 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(5),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u6 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(6),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u7 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(7),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u8 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(8),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u9 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(9),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u10 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(10),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u11 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(11),
+                                        scale_col_u,
                                         Int32(cfg.two_n),
                                     )
                                 else:
-                                    sf_word_g = ld_global_nc_u32(
+                                    bsf_addr_u_a = (
                                         w1s_base_addr
                                         + ebase_sf
-                                        + bsf_base_g
-                                        + sf_group_off
+                                        + bsf_base_u
+                                        + col_blk_off
                                     )
-                                    sf_g = self._scale_byte_to_f32(
-                                        (sf_word_g >> sf_shift) & Uint32(0xFF)
+                                    bsf_addr_u_b = bsf_addr_u_a + Int64(512)
+                                    bsf_addr_u_c = bsf_addr_u_a + Int64(1024)
+                                    sf_u0, sf_u1, sf_u2, sf_u3 = (
+                                        self._scale_word_to_f32x4(
+                                            ld_global_nc_u32(bsf_addr_u_a)
+                                        )
+                                    )
+                                    sf_u4, sf_u5, sf_u6, sf_u7 = (
+                                        self._scale_word_to_f32x4(
+                                            ld_global_nc_u32(bsf_addr_u_b)
+                                        )
+                                    )
+                                    sf_u8, sf_u9, sf_u10, sf_u11 = (
+                                        self._scale_word_to_f32x4(
+                                            ld_global_nc_u32(bsf_addr_u_c)
+                                        )
                                     )
 
-                                if cutlass.const_expr(self.is_gated):
-                                    if cutlass.const_expr(self.fc1_two_ctas):
-                                        uw0, uw1 = ld_global_nc_v2_u32(
-                                            up_byte_addr + seg_byte_off
-                                        )
-                                    else:
-                                        uw0 = ld_global_nc_u32(
-                                            up_byte_addr + seg_byte_off
-                                        )
-                                        uw1 = ld_global_nc_u32(
-                                            up_byte_addr + seg_byte_off + Int64(4)
-                                        )
-                                    if cutlass.const_expr(self.scale_format_e8m0_k32):
-                                        sf_u = self._ld_e8m0_scale(
-                                            w1s_base_addr,
-                                            ebase_sf_packed,
-                                            scale_col >> Int32(1),
-                                            row_u,
-                                            Int32(e8m0_w1_n_cols),
-                                            Int32(cfg.k_dim // 32),
-                                        )
-                                    elif cutlass.const_expr(self.w4a16_packed_scales):
-                                        sf_u = self._ld_e4m3_packed_scale_col(
-                                            w1s_base_addr,
-                                            ebase_sf_packed_e4m3,
-                                            scale_col,
-                                            scale_col_u,
-                                            Int32(cfg.two_n),
-                                        )
-                                    else:
-                                        sf_word_u = ld_global_nc_u32(
-                                            w1s_base_addr
-                                            + ebase_sf
-                                            + bsf_base_u
-                                            + sf_group_off
-                                        )
-                                        sf_u = self._scale_byte_to_f32(
-                                            (sf_word_u >> sf_shift) & Uint32(0xFF)
-                                        )
-                                    dot_u, dot_g = self._block_dot_hfma2_pair_for_math(
-                                        uw0, uw1, gw0, gw1, smem_xh, xh_base
+                            gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(
+                                gate_byte_addr
+                            )
+                            gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
+                                gate_byte_addr + Int64(16)
+                            )
+                            gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
+                                gate_byte_addr + Int64(32)
+                            )
+                            gw_d0, gw_d1, gw_d2, gw_d3 = ld_global_nc_v4_u32(
+                                gate_byte_addr + Int64(48)
+                            )
+                            gw_e0, gw_e1, gw_e2, gw_e3 = ld_global_nc_v4_u32(
+                                gate_byte_addr + Int64(64)
+                            )
+                            gw_f0, gw_f1, gw_f2, gw_f3 = ld_global_nc_v4_u32(
+                                gate_byte_addr + Int64(80)
+                            )
+
+                            if cutlass.const_expr(self.scale_format_e8m0_k32):
+                                kbb_g = (lane * Int32(cfg.k_segments)) >> Int32(1)
+                                nc_g = Int32(e8m0_w1_n_cols)
+                                g_k0 = self._ld_e8m0_scale(
+                                    w1s_base_addr,
+                                    ebase_sf_packed,
+                                    kbb_g + Int32(0),
+                                    row_g,
+                                    nc_g,
+                                    Int32(cfg.k_dim // 32),
+                                )
+                                g_k1 = self._ld_e8m0_scale(
+                                    w1s_base_addr,
+                                    ebase_sf_packed,
+                                    kbb_g + Int32(1),
+                                    row_g,
+                                    nc_g,
+                                    Int32(cfg.k_dim // 32),
+                                )
+                                g_k2 = self._ld_e8m0_scale(
+                                    w1s_base_addr,
+                                    ebase_sf_packed,
+                                    kbb_g + Int32(2),
+                                    row_g,
+                                    nc_g,
+                                    Int32(cfg.k_dim // 32),
+                                )
+                                g_k3 = self._ld_e8m0_scale(
+                                    w1s_base_addr,
+                                    ebase_sf_packed,
+                                    kbb_g + Int32(3),
+                                    row_g,
+                                    nc_g,
+                                    Int32(cfg.k_dim // 32),
+                                )
+                                g_k4 = self._ld_e8m0_scale(
+                                    w1s_base_addr,
+                                    ebase_sf_packed,
+                                    kbb_g + Int32(4),
+                                    row_g,
+                                    nc_g,
+                                    Int32(cfg.k_dim // 32),
+                                )
+                                g_k5 = self._ld_e8m0_scale(
+                                    w1s_base_addr,
+                                    ebase_sf_packed,
+                                    kbb_g + Int32(5),
+                                    row_g,
+                                    nc_g,
+                                    Int32(cfg.k_dim // 32),
+                                )
+                                sf_g0 = g_k0
+                                sf_g1 = g_k0
+                                sf_g2 = g_k1
+                                sf_g3 = g_k1
+                                sf_g4 = g_k2
+                                sf_g5 = g_k2
+                                sf_g6 = g_k3
+                                sf_g7 = g_k3
+                                sf_g8 = g_k4
+                                sf_g9 = g_k4
+                                sf_g10 = g_k5
+                                sf_g11 = g_k5
+                            elif cutlass.const_expr(self.w4a16_packed_scales):
+                                k16_g = lane * Int32(cfg.k_segments)
+                                sf_g0 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(0),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g1 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(1),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g2 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(2),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g3 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(3),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g4 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(4),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g5 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(5),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g6 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(6),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g7 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(7),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g8 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(8),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g9 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(9),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g10 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(10),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g11 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(11),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                            else:
+                                bsf_addr_g_a = (
+                                    w1s_base_addr + ebase_sf + bsf_base_g + col_blk_off
+                                )
+                                bsf_addr_g_b = bsf_addr_g_a + Int64(512)
+                                bsf_addr_g_c = bsf_addr_g_a + Int64(1024)
+                                sf_g0, sf_g1, sf_g2, sf_g3 = self._scale_word_to_f32x4(
+                                    ld_global_nc_u32(bsf_addr_g_a)
+                                )
+                                sf_g4, sf_g5, sf_g6, sf_g7 = self._scale_word_to_f32x4(
+                                    ld_global_nc_u32(bsf_addr_g_b)
+                                )
+                                sf_g8, sf_g9, sf_g10, sf_g11 = (
+                                    self._scale_word_to_f32x4(
+                                        ld_global_nc_u32(bsf_addr_g_c)
                                     )
-                                    partial_up = partial_up + sf_u * dot_u
-                                    partial_gate = partial_gate + sf_g * dot_g
+                                )
+
+                            if cutlass.const_expr(not self.is_gated):
+                                partial_gate = (
+                                    sf_g0
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a0, gw_a1, smem_xh, xh_base_t + xh_off0
+                                    )
+                                    + sf_g1
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a2, gw_a3, smem_xh, xh_base_t + xh_off1
+                                    )
+                                    + sf_g2
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b0, gw_b1, smem_xh, xh_base_t + xh_off2
+                                    )
+                                    + sf_g3
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b2, gw_b3, smem_xh, xh_base_t + xh_off3
+                                    )
+                                    + sf_g4
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_c0, gw_c1, smem_xh, xh_base_t + xh_off4
+                                    )
+                                    + sf_g5
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_c2, gw_c3, smem_xh, xh_base_t + xh_off5
+                                    )
+                                    + sf_g6
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_d0, gw_d1, smem_xh, xh_base_t + xh_off6
+                                    )
+                                    + sf_g7
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_d2, gw_d3, smem_xh, xh_base_t + xh_off7
+                                    )
+                                    + sf_g8
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_e0, gw_e1, smem_xh, xh_base_t + xh_off8
+                                    )
+                                    + sf_g9
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_e2, gw_e3, smem_xh, xh_base_t + xh_off9
+                                    )
+                                    + sf_g10
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_f0, gw_f1, smem_xh, xh_base_t + xh_off10
+                                    )
+                                    + sf_g11
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_f2, gw_f3, smem_xh, xh_base_t + xh_off11
+                                    )
+                                )
+                            elif cutlass.const_expr(self.is_gated):
+                                dot_u0, dot_g0 = self._block_dot_hfma2_pair_for_math(
+                                    uw_a0,
+                                    uw_a1,
+                                    gw_a0,
+                                    gw_a1,
+                                    smem_xh,
+                                    xh_base_t + xh_off0,
+                                )
+                                dot_u1, dot_g1 = self._block_dot_hfma2_pair_for_math(
+                                    uw_a2,
+                                    uw_a3,
+                                    gw_a2,
+                                    gw_a3,
+                                    smem_xh,
+                                    xh_base_t + xh_off1,
+                                )
+                                dot_u2, dot_g2 = self._block_dot_hfma2_pair_for_math(
+                                    uw_b0,
+                                    uw_b1,
+                                    gw_b0,
+                                    gw_b1,
+                                    smem_xh,
+                                    xh_base_t + xh_off2,
+                                )
+                                dot_u3, dot_g3 = self._block_dot_hfma2_pair_for_math(
+                                    uw_b2,
+                                    uw_b3,
+                                    gw_b2,
+                                    gw_b3,
+                                    smem_xh,
+                                    xh_base_t + xh_off3,
+                                )
+                                dot_u4, dot_g4 = self._block_dot_hfma2_pair_for_math(
+                                    uw_c0,
+                                    uw_c1,
+                                    gw_c0,
+                                    gw_c1,
+                                    smem_xh,
+                                    xh_base_t + xh_off4,
+                                )
+                                dot_u5, dot_g5 = self._block_dot_hfma2_pair_for_math(
+                                    uw_c2,
+                                    uw_c3,
+                                    gw_c2,
+                                    gw_c3,
+                                    smem_xh,
+                                    xh_base_t + xh_off5,
+                                )
+                                dot_u6, dot_g6 = self._block_dot_hfma2_pair_for_math(
+                                    uw_d0,
+                                    uw_d1,
+                                    gw_d0,
+                                    gw_d1,
+                                    smem_xh,
+                                    xh_base_t + xh_off6,
+                                )
+                                dot_u7, dot_g7 = self._block_dot_hfma2_pair_for_math(
+                                    uw_d2,
+                                    uw_d3,
+                                    gw_d2,
+                                    gw_d3,
+                                    smem_xh,
+                                    xh_base_t + xh_off7,
+                                )
+                                dot_u8, dot_g8 = self._block_dot_hfma2_pair_for_math(
+                                    uw_e0,
+                                    uw_e1,
+                                    gw_e0,
+                                    gw_e1,
+                                    smem_xh,
+                                    xh_base_t + xh_off8,
+                                )
+                                dot_u9, dot_g9 = self._block_dot_hfma2_pair_for_math(
+                                    uw_e2,
+                                    uw_e3,
+                                    gw_e2,
+                                    gw_e3,
+                                    smem_xh,
+                                    xh_base_t + xh_off9,
+                                )
+                                dot_u10, dot_g10 = self._block_dot_hfma2_pair_for_math(
+                                    uw_f0,
+                                    uw_f1,
+                                    gw_f0,
+                                    gw_f1,
+                                    smem_xh,
+                                    xh_base_t + xh_off10,
+                                )
+                                dot_u11, dot_g11 = self._block_dot_hfma2_pair_for_math(
+                                    uw_f2,
+                                    uw_f3,
+                                    gw_f2,
+                                    gw_f3,
+                                    smem_xh,
+                                    xh_base_t + xh_off11,
+                                )
+                                partial_up = (
+                                    sf_u0 * dot_u0
+                                    + sf_u1 * dot_u1
+                                    + sf_u2 * dot_u2
+                                    + sf_u3 * dot_u3
+                                    + sf_u4 * dot_u4
+                                    + sf_u5 * dot_u5
+                                    + sf_u6 * dot_u6
+                                    + sf_u7 * dot_u7
+                                    + sf_u8 * dot_u8
+                                    + sf_u9 * dot_u9
+                                    + sf_u10 * dot_u10
+                                    + sf_u11 * dot_u11
+                                )
+                                partial_gate = (
+                                    sf_g0 * dot_g0
+                                    + sf_g1 * dot_g1
+                                    + sf_g2 * dot_g2
+                                    + sf_g3 * dot_g3
+                                    + sf_g4 * dot_g4
+                                    + sf_g5 * dot_g5
+                                    + sf_g6 * dot_g6
+                                    + sf_g7 * dot_g7
+                                    + sf_g8 * dot_g8
+                                    + sf_g9 * dot_g9
+                                    + sf_g10 * dot_g10
+                                    + sf_g11 * dot_g11
+                                )
+                        elif cutlass.const_expr(
+                            cfg.k_segments_aligned and cfg.k_segments == 2
+                        ):
+                            if cutlass.const_expr(self.is_gated):
+                                uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
+                                    up_byte_addr
+                                )
+                            gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(
+                                gate_byte_addr
+                            )
+
+                            col_blk_off_2 = Int64(lane // Int32(2)) * Int64(512)
+                            sf_shift0 = Uint32((lane % Int32(2)) * Int32(16))
+                            sf_shift1 = sf_shift0 + Uint32(8)
+
+                            if cutlass.const_expr(self.is_gated):
+                                if cutlass.const_expr(self.scale_format_e8m0_k32):
+                                    sf_u0 = self._ld_e8m0_scale(
+                                        w1s_base_addr,
+                                        ebase_sf_packed,
+                                        lane,
+                                        row_u,
+                                        Int32(e8m0_w1_n_cols),
+                                        Int32(cfg.k_dim // 32),
+                                    )
+                                    sf_u1 = sf_u0
+                                elif cutlass.const_expr(self.w4a16_packed_scales):
+                                    k16_u = lane * Int32(2)
+                                    sf_u0 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(0),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
+                                    sf_u1 = self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        k16_u + Int32(1),
+                                        scale_col_u,
+                                        Int32(cfg.two_n),
+                                    )
                                 else:
-                                    partial_gate = (
-                                        partial_gate
-                                        + sf_g
-                                        * self._block_dot_hfma2_for_math(
-                                            gw0,
-                                            gw1,
-                                            smem_xh,
-                                            xh_base,
-                                        )
+                                    sf_word_u = ld_global_nc_u32(
+                                        w1s_base_addr
+                                        + ebase_sf
+                                        + bsf_base_u
+                                        + col_blk_off_2
                                     )
-                        else:
-                            gate_row_addr = (
+                                    sf_u0 = self._scale_byte_to_f32(
+                                        (sf_word_u >> sf_shift0) & Uint32(0xFF)
+                                    )
+                                    sf_u1 = self._scale_byte_to_f32(
+                                        (sf_word_u >> sf_shift1) & Uint32(0xFF)
+                                    )
+                            if cutlass.const_expr(self.scale_format_e8m0_k32):
+                                sf_g0 = self._ld_e8m0_scale(
+                                    w1s_base_addr,
+                                    ebase_sf_packed,
+                                    lane,
+                                    row_g,
+                                    Int32(e8m0_w1_n_cols),
+                                    Int32(cfg.k_dim // 32),
+                                )
+                                sf_g1 = sf_g0
+                            elif cutlass.const_expr(self.w4a16_packed_scales):
+                                k16_g = lane * Int32(2)
+                                sf_g0 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(0),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                                sf_g1 = self._ld_e4m3_packed_scale_col(
+                                    w1s_base_addr,
+                                    ebase_sf_packed_e4m3,
+                                    k16_g + Int32(1),
+                                    scale_col_g,
+                                    Int32(cfg.two_n),
+                                )
+                            else:
+                                sf_word_g = ld_global_nc_u32(
+                                    w1s_base_addr
+                                    + ebase_sf
+                                    + bsf_base_g
+                                    + col_blk_off_2
+                                )
+                                sf_g0 = self._scale_byte_to_f32(
+                                    (sf_word_g >> sf_shift0) & Uint32(0xFF)
+                                )
+                                sf_g1 = self._scale_byte_to_f32(
+                                    (sf_word_g >> sf_shift1) & Uint32(0xFF)
+                                )
+
+                            seg_blk0 = lane * Int32(2)
+                            seg_blk1 = seg_blk0 + Int32(1)
+                            xh_base0 = (
+                                xh_buf_base + seg_blk0 * Int32(8) + seg_blk0 // Int32(8)
+                            )
+                            xh_base1 = (
+                                xh_buf_base + seg_blk1 * Int32(8) + seg_blk1 // Int32(8)
+                            )
+
+                            if cutlass.const_expr(not self.is_gated):
+                                dot_g0 = self._block_dot_hfma2_for_math(
+                                    gw_a0, gw_a1, smem_xh, xh_base0
+                                )
+                                dot_g1 = self._block_dot_hfma2_for_math(
+                                    gw_a2, gw_a3, smem_xh, xh_base1
+                                )
+                                partial_gate = sf_g0 * dot_g0 + sf_g1 * dot_g1
+                            elif cutlass.const_expr(self.is_gated):
+                                dot_u0a, dot_g0a = self._block_dot4_pair_for_math(
+                                    uw_a0, gw_a0, smem_xh, xh_base0
+                                )
+                                dot_u0b, dot_g0b = self._block_dot4_pair_for_math(
+                                    uw_a1, gw_a1, smem_xh, xh_base0 + Int32(4)
+                                )
+                                dot_u1a, dot_g1a = self._block_dot4_pair_for_math(
+                                    uw_a2, gw_a2, smem_xh, xh_base1
+                                )
+                                dot_u1b, dot_g1b = self._block_dot4_pair_for_math(
+                                    uw_a3, gw_a3, smem_xh, xh_base1 + Int32(4)
+                                )
+                                partial_up = sf_u0 * (dot_u0a + dot_u0b) + sf_u1 * (
+                                    dot_u1a + dot_u1b
+                                )
+                                partial_gate = sf_g0 * (dot_g0a + dot_g0b) + sf_g1 * (
+                                    dot_g1a + dot_g1b
+                                )
+                        elif cutlass.const_expr(
+                            (not self.is_gated)
+                            and (not cfg.k_segments_aligned)
+                            and cfg.k_segments == 6
+                            and cfg.k_blocks == 168
+                        ):
+                            tail_seg_count = Int32(6)
+                            lane_seg_base_tail = lane * Int32(6)
+                            if lane >= Int32(16):
+                                if lane < Int32(24):
+                                    tail_seg_count = Int32(5)
+                                    lane_seg_base_tail = Int32(96) + (
+                                        lane - Int32(16)
+                                    ) * Int32(5)
+                                else:
+                                    tail_seg_count = Int32(4)
+                                    lane_seg_base_tail = Int32(136) + (
+                                        lane - Int32(24)
+                                    ) * Int32(4)
+                            lane_pad_base_tail = lane_seg_base_tail // Int32(8)
+                            xh_base_tail = (
+                                xh_buf_base
+                                + lane_seg_base_tail * Int32(_BLOCK_SIZE // 2)
+                                + lane_pad_base_tail
+                            )
+                            xh_off0 = Int32(0)
+                            xh_off1 = Int32(8) + (
+                                (lane_seg_base_tail + Int32(1)) // Int32(8)
+                                - lane_pad_base_tail
+                            )
+                            xh_off2 = Int32(16) + (
+                                (lane_seg_base_tail + Int32(2)) // Int32(8)
+                                - lane_pad_base_tail
+                            )
+                            xh_off3 = Int32(24) + (
+                                (lane_seg_base_tail + Int32(3)) // Int32(8)
+                                - lane_pad_base_tail
+                            )
+                            xh_off4 = Int32(32) + (
+                                (lane_seg_base_tail + Int32(4)) // Int32(8)
+                                - lane_pad_base_tail
+                            )
+                            xh_off5 = Int32(40) + (
+                                (lane_seg_base_tail + Int32(5)) // Int32(8)
+                                - lane_pad_base_tail
+                            )
+
+                            gate_row_addr_u6 = (
                                 w1_base_addr
                                 + ebase_w
                                 + Int64(row_g) * Int64(cfg.k_half)
                             )
-                            if cutlass.const_expr(self.is_gated):
-                                up_row_addr = (
-                                    w1_base_addr
-                                    + ebase_w
-                                    + Int64(row_u) * Int64(cfg.k_half)
+                            lane_byte_base = Int64(lane_seg_base_tail) * Int64(
+                                _BLOCK_SIZE // 2
+                            )
+                            gw_a0 = Uint32(0)
+                            gw_a1 = Uint32(0)
+                            gw_a2 = Uint32(0)
+                            gw_a3 = Uint32(0)
+                            gw_b0 = Uint32(0)
+                            gw_b1 = Uint32(0)
+                            gw_b2 = Uint32(0)
+                            gw_b3 = Uint32(0)
+                            gw_c0 = Uint32(0)
+                            gw_c1 = Uint32(0)
+                            gw_c2 = Uint32(0)
+                            gw_c3 = Uint32(0)
+                            if tail_seg_count == Int32(5):
+                                gw_a0 = ld_global_nc_u32(
+                                    gate_row_addr_u6 + lane_byte_base
                                 )
-                            for seg in cutlass.range_constexpr(cfg.k_segments):
-                                scale_col = lane * Int32(cfg.k_segments) + Int32(seg)
-                                valid_seg = (
-                                    Int32(1)
-                                    if scale_col < Int32(cfg.k_blocks)
-                                    else Int32(0)
+                                gw_a1 = ld_global_nc_u32(
+                                    gate_row_addr_u6 + lane_byte_base + Int64(4)
                                 )
-                                seg_byte_off = Int64(scale_col) * Int64(
-                                    _BLOCK_SIZE // 2
+                                gw_a2 = ld_global_nc_u32(
+                                    gate_row_addr_u6 + lane_byte_base + Int64(8)
                                 )
-                                sf_group_off = Int64(scale_col // Int32(4)) * Int64(512)
-                                sf_shift = Uint32((scale_col % Int32(4)) * Int32(8))
-                                xh_base = (
-                                    xh_buf_base
-                                    + scale_col * Int32(_BLOCK_SIZE // 2)
-                                    + scale_col // Int32(8)
+                                gw_a3 = ld_global_nc_u32(
+                                    gate_row_addr_u6 + lane_byte_base + Int64(12)
                                 )
-                                xh_base = (
-                                    xh_base if valid_seg > Int32(0) else xh_buf_base
+                                gw_b0 = ld_global_nc_u32(
+                                    gate_row_addr_u6 + lane_byte_base + Int64(16)
+                                )
+                                gw_b1 = ld_global_nc_u32(
+                                    gate_row_addr_u6 + lane_byte_base + Int64(20)
+                                )
+                                gw_b2 = ld_global_nc_u32(
+                                    gate_row_addr_u6 + lane_byte_base + Int64(24)
+                                )
+                                gw_b3 = ld_global_nc_u32(
+                                    gate_row_addr_u6 + lane_byte_base + Int64(28)
+                                )
+                                gw_c0 = ld_global_nc_u32(
+                                    gate_row_addr_u6 + lane_byte_base + Int64(32)
+                                )
+                                gw_c1 = ld_global_nc_u32(
+                                    gate_row_addr_u6 + lane_byte_base + Int64(36)
+                                )
+                            else:
+                                gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(
+                                    gate_row_addr_u6 + lane_byte_base
+                                )
+                                gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
+                                    gate_row_addr_u6 + lane_byte_base + Int64(16)
+                                )
+                            if tail_seg_count == Int32(6):
+                                gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
+                                    gate_row_addr_u6 + lane_byte_base + Int64(32)
                                 )
 
-                                gw0 = (
-                                    ld_global_nc_u32(gate_row_addr + seg_byte_off)
-                                    if valid_seg > Int32(0)
-                                    else Uint32(0)
-                                )
-                                gw1 = (
-                                    ld_global_nc_u32(
-                                        gate_row_addr + seg_byte_off + Int64(4)
+                            scale_pair_off = Int64(
+                                lane_seg_base_tail // Int32(4)
+                            ) * Int64(512)
+                            scale_lane_mod = lane_seg_base_tail % Int32(4)
+                            sf_g0 = Float32(0.0)
+                            sf_g1 = Float32(0.0)
+                            sf_g2 = Float32(0.0)
+                            sf_g3 = Float32(0.0)
+                            sf_g4 = Float32(0.0)
+                            sf_g5 = Float32(0.0)
+                            if cutlass.const_expr(self.w4a16_packed_scales):
+                                sf_g0 = (
+                                    self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base_tail + Int32(0),
+                                        scale_col_g,
+                                        Int32(cfg.two_n),
                                     )
-                                    if valid_seg > Int32(0)
+                                    if tail_seg_count > Int32(0)
+                                    else Float32(0.0)
+                                )
+                                sf_g1 = (
+                                    self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base_tail + Int32(1),
+                                        scale_col_g,
+                                        Int32(cfg.two_n),
+                                    )
+                                    if tail_seg_count > Int32(1)
+                                    else Float32(0.0)
+                                )
+                                sf_g2 = (
+                                    self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base_tail + Int32(2),
+                                        scale_col_g,
+                                        Int32(cfg.two_n),
+                                    )
+                                    if tail_seg_count > Int32(2)
+                                    else Float32(0.0)
+                                )
+                                sf_g3 = (
+                                    self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base_tail + Int32(3),
+                                        scale_col_g,
+                                        Int32(cfg.two_n),
+                                    )
+                                    if tail_seg_count > Int32(3)
+                                    else Float32(0.0)
+                                )
+                                sf_g4 = (
+                                    self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base_tail + Int32(4),
+                                        scale_col_g,
+                                        Int32(cfg.two_n),
+                                    )
+                                    if tail_seg_count > Int32(4)
+                                    else Float32(0.0)
+                                )
+                                sf_g5 = (
+                                    self._ld_e4m3_packed_scale_col(
+                                        w1s_base_addr,
+                                        ebase_sf_packed_e4m3,
+                                        lane_seg_base_tail + Int32(5),
+                                        scale_col_g,
+                                        Int32(cfg.two_n),
+                                    )
+                                    if tail_seg_count > Int32(5)
+                                    else Float32(0.0)
+                                )
+                            else:
+                                sf_word_g_a = ld_global_nc_u32(
+                                    w1s_base_addr
+                                    + ebase_sf
+                                    + bsf_base_g
+                                    + scale_pair_off
+                                )
+                                sf_word_g_b = (
+                                    ld_global_nc_u32(
+                                        w1s_base_addr
+                                        + ebase_sf
+                                        + bsf_base_g
+                                        + scale_pair_off
+                                        + Int64(512)
+                                    )
+                                    if tail_seg_count > Int32(4)
                                     else Uint32(0)
                                 )
-                                if cutlass.const_expr(self.scale_format_e8m0_k32):
-                                    sf_g = (
-                                        self._ld_e8m0_scale(
+                                sf_a0, sf_a1, sf_a2, sf_a3 = self._scale_word_to_f32x4(
+                                    sf_word_g_a
+                                )
+                                sf_b0, sf_b1, sf_b2, sf_b3 = self._scale_word_to_f32x4(
+                                    sf_word_g_b
+                                )
+                                if tail_seg_count == Int32(6):
+                                    if scale_lane_mod == Int32(0):
+                                        sf_g0 = sf_a0
+                                        sf_g1 = sf_a1
+                                        sf_g2 = sf_a2
+                                        sf_g3 = sf_a3
+                                        sf_g4 = sf_b0
+                                        sf_g5 = sf_b1
+                                    else:
+                                        sf_g0 = sf_a2
+                                        sf_g1 = sf_a3
+                                        sf_g2 = sf_b0
+                                        sf_g3 = sf_b1
+                                        sf_g4 = sf_b2
+                                        sf_g5 = sf_b3
+                                elif tail_seg_count == Int32(5):
+                                    if scale_lane_mod == Int32(0):
+                                        sf_g0 = sf_a0
+                                        sf_g1 = sf_a1
+                                        sf_g2 = sf_a2
+                                        sf_g3 = sf_a3
+                                        sf_g4 = sf_b0
+                                    elif scale_lane_mod == Int32(1):
+                                        sf_g0 = sf_a1
+                                        sf_g1 = sf_a2
+                                        sf_g2 = sf_a3
+                                        sf_g3 = sf_b0
+                                        sf_g4 = sf_b1
+                                    elif scale_lane_mod == Int32(2):
+                                        sf_g0 = sf_a2
+                                        sf_g1 = sf_a3
+                                        sf_g2 = sf_b0
+                                        sf_g3 = sf_b1
+                                        sf_g4 = sf_b2
+                                    else:
+                                        sf_g0 = sf_a3
+                                        sf_g1 = sf_b0
+                                        sf_g2 = sf_b1
+                                        sf_g3 = sf_b2
+                                        sf_g4 = sf_b3
+                                else:
+                                    sf_g0 = sf_a0
+                                    sf_g1 = sf_a1
+                                    sf_g2 = sf_a2
+                                    sf_g3 = sf_a3
+
+                            partial_gate = Float32(0.0)
+                            if tail_seg_count == Int32(6):
+                                partial_gate = (
+                                    sf_g0
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a0, gw_a1, smem_xh, xh_base_tail + xh_off0
+                                    )
+                                    + sf_g1
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a2, gw_a3, smem_xh, xh_base_tail + xh_off1
+                                    )
+                                    + sf_g2
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b0, gw_b1, smem_xh, xh_base_tail + xh_off2
+                                    )
+                                    + sf_g3
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b2, gw_b3, smem_xh, xh_base_tail + xh_off3
+                                    )
+                                    + sf_g4
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_c0, gw_c1, smem_xh, xh_base_tail + xh_off4
+                                    )
+                                    + sf_g5
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_c2, gw_c3, smem_xh, xh_base_tail + xh_off5
+                                    )
+                                )
+                            elif tail_seg_count == Int32(5):
+                                partial_gate = (
+                                    sf_g0
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a0, gw_a1, smem_xh, xh_base_tail + xh_off0
+                                    )
+                                    + sf_g1
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a2, gw_a3, smem_xh, xh_base_tail + xh_off1
+                                    )
+                                    + sf_g2
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b0, gw_b1, smem_xh, xh_base_tail + xh_off2
+                                    )
+                                    + sf_g3
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b2, gw_b3, smem_xh, xh_base_tail + xh_off3
+                                    )
+                                    + sf_g4
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_c0, gw_c1, smem_xh, xh_base_tail + xh_off4
+                                    )
+                                )
+                            else:
+                                partial_gate = (
+                                    sf_g0
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a0, gw_a1, smem_xh, xh_base_tail + xh_off0
+                                    )
+                                    + sf_g1
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_a2, gw_a3, smem_xh, xh_base_tail + xh_off1
+                                    )
+                                    + sf_g2
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b0, gw_b1, smem_xh, xh_base_tail + xh_off2
+                                    )
+                                    + sf_g3
+                                    * self._block_dot_hfma2_for_math(
+                                        gw_b2, gw_b3, smem_xh, xh_base_tail + xh_off3
+                                    )
+                                )
+                        else:
+                            partial_up = Float32(0.0)
+                            partial_gate = Float32(0.0)
+                            if cutlass.const_expr(cfg.k_segments_aligned):
+                                for seg in cutlass.range(
+                                    cfg.k_segments,
+                                    unroll=2 if self.fc1_two_ctas else cfg.k_segments,
+                                ):
+                                    seg_byte_off = Int64(seg * (_BLOCK_SIZE // 2))
+                                    scale_col = lane * Int32(cfg.k_segments) + Int32(
+                                        seg
+                                    )
+                                    sf_group_off = Int64(scale_col // Int32(4)) * Int64(
+                                        512
+                                    )
+                                    sf_shift = Uint32((scale_col % Int32(4)) * Int32(8))
+                                    xh_base = (
+                                        xh_buf_base
+                                        + scale_col * Int32(_BLOCK_SIZE // 2)
+                                        + (scale_col // Int32(8))
+                                        * Int32(4 if self.fc1_two_ctas else 1)
+                                    )
+
+                                    if cutlass.const_expr(self.fc1_two_ctas):
+                                        gw0, gw1 = ld_global_nc_v2_u32(
+                                            gate_byte_addr + seg_byte_off
+                                        )
+                                    else:
+                                        gw0 = ld_global_nc_u32(
+                                            gate_byte_addr + seg_byte_off
+                                        )
+                                        gw1 = ld_global_nc_u32(
+                                            gate_byte_addr + seg_byte_off + Int64(4)
+                                        )
+                                    if cutlass.const_expr(self.scale_format_e8m0_k32):
+                                        sf_g = self._ld_e8m0_scale(
                                             w1s_base_addr,
                                             ebase_sf_packed,
                                             scale_col >> Int32(1),
@@ -4977,56 +5060,41 @@ class MoEMicroKernelBackend:
                                             Int32(e8m0_w1_n_cols),
                                             Int32(cfg.k_dim // 32),
                                         )
-                                        if valid_seg > Int32(0)
-                                        else Float32(0.0)
-                                    )
-                                elif cutlass.const_expr(self.w4a16_packed_scales):
-                                    sf_g = (
-                                        self._ld_e4m3_packed_scale_col(
+                                    elif cutlass.const_expr(self.w4a16_packed_scales):
+                                        sf_g = self._ld_e4m3_packed_scale_col(
                                             w1s_base_addr,
                                             ebase_sf_packed_e4m3,
                                             scale_col,
                                             scale_col_g,
                                             Int32(cfg.two_n),
                                         )
-                                        if valid_seg > Int32(0)
-                                        else Float32(0.0)
-                                    )
-                                else:
-                                    sf_word_g = (
-                                        ld_global_nc_u32(
+                                    else:
+                                        sf_word_g = ld_global_nc_u32(
                                             w1s_base_addr
                                             + ebase_sf
                                             + bsf_base_g
                                             + sf_group_off
                                         )
-                                        if valid_seg > Int32(0)
-                                        else Uint32(0)
-                                    )
-                                    sf_g = (
-                                        self._scale_byte_to_f32(
+                                        sf_g = self._scale_byte_to_f32(
                                             (sf_word_g >> sf_shift) & Uint32(0xFF)
                                         )
-                                        if valid_seg > Int32(0)
-                                        else Float32(0.0)
-                                    )
 
-                                if cutlass.const_expr(self.is_gated):
-                                    uw0 = (
-                                        ld_global_nc_u32(up_row_addr + seg_byte_off)
-                                        if valid_seg > Int32(0)
-                                        else Uint32(0)
-                                    )
-                                    uw1 = (
-                                        ld_global_nc_u32(
-                                            up_row_addr + seg_byte_off + Int64(4)
-                                        )
-                                        if valid_seg > Int32(0)
-                                        else Uint32(0)
-                                    )
-                                    if cutlass.const_expr(self.scale_format_e8m0_k32):
-                                        sf_u = (
-                                            self._ld_e8m0_scale(
+                                    if cutlass.const_expr(self.is_gated):
+                                        if cutlass.const_expr(self.fc1_two_ctas):
+                                            uw0, uw1 = ld_global_nc_v2_u32(
+                                                up_byte_addr + seg_byte_off
+                                            )
+                                        else:
+                                            uw0 = ld_global_nc_u32(
+                                                up_byte_addr + seg_byte_off
+                                            )
+                                            uw1 = ld_global_nc_u32(
+                                                up_byte_addr + seg_byte_off + Int64(4)
+                                            )
+                                        if cutlass.const_expr(
+                                            self.scale_format_e8m0_k32
+                                        ):
+                                            sf_u = self._ld_e8m0_scale(
                                                 w1s_base_addr,
                                                 ebase_sf_packed,
                                                 scale_col >> Int32(1),
@@ -5034,62 +5102,226 @@ class MoEMicroKernelBackend:
                                                 Int32(e8m0_w1_n_cols),
                                                 Int32(cfg.k_dim // 32),
                                             )
-                                            if valid_seg > Int32(0)
-                                            else Float32(0.0)
-                                        )
-                                    elif cutlass.const_expr(self.w4a16_packed_scales):
-                                        sf_u = (
-                                            self._ld_e4m3_packed_scale_col(
+                                        elif cutlass.const_expr(
+                                            self.w4a16_packed_scales
+                                        ):
+                                            sf_u = self._ld_e4m3_packed_scale_col(
                                                 w1s_base_addr,
                                                 ebase_sf_packed_e4m3,
                                                 scale_col,
                                                 scale_col_u,
                                                 Int32(cfg.two_n),
                                             )
-                                            if valid_seg > Int32(0)
-                                            else Float32(0.0)
-                                        )
-                                    else:
-                                        sf_word_u = (
-                                            ld_global_nc_u32(
+                                        else:
+                                            sf_word_u = ld_global_nc_u32(
                                                 w1s_base_addr
                                                 + ebase_sf
                                                 + bsf_base_u
                                                 + sf_group_off
                                             )
-                                            if valid_seg > Int32(0)
-                                            else Uint32(0)
-                                        )
-                                        sf_u = (
-                                            self._scale_byte_to_f32(
+                                            sf_u = self._scale_byte_to_f32(
                                                 (sf_word_u >> sf_shift) & Uint32(0xFF)
+                                            )
+                                        dot_u, dot_g = (
+                                            self._block_dot_hfma2_pair_for_math(
+                                                uw0, uw1, gw0, gw1, smem_xh, xh_base
+                                            )
+                                        )
+                                        partial_up = partial_up + sf_u * dot_u
+                                        partial_gate = partial_gate + sf_g * dot_g
+                                    else:
+                                        partial_gate = (
+                                            partial_gate
+                                            + sf_g
+                                            * self._block_dot_hfma2_for_math(
+                                                gw0,
+                                                gw1,
+                                                smem_xh,
+                                                xh_base,
+                                            )
+                                        )
+                            else:
+                                gate_row_addr = (
+                                    w1_base_addr
+                                    + ebase_w
+                                    + Int64(row_g) * Int64(cfg.k_half)
+                                )
+                                if cutlass.const_expr(self.is_gated):
+                                    up_row_addr = (
+                                        w1_base_addr
+                                        + ebase_w
+                                        + Int64(row_u) * Int64(cfg.k_half)
+                                    )
+                                for seg in cutlass.range_constexpr(cfg.k_segments):
+                                    scale_col = lane * Int32(cfg.k_segments) + Int32(
+                                        seg
+                                    )
+                                    valid_seg = (
+                                        Int32(1)
+                                        if scale_col < Int32(cfg.k_blocks)
+                                        else Int32(0)
+                                    )
+                                    seg_byte_off = Int64(scale_col) * Int64(
+                                        _BLOCK_SIZE // 2
+                                    )
+                                    sf_group_off = Int64(scale_col // Int32(4)) * Int64(
+                                        512
+                                    )
+                                    sf_shift = Uint32((scale_col % Int32(4)) * Int32(8))
+                                    xh_base = (
+                                        xh_buf_base
+                                        + scale_col * Int32(_BLOCK_SIZE // 2)
+                                        + scale_col // Int32(8)
+                                    )
+                                    xh_base = (
+                                        xh_base if valid_seg > Int32(0) else xh_buf_base
+                                    )
+
+                                    gw0 = (
+                                        ld_global_nc_u32(gate_row_addr + seg_byte_off)
+                                        if valid_seg > Int32(0)
+                                        else Uint32(0)
+                                    )
+                                    gw1 = (
+                                        ld_global_nc_u32(
+                                            gate_row_addr + seg_byte_off + Int64(4)
+                                        )
+                                        if valid_seg > Int32(0)
+                                        else Uint32(0)
+                                    )
+                                    if cutlass.const_expr(self.scale_format_e8m0_k32):
+                                        sf_g = (
+                                            self._ld_e8m0_scale(
+                                                w1s_base_addr,
+                                                ebase_sf_packed,
+                                                scale_col >> Int32(1),
+                                                row_g,
+                                                Int32(e8m0_w1_n_cols),
+                                                Int32(cfg.k_dim // 32),
                                             )
                                             if valid_seg > Int32(0)
                                             else Float32(0.0)
                                         )
-                                    dot_u, dot_g = self._block_dot_hfma2_pair_for_math(
-                                        uw0, uw1, gw0, gw1, smem_xh, xh_base
-                                    )
-                                    partial_up = partial_up + sf_u * dot_u
-                                    partial_gate = partial_gate + sf_g * dot_g
-                                else:
-                                    partial_gate = (
-                                        partial_gate
-                                        + sf_g
-                                        * self._block_dot_hfma2_for_math(
-                                            gw0,
-                                            gw1,
-                                            smem_xh,
-                                            xh_base,
+                                    elif cutlass.const_expr(self.w4a16_packed_scales):
+                                        sf_g = (
+                                            self._ld_e4m3_packed_scale_col(
+                                                w1s_base_addr,
+                                                ebase_sf_packed_e4m3,
+                                                scale_col,
+                                                scale_col_g,
+                                                Int32(cfg.two_n),
+                                            )
+                                            if valid_seg > Int32(0)
+                                            else Float32(0.0)
                                         )
-                                    )
-                    # ---- Activation + intermediate quant ----
-                    gate_red = cute.arch.warp_reduction_sum(partial_gate) * alpha_fc1
-                    if cutlass.const_expr(self.is_gated):
-                        up_red = cute.arch.warp_reduction_sum(partial_up) * alpha_fc1
-                    if lane == Int32(0):
-                        activated = Float32(0.0)
-                        if route_active > Int32(0):
+                                    else:
+                                        sf_word_g = (
+                                            ld_global_nc_u32(
+                                                w1s_base_addr
+                                                + ebase_sf
+                                                + bsf_base_g
+                                                + sf_group_off
+                                            )
+                                            if valid_seg > Int32(0)
+                                            else Uint32(0)
+                                        )
+                                        sf_g = (
+                                            self._scale_byte_to_f32(
+                                                (sf_word_g >> sf_shift) & Uint32(0xFF)
+                                            )
+                                            if valid_seg > Int32(0)
+                                            else Float32(0.0)
+                                        )
+
+                                    if cutlass.const_expr(self.is_gated):
+                                        uw0 = (
+                                            ld_global_nc_u32(up_row_addr + seg_byte_off)
+                                            if valid_seg > Int32(0)
+                                            else Uint32(0)
+                                        )
+                                        uw1 = (
+                                            ld_global_nc_u32(
+                                                up_row_addr + seg_byte_off + Int64(4)
+                                            )
+                                            if valid_seg > Int32(0)
+                                            else Uint32(0)
+                                        )
+                                        if cutlass.const_expr(
+                                            self.scale_format_e8m0_k32
+                                        ):
+                                            sf_u = (
+                                                self._ld_e8m0_scale(
+                                                    w1s_base_addr,
+                                                    ebase_sf_packed,
+                                                    scale_col >> Int32(1),
+                                                    row_u,
+                                                    Int32(e8m0_w1_n_cols),
+                                                    Int32(cfg.k_dim // 32),
+                                                )
+                                                if valid_seg > Int32(0)
+                                                else Float32(0.0)
+                                            )
+                                        elif cutlass.const_expr(
+                                            self.w4a16_packed_scales
+                                        ):
+                                            sf_u = (
+                                                self._ld_e4m3_packed_scale_col(
+                                                    w1s_base_addr,
+                                                    ebase_sf_packed_e4m3,
+                                                    scale_col,
+                                                    scale_col_u,
+                                                    Int32(cfg.two_n),
+                                                )
+                                                if valid_seg > Int32(0)
+                                                else Float32(0.0)
+                                            )
+                                        else:
+                                            sf_word_u = (
+                                                ld_global_nc_u32(
+                                                    w1s_base_addr
+                                                    + ebase_sf
+                                                    + bsf_base_u
+                                                    + sf_group_off
+                                                )
+                                                if valid_seg > Int32(0)
+                                                else Uint32(0)
+                                            )
+                                            sf_u = (
+                                                self._scale_byte_to_f32(
+                                                    (sf_word_u >> sf_shift)
+                                                    & Uint32(0xFF)
+                                                )
+                                                if valid_seg > Int32(0)
+                                                else Float32(0.0)
+                                            )
+                                        dot_u, dot_g = (
+                                            self._block_dot_hfma2_pair_for_math(
+                                                uw0, uw1, gw0, gw1, smem_xh, xh_base
+                                            )
+                                        )
+                                        partial_up = partial_up + sf_u * dot_u
+                                        partial_gate = partial_gate + sf_g * dot_g
+                                    else:
+                                        partial_gate = (
+                                            partial_gate
+                                            + sf_g
+                                            * self._block_dot_hfma2_for_math(
+                                                gw0,
+                                                gw1,
+                                                smem_xh,
+                                                xh_base,
+                                            )
+                                        )
+                        # ---- Activation + intermediate quant ----
+                        gate_red = (
+                            cute.arch.warp_reduction_sum(partial_gate) * alpha_fc1
+                        )
+                        if cutlass.const_expr(self.is_gated):
+                            up_red = (
+                                cute.arch.warp_reduction_sum(partial_up) * alpha_fc1
+                            )
+                        if lane == Int32(0):
+                            activated = Float32(0.0)
                             if cutlass.const_expr(self.is_gated):
                                 if cutlass.const_expr(self.has_swiglu_limit):
                                     limit = Float32(self.swiglu_limit)
@@ -5155,242 +5387,263 @@ class MoEMicroKernelBackend:
                             else:
                                 relu_val = fmax_f32(gate_red, Float32(0.0))
                                 activated = relu_val * relu_val
-                        smem_int[i_local] = Float32(BFloat16(activated))
+                            smem_int[i_local] = Float32(BFloat16(activated))
 
-                # Look-ahead: quantize next task into other buffer (k_segments==2 only)
-                if cutlass.const_expr(cfg.k_segments == 2):
-                    next_task = fc1_task + Int32(gdim_x)
-                    need_quant_next = Int32(0)
-                    t_next = t
-                    next_route = route_idx
-                    if next_task < fc1_task_count:
-                        next_route = next_task // Int32(cfg.fc1_chunks)
-                        t_next = next_route // Int32(cfg.num_topk)
-                        need_quant_next = Int32(1)
-                        if cutlass.const_expr(self.share_input_across_experts):
-                            need_quant_next = Int32(1) if t_next != t else Int32(0)
-                    if need_quant_next > Int32(0):
+            # Look-ahead: quantize next active task into other buffer (k_segments==2 only)
+            if cutlass.const_expr(
+                cfg.k_segments == 2 and not self.weight_layout_trellis256
+            ):
+                next_task = fc1_task + Int32(gdim_x)
+                need_quant_next = Int32(0)
+                t_next = t
+                next_route = route_idx
+                next_eid = Int32(0)
+                if next_task < fc1_task_count:
+                    next_route = next_task // Int32(cfg.fc1_chunks)
+                    t_next = next_route // Int32(cfg.num_topk)
+                    want_quant_next = Int32(1)
+                    if cutlass.const_expr(self.share_input_across_experts):
+                        want_quant_next = Int32(1) if t_next != buf_t else Int32(0)
+                    if want_quant_next > Int32(0):
                         next_eid_addr = t_next * Int32(cfg.num_topk) + (
                             next_route - t_next * Int32(cfg.num_topk)
                         )
                         next_route_eid = Int64(topk_ids[next_eid_addr])
-                        next_eid, _ = self._resolve_route_expert(next_route_eid)
-                        gs_fc1_next = input_gs[next_eid]
-                        next_buf_base = (Int32(1) - buf_idx) * Int32(cfg.smem_xh_size)
-                        in_blk = tidx
-                        while in_blk < Int32(cfg.k_dim // _BLOCK_SIZE):
-                            x_base = t_next * Int32(cfg.k_dim) + in_blk * Int32(
-                                _BLOCK_SIZE
-                            )
-                            pad_off = in_blk // Int32(8)
-                            phys_base = in_blk * Int32(_BLOCK_SIZE // 2) + pad_off
-                            if cutlass.const_expr(self.w4a16_mode):
-                                for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                                    v0 = Float32(a_input[x_base + Int32(i * 2)])
-                                    v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
-                                    smem_xh[next_buf_base + phys_base + Int32(i)] = (
-                                        pack_f32x2_to_f16x2(v0, v1)
-                                    )
-                            if cutlass.const_expr(self.a8_mx_mode):
-                                # Per-32 UE8M0 + E4M3 quantize-dequant (w4a8 prefill numerics).
-                                blk_peak = Float32(0.0)
-                                pair_delta = (
-                                    Int32(1) - Int32(2) * (in_blk & Int32(1))
-                                ) * Int32(_BLOCK_SIZE)
-                                for i in cutlass.range_constexpr(_BLOCK_SIZE):
-                                    v = Float32(a_input[x_base + Int32(i)])
-                                    w = Float32(a_input[x_base + pair_delta + Int32(i)])
-                                    blk_peak = fmax_f32(blk_peak, fmax_f32(v, -v))
-                                    blk_peak = fmax_f32(blk_peak, fmax_f32(w, -w))
-                                scale32, inv32 = mx_scale_from_amax32(blk_peak)
-                                for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                                    v0 = Float32(a_input[x_base + Int32(i * 2)])
-                                    v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
-                                    f0, f1 = quant_dequant_e4m3_2(
-                                        v0, v1, inv32, scale32
-                                    )
-                                    smem_xh[next_buf_base + phys_base + Int32(i)] = (
-                                        pack_f32x2_to_f16x2(f0, f1)
-                                    )
-                            if cutlass.const_expr(
-                                (not self.w4a16_mode) and (not self.a8_mx_mode)
-                            ):
-                                blk_peak = Float32(0.0)
-                                for i in cutlass.range_constexpr(_BLOCK_SIZE):
-                                    v = Float32(a_input[x_base + Int32(i)])
-                                    abs_v = v
-                                    if v < Float32(0.0):
-                                        abs_v = -v
-                                    if abs_v > blk_peak:
-                                        blk_peak = abs_v
-                                q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc1_next)
-                                if q_scale > Float32(_FP8_E4M3_MAX):
-                                    q_scale = Float32(_FP8_E4M3_MAX)
-                                sf_val = self._scale_byte_to_f32(
-                                    cvt_f32_to_e4m3(q_scale)
-                                )
-                                eff_scale = Float32(0.0)
-                                if gs_fc1_next != Float32(0.0):
-                                    eff_scale = sf_val / gs_fc1_next
-                                if eff_scale < Float32(1e-30):
-                                    eff_scale = Float32(1e-30)
-                                for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                                    v0 = Float32(a_input[x_base + Int32(i * 2)])
-                                    v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
-                                    f0, f1 = quant_dequant_2(v0, v1, sf_val, eff_scale)
-                                    smem_xh[next_buf_base + phys_base + Int32(i)] = (
-                                        pack_f32x2_to_f16x2(f0, f1)
-                                    )
-                            in_blk += Int32(_BLOCK_DIM)
-
-                cute.arch.sync_threads()
-
-                gs_fc2_eff = gs_fc2
-                if cutlass.const_expr(self.dynamic_down_scale):
-                    local_max = Float32(0.0)
-                    scan_idx = Int32(tidx)
-                    while scan_idx < Int32(cfg.i_chunk):
-                        v = smem_int[scan_idx]
-                        abs_v = v
-                        if v < Float32(0.0):
-                            abs_v = -v
-                        local_max = fmax_f32(local_max, abs_v)
-                        scan_idx += Int32(_BLOCK_DIM)
-                    warp_max = warp_reduce(local_max, fmax_f32)
-                    if lane == Int32(0):
-                        reduce_scratch[warp_id] = warp_max
-                    cute.arch.sync_threads()
-                    tile_amax = Float32(0.0)
-                    if warp_id == Int32(0):
-                        if lane < Int32(_NUM_WARPS):
-                            tile_amax = reduce_scratch[lane]
-                        tile_amax = warp_reduce(tile_amax, fmax_f32)
-                        if lane == Int32(0):
-                            reduce_scratch[Int32(0)] = tile_amax
-                    cute.arch.sync_threads()
-                    gs_fc2_eff = Float32(0.0)
-                    if reduce_scratch[Int32(0)] > Float32(0.0):
-                        gs_fc2_eff = (
-                            Float32(_FC2_TILE_RECIP_GS_NUM) / reduce_scratch[Int32(0)]
+                        next_eid, next_route_active = self._resolve_route_expert(
+                            next_route_eid
                         )
-                    gs_fc2_eff = fmax_f32(gs_fc2_eff, Float32(1.0e-12))
-                fc2_rescale = Float32(1.0)
-                if cutlass.const_expr(self.dynamic_down_scale):
-                    if gs_fc2_eff != Float32(0.0):
-                        fc2_rescale = gs_fc2 / gs_fc2_eff
-                if tidx < Int32(cfg.inter_blocks):
-                    mid_blk = tidx
-                    if cutlass.const_expr(self.a8_mx_mode):
-                        # Per-32 UE8M0 + E4M3 quantize-dequant of the FC2 input
-                        # (self-ranging: no global scale, no dynamic rescale).
-                        blk_peak = Float32(0.0)
-                        pair_delta = (
-                            Int32(1) - Int32(2) * (mid_blk & Int32(1))
-                        ) * Int32(_BLOCK_SIZE)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE):
-                            v = smem_int[mid_blk * Int32(_BLOCK_SIZE) + Int32(i)]
-                            w = smem_int[
-                                mid_blk * Int32(_BLOCK_SIZE) + pair_delta + Int32(i)
-                            ]
-                            blk_peak = fmax_f32(blk_peak, fmax_f32(v, -v))
-                            blk_peak = fmax_f32(blk_peak, fmax_f32(w, -w))
-                        scale32, inv32 = mx_scale_from_amax32(blk_peak)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                            v0 = smem_int[mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2)]
-                            v1 = smem_int[
-                                mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2 + 1)
-                            ]
-                            f0, f1 = quant_dequant_e4m3_2(v0, v1, inv32, scale32)
-                            # The combined nvfp4 FC2 alpha is 1/(gs_fc2 * gs_w2);
-                            # a8_mx quantizes without the global scale, so fold it
-                            # into the dequantized values here (post-roundtrip:
-                            # exact alpha-equivalent, single site for all FC2
-                            # variants).
-                            f0 = f0 * gs_fc2
-                            f1 = f1 * gs_fc2
-                            half_base = chunk_idx * Int32(
-                                cfg.i_chunk // 2
-                            ) + mid_blk * Int32(_BLOCK_SIZE // 2)
-                            n_blk = half_base // Int32(128)
-                            h_local = half_base - n_blk * Int32(128)
-                            h_i = h_local + Int32(i)
-                            packed_idx = (
-                                t * Int32(cfg.inter_u32)
-                                + k_idx * Int32(cfg.fc2_n_chunks * 128)
-                                + n_blk * Int32(128)
-                                + (h_i % Int32(4)) * Int32(32)
-                                + (h_i // Int32(4))
-                            )
-                            intermediate[packed_idx] = pack_f32x2_to_f16x2(f0, f1)
-                    if cutlass.const_expr(self.w4a16_mode):
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                            v0 = smem_int[mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2)]
-                            v1 = smem_int[
-                                mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2 + 1)
-                            ]
-                            half_base = chunk_idx * Int32(
-                                cfg.i_chunk // 2
-                            ) + mid_blk * Int32(_BLOCK_SIZE // 2)
-                            n_blk = half_base // Int32(128)
-                            h_local = half_base - n_blk * Int32(128)
-                            h_i = h_local + Int32(i)
-                            packed_idx = (
-                                t * Int32(cfg.inter_u32)
-                                + k_idx * Int32(cfg.fc2_n_chunks * 128)
-                                + n_blk * Int32(128)
-                                + (h_i % Int32(4)) * Int32(32)
-                                + (h_i // Int32(4))
-                            )
-                            intermediate[packed_idx] = pack_f32x2_to_f16x2(v0, v1)
+                        if next_route_active > Int32(0):
+                            need_quant_next = Int32(1)
+                if need_quant_next > Int32(0):
+                    gs_fc1_next = Float32(0.0)
                     if cutlass.const_expr(
                         (not self.w4a16_mode) and (not self.a8_mx_mode)
                     ):
-                        blk_peak = Float32(0.0)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE):
-                            v = smem_int[mid_blk * Int32(_BLOCK_SIZE) + Int32(i)]
+                        gs_fc1_next = input_gs[next_eid]
+                    next_buf_base = (Int32(1) - buf_idx) * Int32(cfg.smem_xh_size)
+                    in_blk = tidx
+                    while in_blk < Int32(cfg.k_dim // _BLOCK_SIZE):
+                        x_base = t_next * Int32(cfg.k_dim) + in_blk * Int32(_BLOCK_SIZE)
+                        pad_off = in_blk // Int32(8)
+                        phys_base = in_blk * Int32(_BLOCK_SIZE // 2) + pad_off
+                        if cutlass.const_expr(self.w4a16_mode):
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                v0 = Float32(a_input[x_base + Int32(i * 2)])
+                                v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
+                                smem_xh[next_buf_base + phys_base + Int32(i)] = (
+                                    pack_f32x2_to_f16x2(v0, v1)
+                                )
+                        if cutlass.const_expr(self.a8_mx_mode):
+                            # Per-32 UE8M0 + E4M3 quantize-dequant (w4a8 prefill numerics).
+                            blk_peak = Float32(0.0)
+                            pair_delta = (
+                                Int32(1) - Int32(2) * (in_blk & Int32(1))
+                            ) * Int32(_BLOCK_SIZE)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE):
+                                v = Float32(a_input[x_base + Int32(i)])
+                                w = Float32(a_input[x_base + pair_delta + Int32(i)])
+                                blk_peak = fmax_f32(blk_peak, fmax_f32(v, -v))
+                                blk_peak = fmax_f32(blk_peak, fmax_f32(w, -w))
+                            scale32, inv32 = mx_scale_from_amax32(blk_peak)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                v0 = Float32(a_input[x_base + Int32(i * 2)])
+                                v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
+                                f0, f1 = quant_dequant_e4m3_2(v0, v1, inv32, scale32)
+                                smem_xh[next_buf_base + phys_base + Int32(i)] = (
+                                    pack_f32x2_to_f16x2(f0, f1)
+                                )
+                        if cutlass.const_expr(
+                            (not self.w4a16_mode) and (not self.a8_mx_mode)
+                        ):
+                            blk_peak = Float32(0.0)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE):
+                                v = Float32(a_input[x_base + Int32(i)])
+                                abs_v = v
+                                if v < Float32(0.0):
+                                    abs_v = -v
+                                if abs_v > blk_peak:
+                                    blk_peak = abs_v
+                            q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc1_next)
+                            if q_scale > Float32(_FP8_E4M3_MAX):
+                                q_scale = Float32(_FP8_E4M3_MAX)
+                            sf_val = self._scale_byte_to_f32(cvt_f32_to_e4m3(q_scale))
+                            eff_scale = Float32(0.0)
+                            if gs_fc1_next != Float32(0.0):
+                                eff_scale = sf_val / gs_fc1_next
+                            if eff_scale < Float32(1e-30):
+                                eff_scale = Float32(1e-30)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                v0 = Float32(a_input[x_base + Int32(i * 2)])
+                                v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
+                                f0, f1 = quant_dequant_2(v0, v1, sf_val, eff_scale)
+                                smem_xh[next_buf_base + phys_base + Int32(i)] = (
+                                    pack_f32x2_to_f16x2(f0, f1)
+                                )
+                        in_blk += Int32(_BLOCK_DIM)
+                    if cutlass.const_expr(self.share_input_across_experts):
+                        buf_t = t_next
+
+            if cutlass.const_expr(not self.weight_layout_trellis256):
+                if route_active > Int32(0):
+                    cute.arch.sync_threads()
+
+                    gs_fc2_eff = gs_fc2
+                    if cutlass.const_expr(self.dynamic_down_scale):
+                        local_max = Float32(0.0)
+                        scan_idx = Int32(tidx)
+                        while scan_idx < Int32(cfg.i_chunk):
+                            v = smem_int[scan_idx]
                             abs_v = v
                             if v < Float32(0.0):
                                 abs_v = -v
-                            if abs_v > blk_peak:
-                                blk_peak = abs_v
-                        q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc2_eff)
-                        if q_scale > Float32(_FP8_E4M3_MAX):
-                            q_scale = Float32(_FP8_E4M3_MAX)
-                        sf_val = self._scale_byte_to_f32(cvt_f32_to_e4m3(q_scale))
-                        eff_scale = Float32(0.0)
-                        if gs_fc2_eff != Float32(0.0):
-                            eff_scale = sf_val / gs_fc2_eff
-                        if eff_scale < Float32(1e-30):
-                            eff_scale = Float32(1e-30)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                            v0 = smem_int[mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2)]
-                            v1 = smem_int[
-                                mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2 + 1)
-                            ]
-                            f0, f1 = quant_dequant_2(v0, v1, sf_val, eff_scale)
-                            f0 = f0 * fc2_rescale
-                            f1 = f1 * fc2_rescale
-                            half_base = chunk_idx * Int32(
-                                cfg.i_chunk // 2
-                            ) + mid_blk * Int32(_BLOCK_SIZE // 2)
-                            n_blk = half_base // Int32(128)
-                            h_local = half_base - n_blk * Int32(128)
-                            h_i = h_local + Int32(i)
-                            packed_idx = (
-                                t * Int32(cfg.inter_u32)
-                                + k_idx * Int32(cfg.fc2_n_chunks * 128)
-                                + n_blk * Int32(128)
-                                + (h_i % Int32(4)) * Int32(32)
-                                + (h_i // Int32(4))
+                            local_max = fmax_f32(local_max, abs_v)
+                            scan_idx += Int32(_BLOCK_DIM)
+                        warp_max = warp_reduce(local_max, fmax_f32)
+                        if lane == Int32(0):
+                            reduce_scratch[warp_id] = warp_max
+                        cute.arch.sync_threads()
+                        tile_amax = Float32(0.0)
+                        if warp_id == Int32(0):
+                            if lane < Int32(_NUM_WARPS):
+                                tile_amax = reduce_scratch[lane]
+                            tile_amax = warp_reduce(tile_amax, fmax_f32)
+                            if lane == Int32(0):
+                                reduce_scratch[Int32(0)] = tile_amax
+                        cute.arch.sync_threads()
+                        gs_fc2_eff = Float32(0.0)
+                        if reduce_scratch[Int32(0)] > Float32(0.0):
+                            gs_fc2_eff = (
+                                Float32(_FC2_TILE_RECIP_GS_NUM)
+                                / reduce_scratch[Int32(0)]
                             )
-                            intermediate[packed_idx] = pack_f32x2_to_f16x2(f0, f1)
+                        gs_fc2_eff = fmax_f32(gs_fc2_eff, Float32(1.0e-12))
+                    fc2_rescale = Float32(1.0)
+                    if cutlass.const_expr(self.dynamic_down_scale):
+                        if gs_fc2_eff != Float32(0.0):
+                            fc2_rescale = gs_fc2 / gs_fc2_eff
+                    if tidx < Int32(cfg.inter_blocks):
+                        mid_blk = tidx
+                        if cutlass.const_expr(self.a8_mx_mode):
+                            # Per-32 UE8M0 + E4M3 quantize-dequant of the FC2 input
+                            # (self-ranging: no global scale, no dynamic rescale).
+                            blk_peak = Float32(0.0)
+                            pair_delta = (
+                                Int32(1) - Int32(2) * (mid_blk & Int32(1))
+                            ) * Int32(_BLOCK_SIZE)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE):
+                                v = smem_int[mid_blk * Int32(_BLOCK_SIZE) + Int32(i)]
+                                w = smem_int[
+                                    mid_blk * Int32(_BLOCK_SIZE) + pair_delta + Int32(i)
+                                ]
+                                blk_peak = fmax_f32(blk_peak, fmax_f32(v, -v))
+                                blk_peak = fmax_f32(blk_peak, fmax_f32(w, -w))
+                            scale32, inv32 = mx_scale_from_amax32(blk_peak)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                v0 = smem_int[
+                                    mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2)
+                                ]
+                                v1 = smem_int[
+                                    mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2 + 1)
+                                ]
+                                f0, f1 = quant_dequant_e4m3_2(v0, v1, inv32, scale32)
+                                # The combined nvfp4 FC2 alpha is 1/(gs_fc2 * gs_w2);
+                                # a8_mx quantizes without the global scale, so fold it
+                                # into the dequantized values here (post-roundtrip:
+                                # exact alpha-equivalent, single site for all FC2
+                                # variants).
+                                f0 = f0 * gs_fc2
+                                f1 = f1 * gs_fc2
+                                half_base = chunk_idx * Int32(
+                                    cfg.i_chunk // 2
+                                ) + mid_blk * Int32(_BLOCK_SIZE // 2)
+                                n_blk = half_base // Int32(128)
+                                h_local = half_base - n_blk * Int32(128)
+                                h_i = h_local + Int32(i)
+                                packed_idx = (
+                                    t * Int32(cfg.inter_u32)
+                                    + k_idx * Int32(cfg.fc2_n_chunks * 128)
+                                    + n_blk * Int32(128)
+                                    + (h_i % Int32(4)) * Int32(32)
+                                    + (h_i // Int32(4))
+                                )
+                                intermediate[packed_idx] = pack_f32x2_to_f16x2(f0, f1)
+                        if cutlass.const_expr(self.w4a16_mode):
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                v0 = smem_int[
+                                    mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2)
+                                ]
+                                v1 = smem_int[
+                                    mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2 + 1)
+                                ]
+                                half_base = chunk_idx * Int32(
+                                    cfg.i_chunk // 2
+                                ) + mid_blk * Int32(_BLOCK_SIZE // 2)
+                                n_blk = half_base // Int32(128)
+                                h_local = half_base - n_blk * Int32(128)
+                                h_i = h_local + Int32(i)
+                                packed_idx = (
+                                    t * Int32(cfg.inter_u32)
+                                    + k_idx * Int32(cfg.fc2_n_chunks * 128)
+                                    + n_blk * Int32(128)
+                                    + (h_i % Int32(4)) * Int32(32)
+                                    + (h_i // Int32(4))
+                                )
+                                intermediate[packed_idx] = pack_f32x2_to_f16x2(v0, v1)
+                        if cutlass.const_expr(
+                            (not self.w4a16_mode) and (not self.a8_mx_mode)
+                        ):
+                            blk_peak = Float32(0.0)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE):
+                                v = smem_int[mid_blk * Int32(_BLOCK_SIZE) + Int32(i)]
+                                abs_v = v
+                                if v < Float32(0.0):
+                                    abs_v = -v
+                                if abs_v > blk_peak:
+                                    blk_peak = abs_v
+                            q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc2_eff)
+                            if q_scale > Float32(_FP8_E4M3_MAX):
+                                q_scale = Float32(_FP8_E4M3_MAX)
+                            sf_val = self._scale_byte_to_f32(cvt_f32_to_e4m3(q_scale))
+                            eff_scale = Float32(0.0)
+                            if gs_fc2_eff != Float32(0.0):
+                                eff_scale = sf_val / gs_fc2_eff
+                            if eff_scale < Float32(1e-30):
+                                eff_scale = Float32(1e-30)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                v0 = smem_int[
+                                    mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2)
+                                ]
+                                v1 = smem_int[
+                                    mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2 + 1)
+                                ]
+                                f0, f1 = quant_dequant_2(v0, v1, sf_val, eff_scale)
+                                f0 = f0 * fc2_rescale
+                                f1 = f1 * fc2_rescale
+                                half_base = chunk_idx * Int32(
+                                    cfg.i_chunk // 2
+                                ) + mid_blk * Int32(_BLOCK_SIZE // 2)
+                                n_blk = half_base // Int32(128)
+                                h_local = half_base - n_blk * Int32(128)
+                                h_i = h_local + Int32(i)
+                                packed_idx = (
+                                    t * Int32(cfg.inter_u32)
+                                    + k_idx * Int32(cfg.fc2_n_chunks * 128)
+                                    + n_blk * Int32(128)
+                                    + (h_i % Int32(4)) * Int32(32)
+                                    + (h_i // Int32(4))
+                                )
+                                intermediate[packed_idx] = pack_f32x2_to_f16x2(f0, f1)
 
-            cute.arch.sync_threads()
             if cutlass.const_expr(
                 cfg.k_segments == 2 and not self.weight_layout_trellis256
             ):
+                if route_active > Int32(0) or need_quant_next > Int32(0):
+                    cute.arch.sync_threads()
                 if need_quant_next > Int32(0):
                     buf_idx = Int32(1) - buf_idx
+            else:
+                if route_active > Int32(0):
+                    cute.arch.sync_threads()
             fc1_task += Int32(gdim_x)
 
         if cutlass.const_expr(self.compile_time_phase == 1):
