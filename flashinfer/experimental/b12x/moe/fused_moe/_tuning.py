@@ -1810,6 +1810,7 @@ def _sm121_w4a8_mx_default_config(
     if is_compact_n64:
         promote = bool(
             config.backend == "dynamic"
+            and not _compact_n64_external_route_plan_requires_m16(query)
             and config.dynamic_tile_m in {16, 64}
             and query.num_tokens > 128
             and query.routed_rows >= 8 * query.num_experts
@@ -2371,10 +2372,10 @@ def _tuning_parameters(query, device):
         if compact_w4a8:
             if prequant_triton_lock and p["route_planner"] != "triton":
                 return False
-            if query.num_tokens >= 128 and pinned_tile_m is None:
+            if not is_sm121 and query.num_tokens >= 128 and pinned_tile_m is None:
                 tm = p["dynamic_tile_m"]
                 if (
-                    (tm == 16 or (tm == 64 and not is_sm121))
+                    tm in {16, 64}
                     and tm != default_cfg_for_w4a8.dynamic_tile_m
                     and (
                         query.prequantized_input
