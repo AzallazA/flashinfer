@@ -1847,3 +1847,54 @@ def test_sm121_prefill_128x256_default_parity_and_cuda_graph(
             torch.testing.assert_close(out_def, out_ref, rtol=1e-2, atol=2e-2)
         finally:
             graph.reset()
+
+
+@pytest.mark.parametrize(
+    ("num_groups", "m", "k", "expected_tiled_shape"),
+    [
+        (4, 1024, 4096, (4, 16, 32, 64, 128)),
+        (1, 4096, 4096, (1, 32, 32, 128, 128)),
+    ],
+)
+def test_wo_values_tiled_optout_env(monkeypatch, num_groups, m, k, expected_tiled_shape):
+    from b12x.gemm._shared import wo_mxfp8
+
+    monkeypatch.setattr(wo_mxfp8, "_check_gpu_tensor", lambda name, t: None)
+    monkeypatch.setattr(
+        wo_mxfp8,
+        "_expand_block_scales_to_mxfp8_rows",
+        lambda scale, *, m, k, num_groups, block_size, allocate: torch.empty(
+            (m, k // 32, num_groups), dtype=torch.float8_e8m0fnu
+        ),
+    )
+    monkeypatch.setattr(
+        wo_mxfp8,
+        "pack_mxfp8_scales_for_dense_gemm",
+        lambda scale_rows, *, m, k, num_groups, allocate: torch.empty(
+            (1,), dtype=torch.float8_e8m0fnu
+        ),
+    )
+
+    weight = torch.zeros((num_groups * m, k), dtype=torch.float8_e4m3fn)
+    scale = torch.ones((num_groups * (m // 128), k // 128), dtype=torch.float32)
+
+    monkeypatch.delenv("FLARE_DISABLE_WO_VALUES_TILED", raising=False)
+    assert wo_mxfp8.wo_values_tiled_enabled() is True
+    packed_default = wo_mxfp8.pack_fp8_block_scaled_weight_mxfp8(
+        weight, scale, m=m, k=k, num_groups=num_groups
+    )
+    assert packed_default.values_tiled is not None
+    assert tuple(packed_default.values_tiled.shape) == expected_tiled_shape
+
+    for flag in ("1", "true", "TRUE", "yes", " YES "):
+        monkeypatch.setenv("FLARE_DISABLE_WO_VALUES_TILED", flag)
+        assert wo_mxfp8.wo_values_tiled_enabled() is False
+        packed_optout = wo_mxfp8.pack_fp8_block_scaled_weight_mxfp8(
+            weight, scale, m=m, k=k, num_groups=num_groups
+        )
+        assert packed_optout.values_tiled is None
+        assert packed_optout.values.shape == packed_default.values.shape
+        assert packed_optout.scale_mma.shape == packed_default.scale_mma.shape
+
+    monkeypatch.setenv("FLARE_DISABLE_WO_VALUES_TILED", "0")
+    assert wo_mxfp8.wo_values_tiled_enabled() is True

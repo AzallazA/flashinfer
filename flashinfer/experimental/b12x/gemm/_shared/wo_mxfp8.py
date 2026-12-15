@@ -1740,6 +1740,15 @@ def _requantize_block_fp8_to_ue8m0(
     return new_weight, new_scale_u8
 
 
+def wo_values_tiled_enabled() -> bool:
+    """Return False when ``FLARE_DISABLE_WO_VALUES_TILED`` opts out of tiled WO weight copies."""
+    return os.environ.get("FLARE_DISABLE_WO_VALUES_TILED", "").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def pack_fp8_block_scaled_weight_mxfp8(
     weight: torch.Tensor,
     scale: torch.Tensor,
@@ -1837,10 +1846,11 @@ def pack_fp8_block_scaled_weight_mxfp8(
     )
     values_tiled = None
     tile_n = 0
-    if (num_groups, m, k) == (4, 1024, 4096):
-        tile_n = 64
-    elif (num_groups, m, k) == (1, 4096, 4096):
-        tile_n = 128
+    if wo_values_tiled_enabled():
+        if (num_groups, m, k) == (4, 1024, 4096):
+            tile_n = 64
+        elif (num_groups, m, k) == (1, 4096, 4096):
+            tile_n = 128
     if tile_n:
         # Physical [L, Ntile, Ktile, Ninner, Kinner], specialized for the
         # production decode WO Ntile/BK128 GEMMs. Keep `values` in its logical
