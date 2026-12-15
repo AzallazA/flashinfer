@@ -9,6 +9,7 @@ from b12x.preparation._efficiency import (
     capture_autotune_effort,
 )
 
+from ..paged._controls import FP8_DIRECT_KV_WARPS, use_selected_forward_fp8
 from ._sparse_gqa_cute_config import (
     BLOCK_N as _QWEN_CUTE_BLOCK_N,
     NUM_SPLITS as _QWEN_CUTE_NUM_SPLITS,
@@ -57,6 +58,7 @@ class QsaQuery:
     cp_kv_cache_interleave_size: int = 1
     attention_splits: int = 0
     score_workspace_bytes: int | None = None
+    selected_forward_fp8: bool = False
     autotune_effort: AutotuneEffort = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self) -> None:
@@ -96,6 +98,7 @@ class QsaQuery:
             "cp_kv_cache_interleave_size": self.cp_kv_cache_interleave_size,
             "attention_splits": self.attention_splits,
             "score_workspace_bytes": self.score_workspace_bytes,
+            "selected_forward_fp8": self.selected_forward_fp8,
             "abi": self.abi,
             "autotune_effort": self.autotune_effort.value,
         }
@@ -186,6 +189,8 @@ def _default_config(
         )
         else 2
     )
+    if query.selected_forward_fp8:
+        direct_kv_warps = FP8_DIRECT_KV_WARPS
     return QsaConfig(
         backend="cutedsl",
         sparse_gqa_direct_kv_warps=direct_kv_warps,
@@ -234,6 +239,22 @@ def _validate_query(
             "QSA requires the native CuTe sparse-GQA geometry: positive "
             "q_heads divisible by kv_heads, head_dim=256, and "
             "selection_width>=2051"
+        )
+    if not isinstance(query.selected_forward_fp8, bool):
+        raise ValueError("QSA selected_forward_fp8 must be a bool")
+    if query.selected_forward_fp8 and (
+        query.dcp_size != 1
+        or not use_selected_forward_fp8(
+            fp8_kv=query.kv_dtype == "float8_e4m3fn",
+            head_dim=query.head_dim,
+            q_heads=query.q_heads,
+            kv_heads=query.kv_heads,
+            enabled=True,
+        )
+    ):
+        raise ValueError(
+            "QSA selected_forward_fp8 requires FP8 E4M3 KV, head_dim=256, "
+            "at most 16 query heads per KV head, and dcp_size=1"
         )
     if query.head_dim != 256 or query.index_head_dim != 128:
         raise ValueError("unsupported QSA head dimensions")
@@ -415,16 +436,19 @@ def _parameters(query: QsaQuery, device: DeviceIdentity | None) -> ParameterSpac
         cap_values = _distinct_sm121_split_caps(query, default_cap)
     else:
         cap_values = (default_cap,)
+    values = {"sparse_gqa_split_cta_cap": cap_values}
+    if query.selected_forward_fp8:
+        values["sparse_gqa_direct_kv_warps"] = (FP8_DIRECT_KV_WARPS,)
     return ParameterSpace.create(
         TUNING.knobs,
-        values={"sparse_gqa_split_cta_cap": cap_values},
+        values=values,
         autotune_effort=query.autotune_effort,
     )
 
 
 TUNING = TuningContract(
     component_id="attention.qsa",
-    query_schema_version=24,
+    query_schema_version=25,
     config_schema_version=23,
     query_fields=_KEY_FIELDS,
     config_fields=frozenset(QsaConfig.__dataclass_fields__),
@@ -448,7 +472,7 @@ TUNING = TuningContract(
         ),
     ),
     parameters=_parameters,
-    candidate_contract_version=7,
+    candidate_contract_version=8,
 )
 
 

@@ -119,6 +119,7 @@ def _allocate_binding(
     caps: qsa.Caps,
     *,
     plan: qsa.Plan | None = None,
+    cache_dir=None,
 ) -> qsa.Binding:
     declaration = qsa.plan(caps, invocation=_invocation(caps)) if plan is None else plan
     device = caps.device
@@ -261,7 +262,9 @@ def _allocate_binding(
         )
 
     resources = _resources()
-    session = resources.enter_context(PreparationSession(device=device, autotune=False))
+    session = resources.enter_context(
+        PreparationSession(device=device, autotune=False, cache_dir=cache_dir)
+    )
     result = session.prepare(
         (
             declaration.request(
@@ -1970,8 +1973,6 @@ def test_qsa_paged_representative_scores_match_fp32_reference() -> None:
     torch.testing.assert_close(scores, expected_scores, rtol=1e-3, atol=1e-3)
 
 
-
-
 @pytest.mark.parametrize(
     ("score_workspace_bytes", "chunks", "width"),
     [(None, 9, 8192), (512 * 1024 * 1024, 3, 32768), (1024 * 1024 * 1024, 1, 65536)],
@@ -1993,9 +1994,12 @@ def test_qsa_score_workspace_bound_sets_selection_chunks(
     )
     query = qsa_contract._query_from_caps(caps, FrozenMapping())
     assert qsa_contract._caps_from_query(query, ordinal=0) == caps
-    _, chunk_groups, workspace_width, num_chunks, *_ = qsa_contract._scratch_layout(caps)
+    _, chunk_groups, workspace_width, num_chunks, *_ = qsa_contract._scratch_layout(
+        caps
+    )
     assert (num_chunks, workspace_width) == (chunks, width)
     assert chunk_groups * num_chunks >= caps.max_groups
+
 
 @pytest.mark.parametrize(
     ("rows_per_request", "group_offset"),
@@ -2026,9 +2030,9 @@ def test_qsa_tiled_scores_match_scalar_oracle(
         cp_kv_cache_interleave_size=4 if dcp_size > 1 else 1,
     )
     generator = torch.Generator(device="cpu").manual_seed(98911)
-    cache = torch.randn(
-        (256, 16, caps.index_head_dim), generator=generator
-    ).to(device=device, dtype=torch.bfloat16)
+    cache = torch.randn((256, 16, caps.index_head_dim), generator=generator).to(
+        device=device, dtype=torch.bfloat16
+    )
     table = torch.randperm(256, generator=generator)[: 3 * 64].view(3, 64)
     table[1, 5] = -1
     table = table.to(device=device, dtype=torch.int32)
@@ -2075,6 +2079,7 @@ def test_qsa_tiled_scores_match_scalar_oracle(
     read = (columns >= carry[:, None]) & (columns < expected_merge[:, None])
     assert read.any()
     torch.testing.assert_close(actual[read], expected[read], rtol=1e-6, atol=1e-6)
+
 
 @pytest.mark.parametrize(
     ("rank", "expected_eligible"), [(0, 1), (1, 0), (2, 0), (3, 0)]
@@ -4014,3 +4019,38 @@ def test_qsa_cache_only_replay_matches_cache_mutations(shared_pool, compiled):
         assert (binding.output == 19).all()
         assert (binding.selected_positions == -17).all()
         assert (binding.scratch == poison).all()
+
+
+@pytest.mark.parametrize(
+    "kv_heads,max_q_rows", [(1, 2), (1, 128), (1, 129), (2, 64), (2, 65)]
+)
+def test_selected_forward_fp8_is_frozen_before_qsa_preparation(
+    kv_heads, max_q_rows, tmp_path
+):
+    from b12x._lib.compile_plan import evict_planning_artifacts, program_keys
+    from b12x._lib.compile_pool import describe_compilation
+    from b12x.attention.paged._controls import paged_controls, snapshot_paged_controls
+
+    name = "B12X_SELECTED_FORWARD_FP8"
+    assert name not in snapshot_paged_controls()
+    # Exercise split and direct preparation on either side of the row limit.
+    caps = _caps(kv_dtype=torch.float8_e4m3fn, kv_heads=kv_heads, max_q_rows=max_q_rows)
+    for enabled in (False, True, False):
+        with paged_controls({name: str(int(enabled))}):
+            plan = qsa.plan(caps, invocation=_invocation(caps))
+        assert plan.query.selected_forward_fp8 is enabled
+        with paged_controls({name: str(int(not enabled))}):
+            # The warmup-only session in _allocate_binding skips discovery.
+            config = qsa_contract.TUNING.default_config(plan.query, None)
+            (job,) = plan._compile_jobs(config, caps.device)
+            try:
+                describe_compilation(job)
+            finally:
+                evict_planning_artifacts()
+            binding = _allocate_binding(caps, plan=plan, cache_dir=tmp_path)
+        (direct,) = program_keys(binding.state.programs.sparse["direct"])
+        assert direct.name == (
+            "attention.paged.selected_forward_fp8"
+            if enabled
+            else "attention.paged.selected_forward"
+        )

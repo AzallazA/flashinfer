@@ -490,10 +490,15 @@ def test_cpu_selected_forward_nvfp4_kernel_and_cache_key(monkeypatch) -> None:
         return_lse=True,
         kv_warps=2,
         key_scales=ks_nv4_strided,
-        value_scales=ks_nv4_strided,
+        value_scales=ks_nv4,
     )
-    assert len(k_fp8) == 16
-    assert len(k_nv4_a) == 18
+    assert len(k_fp8) == 17
+    assert len(k_nv4_a) == 19
+    assert k_fp8[16] is False
+    assert k_nv4_a[16] is False
+    assert k_nv4_b[16] is False
+    assert k_nv4_a[17:] == (ks_nv4.stride()[:3], ks_nv4.stride()[:3])
+    assert k_nv4_b[17:] == (ks_nv4_strided.stride()[:3], ks_nv4.stride()[:3])
     assert k_fp8 != k_nv4_a
     assert k_nv4_a != k_nv4_b
     with pytest.raises(ValueError, match="key_scales and value_scales"):
@@ -1106,9 +1111,9 @@ def test_gpu_qsa_end_to_end_plan_bind_run_nvfp4_4o6kv() -> None:
     prime_iq = (
         torch.randn((1, caps.index_heads, caps.index_head_dim), device=device) * 0.3
     ).to(torch.bfloat16)
-    prime_rk = (
-        torch.randn((1, caps.index_head_dim), device=device) * 0.3
-    ).to(torch.bfloat16)
+    prime_rk = (torch.randn((1, caps.index_head_dim), device=device) * 0.3).to(
+        torch.bfloat16
+    )
     prime_dynamic = dict(
         query=prime_q,
         index_query=prime_iq,
@@ -1116,10 +1121,16 @@ def test_gpu_qsa_end_to_end_plan_bind_run_nvfp4_4o6kv() -> None:
         request_ids=torch.tensor([0], dtype=torch.int64, device=device),
         query_positions=torch.tensor([ctx_len - 1], dtype=torch.int64, device=device),
         rope_positions=torch.tensor([[ctx_len - 1]], dtype=torch.int64, device=device),
-        sequence_lengths=torch.tensor([ctx_len, 0, 0, 0], dtype=torch.int32, device=device),
+        sequence_lengths=torch.tensor(
+            [ctx_len, 0, 0, 0], dtype=torch.int32, device=device
+        ),
         query_start_loc=torch.tensor([0, 1, 1, 1, 1], dtype=torch.int32, device=device),
-        num_accepted_tokens=torch.tensor([1, 1, 1, 1], dtype=torch.int32, device=device),
-        is_prefilling=torch.tensor([False, False, False, False], dtype=torch.bool, device=device),
+        num_accepted_tokens=torch.tensor(
+            [1, 1, 1, 1], dtype=torch.int32, device=device
+        ),
+        is_prefilling=torch.tensor(
+            [False, False, False, False], dtype=torch.bool, device=device
+        ),
     )
 
     decl = qsa.plan(caps)

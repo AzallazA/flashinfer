@@ -35,6 +35,7 @@ from b12x._lib.compiler import (
 from b12x._lib.compiler import launch as b12x_launch, run_compiled
 from b12x._lib.compile_plan import compile_only_launches_enabled
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.intrinsics.fp8 import load_b_fp8_perm
 from b12x._lib.intrinsics.atomics import (
     atomic_max_shared_f32_offset,
     ld_shared_f32_offset,
@@ -90,7 +91,6 @@ from .decode_math import (
     _cvt_e4m3x2_to_f16x2,
     _cvt_f32x2_to_e4m3x2,
     _d2_load_b_fp8,
-    _d2_load_b_fp8_perm,
     _exp2_approx_ftz_f32,
     _fp32_to_ue8m0_byte,
     _ld_u8_zext,
@@ -10804,7 +10804,7 @@ def s6_xv_nope_mg_glm(
     reuses hoisted ``ks0/ks1`` V-scales (zero smem loads), warp-reduces absmax
     before atomic_max (4x fewer smem atomics), skips the separate smem
     normalization pass/barrier, batches 2 V-chunks per barrier across 4 W
-    staging slots, and shares each ``_d2_load_b_fp8_perm`` V fragment across
+    staging slots, and shares each ``load_b_fp8_perm`` V fragment across
     both head groups and both HI/LO passes (4 barriers/tile vs 19).
     """
     two = cutlass.const_expr(n_hg == 2)
@@ -11012,7 +11012,7 @@ def s6_xv_nope_mg_glm(
                     xv13 = Float32(0.0)
                 for kstep in cutlass.range_constexpr(bi // 32):
                     ko = Int32(kstep * 32)
-                    b0, b1 = _d2_load_b_fp8_perm(
+                    b0, b1 = load_b_fp8_perm(
                         kv_fp8_base_addr, ko, dim, lane, kv_smem_stride=kv_smem_stride
                     )
                     a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(hi_g0 + ko)

@@ -54,6 +54,7 @@ def compile_window_attention(
             value_cache=history_value,
             request_ids=requests,
             direct_output=splits == 1,
+            selected_forward_fp8=False,
             return_lse=splits != 1,
             kv_warps=warps,
             selection_width=history_key.shape[1],

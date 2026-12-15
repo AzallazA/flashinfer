@@ -28,6 +28,7 @@ from ...preparation.types import (
     plan_from_handle,
     require_prepared,
 )
+from ..paged._controls import use_selected_forward_fp8
 from ._tuning import (
     QsaConfig,
     QsaQuery,
@@ -1348,6 +1349,13 @@ def _require_runtime_abi(
 def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> QsaQuery:
     abi = _abi_from_invocation(caps, invocation)
     return QsaQuery(
+        selected_forward_fp8=caps.dcp_size == 1
+        and use_selected_forward_fp8(
+            fp8_kv=caps.kv_format == "float8_e4m3fn",
+            head_dim=caps.head_dim,
+            q_heads=caps.q_heads,
+            kv_heads=caps.kv_heads,
+        ),
         q_dtype=str(caps.dtype).removeprefix("torch."),
         kv_dtype=caps.kv_format,
         q_heads=caps.q_heads,
@@ -1633,6 +1641,7 @@ def compile_qsa(
             request_ids=request_ids,
             selected_positions=selected[:rows],
             direct_kv_warps=config.sparse_gqa_direct_kv_warps,
+            selected_forward_fp8=query.selected_forward_fp8,
             return_lse=caps.dcp_size > 1,
             key_scales=main_k_scales,
             value_scales=main_v_scales,
@@ -1649,6 +1658,7 @@ def compile_qsa(
                 request_ids=request_ids,
                 selected_positions=draft_selected,
                 direct_kv_warps=config.sparse_gqa_direct_kv_warps,
+                selected_forward_fp8=query.selected_forward_fp8,
                 return_lse=caps.dcp_size > 1,
                 key_scales=main_k_scales,
                 value_scales=main_v_scales,

@@ -14,14 +14,14 @@ from b12x._lib.compile_pool import CompileJob
 DEVICE = DeviceIdentity("nvidia", (12, 0), 148, "SM120")
 
 
-def query():
+def query(kv_dtype="bfloat16"):
     ranks = {
         "request_ids": ("int32", 1),
         "rope_positions": ("int64", 2),
         "index_query": ("bfloat16", 3),
         "raw_index_key": ("bfloat16", 2),
-        "main_k_cache": ("bfloat16", 4),
-        "main_v_cache": ("bfloat16", 4),
+        "main_k_cache": (kv_dtype, 4),
+        "main_v_cache": (kv_dtype, 4),
         "main_block_table": ("int32", 2),
         "compressed_k_cache": ("bfloat16", 3),
         "compressed_block_table": ("int32", 2),
@@ -37,7 +37,7 @@ def query():
     }
     return QsaQuery(
         q_dtype="bfloat16",
-        kv_dtype="bfloat16",
+        kv_dtype=kv_dtype,
         q_heads=24,
         kv_heads=2,
         head_dim=256,
@@ -182,7 +182,7 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
         sparse_gqa_split_cta_cap=96,
     )
     assert TUNING.default_config(small_q, rtx_5090) == sm120_cfg
-    assert TUNING.candidate_contract_version == 7
+    assert TUNING.candidate_contract_version == 8
 
     # Distinct cap deduplication prevents duplicate-schedule compiles on SM121.
     for kv_heads, max_q_rows, expected_caps in (
@@ -300,3 +300,30 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
         capped_small[0].partial_output_nbytes * 8
         == legacy_small[0].partial_output_nbytes * 3
     )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"selected_forward_fp8": 1},
+        {"kv_dtype": "bfloat16"},
+        {"dcp_size": 2, "cp_kv_cache_interleave_size": 4},
+        {"q_heads": 34},
+    ],
+)
+def test_selected_forward_fp8_rejects_invalid_queries(changes):
+    stock = query(changes.get("kv_dtype", "float8_e4m3fn"))
+    candidate = replace(stock, **{"selected_forward_fp8": True, **changes})
+    TUNING.validate_query(replace(candidate, selected_forward_fp8=False), DEVICE)
+    with pytest.raises(ValueError, match="selected_forward_fp8"):
+        TUNING.validate_query(candidate, DEVICE)
+
+
+def test_selected_forward_fp8_has_one_direct_tile():
+    stock = replace(query("float8_e4m3fn"), autotune_effort="audit")
+    fp8 = replace(stock, selected_forward_fp8=True)
+    assert TUNING.encode_query(fp8) != TUNING.encode_query(stock)
+    assert fp8.program_payload() != stock.program_payload()
+    device = DeviceIdentity("nvidia", (12, 1), 48, "SM121")
+    assert TUNING.default_config(fp8, device).sparse_gqa_direct_kv_warps == 2
+    assert {c.sparse_gqa_direct_kv_warps for _, c in TUNING.choices(fp8, device)} == {2}

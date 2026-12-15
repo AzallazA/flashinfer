@@ -64,3 +64,25 @@ def paged_controls(controls: Mapping[str, str | None]):
         yield
     finally:
         _CURRENT.reset(token)
+
+
+# A selected-forward tile covers 32 positions, equivalent to two 16-position warps.
+FP8_DIRECT_KV_WARPS = 2
+
+
+def use_selected_forward_fp8(
+    *,
+    fp8_kv: bool,
+    head_dim: int,
+    q_heads: int,
+    kv_heads: int,
+    enabled: bool | None = None,
+) -> bool:
+    """Resolve the direct kernel choice at declaration or for an unprepared call."""
+    if not fp8_kv or head_dim != 256 or q_heads // kv_heads > 16:
+        return False
+    return (
+        paged_control("B12X_SELECTED_FORWARD_FP8", "0") == "1"
+        if enabled is None
+        else enabled
+    )
