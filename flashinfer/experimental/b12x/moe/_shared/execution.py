@@ -36,6 +36,8 @@ from .trellis_codebooks import (
     MCG as _TRELLIS_MCG,
     LUT_E4M3 as _TRELLIS_LUT_E4M3,
     PROCEDURAL_NPK as _TRELLIS_PROCEDURAL_NPK,
+    is_half_bit_trellis as _is_half_bit_trellis,
+    normalize_trellis_bits as _normalize_trellis_bits,
     validate_codebook_bits as _validate_trellis_codebook_bits,
 )
 
@@ -314,7 +316,7 @@ class MoEWeightPreparationPlan:
     weight_layouts: frozenset[PreparedWeightLayout]
     scale_layouts: frozenset[PreparedScaleLayout]
     storage_policy: WeightStoragePolicy
-    trellis_bits: int | None = None
+    trellis_bits: int | float | None = None
     trellis_tile_config: tuple[int, int, int, int] | None = None
     intermediate_hadamard: bool = False
     # Trellis declarations used by preparation and private kernel planning.
@@ -354,7 +356,11 @@ class MoEWeightPreparationPlan:
             self, "intermediate_hadamard", bool(self.intermediate_hadamard)
         )
         if self.source_format in _TRELLIS_SOURCE_FORMATS:
-            bits = 3 if self.trellis_bits is None else int(self.trellis_bits)
+            bits = (
+                3
+                if self.trellis_bits is None
+                else _normalize_trellis_bits(self.trellis_bits)
+            )
             codebook = (
                 None
                 if self.trellis_codebook is None
@@ -377,6 +383,11 @@ class MoEWeightPreparationPlan:
                     f"trellismx declares the procedural NPK codebook; got {codebook!r}"
                 )
             _validate_trellis_codebook_bits(codebook, bits)
+            if _is_half_bit_trellis(bits) and self.quant_modes != frozenset({"w4a16"}):
+                raise ValueError(
+                    f"half-bit Trellis rate {bits} bpw requires W4A16-only quant_modes, "
+                    f"got {sorted(self.quant_modes)!r}"
+                )
             if codebook == "mcg" and bits == 2:
                 raise ValueError("MCG Trellis weights require trellis_bits>=3")
             object.__setattr__(self, "trellis_codebook", codebook)
@@ -405,6 +416,11 @@ class MoEWeightPreparationPlan:
                 if self.trellis_pair_kinds is None
                 else frozenset(str(kind).upper() for kind in self.trellis_pair_kinds)
             )
+            if _is_half_bit_trellis(bits) and granularity != "uniform":
+                raise ValueError(
+                    f"half-bit Trellis rate {bits} bpw requires uniform rate "
+                    f"granularity, got {granularity!r}"
+                )
             if granularity in {"uniform", "per_layer", "per_expert"}:
                 if pair_kinds is not None:
                     raise ValueError(
@@ -416,7 +432,7 @@ class MoEWeightPreparationPlan:
                         "intermediate-Hadamard trellis execution is qualified "
                         "only for uniform rate granularity"
                     )
-                if bits != 3:
+                if bits != 3 or _is_half_bit_trellis(bits):
                     raise ValueError(
                         "per-expert-pair Trellis rates require the "
                         "trellis_bits=3 base specialization"
@@ -835,7 +851,7 @@ def plan_moe_weight_preparation(
     hidden_size: int,
     intermediate_size: int,
     w4a16_layout: PreparedWeightLayout | str | None = None,
-    trellis_bits: int | None = None,
+    trellis_bits: int | float | None = None,
     trellis_tile_config: tuple[int, int, int, int] | None = None,
     intermediate_hadamard: bool | None = None,
     trellis_codebook: str | None = None,

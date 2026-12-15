@@ -41,6 +41,7 @@ from b12x.moe._shared.trellis_codebooks import (
     MCG_MULTIPLIER,
     MUL1,
     MUL1_MULTIPLIER,
+    trellis_tile_i16,
 )
 
 
@@ -55,7 +56,7 @@ class Exl3SynthConfig:
     moe_layer_indices: tuple[int, ...]
     # Uniform structure declares bits; per-expert structure declares tables
     # via ``rate_tables`` below.
-    bits: int | None = None
+    bits: int | float | None = None
     # Optional per-layer {layer: (rates_fc1, rates_fc2)} u8 tables of shape
     # [num_slots/8, num_experts]. Present iff bits is None.
     rate_tables: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None
@@ -100,11 +101,12 @@ def _layer_rate_codes(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-(pair, expert) rate-code tables, synthesized for uniform rates."""
 
-    pairs = config.num_slots // SLOTS_PER_PAIR
     if config.bits is not None:
+        pairs = (config.num_slots + SLOTS_PER_PAIR - 1) // SLOTS_PER_PAIR
         code = rate_code(config.bits, config.bits)
         table = torch.full((pairs, config.num_experts), code, dtype=torch.uint8)
         return table, table
+    pairs = config.num_slots // SLOTS_PER_PAIR
     assert config.rate_tables is not None
     rates_fc1, rates_fc2 = config.rate_tables[layer]
     expected = (pairs, config.num_experts)
@@ -131,11 +133,11 @@ def synth_layer_payloads(config: Exl3SynthConfig, layer: int) -> Exl3LayerPayloa
     slots = config.num_slots
     rates_fc1, rates_fc2 = _layer_rate_codes(config, layer)
 
-    def _plane(bits: int) -> torch.Tensor:
+    def _plane(bits: int | float) -> torch.Tensor:
         return torch.randint(
             -(1 << 15),
             1 << 15,
-            (hidden_tiles, 16 * bits),
+            (hidden_tiles, trellis_tile_i16(bits)),
             dtype=torch.int16,
             generator=generator,
         )
@@ -190,6 +192,41 @@ def assemble_code_rows(
     """Pack plane words into the expert-major, zero-padded ``codes`` tensor."""
 
     rates_fc1, rates_fc2 = _layer_rate_codes(config, layer)
+    if config.bits is not None:
+        if payloads.rates_fc1 is not None or payloads.rates_fc2 is not None:
+            raise ValueError(
+                "uniform EXL3 config does not allow per-layer rate tables on layer_payloads"
+            )
+    else:
+        if payloads.rates_fc1 is None or payloads.rates_fc2 is None:
+            raise ValueError(
+                "non-uniform EXL3 config requires rates_fc1 and rates_fc2 on layer_payloads"
+            )
+        for name, actual, expected in (
+            ("rates_fc1", payloads.rates_fc1, rates_fc1),
+            ("rates_fc2", payloads.rates_fc2, rates_fc2),
+        ):
+            if (
+                actual.dtype != expected.dtype
+                or tuple(actual.shape) != tuple(expected.shape)
+                or not bool(torch.equal(actual, expected))
+            ):
+                raise ValueError(
+                    f"EXL3 layer_payloads.{name} does not match config.rate_tables[{layer}]"
+                )
+    expected_keys = {
+        (expert, slot, matrix)
+        for expert in range(config.num_experts)
+        for slot in range(config.num_slots)
+        for matrix in range(3)
+    }
+    actual_keys = set(payloads.planes.keys())
+    if actual_keys != expected_keys:
+        missing = sorted(expected_keys - actual_keys)
+        extra = sorted(actual_keys - expected_keys)
+        raise ValueError(
+            f"EXL3 layer_payloads.planes keys mismatch: missing={missing[:4]}, extra={extra[:4]}"
+        )
     slots = config.num_slots
     row_bytes = []
     for slot in range(slots):
@@ -205,15 +242,41 @@ def assemble_code_rows(
     alignment = config.row_alignment
     stride = (max(row_bytes) + alignment - 1) // alignment * alignment
     codes = torch.zeros((slots, stride), dtype=torch.uint8)
+    hidden_tiles = config.hidden_size // 16
     for slot in range(slots):
+        pair = slot // SLOTS_PER_PAIR
         cursor = 0
         for expert in range(config.num_experts):
+            fc1_low, fc1_high = rate_code_bits(int(rates_fc1[pair, expert]))
+            fc2_low, fc2_high = rate_code_bits(int(rates_fc2[pair, expert]))
             for matrix in range(3):
-                low, high = payloads.planes[(expert, slot, matrix)]
-                for plane in (low, high):
+                key = (expert, slot, matrix)
+                if key not in payloads.planes:
+                    raise ValueError(f"missing EXL3 payload planes for {key}")
+                low, high = payloads.planes[key]
+                expected_bits = (
+                    (fc1_low, fc1_high) if matrix < 2 else (fc2_low, fc2_high)
+                )
+                for plane_idx, (plane, plane_bits) in enumerate(
+                    zip((low, high), expected_bits, strict=True)
+                ):
+                    expected_shape = (hidden_tiles, trellis_tile_i16(plane_bits))
+                    if (
+                        plane.dtype != torch.int16
+                        or tuple(plane.shape) != expected_shape
+                    ):
+                        raise ValueError(
+                            f"EXL3 payload plane {key}[{plane_idx}] must be int16 "
+                            f"{expected_shape} for {plane_bits} bpw; got "
+                            f"{plane.dtype} {tuple(plane.shape)}"
+                        )
                     raw = plane.contiguous().view(torch.uint8).reshape(-1)
                     codes[slot, cursor : cursor + raw.numel()] = raw
                     cursor += raw.numel()
+        if cursor != row_bytes[slot]:
+            raise ValueError(
+                f"EXL3 slot {slot} assembled {cursor}B, expected {row_bytes[slot]}B"
+            )
     return codes
 
 
@@ -281,7 +344,10 @@ def layer_metadata(config: Exl3SynthConfig, layer: int) -> dict[str, str]:
 
 
 def write_exl3_checkpoint(
-    root: str | pathlib.Path, config: Exl3SynthConfig
+    root: str | pathlib.Path,
+    config: Exl3SynthConfig,
+    *,
+    layer_payloads: dict[int, Exl3LayerPayloads] | None = None,
 ) -> Exl3Manifest:
     """Write a complete synthetic checkpoint and return its parsed manifest."""
 
@@ -291,7 +357,11 @@ def write_exl3_checkpoint(
     root.mkdir(parents=True, exist_ok=True)
     manifest = _manifest_dict(config)
     for layer in config.moe_layer_indices:
-        payloads = synth_layer_payloads(config, layer)
+        payloads = (
+            layer_payloads[layer]
+            if layer_payloads is not None and layer in layer_payloads
+            else synth_layer_payloads(config, layer)
+        )
         tensors: dict[str, torch.Tensor] = {
             "codes": assemble_code_rows(config, layer, payloads),
             "rotations": payloads.rotations,

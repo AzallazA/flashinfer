@@ -50,6 +50,10 @@ from .trellis_codebooks import (
     MCG_MULTIPLIER,
     MUL1,
     MUL1_MULTIPLIER,
+    decode_trellis_rate_nibble,
+    encode_trellis_rate_nibble,
+    is_canonical_trellis_bits,
+    trellis_half_bits,
     validate_codebook_bits,
 )
 
@@ -80,22 +84,35 @@ def layer_filename(layer_index: int) -> str:
     return f"exl3-layer-{int(layer_index):05d}.safetensors"
 
 
-def rate_code(low_bits: int, high_bits: int) -> int:
-    return (int(low_bits) << 4) | int(high_bits)
+def rate_code(low_bits: int | float, high_bits: int | float) -> int:
+    return (encode_trellis_rate_nibble(low_bits) << 4) | encode_trellis_rate_nibble(
+        high_bits
+    )
 
 
-def rate_code_bits(code: int) -> tuple[int, int]:
-    return (int(code) >> 4) & 0xF, int(code) & 0xF
+def rate_code_bits(code: int) -> tuple[int | float, int | float]:
+    if isinstance(code, bool) or not isinstance(code, int) or not (0 <= code <= 0xFF):
+        raise ValueError(f"rate_code must be an integer in 0..255, got {code!r}")
+    return (
+        decode_trellis_rate_nibble(code >> 4),
+        decode_trellis_rate_nibble(code & 0xF),
+    )
 
 
-def matrix_slot_bytes(hidden_size: int, low_bits: int, high_bits: int) -> int:
+def matrix_slot_bytes(
+    hidden_size: int, low_bits: int | float, high_bits: int | float
+) -> int:
     """Trellis bytes one slot contributes to one expert matrix.
 
     A slot holds two 16-channel record planes; each plane stores
-    ``hidden_size/16`` tiles of ``16*bits`` int16 words.
+    ``hidden_size/16`` tiles of ``8*half_bits`` int16 words.
     """
 
-    return (int(hidden_size) // 16) * 32 * (int(low_bits) + int(high_bits))
+    return (
+        (int(hidden_size) // 16)
+        * 16
+        * (trellis_half_bits(low_bits) + trellis_half_bits(high_bits))
+    )
 
 
 def bundle_bytes(hidden_size: int, fc1_code: int, fc2_code: int) -> int:
@@ -137,7 +154,7 @@ class Exl3Geometry:
 @dataclass(frozen=True)
 class Exl3Rates:
     structure: str
-    bits: int | None
+    bits: int | float | None
     pair_kinds: frozenset[str] | None
 
     def uniform_code(self) -> int | None:
@@ -345,8 +362,8 @@ def _parse_rates(data: dict, *, codebook: str) -> Exl3Rates:
         )
         bits = data["bits"]
         _require(
-            isinstance(bits, int) and bits in (2, 3, 4, 5, 6),
-            f"EXL3 uniform bits must be one of 2..6, got {bits!r}",
+            is_canonical_trellis_bits(bits),
+            f"EXL3 uniform bits must be one of 2..6 or 1.5/2.5/3.5, got {bits!r}",
         )
         validate_codebook_bits(codebook, bits)
         return Exl3Rates(structure=structure, bits=bits, pair_kinds=None)

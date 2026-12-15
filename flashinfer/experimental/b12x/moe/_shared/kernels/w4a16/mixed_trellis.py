@@ -41,6 +41,12 @@ from .host import (
     packed_gemm_scratch_elements,
     route_pack_warmup_token_counts,
 )
+from b12x.moe._shared.trellis_codebooks import (
+    MUL1,
+    TRELLIS256_INTEGER_BITS,
+    is_half_bit_trellis,
+    normalize_trellis_bits,
+)
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _LUT_E4M3_VALUE_TABLE_ENTRIES,
     _LUT_E4M3_SMEM_REGION_BYTES,
@@ -207,6 +213,15 @@ class W4A16MixedTrellisKernel:
                 raise ValueError(f"mixed Trellis {name} requires native t256 weights")
             if moe.element_dtype != "fp16":
                 raise ValueError(f"mixed Trellis {name} requires fp16 GEMM operands")
+            if moe.trellis_codebook == MUL1:
+                raise ValueError(
+                    f"mixed Trellis {name} does not support codebook='mul1'"
+                )
+            if is_half_bit_trellis(moe.trellis_bits):
+                raise ValueError(
+                    f"mixed Trellis {name} does not support half-bit rate "
+                    f"{moe.trellis_bits}"
+                )
         for attr in (
             "size_m",
             "hidden_size",
@@ -965,6 +980,15 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
                 raise ValueError(f"mixed Trellis {name} requires native t256 weights")
             if moe.element_dtype != "fp16":
                 raise ValueError(f"mixed Trellis {name} requires fp16 GEMM operands")
+            if moe.trellis_codebook == MUL1:
+                raise ValueError(
+                    f"mixed Trellis {name} does not support codebook='mul1'"
+                )
+            if is_half_bit_trellis(moe.trellis_bits):
+                raise ValueError(
+                    f"mixed Trellis {name} does not support half-bit rate "
+                    f"{moe.trellis_bits}"
+                )
         for attr in (
             "size_m",
             "hidden_size",
@@ -1813,10 +1837,16 @@ def compile_mixed_trellis(
             schedule_whole_tiles=True,
         )
 
+    tier0_bits = int(
+        normalize_trellis_bits(tier0_bits, allowed=TRELLIS256_INTEGER_BITS)
+    )
+    tier1_bits = int(
+        normalize_trellis_bits(tier1_bits, allowed=TRELLIS256_INTEGER_BITS)
+    )
     kernel = W4A16MixedTrellisKernel(
         driver=make_kernel(total_experts, tier0_bits),
-        tier0=make_kernel(int(tier0_num_experts), int(tier0_bits)),
-        tier1=make_kernel(int(tier1_num_experts), int(tier1_bits)),
+        tier0=make_kernel(int(tier0_num_experts), tier0_bits),
+        tier1=make_kernel(int(tier1_num_experts), tier1_bits),
     )
     # shared_words is the complete dynamically allocated MemRange used by the
     # cooperative kernel. CUDA permits a launch exactly at the device's
@@ -2034,7 +2064,10 @@ def compile_mixed_trellis3(
         raise ValueError(
             "three-tier mixed Trellis requires each tier to contain 1..256 slots"
         )
-    bits = tuple(int(value) for value in (tier0_bits, tier1_bits, tier2_bits))
+    bits = tuple(
+        int(normalize_trellis_bits(value, allowed=TRELLIS256_INTEGER_BITS))
+        for value in (tier0_bits, tier1_bits, tier2_bits)
+    )
     if set(bits) != {3, 4, 5}:
         raise ValueError(
             "three-tier mixed Trellis requires one K3, one K4, and one K5 tier"
@@ -2603,7 +2636,7 @@ def _validate_mixed_trellis_tier_storage(
 ) -> None:
     """Fail closed before binding expert-sized storage as raw CuTe pointers."""
     expected_experts = int(expected_experts)
-    bits = int(bits)
+    bits = int(normalize_trellis_bits(bits, allowed=TRELLIS256_INTEGER_BITS))
     # Per-projection membership lets a tier hold a different number of FC2
     # (down) experts than FC1 (gate/up) slots, so the FC2 count cannot be
     # assumed equal to expected_experts. Derive it from the W2 payload itself,

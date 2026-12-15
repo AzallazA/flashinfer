@@ -6,7 +6,11 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TypeAlias
 
-from .._shared.trellis_codebooks import validate_codebook_bits
+from .._shared.trellis_codebooks import (
+    TRELLIS256_BITS,
+    is_canonical_trellis_bits,
+    validate_codebook_bits,
+)
 from .config import RateGranularity, TrellisConfig
 
 
@@ -92,7 +96,7 @@ class TrellisSource:
     """
 
     config: TrellisConfig
-    uniform_bits: int | None = None
+    uniform_bits: int | float | None = None
     extent: TrellisExtent | None = None
     source_format: str = "b12x_trellis"
 
@@ -118,14 +122,11 @@ class TrellisSource:
             if self.config.rate.granularity is not RateGranularity.UNIFORM:
                 raise ValueError("trellismx requires uniform rate granularity")
         if self.uniform_bits is not None:
-            if type(self.uniform_bits) is not int or self.uniform_bits not in (
-                2,
-                3,
-                4,
-                5,
-                6,
-            ):
-                raise ValueError("uniform_bits must be one of 2, 3, 4, 5, 6")
+            if not is_canonical_trellis_bits(self.uniform_bits):
+                raise ValueError(
+                    f"uniform_bits must be one of {TRELLIS256_BITS}, "
+                    f"got {self.uniform_bits!r}"
+                )
             if self.config.rate.granularity is not RateGranularity.UNIFORM:
                 raise ValueError("uniform_bits requires uniform rate granularity")
             validate_codebook_bits(self.config.codebook.value, self.uniform_bits)

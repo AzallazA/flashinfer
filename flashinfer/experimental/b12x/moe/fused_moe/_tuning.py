@@ -9,6 +9,12 @@ from b12x.moe._shared.kernels.activations import (
     is_gated_moe_activation,
     moe_activation_w1_rows,
 )
+from b12x.moe._shared.trellis_codebooks import (
+    MUL1,
+    TRELLIS256_BITS,
+    is_canonical_trellis_bits,
+    is_half_bit_trellis,
+)
 
 from dataclasses import dataclass, replace
 
@@ -67,7 +73,7 @@ class MoeDecodeQuery:
     prequantized_input: bool = False
     reserve_sms: int = 0
     skip_zero_scatter: bool = False
-    trellis_bits: int | None = None
+    trellis_bits: int | float | None = None
     trellis_tile_config: tuple[int, int, int, int] | None = None
     intermediate_hadamard: bool = False
     trellis_codebook: str | None = None
@@ -121,7 +127,11 @@ class MoeDecodeQuery:
         if not self.csf_inline_scales_versioned:
             d["csf_inline_scales_versioned"] = False
         if self.trellis_bits is not None:
-            d["trellis_bits"] = int(self.trellis_bits)
+            d["trellis_bits"] = (
+                int(self.trellis_bits)
+                if type(self.trellis_bits) is int
+                else float(self.trellis_bits)
+            )
         if self.trellis_tile_config is not None:
             d["trellis_tile_config"] = tuple(int(v) for v in self.trellis_tile_config)
         if self.intermediate_hadamard:
@@ -522,10 +532,70 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         or query.reserve_sms < 0
     ):
         raise ValueError("MoE reserve_sms must be a non-negative integer")
-    if query.trellis_bits is not None and (
-        type(query.trellis_bits) is not int or query.trellis_bits <= 0
-    ):
-        raise ValueError("MoE trellis_bits must be a positive integer or None")
+    if query.trellis_bits is not None:
+        if not is_canonical_trellis_bits(query.trellis_bits):
+            raise ValueError(
+                "MoE trellis_bits must be a canonical supported bitrate in "
+                f"{TRELLIS256_BITS} or None, got {query.trellis_bits!r}"
+            )
+        if is_half_bit_trellis(query.trellis_bits):
+            if query.trellis_codebook != MUL1:
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"explicit trellis_codebook='mul1', got {query.trellis_codebook!r}"
+                )
+            if query.quant_mode != "w4a16" or query.quant_modes != ("w4a16",):
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"quant_mode='w4a16' and quant_modes=('w4a16',), got "
+                    f"quant_mode={query.quant_mode!r}, quant_modes={query.quant_modes!r}"
+                )
+            if query.trellis_rate_granularity not in (None, "uniform"):
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    "uniform rate granularity, got "
+                    f"{query.trellis_rate_granularity!r}"
+                )
+            if query.trellis_pair_kinds:
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} is "
+                    "incompatible with trellis_pair_kinds"
+                )
+            if query.intermediate_hadamard:
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} is "
+                    "incompatible with intermediate_hadamard"
+                )
+            if query.source_format not in ("exl3", "b12x_trellis"):
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"source_format in ('exl3', 'b12x_trellis'), got {query.source_format!r}"
+                )
+            if query.weight_layouts != ("trellis_native",):
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"weight_layouts=('trellis_native',), got {query.weight_layouts!r}"
+                )
+            if query.w4a16_weight_layout != "trellis_t256":
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"w4a16_weight_layout='trellis_t256', got {query.w4a16_weight_layout!r}"
+                )
+            if query.w4a16_scale_format != "e4m3_k32":
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} requires "
+                    f"w4a16_scale_format='e4m3_k32', got {query.w4a16_scale_format!r}"
+                )
+            if query.intermediate_hadamard_blocks is not None:
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} is "
+                    "incompatible with intermediate_hadamard_blocks"
+                )
+            if query.collect_activation_amax:
+                raise ValueError(
+                    f"half-bit MoE trellis_bits={query.trellis_bits} is "
+                    "incompatible with collect_activation_amax"
+                )
     if query.trellis_tile_config is not None and (
         not isinstance(query.trellis_tile_config, tuple)
         or len(query.trellis_tile_config) != 4

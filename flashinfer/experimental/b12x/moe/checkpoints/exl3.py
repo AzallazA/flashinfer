@@ -15,6 +15,10 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x.moe._shared.trellis_codebooks import (
+    trellis_half_bits,
+    trellis_uniform_rate_byte,
+)
 from b12x.moe._shared.exl3_schema import (
     SLOTS_PER_PAIR,
     EXL3_MANIFEST_FILENAME,
@@ -178,6 +182,11 @@ def read_exl3_layer(
                         "[num_slots/8, num_experts]"
                     )
                 table = table_slice[first_pair : first_pair + pair_count]
+                if table.dtype != torch.uint8:
+                    raise ValueError(
+                        f"EXL3 layer {layer_index} {name} must have dtype uint8, "
+                        f"got {table.dtype}"
+                    )
                 for code in table.unique().tolist():
                     kind = RATE_CODE_PAIR_KINDS.get(int(code))
                     if kind is None:
@@ -243,7 +252,7 @@ def trellis_from_exl3(layer: Exl3Layer) -> tuple[TrellisSource, TrellisWeights]:
     geometry = manifest.geometry
     experts, hidden = geometry.num_experts, geometry.hidden_size
     local = layer.local_intermediate_size
-    payload = experts * 3 * (hidden // 16) * 64 * bits
+    payload = experts * 3 * (hidden // 16) * 32 * trellis_half_bits(bits)
     codes = layer.codes
     if (
         codes.device.type != "cpu"
@@ -327,7 +336,7 @@ def trellis_from_exl3(layer: Exl3Layer) -> tuple[TrellisSource, TrellisWeights]:
         ),
         TrellisWeights(
             codes=codes[:, :payload],
-            rate=torch.tensor([bits * 17], dtype=torch.uint8),
+            rate=torch.tensor([trellis_uniform_rate_byte(bits)], dtype=torch.uint8),
             input_scales=ScaleFactors(
                 gate.contiguous() if gate is up else torch.stack((gate, up), dim=-2)
             ),

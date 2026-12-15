@@ -254,11 +254,14 @@ def packed_decode_npk_to_e4m3x8(
     one body serves K2 through K5.
     """
 
-    bits = int(bits)
-    if bits not in NPK_RATES:
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    try:
+        bits = int(normalize_trellis_bits(bits, allowed=NPK_RATES))
+    except ValueError as exc:
         raise ValueError(
             f"procedural_npk decodes K2/K3/K4/K5 streams only, got K{bits}"
-        )
+        ) from exc
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
@@ -432,11 +435,14 @@ def npk_ring3_windows(
     this law unchanged.
     """
 
-    if cutlass.const_expr(int(bits) < 5):
-        return npk_funnel_windows(smem_base, base_u32, ia, ib, s2, bits)
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    canonical_bits = int(normalize_trellis_bits(bits, allowed=NPK_RATES))
+    if cutlass.const_expr(canonical_bits < 5):
+        return npk_funnel_windows(smem_base, base_u32, ia, ib, s2, canonical_bits)
     a = Uint32(ld_shared_u32(smem_base + ((base_u32 + ia) << Int32(2))))
     b = Uint32(ld_shared_u32(smem_base + ((base_u32 + ib) << Int32(2))))
-    ring = Int32(8 * int(bits))
+    ring = Int32(8 * canonical_bits)
     im = ia + Int32(1)
     im = im - ring * (im >= ring).to(Int32)
     m = Uint32(ld_shared_u32(smem_base + ((base_u32 + im) << Int32(2))))
@@ -448,7 +454,7 @@ def npk_ring3_windows(
     lo64 = (Int64(mid) << Int64(32)) | Int64(b)
     hi64 = (Int64(top) << Int64(32)) | Int64(mid)
     win_a = Uint32(lo64 >> Int64(s2))
-    t = s2 + Int32(4 * int(bits))
+    t = s2 + Int32(4 * canonical_bits)
     win_b = Uint32(lo64 >> Int64(t))
     if t >= Int32(32):
         win_b = Uint32(hi64 >> Int64(t - Int32(32)))
@@ -467,8 +473,11 @@ def npk_decode_ring3(
 ):
     """One K16 window's E4M3x4 words for both n8 halves, ring extraction."""
 
-    win_a, win_b = npk_ring3_windows(smem_base, base_u32, ia, ib, s2, bits)
-    return packed_decode_npk_to_e4m3x8(win_a, win_b, int(bits), str(alphabet))
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    canonical_bits = int(normalize_trellis_bits(bits, allowed=NPK_RATES))
+    win_a, win_b = npk_ring3_windows(smem_base, base_u32, ia, ib, s2, canonical_bits)
+    return packed_decode_npk_to_e4m3x8(win_a, win_b, canonical_bits, str(alphabet))
 
 
 @cute.jit

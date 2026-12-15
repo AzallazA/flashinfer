@@ -18,6 +18,7 @@ from b12x.preparation import (
     current_plan,
 )
 from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
+from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 from ._tuning import TUNING, TrellisConfig, TrellisQuery
 
 _INTERNAL_C_TMPS = weakref.WeakValueDictionary()
@@ -61,7 +62,7 @@ def query_from_weight(
         compute_dtype=_dtype_name(weight.params_dtype),
         output_dtype=dtype,
         codebook=str(weight.trellis_codebook),
-        bits=int(weight.trellis_bits),
+        bits=normalize_trellis_bits(weight.trellis_bits),
         weight_layout=layout,
         pair_kind=pair_kind,
         rate_axis=rate_axis,

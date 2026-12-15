@@ -131,9 +131,16 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
     def __init__(self, tile_n: int, *, trellis_bits: int = 4):
         if tile_n not in (32, 64):
             raise ValueError("P8 narrow FC1 supports N32/N64 only")
-        if int(trellis_bits) not in (3, 4, 5):
-            raise ValueError("P8 narrow FC1 supports K3, K4 or K5 streams")
-        self.trellis_bits = int(trellis_bits)
+        from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+        try:
+            self.trellis_bits = int(
+                normalize_trellis_bits(trellis_bits, allowed=(3, 4, 5))
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"P8 narrow FC1 supports K3, K4 or K5 streams, got {trellis_bits!r}"
+            ) from exc
         # A staged N128xK64 trellis B half is 4 k16 x 8 n16 windows of 8*bits
         # u32 words = 1024*bits bytes; the inherited constant is the K4 value.
         self.b_payload_bytes = 1024 * self.trellis_bits
@@ -1452,9 +1459,16 @@ class P8H128FC1Kernel(P8H128NarrowFC1Kernel):
     """One-CTA N128 owner for the H128 scale-sandwich boundary."""
 
     def __init__(self, *, full_coupled: bool = False, trellis_bits: int = 4):
-        if int(trellis_bits) not in (3, 4, 5):
-            raise ValueError("P8 H128 FC1 supports K3, K4 or K5 streams")
-        self.trellis_bits = int(trellis_bits)
+        from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+        try:
+            self.trellis_bits = int(
+                normalize_trellis_bits(trellis_bits, allowed=(3, 4, 5))
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"P8 H128 FC1 supports K3, K4 or K5 streams, got {trellis_bits!r}"
+            ) from exc
         self.b_payload_bytes = 1024 * self.trellis_bits
         self.scale_sandwich = True
         self.full_coupled = bool(full_coupled)

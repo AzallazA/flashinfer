@@ -6,7 +6,13 @@ from b12x._lib.quant.block_codec import BLOCK_CODECS
 from b12x._lib.quant.block_codec import IQ2_CODECS
 from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
-from b12x.moe._shared.trellis_codebooks import LUT_E4M3
+from b12x.moe._shared.trellis_codebooks import (
+    LUT_E4M3,
+    MUL1,
+    is_half_bit_trellis,
+    normalize_trellis_bits,
+    validate_codebook_bits,
+)
 from b12x.moe._shared.kernels.activations import GEGLU
 from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
 from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
@@ -43,6 +49,7 @@ from b12x._lib.intrinsics.memory import u32_as_f32
 from b12x.moe._shared.kernels.w4a16.host import validate_activation
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
+    _normalize_row_rotation,
     _ALLOWED_ROUTED_SIZES,
     _FP32_TOPK_WEIGHTS,
     _LUT_E4M3_SMEM_REGION_BYTES,
@@ -94,7 +101,7 @@ class W4A16FusedMoeKernel:
         weight_layout: str = "packed",
         scale_format: str = "e4m3_k16",
         w13_layout: str = "w13",
-        trellis_bits: int = 3,
+        trellis_bits: int | float = 3,
         trellis_codebook: str = LUT_E4M3,
         trellis_weight_scale_row_rotation: int | None = None,
         fc1_trellis_pair_kind: str | None = None,
@@ -249,12 +256,15 @@ class W4A16FusedMoeKernel:
         self.swiglu_alpha = float(swiglu_alpha)
         self.swiglu_beta = float(swiglu_beta)
         self.weight_layout = weight_layout
-        self.trellis_bits = int(trellis_bits)
+        if self.weight_layout == "trellis_t256":
+            self.trellis_bits = normalize_trellis_bits(trellis_bits)
+        else:
+            if type(trellis_bits) is not int or trellis_bits != 3:
+                raise ValueError("trellis_bits is only valid for trellis_t256 weights")
+            self.trellis_bits = 3
         self.trellis_codebook = str(trellis_codebook).lower()
-        self.trellis_weight_scale_row_rotation = (
-            None
-            if trellis_weight_scale_row_rotation is None
-            else int(trellis_weight_scale_row_rotation)
+        self.trellis_weight_scale_row_rotation = _normalize_row_rotation(
+            trellis_weight_scale_row_rotation
         )
         if self.weight_layout == "trellis_t256":
             if self.trellis_codebook not in _TRELLIS256_CODEBOOKS:
@@ -262,6 +272,7 @@ class W4A16FusedMoeKernel:
                     "trellis_t256 codebook must be one of "
                     f"{sorted(_TRELLIS256_CODEBOOKS)}, got {self.trellis_codebook!r}"
                 )
+            validate_codebook_bits(self.trellis_codebook, self.trellis_bits)
         self.fc1_trellis_pair_kind = (
             None
             if fc1_trellis_pair_kind is None
@@ -279,7 +290,7 @@ class W4A16FusedMoeKernel:
         if self.fc1_trellis_pair_kind is not None:
             if weight_layout != "trellis_t256":
                 raise ValueError("fused trellis pairs require trellis_t256 weights")
-            if self.trellis_bits != 3:
+            if self.trellis_bits != 3 or is_half_bit_trellis(self.trellis_bits):
                 raise ValueError(
                     "fused trellis pairs require the trellis_bits=3 base specialization"
                 )
@@ -377,6 +388,10 @@ class W4A16FusedMoeKernel:
         if self.intermediate_hadamard:
             if not self.full_rotation:
                 raise ValueError("intermediate Hadamard requires full rotation")
+            if self.trellis_codebook == MUL1 or is_half_bit_trellis(self.trellis_bits):
+                raise ValueError(
+                    "intermediate Hadamard is incompatible with mul1 and half-bit trellis weights"
+                )
             if int(hidden_size) % 512 != 0:
                 raise ValueError(
                     "intermediate Hadamard requires hidden_size % 512 == 0"

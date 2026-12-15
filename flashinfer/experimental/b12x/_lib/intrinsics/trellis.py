@@ -27,6 +27,10 @@ from b12x._lib.intrinsics.constants import (
     _TRELLIS_MUL1,
     _TRELLIS_OR,
 )
+from b12x.moe._shared.trellis_codebooks import (
+    is_half_bit_trellis,
+    normalize_trellis_bits,
+)
 
 
 def _trellis_mcg_asm_constants(asm: str) -> str:
@@ -97,11 +101,12 @@ def packed_decode_trellis_mul1_e4m3_to_e4m3x8(
     ``bits`` is a trace-time specialization. ``lut_e4m3`` uses only K2/K3/K4,
     whose four-window spans fit in each supplied 32-bit funnel window.
     """
-    bits = int(bits)
-    if bits not in (2, 3, 4):
+    try:
+        bits = normalize_trellis_bits(bits, allowed=(2, 3, 4))
+    except ValueError as exc:
         raise ValueError(
-            f"unsupported MUL1-E4M3 trellis bitrate {bits}; expected 2, 3, or 4"
-        )
+            f"unsupported MUL1-E4M3 trellis bitrate {bits!r}; expected 2, 3, or 4"
+        ) from exc
     asm = """
         {
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7;
@@ -189,10 +194,13 @@ def packed_decode_lut_e4m3_to_e4m3x8(
     4 KiB value table maps ``rank >> 4`` to an E4M3 byte.
     """
 
-    bits = int(bits)
+    try:
+        bits = normalize_trellis_bits(bits, allowed=(2, 3, 4))
+    except ValueError as exc:
+        raise ValueError(
+            f"unsupported lut_e4m3 bit width {bits!r}; expected 2, 3, or 4"
+        ) from exc
     value_table_in_shared = bool(value_table_in_shared)
-    if bits not in (2, 3, 4):
-        raise ValueError(f"unsupported lut_e4m3 bit width {bits}; expected 2, 3, or 4")
     width = 16 - bits
     low_index_mask = (1 << (width - 4)) - 1
     decode_blocks: list[str] = []
@@ -327,9 +335,10 @@ def packed_decode_lut_fp16_to_half2x4(
     interleaved ``(base, slope)`` segment pair.
     """
 
-    bits = int(bits)
-    if bits not in (5, 6):
-        raise ValueError(f"lut_fp16 supports only K5/K6, got K{bits}")
+    try:
+        bits = normalize_trellis_bits(bits, allowed=(5, 6))
+    except ValueError as exc:
+        raise ValueError(f"lut_fp16 supports only K5/K6, got K{bits!r}") from exc
     width = 16 - bits
     history_mask = (1 << width) - 1
     decode_blocks: list[str] = []
@@ -484,9 +493,12 @@ def packed_decode_lut_e4m3_direct_to_e4m3x8(
     caller-staged shared-memory table instead of a global-memory table.
     """
 
-    bits = int(bits)
-    if bits not in (2, 3, 4):
-        raise ValueError(f"unsupported lut_e4m3 bit width {bits}; expected 2, 3, or 4")
+    try:
+        bits = normalize_trellis_bits(bits, allowed=(2, 3, 4))
+    except ValueError as exc:
+        raise ValueError(
+            f"unsupported lut_e4m3 bit width {bits!r}; expected 2, 3, or 4"
+        ) from exc
     table_offset = ((bits - 2) << 16) if rate_indexed else 0
     extract_lines: list[str] = []
     load_lines: list[str] = []
@@ -579,11 +591,12 @@ def packed_dequant_trellis_to_half2x4(
     The caller supplies independently valid four-weight windows for 5/6 bpw,
     whose full eight-weight span can cross three ring words.
     """
-    bits = int(bits)
-    if bits not in (2, 3, 4, 5, 6):
+    try:
+        bits = normalize_trellis_bits(bits, allowed=(2, 3, 4, 5, 6))
+    except ValueError as exc:
         raise ValueError(
-            f"unsupported trellis bitrate {bits}; expected 2, 3, 4, 5, or 6"
-        )
+            f"unsupported trellis bitrate {bits!r}; expected 2, 3, 4, 5, or 6"
+        ) from exc
     asm = """
         {
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M;
@@ -646,11 +659,12 @@ def packed_dequant_trellis_stream_to_half2x4(
     ``bits`` offsets. This is required at 6 bpw, where four 16-bit windows span
     34 bits and cannot be represented by one 32-bit base window.
     """
-    bits = int(bits)
-    if bits not in (2, 3, 4, 5, 6):
+    try:
+        bits = normalize_trellis_bits(bits, allowed=(2, 3, 4, 5, 6))
+    except ValueError as exc:
         raise ValueError(
-            f"unsupported trellis bitrate {bits}; expected 2, 3, 4, 5, or 6"
-        )
+            f"unsupported trellis bitrate {bits!r}; expected 2, 3, 4, 5, or 6"
+        ) from exc
     asm = """
         {
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M;
@@ -721,21 +735,30 @@ def packed_dequant_trellis_stream_to_half2x4(
 
 
 @dsl_user_op
-def packed_dequant_mul1_to_half2x4(win_a, win_b, bits: int = 3, *, loc=None, ip=None):
+def packed_dequant_mul1_to_half2x4(
+    win_a, win_b, bits: int | float = 3, *, loc=None, ip=None
+):
     """Decode eight EXL3 MUL1 trellis windows to four fp16x2 fragments.
 
     Matches ExLlamaV3 ``codebook.cuh`` ``cb == 2`` (multiplier ``0x83DCD12D``,
     unsigned byte-sum via ``dp4a`` biased by ``0x6400`` to produce exact FP16
     ``1024 + byte_sum``, followed by ``fma.rn.f16x2`` with ``0x1eee`` and
-    ``0xc931``). Uses the same window and output lane ordering as
-    ``packed_dequant_trellis_to_half2x4``.
+    ``0xc931``). Supports integer bitrates 2..5 and half-bit rates 1.5, 2.5,
+    and 3.5 whose four-window groups fit in a 32-bit funnel window.
     """
-    bits = int(bits)
-    if bits not in (2, 3, 4, 5):
+    try:
+        bits = normalize_trellis_bits(bits, allowed=(1.5, 2, 2.5, 3, 3.5, 4, 5))
+    except ValueError as exc:
         raise ValueError(
-            f"unsupported 32-bit window MUL1 bitrate {bits}; expected 2, 3, 4, or 5 "
+            f"unsupported 32-bit window MUL1 bitrate {bits!r}; expected one of "
+            "(1.5, 2, 2.5, 3, 3.5, 4, 5) "
             "(6-bit requires packed_dequant_mul1_stream_*)"
-        )
+        ) from exc
+    if is_half_bit_trellis(bits):
+        ka = int(bits)
+        b1, b2, b3 = ka + 1, 2 * ka + 1, 3 * ka + 2
+    else:
+        b1, b2, b3 = bits, 2 * bits, 3 * bits
     asm = """
         {
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, h, M, ones, acc, kinv, kbias;
@@ -767,9 +790,9 @@ def packed_dequant_mul1_to_half2x4(win_a, win_b, bits: int = 3, *, loc=None, ip=
         }
         """
     asm = _trellis_mul1_asm_constants(
-        asm.replace("__B1__", str(bits))
-        .replace("__B2__", str(2 * bits))
-        .replace("__B3__", str(3 * bits))
+        asm.replace("__B1__", str(b1))
+        .replace("__B2__", str(b2))
+        .replace("__B3__", str(b3))
     )
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
@@ -801,11 +824,12 @@ def packed_dequant_mul1_stream_to_half2x4(
     Required at 6 bpw, where four 16-bit windows span 34 bits and cannot be
     represented by one 32-bit funnel window.
     """
-    bits = int(bits)
-    if bits not in (2, 3, 4, 5, 6):
+    try:
+        bits = normalize_trellis_bits(bits, allowed=(2, 3, 4, 5, 6))
+    except ValueError as exc:
         raise ValueError(
-            f"unsupported trellis bitrate {bits}; expected 2, 3, 4, 5, or 6"
-        )
+            f"unsupported trellis bitrate {bits!r}; expected 2, 3, 4, 5, or 6"
+        ) from exc
     asm = """
         {
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, h, M, ones, acc, kinv, kbias;
@@ -1356,7 +1380,9 @@ def packed_dequant_trellis_stream_to_bfloat2x4(
 
 
 @dsl_user_op
-def packed_dequant_mul1_to_bfloat2x4(win_a, win_b, bits: int = 3, *, loc=None, ip=None):
+def packed_dequant_mul1_to_bfloat2x4(
+    win_a, win_b, bits: int | float = 3, *, loc=None, ip=None
+):
     """Convert the FP16 MUL1 decode output to packed bf16x2 fragments."""
     h0, h1, h2, h3 = packed_dequant_mul1_to_half2x4(win_a, win_b, bits, loc=loc, ip=ip)
     return (

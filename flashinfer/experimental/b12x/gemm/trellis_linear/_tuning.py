@@ -15,7 +15,7 @@ class TrellisQuery:
     compute_dtype: str
     output_dtype: str
     codebook: str
-    bits: int
+    bits: int | float
     weight_layout: str = "native"
     pair_kind: str | None = None
     rate_axis: str | None = None
@@ -78,17 +78,14 @@ def validate_query(query):
             "128-aligned N/K, and supported output/workspace/transform semantics"
         )
     from b12x.moe._shared.trellis_codebooks import (
+        is_canonical_trellis_bits,
         normalize_codebook,
         validate_codebook_bits,
     )
 
-    if normalize_codebook(query.codebook) != query.codebook or query.bits not in (
-        2,
-        3,
-        4,
-        5,
-        6,
-    ):
+    if normalize_codebook(
+        query.codebook
+    ) != query.codebook or not is_canonical_trellis_bits(query.bits):
         raise ValueError(
             "Trellis queries require a canonical codebook and supported native rate"
         )
@@ -115,11 +112,12 @@ def validate_query(query):
 def _shared_memory_bytes(query, config):
     """Size the native dense allocation used by W4A16GemmKernel."""
     from b12x.moe._shared.kernels.w4a16.kernel.config import _reduction_shared_bytes
+    from b12x.moe._shared.trellis_codebooks import trellis_half_bits
 
     stages = 4
     rows = ((config.block_rows + 15) // 16) * 16
-    bits = 4 if query.rate_axis == "k" else query.bits
-    weights = stages * config.tile_k * config.tile_n * bits // 8
+    half_bits = 8 if query.rate_axis == "k" else trellis_half_bits(query.bits)
+    weights = stages * config.tile_k * config.tile_n * half_bits // 16
     reduction = rows * (2 * config.tile_n + 16)
     bias = config.tile_n * 2
     weight_reduction = max(max(weights, reduction), min(weights, reduction) + bias)

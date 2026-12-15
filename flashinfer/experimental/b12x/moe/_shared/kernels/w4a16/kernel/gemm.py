@@ -13,6 +13,7 @@ from b12x.moe._shared.trellis_codebooks import LUT_E4M3
 from b12x.moe._shared.trellis_codebooks import LUT_FP16
 from cutlass.cutlass_dsl import Uint32
 from b12x.moe._shared.kernels.trellis_ring import (
+    trellis256_half_lane_geom_bits as _trellis_ring_half_lane_geom_bits,
     trellis256_lane_geom_bits as _trellis_ring_lane_geom_bits,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
@@ -90,9 +91,15 @@ import torch
 from b12x._lib.intrinsics.trellis import trellis_align_stream_u32x2
 from b12x.moe._shared.trellis_codebooks import MUL1
 from b12x.moe._shared.trellis_codebooks import PROCEDURAL_NPK
+from b12x.moe._shared.trellis_codebooks import is_half_bit_trellis
+from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+from b12x.moe._shared.trellis_codebooks import trellis_half_bits
+from b12x.moe._shared.trellis_codebooks import trellis_planner_weight_bits
+from b12x.moe._shared.trellis_codebooks import trellis_unit_bytes
 from b12x.moe._shared.trellis_codebooks import validate_codebook_bits
 from b12x.moe._shared.kernels.w4a8_npk_decode import packed_decode_npk_to_e4m3x8
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
+    _normalize_row_rotation,
     _ALLOWED_ROUTED_SIZES,
     _DEFAULT_MAX_SHARED_MEM,
     _E8M0_K32_BF16_GLOBAL_COMPENSATION,
@@ -177,7 +184,7 @@ class W4A16GemmKernel:
         weight_layout: str = "packed",
         scale_format: str = "e4m3_k16",
         w13_layout: str = "w13",
-        trellis_bits: int = 3,
+        trellis_bits: int | float = 3,
         trellis_codebook: str = LUT_E4M3,
         trellis_weight_scale_row_rotation: int | None = None,
         trellis_pair_kind: str | None = None,
@@ -204,7 +211,12 @@ class W4A16GemmKernel:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
         if weight_layout not in _WEIGHT_LAYOUTS:
             raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
-        trellis_bits = int(trellis_bits)
+        if weight_layout == "trellis_t256":
+            trellis_bits = normalize_trellis_bits(trellis_bits)
+        else:
+            if type(trellis_bits) is not int or trellis_bits != 3:
+                raise ValueError("trellis_bits is only valid for trellis_t256 weights")
+            trellis_bits = 3
         trellis_codebook = str(trellis_codebook).lower()
         scale_format = _normalize_scale_format(scale_format)
         if weight_layout == "modelopt":
@@ -253,9 +265,9 @@ class W4A16GemmKernel:
                         "the procedural_npk weight block scale requires N % 256 "
                         f"== 0 and K % 128 == 0; got N={size_n}, K={size_k}"
                     )
-                trellis_weight_scale_row_rotation = int(
-                    trellis_weight_scale_row_rotation
-                ) % int(size_n)
+                norm_rr = _normalize_row_rotation(trellis_weight_scale_row_rotation)
+                assert norm_rr is not None
+                trellis_weight_scale_row_rotation = norm_rr % int(size_n)
             elif trellis_weight_scale_row_rotation is not None:
                 raise ValueError(
                     "trellis_weight_scale_row_rotation is only defined for "
@@ -305,7 +317,7 @@ class W4A16GemmKernel:
                 raise ValueError(
                     f"trellis_rate_axis must be 'k' or 'n', got {trellis_rate_axis!r}"
                 )
-            if trellis_bits != 3:
+            if trellis_bits != 3 or is_half_bit_trellis(trellis_bits):
                 raise ValueError(
                     "Trellis pair decoding requires the trellis_bits=3 base "
                     "specialization"
@@ -398,6 +410,8 @@ class W4A16GemmKernel:
         self.epilogue_relu2 = epilogue_activation == "relu2"
         self.weight_layout = weight_layout
         self.trellis_bits = trellis_bits
+        self.trellis_half_bits = trellis_half_bits(trellis_bits)
+        self.trellis_is_half_bit = is_half_bit_trellis(trellis_bits)
         self.trellis_codebook = trellis_codebook
         self.trellis_pair_kind = trellis_pair_kind
         self.trellis_rate_axis = trellis_rate_axis
@@ -604,7 +618,9 @@ class W4A16GemmKernel:
             scale_format=scale_format,
             weight_layout=weight_layout,
             weight_bits=(
-                max(4, self.trellis_bits) if self.weight_layout_trellis256 else 4
+                trellis_planner_weight_bits(self.trellis_bits)
+                if self.weight_layout_trellis256
+                else 4
             ),
             pipeline_stages=self.stages,
             small_m_occupancy=small_m_occupancy,
@@ -635,11 +651,11 @@ class W4A16GemmKernel:
             and self.b_sh_wr_iters % 2 == 0
         )
         self.b_bundle_rows = 3 if self.paired_native_weights else 2
-        # Native t256 uses 4*bits bytes per 32 codes;
+        # Native t256 uses 2*half_bits bytes per 32 codes;
         # packed/modelopt use 16 bytes for the same logical unit.
         self.b_unit_bytes = 16
         if self.weight_layout_trellis256:
-            self.b_unit_bytes = 4 * self.trellis_bits
+            self.b_unit_bytes = trellis_unit_bytes(self.trellis_bits)
             if self.weight_layout_trellis256_pair:
                 if self.trellis_rate_axis == "k":
                     self.b_unit_bytes = 16
@@ -3660,7 +3676,7 @@ class W4A16GemmKernel:
         win_a: Uint32,
         win_b: Uint32,
         trellis_lut_addr: Int64,
-        bits: cutlass.Constexpr[int],
+        bits: cutlass.Constexpr[int | float],
     ):
         if cutlass.const_expr(self.trellis_codebook == "mcg"):
             if cutlass.const_expr(int(bits) == 6):
@@ -3681,7 +3697,7 @@ class W4A16GemmKernel:
                     win_a, win_b, int(bits)
                 )
         elif cutlass.const_expr(self.trellis_codebook == MUL1):
-            if cutlass.const_expr(int(bits) == 6):
+            if cutlass.const_expr(bits == 6):
                 if cutlass.const_expr(self.is_fp16):
                     o0, o1, o2, o3 = packed_dequant_mul1_stream_to_half2x4(
                         win_a, win_b, int(bits)
@@ -3691,11 +3707,9 @@ class W4A16GemmKernel:
                         win_a, win_b, int(bits)
                     )
             elif cutlass.const_expr(self.is_fp16):
-                o0, o1, o2, o3 = packed_dequant_mul1_to_half2x4(win_a, win_b, int(bits))
+                o0, o1, o2, o3 = packed_dequant_mul1_to_half2x4(win_a, win_b, bits)
             else:
-                o0, o1, o2, o3 = packed_dequant_mul1_to_bfloat2x4(
-                    win_a, win_b, int(bits)
-                )
+                o0, o1, o2, o3 = packed_dequant_mul1_to_bfloat2x4(win_a, win_b, bits)
         elif cutlass.const_expr(self.trellis_codebook == PROCEDURAL_NPK):
             # TrellisMX release law: the same state arithmetic as ``mcg`` plus
             # the alpha-2 compander, quantized to the released E4M3 alphabet
@@ -4113,13 +4127,28 @@ class W4A16GemmKernel:
         b_region = (
             smem_base + Int32(self.sh_b_off * 16) + pipe * Int32(self.b_sh_stage_bytes)
         )
-        tile_u32 = 8 * self.trellis_bits
+        tile_u32 = 4 * self.trellis_half_bits
         base_u32 = (kt_local * Int32(self.cta_n_blocks) + Int32(4) * w_n) * Int32(
             tile_u32
         )
         wa = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
         wb = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
-        if cutlass.const_expr(self.trellis_bits <= 4):
+        if cutlass.const_expr(self.trellis_is_half_bit):
+            ib0, ib1, sb = _trellis_ring_half_lane_geom_bits(
+                lane, 0, self.trellis_half_bits
+            )
+            ia0, ia1, sa = _trellis_ring_half_lane_geom_bits(
+                lane, 4, self.trellis_half_bits
+            )
+            for jj in cutlass.range_constexpr(4):
+                tbase = base_u32 + Int32(jj * tile_u32)
+                b0 = ld_shared_u32(b_region + (tbase + ib0) * Int32(4))
+                b1 = ld_shared_u32(b_region + (tbase + ib1) * Int32(4))
+                a0 = ld_shared_u32(b_region + (tbase + ia0) * Int32(4))
+                a1 = ld_shared_u32(b_region + (tbase + ia1) * Int32(4))
+                wb[jj] = self._trellis_funnel256(b0, b1, sb)
+                wa[jj] = self._trellis_funnel256(a0, a1, sa)
+        elif cutlass.const_expr(self.trellis_bits <= 4):
             ia, ib, s2, _ = self._trellis256_lane_geom(lane, 0, 8)
             for jj in cutlass.range_constexpr(4):
                 tbase = base_u32 + Int32(jj * tile_u32)
@@ -4818,9 +4847,9 @@ class W4A16GemmKernel:
                             (t256_in_kt < actual_chunks).to(Int32),
                         )
             else:
-                t256_tile_u32 = 8 * self.trellis_bits
+                t256_tile_u32 = 4 * self.trellis_half_bits
                 t256_expert_u32 = (self.size_k // 16) * t256_n16 * t256_tile_u32
-                t256_chunks_per_kt = self.cta_n_blocks * (2 * self.trellis_bits)
+                t256_chunks_per_kt = self.cta_n_blocks * self.trellis_half_bits
                 t256_total_chunks = self.cta_k_blocks * t256_chunks_per_kt
                 for i in cutlass.range_constexpr(self.b_sh_wr_iters_var):
                     t256_chunk = Int32(i * self.cta_threads) + tid

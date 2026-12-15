@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
-from b12x.moe._shared.trellis_codebooks import LUT_E4M3, codebook_requires_lut
+from b12x.moe._shared.trellis_codebooks import (
+    LUT_E4M3,
+    codebook_requires_lut,
+    is_half_bit_trellis,
+    normalize_trellis_bits,
+    trellis_tile_u32,
+)
 from b12x.moe._shared.kernels.w4a16.route_pack import (
     pack_topk_routes_by_expert as _pack_topk_routes_by_expert,
 )
@@ -42,6 +48,12 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _normalize_activation_swiglu_params,
     _normalize_element_dtype,
     _normalize_scale_format,
+    _normalize_row_rotation,
+    TrellisCompactSpanBinding,
+    _trellis256_payload_byte_bounds,
+    _verify_p33_p43_compact_span,
+    _w4a16_stream_int_is_capturing,
+    _validate_trellis256_payload_u32,
     _w4a16_tc_decode_preferred,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.direct_launch import (
@@ -303,11 +315,15 @@ def _run_trellis256_dense_current_device(
         raise NotImplementedError(
             f"run_trellis256_dense has no decoder for codebook {trellis_codebook!r}"
         )
-    trellis_bits = int(getattr(prepared_dense, "trellis_bits", 0))
-    if trellis_bits not in _TRELLIS256_BITS:
-        raise ValueError(
-            f"prepared dense weight has invalid trellis_bits={trellis_bits}"
+    raw_trellis_bits = getattr(prepared_dense, "trellis_bits", 0)
+    try:
+        trellis_bits = normalize_trellis_bits(
+            raw_trellis_bits, allowed=_TRELLIS256_BITS
         )
+    except ValueError as exc:
+        raise ValueError(
+            f"prepared dense weight has invalid trellis_bits={raw_trellis_bits!r}"
+        ) from exc
     trellis_pair_kind = getattr(prepared_dense, "trellis_pair_kind", None)
     trellis_rate_axis = getattr(prepared_dense, "trellis_rate_axis", None)
     if (trellis_pair_kind is None) != (trellis_rate_axis is None):
@@ -391,11 +407,23 @@ def _run_trellis256_dense_current_device(
     if int(launch.kernel.max_m_blocks) < route_blocks:
         raise ValueError("prepared Trellis launch cannot cover the requested rows")
     if (
+        launch.kernel.weight_layout,
+        bool(launch.kernel.dense_route_fast_path),
+        launch.kernel.w13_layout,
+        int(launch.kernel.size_k),
+        int(launch.kernel.size_n),
+        int(launch.kernel.num_experts),
         launch.kernel.trellis_bits,
         launch.kernel.trellis_codebook,
         launch.kernel.trellis_pair_kind,
         launch.kernel.trellis_rate_axis,
     ) != (
+        "trellis_t256",
+        True,
+        "packed",
+        size_k,
+        size_n,
+        1,
         trellis_bits,
         trellis_codebook,
         trellis_pair_kind,
@@ -405,6 +433,21 @@ def _run_trellis256_dense_current_device(
     tile_n = int(launch.kernel.tile_n)
     n_tiles = size_n // tile_n
     grid_x = min(int(grid_cap), max(route_blocks * n_tiles, 1))
+    dense_min, dense_max, dense_step = _trellis256_payload_byte_bounds(
+        num_experts=1,
+        size_k=size_k,
+        size_n=size_n,
+        trellis_bits=trellis_bits,
+        pair_kind=trellis_pair_kind,
+    )
+    trellis_payload = _validate_trellis256_payload_u32(
+        prepared_dense.trellis,
+        name="prepared_dense.trellis",
+        min_bytes=dense_min,
+        max_bytes=dense_max,
+        step_bytes=dense_step,
+        expected_device=x.device,
+    )
     if codebook_requires_lut(trellis_codebook) and execution_lut is None:
         raise ValueError("prepared Trellis decoder is missing its execution LUT")
     stream = current_cuda_stream() if stream is None else stream
@@ -422,7 +465,7 @@ def _run_trellis256_dense_current_device(
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
-        prepared_dense.trellis,
+        trellis_payload,
         make_ptr(
             cutlass_dtype,
             gemm_output.data_ptr(),
@@ -533,23 +576,6 @@ def _resolve_route_block_size_m(
     return compiled
 
 
-def _w4a16_stream_is_capturing(
-    stream: cuda.CUstream,
-    *,
-    current_stream: cuda.CUstream,
-) -> bool:
-    """Observe capture on either Torch's current stream or an explicit stream."""
-    current_capturing = torch.cuda.is_current_stream_capturing()
-    if current_capturing or int(stream) == int(current_stream):
-        return current_capturing
-    result, status = cuda.cuStreamIsCapturing(stream)
-    if result != cuda.CUresult.CUDA_SUCCESS:
-        raise RuntimeError(
-            f"cuStreamIsCapturing failed for the selected W4A16 stream: {result}"
-        )
-    return int(status) != 0
-
-
 def run_w4a16_moe(
     a_input: torch.Tensor,
     prepared,
@@ -638,7 +664,15 @@ def run_w4a16_moe(
     weight_layout = getattr(prepared, "weight_layout", "packed")
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
-    trellis_bits = int(getattr(prepared, "trellis_bits", 3))
+    prepared_trellis = getattr(prepared, "trellis", None)
+    if weight_layout != "trellis_t256" and prepared_trellis is not None:
+        raise ValueError(
+            f"prepared weight_layout={weight_layout!r} conflicts with a populated "
+            "trellis annex"
+        )
+    if weight_layout == "trellis_t256" and prepared_trellis is None:
+        raise ValueError("prepared trellis_t256 weights require a trellis annex")
+    raw_trellis_bits = getattr(prepared, "trellis_bits", 3)
     intermediate_hadamard = bool(getattr(prepared, "intermediate_hadamard", False))
     trellis_codebook = str(
         getattr(prepared, "trellis_codebook", None) or LUT_E4M3
@@ -653,12 +687,17 @@ def run_w4a16_moe(
     prepared_tile_config = getattr(prepared, "tile_config", None)
     if (fc1_trellis_pair_kind is None) != (fc2_trellis_pair_kind is None):
         raise ValueError("prepared trellis pair weights have incomplete pair metadata")
+    trellis_bits: int | float = 3
     if weight_layout == "trellis_t256":
-        if trellis_bits not in _TRELLIS256_BITS:
+        try:
+            trellis_bits = normalize_trellis_bits(
+                raw_trellis_bits, allowed=_TRELLIS256_BITS
+            )
+        except ValueError as exc:
             raise ValueError(
                 f"prepared trellis_t256 bitrate must be in {_TRELLIS256_BITS}, "
-                f"got {trellis_bits}"
-            )
+                f"got {raw_trellis_bits!r}"
+            ) from exc
         if trellis_codebook not in _TRELLIS256_CODEBOOKS:
             raise NotImplementedError(
                 "trellis_t256 execution has no decoder for codebook "
@@ -686,7 +725,7 @@ def run_w4a16_moe(
             pair_metadata_dtype = (
                 torch.int64 if fc1_trellis_pair_kind == "P33_P43" else torch.int32
             )
-            if trellis_bits != 3:
+            if trellis_bits != 3 or is_half_bit_trellis(trellis_bits):
                 raise ValueError(
                     "prepared trellis pairs require the trellis_bits=3 base "
                     "specialization"
@@ -1313,9 +1352,10 @@ def run_w4a16_moe(
             rotation_input_dtype=rotation_input_dtype,
             broadcast_suh=full_rotation and suh_gate_table.numel() == hidden_size,
             force_tile_config=prepared_tile_config,
-            _require_cached=_w4a16_stream_is_capturing(
-                stream,
-                current_stream=current_stream,
+            _require_cached=_w4a16_stream_int_is_capturing(
+                int(stream),
+                device=a_input.device,
+                current_stream_handle=int(current_stream),
             ),
         )
     else:
@@ -1347,6 +1387,7 @@ def run_w4a16_moe(
             w13_layout,
             trellis_bits,
             trellis_codebook,
+            _normalize_row_rotation(trellis_weight_scale_row_rotation),
             fc1_trellis_pair_kind,
             fc2_trellis_pair_kind,
             bool(use_direct_topk_routes),
@@ -1358,6 +1399,7 @@ def run_w4a16_moe(
             bool(intermediate_rotation_scales is not None),
             dual_a_required,
             full_rotation,
+            external_input_boundary,
             intermediate_hadamard,
             rotation_input_dtype,
         )
@@ -1384,7 +1426,7 @@ def run_w4a16_moe(
                 if getattr(fused_launch, "weight_layout", "packed") == "modelopt"
                 else "packed",
             ),
-            int(getattr(fused_launch, "trellis_bits", 3)),
+            normalize_trellis_bits(getattr(fused_launch, "trellis_bits", 3)),
             str(
                 getattr(
                     fused_launch,
@@ -1392,6 +1434,7 @@ def run_w4a16_moe(
                     LUT_E4M3,
                 )
             ).lower(),
+            getattr(fused_launch, "trellis_weight_scale_row_rotation", None),
             getattr(fused_launch, "fc1_trellis_pair_kind", None),
             getattr(fused_launch, "fc2_trellis_pair_kind", None),
             bool(getattr(fused_launch, "direct_topk_routes", False)),
@@ -1403,6 +1446,7 @@ def run_w4a16_moe(
             bool(getattr(fused_launch, "intermediate_rotation", False)),
             bool(getattr(fused_launch, "dual_a", False)),
             bool(getattr(fused_launch, "full_rotation", False)),
+            bool(getattr(fused_launch, "external_input_boundary", False)),
             bool(getattr(fused_launch, "intermediate_hadamard", False)),
             getattr(fused_launch, "rotation_input_dtype", fused_launch.element_dtype),
         )
@@ -1415,6 +1459,15 @@ def run_w4a16_moe(
                 f"planned={actual_fused + (int(fused_launch.max_m_blocks),)}"
             )
         fused = fused_launch
+    required_ws = max(
+        sms * 4 + 2,
+        int(getattr(fused, "barrier_workspace_words", 0)),
+    )
+    if int(prepared.workspace.numel()) < required_ws:
+        raise ValueError(
+            "prepared W4A16 workspace is too small for the compiled fused FC1+FC2 "
+            f"launcher: required>={required_ws}, got {int(prepared.workspace.numel())}"
+        )
     capacity_m = int(fused.size_m)
     capacity_routed_rows = capacity_m * topk
     required_cache13_elements = (
@@ -1479,9 +1532,100 @@ def run_w4a16_moe(
     if weight_layout == "modelopt":
         w13_arg = prepared.w13.view(torch.uint8).view(-1)
         w2_arg = prepared.w2.view(torch.uint8).view(-1)
+    elif weight_layout == "trellis_t256":
+        w13_min, w13_max, w13_step = _trellis256_payload_byte_bounds(
+            num_experts=int(prepared.num_experts),
+            size_k=hidden_size,
+            size_n=fc1_cols,
+            trellis_bits=trellis_bits,
+            pair_kind=fc1_trellis_pair_kind,
+        )
+        w2_min, w2_max, w2_step = _trellis256_payload_byte_bounds(
+            num_experts=int(prepared.num_experts),
+            size_k=intermediate_size,
+            size_n=hidden_size,
+            trellis_bits=trellis_bits,
+            pair_kind=fc2_trellis_pair_kind,
+        )
+        w13_arg = _validate_trellis256_payload_u32(
+            prepared.w13,
+            name="prepared.w13",
+            min_bytes=w13_min,
+            max_bytes=w13_max,
+            step_bytes=w13_step,
+            expected_device=a_input.device,
+        )
+        w2_arg = _validate_trellis256_payload_u32(
+            prepared.w2,
+            name="prepared.w2",
+            min_bytes=w2_min,
+            max_bytes=w2_max,
+            step_bytes=w2_step,
+            expected_device=a_input.device,
+        )
     else:
         w13_arg = prepared.w13.view(torch.int32).view(-1)
         w2_arg = prepared.w2.view(torch.int32).view(-1)
+    fc1_compact_span: TrellisCompactSpanBinding | None = None
+    fc2_compact_span: TrellisCompactSpanBinding | None = None
+    if weight_layout == "trellis_t256":
+        trellis_state = getattr(prepared, "trellis", None)
+        is_capturing = _w4a16_stream_int_is_capturing(
+            int(stream),
+            device=a_input.device,
+            current_stream_handle=int(current_stream),
+        )
+        for tag, pair_kind, modes, payload_arg, size_k, size_n, proj_major in (
+            (
+                "fc1",
+                fc1_trellis_pair_kind,
+                fc1_trellis_pair_modes,
+                w13_arg,
+                hidden_size,
+                fc1_cols,
+                w13_layout == "trellis_t256_proj",
+            ),
+            (
+                "fc2",
+                fc2_trellis_pair_kind,
+                fc2_trellis_pair_modes,
+                w2_arg,
+                intermediate_size,
+                hidden_size,
+                False,
+            ),
+        ):
+            if pair_kind != "P33_P43":
+                continue
+            assert modes is not None
+            bound_span = getattr(trellis_state, f"{tag}_compact_span", None)
+            if bound_span is None:
+                if is_capturing:
+                    raise ValueError(
+                        f"P33_P43 CUDA graph capture requires prepared {tag} "
+                        "compact span binding"
+                    )
+                continue
+            req_bytes, _ = _verify_p33_p43_compact_span(
+                bound_span,
+                modes,
+                num_experts=int(prepared.num_experts),
+                size_k=size_k,
+                size_n=size_n,
+                pair_kind=pair_kind,
+                projection_major=proj_major,
+                name=f"prepared {tag}",
+            )
+            actual_bytes = int(payload_arg.numel()) * 4
+            if actual_bytes < req_bytes:
+                raise ValueError(
+                    f"prepared {tag} P33_P43 payload ({actual_bytes}B) is smaller "
+                    f"than descriptor requirement ({req_bytes}B)"
+                )
+            if tag == "fc1":
+                fc1_compact_span = bound_span
+            else:
+                fc2_compact_span = bound_span
     w13_scale_or_pair_modes = (
         fc1_trellis_pair_modes
         if fc1_trellis_pair_kind in {"PDYNAMIC", "P33_P43"}
@@ -1718,6 +1862,8 @@ def run_w4a16_moe(
             suh_gate_table=suh_gate_table,
             suh_up_table=suh_up_table,
             launcher=fused,
+            fc1_compact_span=fc1_compact_span,
+            fc2_compact_span=fc2_compact_span,
         )
     else:
         torch.ops.b12x.w4a16_fused_moe_launch(

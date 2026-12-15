@@ -275,11 +275,14 @@ def packed_decode_npk_scalar_fast_to_e4m3x8(
 ):
     """Constant-rate K3/K4 procedural-NPK decode to E4M3x8 with shf.r.wrap."""
 
-    bits = int(bits)
-    if bits not in (3, 4):
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    try:
+        bits = int(normalize_trellis_bits(bits, allowed=(3, 4)))
+    except ValueError as exc:
         raise ValueError(
             f"constant-rate fast scalar NPK decode supports K3/K4 only, got K{bits}"
-        )
+        ) from exc
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
@@ -351,11 +354,14 @@ def packed_decode_npk_scalar32_fast_to_e4m3x8(
 ):
     """32-bit-only constant-rate K3/K4 procedural-NPK decode to E4M3x8 (no 64-bit shr.u64)."""
 
-    bits = int(bits)
-    if bits not in (3, 4):
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    try:
+        bits = int(normalize_trellis_bits(bits, allowed=(3, 4)))
+    except ValueError as exc:
         raise ValueError(
             f"constant-rate fast scalar NPK decode supports K3/K4 only, got K{bits}"
-        )
+        ) from exc
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
@@ -674,7 +680,14 @@ def packed_decode_npk_scalar32_fast_to_e2m1x8(
 ):
     """32-bit-only constant-rate K3/K4 procedural-NPK decode directly to packed E2M1x8 (1 u32)."""
 
-    bits = int(bits)
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    try:
+        bits = int(normalize_trellis_bits(bits, allowed=(3, 4)))
+    except ValueError as exc:
+        raise ValueError(
+            f"constant-rate fast scalar NPK E2M1 decode supports K3/K4 only, got K{bits}"
+        ) from exc
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"

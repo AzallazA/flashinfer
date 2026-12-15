@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+
 from b12x._lib.quant.block_codec import BLOCK_CODECS
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
 from b12x.moe._shared.trellis_codebooks import LUT_FP16
 from b12x.moe._shared.trellis_codebooks import MCG
 from b12x.moe._shared.trellis_codebooks import MUL1
 from b12x.moe._shared.trellis_codebooks import PROCEDURAL_NPK
+from b12x.moe._shared.trellis_codebooks import TRELLIS256_BITS
+from b12x.moe._shared.trellis_codebooks import trellis_tile_u32
+from b12x.moe._shared.kernels.trellis_ring import _exact_trellis_int
 from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import Uint32
 from b12x.moe._shared.kernels.w4a16.host import _W4A16_ALLOWED_ROUTED_SIZES
@@ -151,8 +159,8 @@ _MODEL_OPT_W13_LAYOUTS = {"w13", "w31"}
 _TRELLIS256_W13_LAYOUTS = {"packed", "trellis_t256_proj"}
 
 # Native t256 tiles contain 256 tail-biting codes at one compile-time
-# bitrate. Their exact storage is [16*bits] int16 == [8*bits] uint32 per tile.
-_TRELLIS256_BITS = (2, 3, 4, 5, 6)
+# bitrate. Storage is [8*half_bits] int16 == [4*half_bits] uint32 per tile.
+_TRELLIS256_BITS = TRELLIS256_BITS
 
 # ``procedural_npk`` is the TrellisMX release law. It decodes through the
 # released E4M3 alphabet (the same law as ``mcg`` plus the alpha-2 compander,
@@ -1001,3 +1009,534 @@ def _cutlass_element_dtype(element_dtype: str):
     if element_dtype == "fp16":
         return cutlass.Float16
     raise ValueError(f"unsupported element_dtype {element_dtype!r}")
+
+
+_TRELLIS256_FIXED_PAIR_BIT_SUMS: dict[str, int] = {
+    "P24": 6,
+    "P33": 6,
+    "P43": 7,
+    "P44": 8,
+    "PDYNAMIC": 6,
+}
+
+
+def _trellis256_payload_byte_bounds(
+    *,
+    num_experts: int,
+    size_k: int,
+    size_n: int,
+    trellis_bits: int | float,
+    pair_kind: str | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(min_bytes, max_bytes, step_bytes)`` for a trellis_t256 payload.
+
+    Uniform and fixed-sum pair layouts (P24, P33, P43, P44, PDYNAMIC) return an
+    exact byte size (``min_bytes == max_bytes``). Variable-rate P33_P43 pools
+    return the tight per-expert range and step between all-P33 and all-P43.
+    """
+
+    experts = int(num_experts)
+    k = int(size_k)
+    n = int(size_n)
+    if experts <= 0 or k <= 0 or k % 16 != 0 or n <= 0 or n % 16 != 0:
+        raise ValueError(
+            f"invalid trellis_t256 geometry: num_experts={experts}, size_k={k}, size_n={n}"
+        )
+    tiles_per_expert = (k // 16) * (n // 16)
+    if pair_kind is None:
+        exact = experts * tiles_per_expert * trellis_tile_u32(trellis_bits) * 4
+        return exact, exact, exact
+    norm_pair = str(pair_kind).upper()
+    if norm_pair in _TRELLIS256_FIXED_PAIR_BIT_SUMS:
+        bit_sum = _TRELLIS256_FIXED_PAIR_BIT_SUMS[norm_pair]
+        exact = experts * tiles_per_expert * (4 * bit_sum) * 4
+        return exact, exact, exact
+    if norm_pair == "P33_P43":
+        min_bytes = experts * tiles_per_expert * (4 * 6) * 4
+        max_bytes = experts * tiles_per_expert * (4 * 7) * 4
+        step_bytes = tiles_per_expert * 4 * 4
+        return min_bytes, max_bytes, step_bytes
+    raise ValueError(f"unsupported trellis pair kind {pair_kind!r}")
+
+
+def _validate_trellis256_payload_u32(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    expected_bytes: int | None = None,
+    min_bytes: int | None = None,
+    max_bytes: int | None = None,
+    step_bytes: int | None = None,
+    expected_device: torch.device | None = None,
+) -> torch.Tensor:
+    """Validate contiguous 16-byte-aligned backing storage and return a 1D int32 view.
+
+    Rejects non-contiguous/expanded views, non-32-bit element dtypes (such as
+    ``int16`` views whose element count doubles the word count), pointers that
+    are not 16-byte aligned for ``cp.async``, out-of-bounds storage spans, and
+    byte sizes outside the declared uniform or paired payload contract.
+    """
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if expected_device is not None and tensor.device != expected_device:
+        raise ValueError(
+            f"{name} must reside on {expected_device}, got {tensor.device}"
+        )
+    if tensor.dtype not in (torch.int32, torch.uint32):
+        raise ValueError(
+            f"{name} must have 32-bit integer dtype (int32/uint32), got {tensor.dtype}"
+        )
+    if not tensor.is_contiguous():
+        raise ValueError(f"{name} must be contiguous")
+    nbytes = int(tensor.numel()) * int(tensor.element_size())
+    if nbytes % 4 != 0:
+        raise ValueError(f"{name} byte size ({nbytes}) must be divisible by 4")
+    if expected_bytes is not None:
+        if nbytes != int(expected_bytes):
+            raise ValueError(
+                f"{name} byte size ({nbytes}B) does not match expected {int(expected_bytes)}B"
+            )
+    elif min_bytes is not None or max_bytes is not None:
+        lo = 0 if min_bytes is None else int(min_bytes)
+        hi = nbytes if max_bytes is None else int(max_bytes)
+        if lo == hi:
+            if nbytes != lo:
+                raise ValueError(
+                    f"{name} byte size ({nbytes}B) does not match expected {lo}B"
+                )
+        elif nbytes < lo or nbytes > hi:
+            raise ValueError(
+                f"{name} byte size ({nbytes}B) must be within [{lo}B, {hi}B]"
+            )
+        elif step_bytes is not None and int(step_bytes) > 0:
+            if (nbytes - lo) % int(step_bytes) != 0:
+                raise ValueError(
+                    f"{name} byte size ({nbytes}B) does not align to pair step "
+                    f"{int(step_bytes)}B from {lo}B"
+                )
+    if not tensor.is_meta:
+        offset_bytes = int(tensor.storage_offset()) * int(tensor.element_size())
+        storage_nbytes = int(tensor.untyped_storage().nbytes())
+        if offset_bytes < 0 or offset_bytes + nbytes > storage_nbytes:
+            raise ValueError(
+                f"{name} backing storage ({storage_nbytes}B) cannot cover "
+                f"[{offset_bytes}, {offset_bytes + nbytes})"
+            )
+        if nbytes > 0 and int(tensor.data_ptr()) % 16 != 0:
+            raise ValueError(f"{name} data pointer must be 16-byte aligned")
+    return tensor.reshape(-1).view(torch.int32)
+
+
+def _normalize_row_rotation(value: object) -> int | None:
+    if value is None:
+        return None
+    return _exact_trellis_int(value, name="trellis_weight_scale_row_rotation")
+
+
+_COMPACT_SPAN_SECRET = os.urandom(32)
+
+
+def _compact_span_tag(
+    *,
+    tensor_id: int,
+    data_ptr: int,
+    version: int,
+    handle_id: int,
+    acquire_id: int,
+    exec_data_ptr: int,
+    exec_version: int,
+    required_bytes: int,
+    num_experts: int,
+    size_k: int,
+    size_n: int,
+    pair_kind: str,
+    projection_major: bool,
+    nonce: bytes,
+) -> bytes:
+    payload = (
+        f"{tensor_id}:{data_ptr}:{version}:"
+        f"{handle_id}:{acquire_id}:{exec_data_ptr}:{exec_version}:"
+        f"{required_bytes}:{num_experts}:{size_k}:{size_n}:"
+        f"{pair_kind}:{int(projection_major)}:"
+    ).encode("ascii") + nonce
+    return hashlib.blake2s(payload, key=_COMPACT_SPAN_SECRET).digest()
+
+
+class _OpaqueCompactDescriptor:
+    """Immutable opaque handle owning a private validated P33_P43 descriptor tensor."""
+
+    __slots__ = ("_acquire", "_device")
+
+    def __init__(
+        self,
+        exec_desc: torch.Tensor,
+        *,
+        expected_ptr: int,
+        expected_version: int,
+    ) -> None:
+        object.__setattr__(self, "_device", exec_desc.device)
+
+        def _acquire(stream_int: int) -> int:
+            if (
+                exec_desc.is_inference()
+                or int(exec_desc.data_ptr()) != expected_ptr
+                or int(exec_desc._version) != expected_version
+            ):
+                raise ValueError(
+                    "compact span execution descriptor failed integrity verification"
+                )
+            _record_cuda_launch_stream(exec_desc, int(stream_int))
+            return expected_ptr
+
+        object.__setattr__(self, "_acquire", _acquire)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("_OpaqueCompactDescriptor is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("_OpaqueCompactDescriptor is immutable")
+
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    def acquire_launch_ptr(self, stream_int: int) -> int:
+        return self._acquire(int(stream_int))
+
+
+@dataclass(frozen=True)
+class TrellisCompactSpanBinding:
+    """Authenticated compact P33_P43 descriptor span and geometry binding.
+
+    Instances are minted only by ``_bind_p33_p43_descriptor_span`` after
+    validating descriptor offsets, alignment, and payload requirements.
+    Each binding owns an opaque ``_exec_handle`` that encapsulates the private
+    unshared execution descriptor tensor without exposing a writable tensor
+    attribute; its handle identity, storage pointer, and version are sealed
+    into the per-process MAC tag alongside the caller-exposed tensor binding
+    and launch geometry.
+    """
+
+    tensor_id: int
+    data_ptr: int
+    version: int
+    required_bytes: int
+    num_experts: int
+    size_k: int
+    size_n: int
+    pair_kind: str
+    projection_major: bool
+    _exec_handle: _OpaqueCompactDescriptor = field(repr=False, compare=False)
+    _exec_data_ptr: int = field(repr=False, compare=False)
+    _exec_version: int = field(repr=False, compare=False)
+    _nonce: bytes = field(repr=False, compare=False)
+    _tag: bytes = field(repr=False, compare=False)
+
+
+def _materialize_versioned_descriptor(modes: torch.Tensor) -> torch.Tensor:
+    """Ensure compact pair-mode descriptors are version-tracked tensors."""
+
+    if modes.is_inference():
+        with torch.inference_mode(False):
+            return modes.clone()
+    return modes
+
+
+def _trellis_pair_modes_binding(modes: torch.Tensor) -> tuple[int, int, int]:
+    """Return an identity/storage/version token for a prepared pair-mode tensor."""
+
+    if modes.is_inference():
+        raise ValueError(
+            "P33_P43 descriptor binding requires a version-tracked tensor "
+            "materialized outside torch.inference_mode()"
+        )
+    return (id(modes), int(modes.data_ptr()), int(modes._version))
+
+
+def _w4a16_stream_int_is_capturing(
+    stream_int: int,
+    *,
+    device: torch.device,
+    current_stream_handle: int | None = None,
+) -> bool:
+    """Observe capture on the current Torch stream or an explicit CUDA stream handle."""
+
+    if device.type != "cuda":
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return True
+    import cuda.bindings.driver as cuda
+
+    current_handle = (
+        int(torch.cuda.current_stream(device).cuda_stream)
+        if current_stream_handle is None
+        else int(current_stream_handle)
+    )
+    selected_handle = int(stream_int)
+    if selected_handle == current_handle:
+        return False
+    result, status = cuda.cuStreamIsCapturing(cuda.CUstream(selected_handle))
+    if result == cuda.CUresult.CUDA_ERROR_STREAM_CAPTURE_IMPLICIT:
+        return True
+    if result != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(
+            f"cuStreamIsCapturing failed for the selected W4A16 stream: {result}"
+        )
+    return int(status) != 0
+
+
+@contextlib.contextmanager
+def _w4a16_launch_stream_context(
+    device: torch.device,
+    stream_int: int | None,
+):
+    """Run CUDA tensor work on the selected launch stream handle when provided."""
+
+    if device.type != "cuda" or stream_int is None:
+        yield
+        return
+    target_stream = (
+        torch.cuda.default_stream(device)
+        if int(stream_int) == 0
+        else torch.cuda.ExternalStream(int(stream_int), device=device)
+    )
+    with torch.cuda.stream(target_stream):
+        yield
+
+
+def _record_cuda_launch_stream(tensor: torch.Tensor, stream_int: int) -> None:
+    """Record consumption of ``tensor`` on ``stream_int`` before passing its raw pointer."""
+
+    if tensor.device.type != "cuda":
+        return
+    launch_stream = (
+        torch.cuda.default_stream(tensor.device)
+        if int(stream_int) == 0
+        else torch.cuda.ExternalStream(int(stream_int), device=tensor.device)
+    )
+    tensor.record_stream(launch_stream)
+
+
+def _p33_p43_descriptor_required_bytes(
+    descriptors: torch.Tensor,
+    *,
+    num_experts: int,
+    size_k: int,
+    size_n: int,
+    projection_major: bool,
+    name: str,
+    stream_int: int | None = None,
+) -> int:
+    """Compute the exact minimum payload byte span addressed by P33_P43 descriptors."""
+
+    experts = int(num_experts)
+    k = int(size_k)
+    n = int(size_n)
+    if (
+        not isinstance(descriptors, torch.Tensor)
+        or descriptors.dtype != torch.int64
+        or not descriptors.is_contiguous()
+        or tuple(descriptors.shape) != (experts,)
+    ):
+        raise ValueError(
+            f"{name} must be contiguous int64[{experts}], got "
+            f"{type(descriptors).__name__}"
+            + (
+                f" {descriptors.dtype}{tuple(descriptors.shape)}"
+                if isinstance(descriptors, torch.Tensor)
+                else ""
+            )
+        )
+    if experts <= 0 or k <= 0 or k % 16 != 0 or n <= 0 or n % 16 != 0:
+        raise ValueError(
+            f"invalid P33_P43 geometry: num_experts={experts}, size_k={k}, size_n={n}"
+        )
+    if projection_major and n % 32 != 0:
+        raise ValueError(f"projection-major P33_P43 requires size_n % 32 == 0, got {n}")
+    plane_n = n // 2 if projection_major else n
+    tiles_per_plane = (k // 16) * (plane_n // 16)
+    with _w4a16_launch_stream_context(descriptors.device, stream_int):
+        desc_values = descriptors.detach().to(device="cpu", non_blocking=False).tolist()
+    max_end_u32 = 0
+    for expert, desc in enumerate(desc_values):
+        if desc < 0:
+            raise ValueError(f"{name}[{expert}] must be non-negative, got {desc}")
+        offset_u32 = desc >> 1
+        if offset_u32 % 4 != 0:
+            raise ValueError(
+                f"{name}[{expert}] offset ({offset_u32} u32 words) must be a "
+                "multiple of 4 for 16-byte cp.async alignment"
+            )
+        bit_sum = 7 if (desc & 1) else 6
+        end_u32 = offset_u32 + tiles_per_plane * (4 * bit_sum)
+        if end_u32 > max_end_u32:
+            max_end_u32 = end_u32
+    return (2 if projection_major else 1) * max_end_u32 * 4
+
+
+def _bind_p33_p43_descriptor_span(
+    descriptors: torch.Tensor,
+    *,
+    num_experts: int,
+    size_k: int,
+    size_n: int,
+    projection_major: bool,
+    name: str,
+    cpu_descriptors: torch.Tensor | None = None,
+    stream_int: int | None = None,
+) -> tuple[torch.Tensor, TrellisCompactSpanBinding]:
+    """Validate descriptors, snapshot a private execution copy, and mint a binding."""
+
+    versioned = _materialize_versioned_descriptor(descriptors)
+    if cpu_descriptors is not None:
+        req_bytes = _p33_p43_descriptor_required_bytes(
+            cpu_descriptors,
+            num_experts=num_experts,
+            size_k=size_k,
+            size_n=size_n,
+            projection_major=projection_major,
+            name=name,
+        )
+        with _w4a16_launch_stream_context(versioned.device, stream_int):
+            with torch.inference_mode(False):
+                exec_desc = (
+                    cpu_descriptors.detach()
+                    .to(device=versioned.device, dtype=torch.int64)
+                    .clone()
+                    .contiguous()
+                )
+    else:
+        with _w4a16_launch_stream_context(versioned.device, stream_int):
+            with torch.inference_mode(False):
+                exec_desc = versioned.detach().clone().contiguous()
+        req_bytes = _p33_p43_descriptor_required_bytes(
+            exec_desc,
+            num_experts=num_experts,
+            size_k=size_k,
+            size_n=size_n,
+            projection_major=projection_major,
+            name=name,
+            stream_int=stream_int,
+        )
+    tid, ptr, ver = _trellis_pair_modes_binding(versioned)
+    _, exec_ptr, exec_ver = _trellis_pair_modes_binding(exec_desc)
+    exec_handle = _OpaqueCompactDescriptor(
+        exec_desc,
+        expected_ptr=exec_ptr,
+        expected_version=exec_ver,
+    )
+    experts = int(num_experts)
+    k = int(size_k)
+    n = int(size_n)
+    proj = bool(projection_major)
+    nonce = os.urandom(16)
+    tag = _compact_span_tag(
+        tensor_id=tid,
+        data_ptr=ptr,
+        version=ver,
+        handle_id=id(exec_handle),
+        acquire_id=id(exec_handle._acquire),
+        exec_data_ptr=exec_ptr,
+        exec_version=exec_ver,
+        required_bytes=req_bytes,
+        num_experts=experts,
+        size_k=k,
+        size_n=n,
+        pair_kind="P33_P43",
+        projection_major=proj,
+        nonce=nonce,
+    )
+    binding = TrellisCompactSpanBinding(
+        tensor_id=tid,
+        data_ptr=ptr,
+        version=ver,
+        required_bytes=req_bytes,
+        num_experts=experts,
+        size_k=k,
+        size_n=n,
+        pair_kind="P33_P43",
+        projection_major=proj,
+        _exec_handle=exec_handle,
+        _exec_data_ptr=exec_ptr,
+        _exec_version=exec_ver,
+        _nonce=nonce,
+        _tag=tag,
+    )
+    return versioned, binding
+
+
+def _verify_p33_p43_compact_span(
+    binding: object,
+    descriptors: torch.Tensor,
+    *,
+    num_experts: int,
+    size_k: int,
+    size_n: int,
+    pair_kind: str,
+    projection_major: bool,
+    name: str,
+) -> tuple[int, _OpaqueCompactDescriptor]:
+    """Authenticate a compact P33_P43 span and return ``(required_bytes, exec_handle)``."""
+
+    if not isinstance(binding, TrellisCompactSpanBinding):
+        raise ValueError(
+            f"{name} compact span binding must be a TrellisCompactSpanBinding"
+        )
+    exec_handle = binding._exec_handle
+    if not isinstance(exec_handle, _OpaqueCompactDescriptor):
+        raise ValueError(f"{name} compact span binding failed authentication")
+    if not isinstance(binding._nonce, bytes) or len(binding._nonce) != 16:
+        raise ValueError(f"{name} compact span binding failed authentication")
+    expected_tag = _compact_span_tag(
+        tensor_id=binding.tensor_id,
+        data_ptr=binding.data_ptr,
+        version=binding.version,
+        handle_id=id(exec_handle),
+        acquire_id=id(exec_handle._acquire),
+        exec_data_ptr=binding._exec_data_ptr,
+        exec_version=binding._exec_version,
+        required_bytes=binding.required_bytes,
+        num_experts=binding.num_experts,
+        size_k=binding.size_k,
+        size_n=binding.size_n,
+        pair_kind=binding.pair_kind,
+        projection_major=binding.projection_major,
+        nonce=binding._nonce,
+    )
+    if not isinstance(binding._tag, bytes) or not hmac.compare_digest(
+        binding._tag, expected_tag
+    ):
+        raise ValueError(f"{name} compact span binding failed authentication")
+    norm_pair = str(pair_kind).upper()
+    if (
+        binding.num_experts,
+        binding.size_k,
+        binding.size_n,
+        binding.pair_kind,
+        binding.projection_major,
+    ) != (
+        int(num_experts),
+        int(size_k),
+        int(size_n),
+        norm_pair,
+        bool(projection_major),
+    ):
+        raise ValueError(
+            f"{name} compact span binding geometry/layout does not match launch: "
+            f"bound={(binding.num_experts, binding.size_k, binding.size_n, binding.pair_kind, binding.projection_major)}, "
+            f"requested={(int(num_experts), int(size_k), int(size_n), norm_pair, bool(projection_major))}"
+        )
+    if (
+        binding.tensor_id,
+        binding.data_ptr,
+        binding.version,
+    ) != _trellis_pair_modes_binding(descriptors):
+        raise ValueError(
+            f"{name} P33_P43 descriptors were replaced or mutated after binding"
+        )
+    if exec_handle.device != descriptors.device:
+        raise ValueError(
+            f"{name} compact span execution descriptor resides on {exec_handle.device}, "
+            f"expected {descriptors.device}"
+        )
+    return int(binding.required_bytes), exec_handle

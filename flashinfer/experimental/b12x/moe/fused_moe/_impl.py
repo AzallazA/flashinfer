@@ -104,6 +104,10 @@ from b12x.moe._shared.execution import (
 )
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
 from b12x.moe._shared.trellis_codebooks import PROCEDURAL_NPK
+from b12x.moe._shared.trellis_codebooks import TRELLIS256_BITS
+from b12x.moe._shared.trellis_codebooks import is_half_bit_trellis
+from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+from b12x.moe._shared.trellis_codebooks import trellis_planner_weight_bits
 from b12x.preparation import DeviceIdentity
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
@@ -294,7 +298,7 @@ class TPW4A16Workspace:
     rotation_a_up: torch.Tensor | None = None
     kernel_workspace: torch.Tensor | None = None
     full_rotation: bool = False
-    trellis_bits: int = 3
+    trellis_bits: int | float = 3
     trellis_tile_config: tuple[int, int, int, int] | None = None
     trellis_pair_kinds: frozenset[str] | None = None
     trellis_codebook: str | None = None
@@ -792,7 +796,7 @@ class _TPCoreWorkspacePlan:
     projection_mixed_trellis: bool = False
     exl3_roofline: bool = False
     exl3_prefill_mode: str = "w2a16"
-    trellis_bits: int = 3
+    trellis_bits: int | float = 3
     trellis_tile_config: tuple[int, int, int, int] | None = None
     trellis_pair_kinds: frozenset[str] | None = None
     trellis_codebook: str | None = None
@@ -852,7 +856,7 @@ class TPMoEPlan:
     dynamic_task_capacity: int | None = None
     reserve_sms: int = 0
     skip_zero_scatter: bool = False
-    trellis_bits: int | None = None
+    trellis_bits: int | float | None = None
     trellis_codebook: str | None = None
     trellis_tile_config: tuple[int, int, int, int] | None = None
 
@@ -5411,7 +5415,7 @@ def _plan_core_workspace(
     route_num_experts: int | None = None,
     w4a16_block_size_m: int | None = None,
     w4a16_prefill_fused_sum: bool | None = None,
-    trellis_bits: int = 3,
+    trellis_bits: int | float = 3,
     trellis_tile_config: tuple[int, int, int, int] | None = None,
     trellis_pair_kinds: frozenset[str] | None = None,
     trellis_codebook: str | None = None,
@@ -5490,14 +5494,22 @@ def _plan_core_workspace(
                     "full-rotation Trellis requires hidden and intermediate "
                     "dimensions divisible by 128"
                 )
-            if int(trellis_bits) not in (2, 3, 4, 5, 6):
-                raise ValueError("trellis_bits must be one of 2, 3, 4, 5, 6")
+            try:
+                trellis_bits = normalize_trellis_bits(
+                    trellis_bits, allowed=TRELLIS256_BITS
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"trellis_bits must be one of {TRELLIS256_BITS}, got {trellis_bits!r}"
+                ) from exc
             trellis_tile_config = trellis_tile_config or (
                 (64, 256, 64, 256)
                 if (int(k) % 256 == 0 and int(n) % 256 == 0)
                 else (64, 128, 64, 128)
             )
-            if trellis_pair_kinds and (int(trellis_bits) != 3 or int(n) != 256):
+            if trellis_pair_kinds and (
+                trellis_bits != 3 or is_half_bit_trellis(trellis_bits) or int(n) != 256
+            ):
                 raise ValueError(
                     "per-expert-pair exl3 extents require n=256 and trellis_bits=3"
                 )
@@ -5737,7 +5749,7 @@ def _plan_core_workspace(
                     projection_mixed_trellis=False,
                     exl3_roofline=True,
                     exl3_prefill_mode=resolved_prefill_mode,
-                    trellis_bits=int(trellis_bits),
+                    trellis_bits=trellis_bits,
                     trellis_tile_config=trellis_tile_config,
                     trellis_codebook=trellis_codebook,
                     intermediate_hadamard=True,
@@ -6033,7 +6045,7 @@ def _plan_core_workspace(
             dtype=dtype,
             deterministic_output=False,
             full_rotation=full_rotation,
-            trellis_bits=int(trellis_bits),
+            trellis_bits=trellis_bits,
             trellis_tile_config=trellis_tile_config,
             trellis_pair_kinds=trellis_pair_kinds,
             trellis_codebook=trellis_codebook,
@@ -6726,7 +6738,7 @@ def _alloc_workspace(
     prequantized_input: bool = False,
     w4a8_repacked: bool = False,
     source_format: str = "modelopt_nvfp4",
-    trellis_bits: int | None = None,
+    trellis_bits: int | float | None = None,
     trellis_codebook: str | None = None,
     trellis_tile_config: tuple[int, int, int, int] | None = None,
     pool: TPMoEWorkspacePool | None = None,
@@ -9103,7 +9115,7 @@ def plan_b12x_fp4_moe_weights(
     csf_inline_scales: bool = False,
     w13_layout: str = "w13",
     w4a16_layout: PreparedWeightLayout | str | None = None,
-    trellis_bits: int | None = None,
+    trellis_bits: int | float | None = None,
     trellis_tile_config: tuple[int, int, int, int] | None = None,
     intermediate_hadamard: bool | None = None,
     trellis_codebook: str | None = None,
@@ -9755,10 +9767,12 @@ class _PreparedW4A8TrellisWeights:
                 raise TypeError(f"prepared W4A8 trellis {name} must be a tensor")
         if self.w13.dtype != torch.int16 or self.w2.dtype != torch.int16:
             raise TypeError("prepared W4A8 trellis carriers must stay int16")
-        if int(self.trellis_bits) not in (2, 3, 4):
+        try:
+            normalize_trellis_bits(self.trellis_bits, allowed=(2, 3, 4))
+        except ValueError as exc:
             raise ValueError(
-                f"prepared W4A8 trellis bits must be 2, 3 or 4; got {self.trellis_bits}"
-            )
+                f"prepared W4A8 trellis bits must be 2, 3 or 4; got {self.trellis_bits!r}"
+            ) from exc
         if self.trellis_alphabet not in ("e4m3", "e2m1", "hybrid"):
             raise ValueError(
                 "prepared W4A8 trellis alphabet must be 'e4m3', 'e2m1', or "
@@ -9866,7 +9880,7 @@ def prepare_b12x_trellis_w4a8_weights(
     experts = int(plan.num_experts)
     hidden = int(plan.hidden_size)
     local = int(plan.intermediate_size)
-    bits = int(plan.trellis_bits)
+    bits = int(normalize_trellis_bits(plan.trellis_bits, allowed=(2, 3, 4)))
     hidden_tiles = hidden // 16
     local_tiles = local // 16
     stream_words = 16 * bits
@@ -10783,7 +10797,7 @@ def _workspace_pool_key(
     device: torch.device,
     dtype: torch.dtype,
     source_format: str = "modelopt_nvfp4",
-    trellis_bits: int | None = None,
+    trellis_bits: int | float | None = None,
     trellis_codebook: str | None = None,
     trellis_tile_config: tuple[int, int, int, int] | None = None,
 ) -> tuple:
@@ -10807,7 +10821,7 @@ def _workspace_pool_key(
         dtype,
         # Scratch buffer sets and sizes depend on the source format.
         source_format,
-        (int(trellis_bits) if trellis_bits is not None else 0)
+        (normalize_trellis_bits(trellis_bits) if trellis_bits is not None else 0)
         if implementation == "w4a16"
         else 0,
         (trellis_codebook or "") if implementation == "w4a16" else "",
@@ -12333,7 +12347,9 @@ def _resolve_trellis_route_block_size(caps: TPMoEScratchCaps) -> int | None:
                 max_shared_mem=budget,
                 scale_format="e4m3_k32",
                 weight_layout="trellis_t256",
-                weight_bits=max(4, caps.weight_plan.trellis_bits or 3),
+                weight_bits=trellis_planner_weight_bits(
+                    caps.weight_plan.trellis_bits or 3
+                ),
             )
             for (n, k), (tk, tn) in zip(dimensions, (tile[:2], tile[2:]))
         ):
@@ -14113,7 +14129,9 @@ def _get_micro_kernel(
     micro_trellis = weight_layout == "trellis_t256"
     if micro_trellis:
         micro_kwargs["weight_layout"] = weight_layout
-        micro_kwargs["trellis_bits"] = int(trellis_bits)
+        micro_kwargs["trellis_bits"] = int(
+            normalize_trellis_bits(trellis_bits, allowed=(2, 3, 4))
+        )
         micro_kwargs["trellis_intermediate_hadamard"] = bool(
             trellis_intermediate_hadamard
         )
@@ -15117,6 +15135,12 @@ def _get_dynamic_kernel(
     dynamic_down_n = align_up(n, 32) if quant_mode == "nvfp4" and n % 32 == 16 else n
     from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_pdl_enabled
 
+    if isinstance(trellis_bits, bool):
+        raise ValueError("W4A8 trellis_bits must not be a bool")
+    if trellis_bits:
+        trellis_bits = int(normalize_trellis_bits(trellis_bits, allowed=(2, 3, 4)))
+    else:
+        trellis_bits = 0
     w4a8_n64_tail = bool(w4a8_n64_repacked and int(n) % 128)
     w4a8_packed_m32 = _w4a8_packed_m32_enabled(
         quant_mode=quant_mode,
@@ -15279,7 +15303,7 @@ def _get_dynamic_kernel(
         kernel_kwargs["external_route_plan"] = True
     if use_pdl:
         kernel_kwargs["use_pdl"] = True
-    if is_w4a8 and int(trellis_bits) > 0:
+    if is_w4a8 and trellis_bits:
         kernel_kwargs["quant_recipe"] = "w4a8_trellis"
         kernel_kwargs["w4a8_repacked"] = True
         kernel_kwargs["trellis_bits"] = int(trellis_bits)

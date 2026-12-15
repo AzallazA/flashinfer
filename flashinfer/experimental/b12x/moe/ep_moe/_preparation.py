@@ -27,6 +27,7 @@ from b12x.moe._shared.kernels.w4a16.route_pack import (
     compile_w4a16_route_id_sanitize_launch,
     compile_w4a16_route_pack_launches,
 )
+from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 from ..fused_moe._impl import B12XFP4ExpertWeights, plan_b12x_fp4_moe_weights
 from ._impl import EPExpertMap, EPMoEFP4Binding, EPMoEScratchCaps, _materialize_layout
 from ._tuning import EpMoeConfig, EpMoeQuery, TUNING
@@ -163,7 +164,9 @@ def _compile_arguments(
             scale_format=prepared.w4a16_scale_format or "e4m3_k16",
             w13_layout=prepared.w13_layout or "w13",
             trellis_bits=(
-                3 if prepared.trellis_bits is None else int(prepared.trellis_bits)
+                3
+                if prepared.trellis_bits is None
+                else normalize_trellis_bits(prepared.trellis_bits)
             ),
             trellis_codebook=(
                 "lut_e4m3"

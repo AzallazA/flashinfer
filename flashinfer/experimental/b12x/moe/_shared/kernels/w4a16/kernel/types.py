@@ -20,10 +20,13 @@ class W4A16GemmCompileResult:
     scale_format: str = "e4m3_k16"
     w13_layout: str = "w13"
     dense_route_fast_path: bool = False
-    trellis_bits: int = 3
+    trellis_bits: int | float = 3
     trellis_codebook: str = LUT_E4M3
     trellis_pair_kind: str | None = None
     trellis_rate_axis: str | None = None
+    size_n: int = 0
+    size_k: int = 0
+    num_experts: int = 0
 
 
 @dataclass(frozen=True)
@@ -90,11 +93,13 @@ class W4A16FusedMoeCompileResult:
     schedule_whole_tiles: bool = False
     intermediate_rotation: bool = False
     dual_a: bool = False
-    trellis_bits: int = 3
+    trellis_bits: int | float = 3
     trellis_codebook: str = LUT_E4M3
+    trellis_weight_scale_row_rotation: int | None = None
     fc1_trellis_pair_kind: str | None = None
     fc2_trellis_pair_kind: str | None = None
     full_rotation: bool = False
+    external_input_boundary: bool = False
     intermediate_hadamard: bool = False
     rotation_input_dtype: str = "fp16"
     cta_threads: int = -1
@@ -105,6 +110,7 @@ class W4A16FusedMoeCompileResult:
     reserve_sms: int = 0
     # The kernel decodes compressed CSF scale planes inline.
     csf_inline_scales: bool = False
+    barrier_workspace_words: int = 0
 
 
 @dataclass(frozen=True)

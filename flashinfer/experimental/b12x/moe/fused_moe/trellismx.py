@@ -144,15 +144,30 @@ def _field(
 def _int_field(
     metadata: Mapping[str, object], *names: str, default: object = ...
 ) -> int:
+    import math
+    import numbers
+
     value = _field(metadata, *names, default=default)
     if isinstance(value, bool):
         raise ValueError(f"TrellisMX metadata {names[0]!r} must be an integer")
-    try:
-        return int(str(value)) if isinstance(value, str) else int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"TrellisMX metadata {names[0]!r} must be an integer; got {value!r}"
-        ) from exc
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"TrellisMX metadata {names[0]!r} must be an integer; got {value!r}"
+            ) from exc
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+    elif isinstance(value, numbers.Rational):
+        if int(value.denominator) == 1:
+            return int(value.numerator)
+    raise ValueError(
+        f"TrellisMX metadata {names[0]!r} must be an integer; got {value!r}"
+    )
 
 
 def _text_field(
@@ -701,10 +716,13 @@ class TrellisMxBoundaryOps:
             TrellisMxBoundarySpec,
         )
 
+        from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+        canonical_bits = int(normalize_trellis_bits(self.bits, allowed=(2, 3, 4, 5)))
         TrellisMxBoundarySpec(
             hidden_size=int(self.hidden_size),
             intermediate_size=int(self.intermediate_size),
-            bits=int(self.bits),
+            bits=canonical_bits,
         )
         for name in ("gate_up_suh", "down_svh"):
             tensor = getattr(self, name)

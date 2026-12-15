@@ -386,7 +386,13 @@ def uniform_rate_assignment_sha256(
     trellis_bits: int,
 ) -> str:
     """Canonical SHA-256 digest of a uniform-rate expert assignment."""
-    name = f"k{int(trellis_bits)}"
+    from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+    try:
+        canonical_bits = int(normalize_trellis_bits(trellis_bits, allowed=(2, 3, 4, 5)))
+    except ValueError as exc:
+        raise ValueError(f"unsupported uniform trellis_bits={trellis_bits!r}") from exc
+    name = f"k{canonical_bits}"
     if name not in RATE_CODE:
         raise ValueError(f"unsupported uniform trellis_bits={trellis_bits}")
     experts = int(experts)

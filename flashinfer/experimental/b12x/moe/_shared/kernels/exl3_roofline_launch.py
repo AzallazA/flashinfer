@@ -30,6 +30,7 @@ from b12x._lib.quant.lut_e4m3 import (
     lut_e4m3_direct_table,
 )
 from b12x._lib.utils.device import current_cuda_stream, get_num_sm
+from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 from b12x.moe._shared.kernels.exl3_boundary import (
     Exl3InputBoundaryKernel,
     Exl3OutputBoundaryKernel,
@@ -103,7 +104,8 @@ def exl3_roofline_eligible(
             return False
     return (
         trellis_codebook == "lut_e4m3"
-        and int(trellis_bits) == 2
+        and type(trellis_bits) is int
+        and trellis_bits == 2
         and bool(intermediate_hadamard)
         and activation == "situ"
         and swiglu_limit is None
@@ -285,7 +287,9 @@ def compile_exl3_roofline_launches(
     if device.type != "cuda":
         raise RuntimeError("EXL3 roofline launch planning requires a CUDA device")
     if torch.cuda.get_device_capability(device)[0] != 12:
-        raise RuntimeError("EXL3 roofline launch planning requires an SM12x Blackwell device")
+        raise RuntimeError(
+            "EXL3 roofline launch planning requires an SM12x Blackwell device"
+        )
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("EXL3 roofline launch planning cannot run during capture")
 
@@ -294,7 +298,7 @@ def compile_exl3_roofline_launches(
     I = int(intermediate_size)
     E = int(num_experts)
     K = int(top_k)
-    bits = int(trellis_bits)
+    bits = int(normalize_trellis_bits(trellis_bits, allowed=(2, 3)))
     ordinal = device.index if device.index is not None else torch.cuda.current_device()
 
     w13_u32_numel = 2 * E * (H // 16) * (I // 16) * (8 * bits)
@@ -356,7 +360,9 @@ def compile_exl3_roofline_launches(
             _fake(cutlass.Uint32, (sym_a,)),
             1,
             st,
-            compile_spec=KernelCompileSpec.from_fields("exl3.out_f32_bf16", 2, ("H", H)),
+            compile_spec=KernelCompileSpec.from_fields(
+                "exl3.out_f32_bf16", 2, ("H", H)
+            ),
         )
         c_out_f32_f32 = b12x_compile(
             out_f32,
@@ -376,10 +382,18 @@ def compile_exl3_roofline_launches(
         )
         dec_act = Exl3ActHadF16Kernel()
         dec_fc2_m1 = Exl3W2A16DecodeFC2Kernel16W(
-            top_k=K, trellis_bits=bits, tile_n=512, direct_m1=True, use_bf16_scatter=False
+            top_k=K,
+            trellis_bits=bits,
+            tile_n=512,
+            direct_m1=True,
+            use_bf16_scatter=False,
         )
         dec_fc2_pk = Exl3W2A16DecodeFC2Kernel16W(
-            top_k=K, trellis_bits=bits, tile_n=512, direct_m1=False, use_bf16_scatter=True
+            top_k=K,
+            trellis_bits=bits,
+            tile_n=512,
+            direct_m1=False,
+            use_bf16_scatter=True,
         )
 
         def _comp_dec_fc1(kern, tag: str):
@@ -698,9 +712,7 @@ def run_exl3_roofline_moe(
     if m == 1 and topk_ids.dtype == torch.int32 and route_expert_map is None:
         a_u32 = buffers.x_rot_f16[:1].view(torch.uint32).reshape(-1)
         flat_ids = topk_ids.reshape(-1)
-        launches.c_in_fp16(
-            a, buffers.gate_suh, a_u32, buffers.a_scales[:1], 1, stream
-        )
+        launches.c_in_fp16(a, buffers.gate_suh, a_u32, buffers.a_scales[:1], 1, stream)
         buffers.fc1_accum_f32[: live_routes * 2 * I].zero_()
         k128_tiles = H // 128
         i128_tiles = I // 128
@@ -772,9 +784,7 @@ def run_exl3_roofline_moe(
         rpl = launches.select_route_pack(m, 8)
         pri = buffers.packed_route_indices[: rpl.max_packed_routes]
         bei = buffers.block_expert_ids[: rpl.max_route_blocks]
-        launches.c_in_fp16(
-            a, buffers.gate_suh, a_u32, buffers.a_scales[:m], m, stream
-        )
+        launches.c_in_fp16(a, buffers.gate_suh, a_u32, buffers.a_scales[:m], m, stream)
         pack_topk_routes_by_expert(
             topk_ids,
             8,

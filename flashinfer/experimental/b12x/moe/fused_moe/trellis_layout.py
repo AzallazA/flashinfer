@@ -11,6 +11,12 @@ from dataclasses import dataclass
 
 import torch
 
+from .._shared.trellis_codebooks import (
+    TRELLIS256_BITS,
+    normalize_trellis_bits,
+    trellis_half_bits,
+    trellis_tile_i16,
+)
 from .source import TrellisExtent
 
 
@@ -32,8 +38,8 @@ class TrellisStaging:
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"TrellisStaging.{name} must be a positive integer")
 
-    def batch_size(self, *, slots: int, hidden_size: int, bits: int) -> int:
-        expert_bytes = slots * 3 * (hidden_size // 16) * 64 * bits
+    def batch_size(self, *, slots: int, hidden_size: int, bits: int | float) -> int:
+        expert_bytes = slots * 3 * (hidden_size // 16) * 32 * trellis_half_bits(bits)
         if expert_bytes <= 0:
             raise ValueError("trellis staging geometry must be positive")
         count = min(self.max_experts, self.max_bytes // expert_bytes)
@@ -50,7 +56,7 @@ def assemble_uniform_slots(
     *,
     num_experts: int,
     hidden_size: int,
-    bits: int,
+    bits: int | float,
     device: torch.device | str,
     staging: TrellisStaging = TrellisStaging(),
     allocate=None,
@@ -67,27 +73,33 @@ def assemble_uniform_slots(
         raise ValueError("codes must be nonempty uint8 [slots,payload_bytes]")
     if hidden_size <= 0 or hidden_size % 32 or num_experts <= 0:
         raise ValueError("trellis assembly requires E > 0 and H divisible by 32")
-    if bits not in (2, 3, 4, 5, 6):
-        raise ValueError("trellis assembly supports symmetric rates K2 through K6")
+    try:
+        bits = normalize_trellis_bits(bits, allowed=TRELLIS256_BITS)
+    except ValueError as exc:
+        raise ValueError(
+            f"trellis assembly supports rates {TRELLIS256_BITS}; got {bits!r}"
+        ) from exc
     if codes.device.type not in ("cpu", "cuda"):
         raise ValueError("trellis payload must reside on CPU or CUDA")
     if codes.device.type == "cuda" and codes.device != device:
         raise ValueError("CUDA trellis payload must reside on its destination device")
     slots = codes.shape[0]
     hidden_tiles = hidden_size // 16
-    section = hidden_tiles * 64 * bits
+    half_bits = trellis_half_bits(bits)
+    tile_i16 = trellis_tile_i16(bits)
+    section = hidden_tiles * 32 * half_bits
     payload = num_experts * 3 * section
     if codes.shape[1] != payload or codes.stride(1) != 1:
         raise ValueError(f"codes must have {payload} contiguous bytes per logical row")
     batch_size = staging.batch_size(slots=slots, hidden_size=hidden_size, bits=bits)
     alloc = torch.empty if allocate is None else allocate
     w13 = alloc(
-        (2, num_experts, hidden_tiles, 2 * slots, 16 * bits),
+        (2, num_experts, hidden_tiles, 2 * slots, tile_i16),
         dtype=torch.int16,
         device=device,
     )
     w2 = alloc(
-        (num_experts, 2 * slots, hidden_tiles, 16 * bits),
+        (num_experts, 2 * slots, hidden_tiles, tile_i16),
         dtype=torch.int16,
         device=device,
     )
@@ -99,18 +111,18 @@ def assemble_uniform_slots(
             .contiguous()
             .to(device=device)
             .view(torch.int16)
-            .reshape(slots, count, 3, 2, hidden_tiles, 16 * bits)
+            .reshape(slots, count, 3, 2, hidden_tiles, tile_i16)
         )
         for matrix in range(2):
             w13[matrix, first : first + count].copy_(
                 chunk[:, :, matrix]
                 .permute(1, 3, 0, 2, 4)
-                .reshape(count, hidden_tiles, 2 * slots, 16 * bits)
+                .reshape(count, hidden_tiles, 2 * slots, tile_i16)
             )
         w2[first : first + count].copy_(
             chunk[:, :, 2]
             .permute(1, 0, 2, 3, 4)
-            .reshape(count, 2 * slots, hidden_tiles, 16 * bits)
+            .reshape(count, 2 * slots, hidden_tiles, tile_i16)
         )
         # Do not retain the previous staging allocation during the next H2D copy.
         del chunk

@@ -12,6 +12,8 @@ hoist it out of their decode loops and feed the resulting word indices to a
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+import numbers
 
 import cutlass
 import cutlass.cute as cute
@@ -25,12 +27,29 @@ class TrellisRateDescriptor:
     symbol_bits: int
     operands_per_symbol: int
 
+    def __post_init__(self) -> None:
+        if (
+            type(self.symbol_bits) is not int
+            or type(self.operands_per_symbol) is not int
+            or (self.symbol_bits, self.operands_per_symbol)
+            not in ((2, 1), (3, 1), (4, 1), (5, 1), (5, 2))
+        ):
+            raise ValueError(
+                "TrellisRateDescriptor supports only scalar K2..K5 or pair25 (5, 2); "
+                f"got ({self.symbol_bits!r}, {self.operands_per_symbol!r})"
+            )
+
     @classmethod
     def scalar(cls, bits: int) -> "TrellisRateDescriptor":
-        bits = int(bits)
-        if bits not in (2, 3, 4, 5):
-            raise ValueError(f"scalar trellis rate must be K2..K5; got K{bits}")
-        return cls(bits, 1)
+        from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+        try:
+            canonical = int(normalize_trellis_bits(bits, allowed=(2, 3, 4, 5)))
+        except ValueError as exc:
+            raise ValueError(
+                f"scalar trellis rate must be K2..K5; got {bits!r}"
+            ) from exc
+        return cls(canonical, 1)
 
     @classmethod
     def pair25(cls) -> "TrellisRateDescriptor":
@@ -59,18 +78,88 @@ def trellis256_lane_geom_bits(
     ``i2 - i0`` before ring wrap-around.
     """
 
-    bits_i32 = Int32(int(bits))
-    ring_u32 = Int32(8 * int(bits))
+    from b12x.moe._shared.trellis_codebooks import (
+        TRELLIS256_INTEGER_BITS,
+        normalize_trellis_bits,
+    )
+
+    canonical_bits = int(normalize_trellis_bits(bits, allowed=TRELLIS256_INTEGER_BITS))
+    bits_i32 = Int32(canonical_bits)
+    ring_u32 = Int32(8 * canonical_bits)
     t_offset = Int32(8) * lane + Int32(weight_offset)
     b1 = (t_offset + Int32(257)) * bits_i32
     b0 = b1 - Int32(16)
-    b2 = b1 + Int32((int(weight_count) - 1) * int(bits))
+    b2 = b1 + Int32((int(weight_count) - 1) * canonical_bits)
     i0 = b0 >> Int32(5)
     i2 = (b2 - Int32(1)) >> Int32(5)
     ia = i0 - ring_u32 * (i0 >= ring_u32).to(Int32)
     ib = i2 - ring_u32 * (i2 >= ring_u32).to(Int32)
     s2 = (i2 + Int32(1)) * Int32(32) - b2
     return ia, ib, s2, i2 - i0
+
+
+def _exact_trellis_int(value: object, *, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an exact integer, got {value!r}")
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{name} must be an exact integer, got {value!r}")
+        return int(value)
+    if isinstance(value, numbers.Rational):
+        if value.denominator != 1:
+            raise ValueError(f"{name} must be an exact integer, got {value!r}")
+        return int(value.numerator)
+    raise ValueError(f"{name} must be an exact integer, got {value!r}")
+
+
+@cute.jit
+def trellis256_half_lane_geom_bits(
+    lane: Int32,
+    weight_offset: cutlass.Constexpr[int],
+    half_bits: cutlass.Constexpr[int],
+):
+    """Ring geometry for four half-bit weights starting at ``weight_offset``.
+
+    ExLlamaV3 half-bit ``trellis_t256`` tiles (``K = KA + 0.5`` with
+    ``KA in {1, 2, 3}`` and ``half_bits = 2 * KA + 1 in {3, 5, 7}``) alternate
+    ``KA`` bits on even code indices and ``KA + 1`` bits on odd code indices
+    across a ring of ``4 * half_bits`` uint32 words (``128 * half_bits`` bits).
+    Each four-weight group at ``weight_offset in (0, 4)`` spans ``18 + 3 * KA``
+    bits (at most 27 bits), so two consecutive ring words always cover all four
+    16-bit windows.
+
+    Returns ``(ia, ib, s2)``: the wrapped ring word indices of the first and
+    last 32-bit words covering the group, and the funnel shift aligning the
+    merged 64-bit read on the final window (``w3`` or ``w7``).
+    """
+
+    wo = cutlass.const_expr(
+        _exact_trellis_int(weight_offset, name="half-bit trellis weight_offset")
+    )
+    if cutlass.const_expr(wo not in (0, 4)):
+        raise ValueError(
+            f"half-bit trellis weight_offset must be 0 or 4; got {weight_offset!r}"
+        )
+    hb = cutlass.const_expr(
+        _exact_trellis_int(half_bits, name="half-bit trellis half_bits")
+    )
+    if cutlass.const_expr(hb not in (3, 5, 7)):
+        raise ValueError(
+            f"half-bit trellis half_bits must be 3, 5, or 7; got {half_bits!r}"
+        )
+    ka = hb // 2
+    gspan = 18 + 3 * ka
+    ring_u32 = Int32(4 * hb)
+    pair_end_offset = 2 if wo == 0 else 4
+    e = (Int32(4) * lane + Int32(pair_end_offset + 128)) * Int32(hb)
+    i0 = (e - Int32(gspan)) >> Int32(5)
+    i2 = (e - Int32(1)) >> Int32(5)
+    ia = i0 - ring_u32 * (i0 >= ring_u32).to(Int32)
+    ib = i2 - ring_u32 * (i2 >= ring_u32).to(Int32)
+    s2 = (i2 + Int32(1)) * Int32(32) - e
+    return ia, ib, s2
 
 
 @cute.jit

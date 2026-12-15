@@ -47,8 +47,10 @@ from b12x.moe._shared.kernels.w4a16.kernel.direct_launch import (
     _small_m_direct_host_barrier_reset_enabled,
     _small_m_direct_supported,
 )
+from b12x.moe._shared.kernels.w4a16.kernel.config import (
+    _w4a16_stream_int_is_capturing,
+)
 from b12x.moe._shared.kernels.w4a16.kernel.execution import (
-    _w4a16_stream_is_capturing,
     run_w4a16_moe,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import compile_w4a16_fused_moe
@@ -692,8 +694,12 @@ def test_w4a16_capture_guard_checks_selected_stream(
         ),
     )
 
-    assert _w4a16_stream_is_capturing(selected_stream, current_stream=11)
-    assert queried == [selected_stream]
+    assert _w4a16_stream_int_is_capturing(
+        selected_stream,
+        device=torch.device("cuda", 0),
+        current_stream_handle=11,
+    )
+    assert [int(s) for s in queried] == [selected_stream]
 
 
 def test_w4a16_capture_guard_preserves_current_stream_capture(
@@ -712,7 +718,11 @@ def test_w4a16_capture_guard_preserves_current_stream_capture(
         ),
     )
 
-    assert _w4a16_stream_is_capturing(22, current_stream=11)
+    assert _w4a16_stream_int_is_capturing(
+        22,
+        device=torch.device("cuda", 0),
+        current_stream_handle=11,
+    )
 
 
 @pytest.mark.parametrize(
