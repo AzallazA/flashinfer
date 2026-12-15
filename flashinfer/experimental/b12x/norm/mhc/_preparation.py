@@ -319,6 +319,36 @@ def _prefill_fuse_proj_enabled(query, native) -> bool:
     return False
 
 
+def _declare_fallback_mxfp8_quant(programs, query, ordinal):
+    """Declare fallback CuTe MXFP8 row quantizers for non-fused mHC candidates."""
+    if (
+        query.lagged_mix
+        and query.has_norm_weight
+        and int(query.hidden_size) % 128 == 0
+        and query.operation in ("pre", "post_pre")
+    ):
+        from b12x._lib.quant.mxfp8_rows import (
+            _get_compiled_mxfp8_rows_quant,
+            mxfp8_rows_quant_launch_options,
+        )
+
+        subgroup_width, threads = mxfp8_rows_quant_launch_options(
+            int(query.max_tokens), "linear"
+        )
+        for ma in (0.0, 1e-4):
+            prog_key = f"fallback_mxfp8_quant_m{int(ma > 0.0)}"
+            programs[prog_key] = _get_compiled_mxfp8_rows_quant(
+                int(query.hidden_size),
+                torch.bfloat16,
+                subgroup_width,
+                threads,
+                "linear",
+                ma,
+                write_scale_rows=False,
+                device_ordinal=ordinal,
+            )
+
+
 @program_cache(scope="preparation")
 def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
     """Compile exactly the chosen branch using shape-faithful CUDA FakeTensors."""
@@ -440,6 +470,8 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                             min_amax=ma,
                             use_pdl=native.fused_pdl,
                         )
+            else:
+                _declare_fallback_mxfp8_quant(programs, query, ordinal)
             return programs
 
         def post_pre_programs(pre_mix=None, y=None):
@@ -602,6 +634,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 pre_out=mix,
                 **_lagged_finalize_options(query, config, native),
             )
+            _declare_fallback_mxfp8_quant(programs, query, ordinal)
             return programs
         if query.operation == "pre":
             programs["partial"] = kernels._run_mhc_pre_partial_launch(
@@ -829,7 +862,7 @@ def _launchers(query, config, native, programs):
             ),
         }
         for key, prog in programs.items():
-            if key.startswith("finalize_mxfp8_"):
+            if key.startswith(("finalize_mxfp8_", "fallback_mxfp8_quant_")):
                 launchers[key] = prog
         return launchers
     if query.operation == "post":
@@ -920,10 +953,14 @@ def _launchers(query, config, native, programs):
             _prepared=programs["finalize"],
             **_lagged_finalize_options(query, config, native),
         )
-        return {
+        launchers = {
             "partial": attach_programs(primary, programs),
             "finalize": attach_programs(finalize, programs),
         }
+        for key, prog in programs.items():
+            if key.startswith("fallback_mxfp8_quant_"):
+                launchers[key] = prog
+        return launchers
     finalize = partial(
         kernels._run_mhc_finalize_gram_launch,
         _prepared=programs["finalize"],

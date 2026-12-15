@@ -205,17 +205,28 @@ def _run_finalize_or_mxfp8(
         finalize_kwargs["pre_out"] = pre_out
     _state.launchers["finalize"](**finalize_kwargs)
     if fp8_values is not None:
-        from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
-
         assert fp8_scale_mma is not None
-        quantize_mxfp8_rows_cute(
-            y,
-            fp8_values,
-            None,
-            fp8_scale_mma,
-            expected_m=int(_state.query.max_tokens),
-            min_amax=float(min_amax),
-        )
+        quant_key = f"fallback_mxfp8_quant_m{int(float(min_amax) > 0.0)}"
+        prepared_quant = _state.launchers.get(quant_key)
+        if prepared_quant is not None:
+            if y.dtype not in (torch.bfloat16, torch.float16):
+                raise TypeError(
+                    f"CuTe MXFP8 quantizer requires BF16 or FP16 input, got {y.dtype}"
+                )
+            if y.ndim != 2 or not y.is_contiguous():
+                raise ValueError("CuTe MXFP8 quantizer requires contiguous [M,K] input")
+            prepared_quant(y, fp8_values, None, fp8_scale_mma)
+        else:
+            from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
+
+            quantize_mxfp8_rows_cute(
+                y,
+                fp8_values,
+                None,
+                fp8_scale_mma,
+                expected_m=int(_state.query.max_tokens),
+                min_amax=float(min_amax),
+            )
 
 
 def _fused_l2_chunk_tokens(hidden_size: int) -> int:
