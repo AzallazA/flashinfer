@@ -602,8 +602,12 @@ def test_compile_mhc_declares_and_wires_fallback_mxfp8_quant(monkeypatch):
             },
         ),
     )
-    monkeypatch.setattr(_fused_tf32, "partial", lambda **kw: ("fused_partial", kw["k_splits"]))
-    monkeypatch.setattr(_fused_tf32, "finalize", lambda **kw: ("fused_finalize", kw["k_splits"]))
+    monkeypatch.setattr(
+        _fused_tf32, "partial", lambda **kw: ("fused_partial", kw["k_splits"])
+    )
+    monkeypatch.setattr(
+        _fused_tf32, "finalize", lambda **kw: ("fused_finalize", kw["k_splits"])
+    )
     monkeypatch.setattr(
         _fused_tf32,
         "finalize_mxfp8",
@@ -618,7 +622,9 @@ def test_compile_mhc_declares_and_wires_fallback_mxfp8_quant(monkeypatch):
 
     quant_calls: list[tuple] = []
 
-    def _fake_quant(k, dtype, sg, threads, order, min_amax, *, write_scale_rows, device_ordinal):
+    def _fake_quant(
+        k, dtype, sg, threads, order, min_amax, *, write_scale_rows, device_ordinal
+    ):
         rec = (k, dtype, sg, threads, order, min_amax, write_scale_rows, device_ordinal)
         quant_calls.append(rec)
         return ("fallback_quant", rec)
@@ -628,7 +634,9 @@ def test_compile_mhc_declares_and_wires_fallback_mxfp8_quant(monkeypatch):
     caps = mhc.Caps(device=torch.device("cuda", 0), max_tokens=1024, hidden_size=5120)
     fake_device = SimpleNamespace(identity=None)
 
-    def _compile_case(*, lagged_mix: bool, has_norm_weight: bool, cfg: MhcConfig, ordinal: int = 3):
+    def _compile_case(
+        *, lagged_mix: bool, has_norm_weight: bool, cfg: MhcConfig, ordinal: int = 3
+    ):
         plan = _preparation.plan_mhc(
             caps,
             invocation=dict(
@@ -689,7 +697,10 @@ def test_compile_mhc_declares_and_wires_fallback_mxfp8_quant(monkeypatch):
         lagged_mix=True, has_norm_weight=False, cfg=fused_cfg, ordinal=2
     )
     assert "fallback_mxfp8_quant_m0" in progs and "fallback_mxfp8_quant_m1" in progs
-    assert "fallback_mxfp8_quant_m0" in launchers and "fallback_mxfp8_quant_m1" in launchers
+    assert (
+        "fallback_mxfp8_quant_m0" in launchers
+        and "fallback_mxfp8_quant_m1" in launchers
+    )
     assert not any(k.startswith("finalize_mxfp8_") for k in progs)
 
     # 3. Lagged tf32_fused with projection_k_splits >= hidden_size // 32: falls back to quantizers.
@@ -701,7 +712,10 @@ def test_compile_mhc_declares_and_wires_fallback_mxfp8_quant(monkeypatch):
         lagged_mix=True, has_norm_weight=True, cfg=high_ks_cfg, ordinal=1
     )
     assert "fallback_mxfp8_quant_m0" in progs and "fallback_mxfp8_quant_m1" in progs
-    assert "fallback_mxfp8_quant_m0" in launchers and "fallback_mxfp8_quant_m1" in launchers
+    assert (
+        "fallback_mxfp8_quant_m0" in launchers
+        and "fallback_mxfp8_quant_m1" in launchers
+    )
     assert not any(k.startswith("finalize_mxfp8_") for k in progs)
 
     # 4. Fused-eligible lagged tf32_fused: declares finalize_mxfp8_* and omits fallback quantizers.
@@ -724,7 +738,9 @@ def test_compile_mhc_declares_and_wires_fallback_mxfp8_quant(monkeypatch):
     _preparation._compile_mhc.cache_clear()
 
 
-def test_run_finalize_or_mxfp8_uses_prepared_fallback_and_rejects_non_lagged(monkeypatch):
+def test_run_finalize_or_mxfp8_uses_prepared_fallback_and_rejects_non_lagged(
+    monkeypatch,
+):
     """_run_finalize_or_mxfp8 dispatches directly to prepared fallback quantizers and rejects non-lagged MXFP8."""
     from types import SimpleNamespace
     from b12x._lib.quant import mxfp8_rows
@@ -733,7 +749,9 @@ def test_run_finalize_or_mxfp8_uses_prepared_fallback_and_rejects_non_lagged(mon
     monkeypatch.setattr(
         mxfp8_rows,
         "quantize_mxfp8_rows_cute",
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not invoke fallback lookup")),
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("should not invoke fallback lookup")
+        ),
     )
 
     events: list[tuple] = []
@@ -742,15 +760,26 @@ def test_run_finalize_or_mxfp8_uses_prepared_fallback_and_rejects_non_lagged(mon
     fp8_smma = torch.empty((512,), dtype=torch.uint8)
     dummy = torch.empty((1,))
 
-    for min_amax, expected_key in ((0.0, "fallback_mxfp8_quant_m0"), (1e-4, "fallback_mxfp8_quant_m1")):
+    for min_amax, expected_key in (
+        (0.0, "fallback_mxfp8_quant_m0"),
+        (1e-4, "fallback_mxfp8_quant_m1"),
+    ):
         events.clear()
         state = SimpleNamespace(
-            query=SimpleNamespace(lagged_mix=True, has_norm_weight=True, hidden_size=128, max_tokens=16),
+            query=SimpleNamespace(
+                lagged_mix=True, has_norm_weight=True, hidden_size=128, max_tokens=16
+            ),
             config=SimpleNamespace(backend="tf32_gram_proj", projection_k_splits=2),
             launchers={
                 "finalize": lambda **kw: events.append(("finalize", kw["y"] is y)),
                 expected_key: lambda src, vals, sr, smma: events.append(
-                    (expected_key, src is y, vals is fp8_vals, sr is None, smma is fp8_smma)
+                    (
+                        expected_key,
+                        src is y,
+                        vals is fp8_vals,
+                        sr is None,
+                        smma is fp8_smma,
+                    )
                 ),
             },
         )
