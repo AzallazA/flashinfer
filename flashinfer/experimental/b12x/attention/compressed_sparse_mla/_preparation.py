@@ -495,7 +495,7 @@ def _lower_launch(
 ):
     """Resolve and retain the exact native route selected by this declaration."""
     if config.single_pass:
-        return _lower_prefill_launch(query, config, ordinal)
+        return _lower_prefill_launch(query, config, ordinal, sm_count=sm_count)
 
     from b12x.attention._shared.mla.kernel import (
         compile_unified_decode_launch,
@@ -642,7 +642,11 @@ def _fake_mxfp8_wo_out(query: SparseMlaQuery, device: torch.device) -> _FakeMxfp
 
 
 def _lower_prefill_launch(
-    query: SparseMlaQuery, config: SparseMlaConfig, ordinal: int
+    query: SparseMlaQuery,
+    config: SparseMlaConfig,
+    ordinal: int,
+    *,
+    sm_count: int | None = None,
 ) -> tuple[object, ...]:
     """Compile and retain every MG head partition for a single-pass route."""
     from b12x.attention._shared.mla.prefill import run_unified_prefill
@@ -777,6 +781,8 @@ def _lower_prefill_launch(
             swa32_pipe=bool(config.swa32_pipe),
             h24_mid_out=binding.scratch.h24_mid_out,
             h24_mid_lse=binding.scratch.h24_mid_lse,
+            planned_q_rows=query.query_rows,
+            sm_count=sm_count,
             **mxfp8_kw,
         )
     if not isinstance(retained, tuple) or any(
@@ -862,8 +868,10 @@ class _CompressedSparseMlaPrograms:
         )
 
 
-def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
-    del config_payload
+def _compressed_sparse_mla_pdl_key(
+    query_payload, config_payload, ordinal, sm_count=None
+):
+    del config_payload, sm_count
     mode = query_payload.get("mode") if isinstance(query_payload, Mapping) else None
     is_prefill = mode in ("extend", "verify", "draft_extend")
     return (
@@ -883,7 +891,9 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
 
 
 @program_cache(scope="preparation", context_key=_compressed_sparse_mla_pdl_key)
-def compile_compressed_sparse_mla(query_payload, config_payload, ordinal):
+def compile_compressed_sparse_mla(
+    query_payload, config_payload, ordinal, sm_count=None
+):
     """Compile and retain the selected native decode or MG prefill launchers."""
     query = SparseMlaQuery(**dict(query_payload))
     config = SparseMlaConfig.from_config(FrozenMapping(config_payload))
@@ -893,7 +903,11 @@ def compile_compressed_sparse_mla(query_payload, config_payload, ordinal):
 
         device_identity = detect_device(torch.device("cuda", ordinal)).identity
         TUNING.validate_config(query, config, device_identity)
-    launch = _lower_launch(query, config, ordinal)
+    launch = (
+        _lower_launch(query, config, ordinal)
+        if sm_count is None
+        else _lower_launch(query, config, ordinal, sm_count=sm_count)
+    )
     mapper = _lower_indexed_mapper(query, config, ordinal)
     programs = _CompressedSparseMlaPrograms(launch, mapper)
     if not programs.__b12x_programs__:
@@ -909,6 +923,7 @@ class _PreparedCompressedSparseMla:
     launch: object
     mapper: object | None
     h24_split_arrive: torch.Tensor | None = None
+    sm_count: int | None = None
 
     def _h24_prefill_launch(self) -> object | None:
         from b12x.attention._shared.mla.h24_prefill import H24PrefillLaunch
@@ -1292,6 +1307,7 @@ class _PreparedCompressedSparseMla:
             out_mxfp8_scale_mma=out_mxfp8_scale_mma,
             inv_rope_angles=inv_rope_angles,
             mxfp8_heads_per_group=mxfp8_heads_per_group,
+            sm_count=self.sm_count,
             **kwargs,
         )
 
@@ -1319,6 +1335,8 @@ def plan(
         )
 
     def compile_jobs(config, device):
+        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
         payload = contract.encode_query(query)
         del payload["autotune_effort"]
         return (
@@ -1327,6 +1345,7 @@ def plan(
                 payload,
                 contract.encode_config(config),
                 CompileJob.DEVICE_ORDINAL,
+                resolve_active_sm_count(device),
             ),
         )
 
@@ -1334,15 +1353,19 @@ def plan(
         return MemoryRequirements(scratch=scratch_plan(config, device).scratch_specs())
 
     def materialize(selection, device):
+        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
         # Resolve process-local executable owners only after the pool has made
         # their artifacts available.  The returned launch is the sole runtime
         # dispatcher; program keys are never used as an execution surrogate.
         payload = contract.encode_query(query)
         del payload["autotune_effort"]
+        sm_count = resolve_active_sm_count(device)
         programs = compile_compressed_sparse_mla(
             payload,
             contract.encode_config(selection.config),
             device.ordinal,
+            sm_count,
         )
         load_programs(programs)
         h24_split_arrive = None
@@ -1369,6 +1392,7 @@ def plan(
                 launch=programs.launch,
                 mapper=programs.mapper,
                 h24_split_arrive=h24_split_arrive,
+                sm_count=sm_count,
             ),
             programs,
         )
