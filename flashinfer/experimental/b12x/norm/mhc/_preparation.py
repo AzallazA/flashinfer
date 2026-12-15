@@ -320,10 +320,9 @@ def _prefill_fuse_proj_enabled(query, native) -> bool:
 
 
 def _declare_fallback_mxfp8_quant(programs, query, ordinal):
-    """Declare fallback CuTe MXFP8 row quantizers for non-fused mHC candidates."""
+    """Declare fallback CuTe MXFP8 row quantizers for lagged candidates without finalize_mxfp8."""
     if (
         query.lagged_mix
-        and query.has_norm_weight
         and int(query.hidden_size) % 128 == 0
         and query.operation in ("pre", "post_pre")
     ):
@@ -347,6 +346,13 @@ def _declare_fallback_mxfp8_quant(programs, query, ordinal):
                 write_scale_rows=False,
                 device_ordinal=ordinal,
             )
+
+
+def _attach_prefixed_launchers(launchers, programs, prefixes):
+    for key, prog in programs.items():
+        if key.startswith(prefixes):
+            launchers[key] = prog
+    return launchers
 
 
 @program_cache(scope="preparation")
@@ -861,10 +867,9 @@ def _launchers(query, config, native, programs):
                 programs,
             ),
         }
-        for key, prog in programs.items():
-            if key.startswith(("finalize_mxfp8_", "fallback_mxfp8_quant_")):
-                launchers[key] = prog
-        return launchers
+        return _attach_prefixed_launchers(
+            launchers, programs, ("finalize_mxfp8_", "fallback_mxfp8_quant_")
+        )
     if query.operation == "post":
         return {
             "post": attach_programs(
@@ -953,14 +958,14 @@ def _launchers(query, config, native, programs):
             _prepared=programs["finalize"],
             **_lagged_finalize_options(query, config, native),
         )
-        launchers = {
-            "partial": attach_programs(primary, programs),
-            "finalize": attach_programs(finalize, programs),
-        }
-        for key, prog in programs.items():
-            if key.startswith("fallback_mxfp8_quant_"):
-                launchers[key] = prog
-        return launchers
+        return _attach_prefixed_launchers(
+            {
+                "partial": attach_programs(primary, programs),
+                "finalize": attach_programs(finalize, programs),
+            },
+            programs,
+            ("fallback_mxfp8_quant_",),
+        )
     finalize = partial(
         kernels._run_mhc_finalize_gram_launch,
         _prepared=programs["finalize"],

@@ -76,11 +76,14 @@ def _validate_mxfp8_outputs(
     device: torch.device,
     min_amax: float,
     forbidden_tensors: tuple[torch.Tensor | None, ...],
+    lagged_mix: bool = True,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     if (fp8_values is None) != (fp8_scale_mma is None):
         raise ValueError("fp8_values and fp8_scale_mma must be supplied together")
     if fp8_values is None:
         return None, None
+    if not lagged_mix:
+        raise ValueError("mHC MXFP8 output requires lagged_mix=True")
     if float(min_amax) not in (0.0, 1e-4):
         raise ValueError(f"mHC MXFP8 min_amax must be 0.0 or 1e-4, got {min_amax!r}")
     if hidden_size % 128 != 0:
@@ -209,12 +212,8 @@ def _run_finalize_or_mxfp8(
         quant_key = f"fallback_mxfp8_quant_m{int(float(min_amax) > 0.0)}"
         prepared_quant = _state.launchers.get(quant_key)
         if prepared_quant is not None:
-            if y.dtype not in (torch.bfloat16, torch.float16):
-                raise TypeError(
-                    f"CuTe MXFP8 quantizer requires BF16 or FP16 input, got {y.dtype}"
-                )
-            if y.ndim != 2 or not y.is_contiguous():
-                raise ValueError("CuTe MXFP8 quantizer requires contiguous [M,K] input")
+            # y is already validated contiguous BF16 [tokens, hidden_size] at entry,
+            # matching _declare_fallback_mxfp8_quant's compiled (hidden_size, max_tokens) launcher.
             prepared_quant(y, fp8_values, None, fp8_scale_mma)
         else:
             from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
@@ -1186,6 +1185,7 @@ def _b12x_mhc_pre_impl(
         hidden_size=hidden_size,
         device=residual.device,
         min_amax=min_amax,
+        lagged_mix=bool(_state.query.lagged_mix),
         forbidden_tensors=(
             residual,
             fn,
@@ -1608,6 +1608,7 @@ def _b12x_mhc_post_pre_impl(
         hidden_size=hidden_size,
         device=residual.device,
         min_amax=min_amax,
+        lagged_mix=bool(_state.query.lagged_mix),
         forbidden_tensors=(
             x,
             residual,
