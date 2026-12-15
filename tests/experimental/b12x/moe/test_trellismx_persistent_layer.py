@@ -1304,6 +1304,729 @@ def test_real_2gpu_tp2_trellismx_3stage_full_layer_and_cuda_graph(
     assert _cos_sim(deq_graph, deq_eager) > 0.9999
 
 
+# =============================================================================
+# 5. Guarded cursor reclaim loops, partial J_PN tail tiles, and XF reclaim
+# =============================================================================
+
+
+def _ref_p8_coupled_topk_fp32(
+    routes: torch.Tensor,
+    topk_w: torch.Tensor,
+    topk_ids: torch.Tensor,
+    shared_out: torch.Tensor,
+    *,
+    num_experts: int,
+    top_k: int,
+) -> torch.Tensor:
+    """Reference local FFN output from P8CoupledTopKSumKernel (FP32 routes) + shared_out."""
+    import inspect
+
+    m_tokens = int(routes.shape[0])
+    ref_params = inspect.signature(P8CoupledTopKSumKernel.__init__).parameters
+    ref_kwargs: dict[str, object] = {
+        "topk": top_k,
+        "hidden": H,
+        "experts": num_experts,
+    }
+    if "use_pdl" in ref_params:
+        ref_kwargs["use_pdl"] = True
+    supports_accum = "accumulate_output" in ref_params
+    if supports_accum:
+        ref_kwargs["accumulate_output"] = True
+    k_ref = P8CoupledTopKSumKernel(**ref_kwargs)
+    out_ref = (
+        shared_out.clone()
+        if supports_accum
+        else torch.empty((m_tokens, H), dtype=torch.bfloat16, device=routes.device)
+    )
+    with torch.cuda.device(routes.device):
+        k_ref(
+            make_ptr(
+                cutlass.Float32,
+                routes.data_ptr(),
+                cutlass.cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float32,
+                topk_w.data_ptr(),
+                cutlass.cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                topk_ids.data_ptr(),
+                cutlass.cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                out_ref.data_ptr(),
+                cutlass.cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            Int32(m_tokens),
+            current_cuda_stream(),
+        )
+    if not supports_accum:
+        out_ref = (out_ref.float() + shared_out.float()).to(torch.bfloat16)
+    return out_ref
+
+
+def _alloc_post_ffn_outputs(
+    m_tokens: int,
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    """Allocate sentinel-filled Post-FFN + J_PN output buffers."""
+    smma_len = ((m_tokens + 127) // 128) * (H // 128) * 512
+    return {
+        "combined_out": torch.full(
+            (m_tokens, H), -7.0, dtype=torch.bfloat16, device=device
+        ),
+        "next_resid": torch.full(
+            (m_tokens, LAYER_HC, H), -7.0, dtype=torch.bfloat16, device=device
+        ),
+        "next_norm_out": torch.full(
+            (m_tokens, H), -7.0, dtype=torch.bfloat16, device=device
+        ),
+        "next_a_vals": torch.full(
+            (m_tokens, H), 0x55, dtype=torch.uint8, device=device
+        ).view(torch.float8_e4m3fn),
+        "next_a_smma": torch.full((smma_len,), 0xA5, dtype=torch.uint8, device=device),
+    }
+
+
+def _ref_post_mhc_and_norm(
+    combined_out: torch.Tensor,
+    resid1: torch.Tensor,
+    ffn_post: torch.Tensor,
+    ffn_comb: torch.Tensor,
+    ffn_pre: torch.Tensor,
+    next_norm: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reference Post-FFN mHC + Next-Layer Pre-Attn RMSNorm."""
+    nr_ref = mhc_ref.post_reference(combined_out, resid1, ffn_post, ffn_comb)
+    xc_next = (ffn_pre.unsqueeze(-1) * nr_ref.float()).sum(dim=1).to(torch.bfloat16)
+    rs_next = torch.rsqrt(
+        xc_next.float().square().mean(dim=-1, keepdim=True) + NORM_EPS
+    )
+    nn_ref = (next_norm.float() * (xc_next.float() * rs_next)).to(torch.bfloat16)
+    return nr_ref, nn_ref
+
+
+def test_trellismx_guarded_cursor_reclaim_multi_epoch() -> None:
+    """Exercise PreFFN SH2 reclaim and PostFFN J_PN reclaim across consecutive epochs.
+
+    With ``sm_count=84`` (``grid_ctas=168``) and ``max_rows=96`` (``max_total=240``):
+      - Epoch 0 (M=96): ``total_sh_dn=240 > 168`` and ``total_pn=240 > 168`` (reclaim)
+      - Epoch 1 (M=50): ``total_sh_dn=160 <= 168`` and ``total_pn=160 <= 168`` (runtime fast path)
+      - Epoch 2 (M=96): reclaim again after cursor/epoch self-reset.
+    """
+    _require_sm120_188sm()
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(dev)
+    num_experts, top_k, inter, oa = 384, 6, 1152, 4096
+    max_rows = 96
+    reclaim_sms = 84
+
+    w = _make_non_p8_layer_weights(
+        num_experts=num_experts,
+        intermediate=inter,
+        oa=oa,
+        device=dev,
+        seed=21000,
+    )
+    gate_up_suh = torch.ones((H,), dtype=torch.float16, device=dev)
+
+    pre_reclaim = compile_trellismx_pre_ffn(
+        mode="ffn_only",
+        num_experts=num_experts,
+        top_k=top_k,
+        intermediate=inter,
+        oa=oa,
+        max_rows=max_rows,
+        sm_count=reclaim_sms,
+        world_size=1,
+        p8_input_mode="1plane",
+        device=dev,
+    )
+    pre_ref = compile_trellismx_pre_ffn(
+        mode="ffn_only",
+        num_experts=num_experts,
+        top_k=top_k,
+        intermediate=inter,
+        oa=oa,
+        max_rows=max_rows,
+        world_size=1,
+        p8_input_mode="1plane",
+        device=dev,
+    )
+    post_reclaim = compile_trellismx_post_ffn(
+        num_experts=num_experts,
+        top_k=top_k,
+        max_rows=max_rows,
+        sm_count=reclaim_sms,
+        world_size=1,
+        fp16_route_output=False,
+        has_shared_out=True,
+        fuse_post_mhc=True,
+        device=dev,
+    )
+    post_ref = compile_trellismx_post_ffn(
+        num_experts=num_experts,
+        top_k=top_k,
+        max_rows=max_rows,
+        world_size=1,
+        fp16_route_output=False,
+        has_shared_out=True,
+        fuse_post_mhc=True,
+        device=dev,
+    )
+
+    ws_nbytes = trellismx_persistent_layer_workspace_nbytes(
+        intermediate=inter, max_rows=max_rows, oa=oa, full_tail=False
+    )
+    ws_reclaim = torch.zeros((ws_nbytes,), dtype=torch.uint8, device=dev)
+    ws_ref = torch.zeros((ws_nbytes,), dtype=torch.uint8, device=dev)
+
+    for epoch, m_tokens in enumerate((96, 50, 96)):
+        torch.manual_seed(22000 + epoch * 97 + m_tokens)
+        y_norm = (
+            torch.randn((m_tokens, H), dtype=torch.bfloat16, device=dev) * 0.5
+        ).contiguous()
+        routes = (
+            torch.randn((m_tokens, top_k, H), dtype=torch.float32, device=dev) * 0.25
+        ).contiguous()
+        inp = _make_runtime_inputs(
+            m_tokens, oa, dev, seed=23000 + epoch * 97 + m_tokens
+        )
+
+        def _alloc_pre_out() -> dict[str, torch.Tensor]:
+            return {
+                "p8_packed_a": torch.empty(
+                    (m_tokens, H), dtype=torch.uint8, device=dev
+                ),
+                "p8_scale_flat": torch.empty(
+                    (m_tokens, H // 32), dtype=torch.uint8, device=dev
+                ),
+                "topk_ids": torch.full(
+                    (m_tokens, top_k), -2, dtype=torch.int32, device=dev
+                ),
+                "topk_w": torch.full(
+                    (m_tokens, top_k), -1.0, dtype=torch.float32, device=dev
+                ),
+                "shared_out": torch.full(
+                    (m_tokens, H), -7.0, dtype=torch.bfloat16, device=dev
+                ),
+            }
+
+        pre_out_reclaim = _alloc_pre_out()
+        pre_out_ref = _alloc_pre_out()
+        for out_d, ws_buf, sm_c, comp in (
+            (pre_out_reclaim, ws_reclaim, reclaim_sms, pre_reclaim),
+            (pre_out_ref, ws_ref, None, pre_ref),
+        ):
+            launch_trellismx_pre_ffn(
+                mode="ffn_only",
+                y_norm=y_norm,
+                w_router=w["w_router"],
+                correction_bias=w["cb"],
+                sh_gu_vals=w["sh_gu_vals"],
+                sh_gu_scale_mma=w["sh_gu_scale_mma"],
+                sh_dn_vals=w["sh_dn_vals"],
+                sh_dn_scale_mma=w["sh_dn_scale_mma"],
+                gate_up_suh=gate_up_suh,
+                p8_packed_a=out_d["p8_packed_a"],
+                p8_scale_flat=out_d["p8_scale_flat"],
+                topk_ids_out=out_d["topk_ids"],
+                topk_weights_out=out_d["topk_w"],
+                shared_out=out_d["shared_out"],
+                ws=ws_buf,
+                num_experts=num_experts,
+                top_k=top_k,
+                intermediate=inter,
+                oa=oa,
+                max_rows=max_rows,
+                sm_count=sm_c,
+                world_size=1,
+                p8_input_mode="1plane",
+                routed_scaling_factor=ROUTED_SCALE,
+                swiglu_limit=SWIGLU_LIMIT,
+                compiled=comp,
+            )
+
+        # Feed identical PreFFN outputs into both PostFFN kernels to isolate J_PN parity.
+        post_out_reclaim = _alloc_post_ffn_outputs(m_tokens, dev)
+        post_out_ref = _alloc_post_ffn_outputs(m_tokens, dev)
+        for out_d, ws_buf, sm_c, comp in (
+            (post_out_reclaim, ws_reclaim, reclaim_sms, post_reclaim),
+            (post_out_ref, ws_ref, None, post_ref),
+        ):
+            launch_trellismx_post_ffn(
+                routes=routes,
+                topk_weights=pre_out_reclaim["topk_w"],
+                topk_ids=pre_out_reclaim["topk_ids"],
+                shared_out=pre_out_reclaim["shared_out"],
+                ws=ws_buf,
+                combined_out=out_d["combined_out"],
+                num_experts=num_experts,
+                top_k=top_k,
+                intermediate=inter,
+                oa=oa,
+                full_tail=False,
+                max_rows=max_rows,
+                sm_count=sm_c,
+                world_size=1,
+                fp16_route_output=False,
+                pm_resid1=inp["resid0"],
+                pm_ffn_post=inp["attn_post"],
+                pm_ffn_comb=inp["attn_comb"],
+                pm_ffn_pre=inp["attn_pre"],
+                pm_next_norm=w["next_norm"],
+                pm_next_resid=out_d["next_resid"],
+                pm_next_norm_out=out_d["next_norm_out"],
+                pm_next_a_vals=out_d["next_a_vals"],
+                pm_next_a_smma=out_d["next_a_smma"],
+                pm_norm_eps=NORM_EPS,
+                compiled=comp,
+            )
+        torch.cuda.synchronize()
+
+        # Verify PreFFN SH2 reclaim parity vs PyTorch reference and single-pass kernel.
+        ref_ids, ref_w = _ref_router(y_norm, w["w_router"], w["cb"], top_k=top_k)
+        assert torch.equal(pre_out_reclaim["topk_ids"], ref_ids), (
+            f"epoch={epoch} M={m_tokens}: topk_ids mismatch"
+        )
+        assert float((pre_out_reclaim["topk_w"] - ref_w).abs().max().item()) < 2e-3, (
+            f"epoch={epoch} M={m_tokens}: topk_w drift"
+        )
+        ref_sh = _ref_shared_expert(
+            y_norm,
+            w["sh_gu_q"],
+            w["sh_gu_s"],
+            w["sh_dn_q"],
+            w["sh_dn_s"],
+            intermediate=inter,
+        )
+        assert _cos_sim(pre_out_reclaim["shared_out"], ref_sh) > 0.999, (
+            f"epoch={epoch} M={m_tokens}: shared_out vs PyTorch ref"
+        )
+        assert (
+            _cos_sim(pre_out_reclaim["shared_out"], pre_out_ref["shared_out"]) > 0.9999
+        ), f"epoch={epoch} M={m_tokens}: shared_out reclaim vs single-pass"
+
+        # Verify PostFFN J_PN reclaim is bit-exact against single-pass on all outputs.
+        for key in (
+            "combined_out",
+            "next_resid",
+            "next_norm_out",
+            "next_a_vals",
+            "next_a_smma",
+        ):
+            assert torch.equal(post_out_reclaim[key], post_out_ref[key]), (
+                f"epoch={epoch} M={m_tokens}: reclaim vs single-pass mismatch on {key}"
+            )
+
+        # Verify against independent P8CoupledTopKSumKernel + mHC/RMSNorm reference.
+        comb_p8_ref = _ref_p8_coupled_topk_fp32(
+            routes,
+            pre_out_reclaim["topk_w"],
+            pre_out_reclaim["topk_ids"],
+            pre_out_reclaim["shared_out"],
+            num_experts=num_experts,
+            top_k=top_k,
+        )
+        torch.cuda.synchronize()
+        assert _cos_sim(post_out_reclaim["combined_out"], comb_p8_ref) > 0.99999
+        nr_ref, nn_ref = _ref_post_mhc_and_norm(
+            post_out_reclaim["combined_out"],
+            inp["resid0"],
+            inp["attn_post"],
+            inp["attn_comb"],
+            inp["attn_pre"],
+            w["next_norm"],
+        )
+        assert _cos_sim(post_out_reclaim["next_resid"], nr_ref) > 0.9999
+        assert _cos_sim(post_out_reclaim["next_norm_out"], nn_ref) > 0.9999
+        deq_next = _dequant_mxfp8_mma_input(
+            post_out_reclaim["next_a_vals"], post_out_reclaim["next_a_smma"]
+        )
+        assert _cos_sim(deq_next, nn_ref) > 0.995
+
+
+@pytest.mark.parametrize("m_tokens", [17, 50])
+def test_trellismx_post_ffn_partial_pn_tail_tiles(m_tokens: int) -> None:
+    """Verify 16-row J_PN tiling with partial last tiles (pn_tiles=2 for M=17, 4 for M=50)."""
+    _require_sm120_188sm()
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(dev)
+    num_experts, top_k, inter, oa = 384, 6, 1152, 4096
+    max_rows = resolve_layer_max_rows(m_tokens)
+    assert max_rows == 96
+    tail_start = (m_tokens // 16) * 16
+
+    torch.manual_seed(24000 + m_tokens)
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts, device=dev)[:top_k] for _ in range(m_tokens)],
+        dim=0,
+    ).to(torch.int32)
+    topk_w = torch.softmax(
+        torch.randn((m_tokens, top_k), device=dev, dtype=torch.float32), dim=-1
+    )
+    routes = (
+        torch.randn((m_tokens, top_k, H), device=dev, dtype=torch.float32) * 0.25
+    ).contiguous()
+    shared_out = (
+        torch.randn((m_tokens, H), device=dev, dtype=torch.bfloat16) * 0.4
+    ).contiguous()
+    next_norm = (
+        torch.randn((H,), device=dev, dtype=torch.bfloat16) * 0.25 + 1.0
+    ).contiguous()
+    inp = _make_runtime_inputs(m_tokens, oa, dev, seed=25000 + m_tokens)
+
+    ws_nbytes = trellismx_persistent_layer_workspace_nbytes(
+        intermediate=inter, max_rows=max_rows, oa=oa, full_tail=False
+    )
+
+    # Run both default single-pass (grid_ctas=376) and reclaim (sm_count=32, grid_ctas=64 < 80/160).
+    outputs: dict[str, dict[str, torch.Tensor]] = {}
+    for label, sm_c in (("single_pass", None), ("reclaim", 32)):
+        ws = torch.zeros((ws_nbytes,), dtype=torch.uint8, device=dev)
+        out_d = _alloc_post_ffn_outputs(m_tokens, dev)
+        launch_trellismx_post_ffn(
+            routes=routes,
+            topk_weights=topk_w,
+            topk_ids=topk_ids,
+            shared_out=shared_out,
+            ws=ws,
+            combined_out=out_d["combined_out"],
+            num_experts=num_experts,
+            top_k=top_k,
+            intermediate=inter,
+            oa=oa,
+            full_tail=False,
+            max_rows=max_rows,
+            sm_count=sm_c,
+            world_size=1,
+            fp16_route_output=False,
+            pm_resid1=inp["resid0"],
+            pm_ffn_post=inp["attn_post"],
+            pm_ffn_comb=inp["attn_comb"],
+            pm_ffn_pre=inp["attn_pre"],
+            pm_next_norm=next_norm,
+            pm_next_resid=out_d["next_resid"],
+            pm_next_norm_out=out_d["next_norm_out"],
+            pm_next_a_vals=out_d["next_a_vals"],
+            pm_next_a_smma=out_d["next_a_smma"],
+            pm_norm_eps=NORM_EPS,
+        )
+        outputs[label] = out_d
+
+    comb_p8_ref = _ref_p8_coupled_topk_fp32(
+        routes, topk_w, topk_ids, shared_out, num_experts=num_experts, top_k=top_k
+    )
+    torch.cuda.synchronize()
+
+    sp = outputs["single_pass"]
+    rc = outputs["reclaim"]
+    for key in (
+        "combined_out",
+        "next_resid",
+        "next_norm_out",
+        "next_a_vals",
+        "next_a_smma",
+    ):
+        assert torch.equal(rc[key], sp[key]), (
+            f"M={m_tokens}: reclaim vs single-pass mismatch on {key}"
+        )
+
+    # Partial tail tile clamp must not write any scale bytes for rows >= m_tokens.
+    smma_2d = (
+        sp["next_a_smma"]
+        .view(H // 128, 32, 4, 4)
+        .permute(2, 1, 0, 3)
+        .reshape(128, H // 32)
+    )
+    assert bool((smma_2d[m_tokens:] == 0xA5).all().item()), (
+        f"M={m_tokens}: partial J_PN tail tile overwrote scale rows >= {m_tokens}"
+    )
+
+    assert _cos_sim(sp["combined_out"], comb_p8_ref) > 0.99999
+    nr_ref, nn_ref = _ref_post_mhc_and_norm(
+        sp["combined_out"],
+        inp["resid0"],
+        inp["attn_post"],
+        inp["attn_comb"],
+        inp["attn_pre"],
+        next_norm,
+    )
+    assert _cos_sim(sp["next_resid"], nr_ref) > 0.9999
+    assert _cos_sim(sp["next_norm_out"], nn_ref) > 0.9999
+    assert _cos_sim(sp["next_norm_out"][tail_start:], nn_ref[tail_start:]) > 0.9999
+    deq_next = _dequant_mxfp8_mma_input(sp["next_a_vals"], sp["next_a_smma"])
+    assert _cos_sim(deq_next, nn_ref) > 0.995
+    assert _cos_sim(deq_next[tail_start:], nn_ref[tail_start:]) > 0.995
+
+
+def test_trellismx_post_ffn_world_size2_xf_reclaim() -> None:
+    """Compile and (when >=2 SM120 GPUs are present) execute PostFFN XF + J_PN reclaim.
+
+    With ``world_size=2`` and ``sm_count=16`` (``grid_ctas=32 < PUSH_V2_CHUNKS=40``),
+    both the Push-v2 XF loop and J_PN loop must reclaim remaining chunks across epochs.
+    """
+    _require_sm120_188sm()
+    world_size = 2
+    num_experts, top_k, inter, oa = 384, 6, 1152, 4096
+    m_tokens, max_rows = 16, 16
+    xf_reclaim_sms = 16
+
+    compiled_reclaim_0 = compile_trellismx_post_ffn(
+        num_experts=num_experts,
+        top_k=top_k,
+        max_rows=max_rows,
+        ctas_per_sm=2,
+        sm_count=xf_reclaim_sms,
+        world_size=world_size,
+        fp16_route_output=False,
+        has_shared_out=True,
+        fuse_post_mhc=True,
+        device=torch.device("cuda:0"),
+    )
+    assert compiled_reclaim_0 is not None
+    if torch.cuda.device_count() < 2:
+        return
+
+    _enable_p2p_all(world_size)
+    torch.cuda.set_device(0)
+    devs = [torch.device(f"cuda:{r}") for r in range(world_size)]
+    compiled_reclaim = [
+        compiled_reclaim_0,
+        compile_trellismx_post_ffn(
+            num_experts=num_experts,
+            top_k=top_k,
+            max_rows=max_rows,
+            ctas_per_sm=2,
+            sm_count=xf_reclaim_sms,
+            world_size=world_size,
+            fp16_route_output=False,
+            has_shared_out=True,
+            fuse_post_mhc=True,
+            device=devs[1],
+        ),
+    ]
+    compiled_ref = [
+        compile_trellismx_post_ffn(
+            num_experts=num_experts,
+            top_k=top_k,
+            max_rows=max_rows,
+            ctas_per_sm=2,
+            world_size=world_size,
+            fp16_route_output=False,
+            has_shared_out=True,
+            fuse_post_mhc=True,
+            device=dev,
+        )
+        for dev in devs
+    ]
+
+    ws_nbytes = trellismx_persistent_layer_workspace_nbytes(
+        intermediate=inter, max_rows=max_rows, oa=oa, full_tail=False
+    )
+    inboxes_reclaim = [
+        allocate_trellismx_persistent_layer_inbox(max_rows, world_size, dev)
+        for dev in devs
+    ]
+    inboxes_ref = [
+        allocate_trellismx_persistent_layer_inbox(max_rows, world_size, dev)
+        for dev in devs
+    ]
+    peer_ptrs_reclaim = [
+        pack_peer_ptrs_tensor(
+            [int(ib.data_ptr()) for ib in inboxes_reclaim], dev, world_size=world_size
+        )
+        for dev in devs
+    ]
+    peer_ptrs_ref = [
+        pack_peer_ptrs_tensor(
+            [int(ib.data_ptr()) for ib in inboxes_ref], dev, world_size=world_size
+        )
+        for dev in devs
+    ]
+    ws_reclaim = [
+        torch.zeros((ws_nbytes,), dtype=torch.uint8, device=dev) for dev in devs
+    ]
+    ws_ref = [torch.zeros((ws_nbytes,), dtype=torch.uint8, device=dev) for dev in devs]
+    for dev in devs:
+        torch.cuda.synchronize(dev)
+
+    with ThreadPoolExecutor(max_workers=world_size) as ex:
+        for epoch in range(2):
+            torch.manual_seed(26000 + epoch * 131)
+            topk_ids_0 = torch.stack(
+                [
+                    torch.randperm(num_experts, device=devs[0])[:top_k]
+                    for _ in range(m_tokens)
+                ],
+                dim=0,
+            ).to(torch.int32)
+            topk_w_0 = torch.softmax(
+                torch.randn((m_tokens, top_k), device=devs[0], dtype=torch.float32),
+                dim=-1,
+            )
+            next_norm_0 = (
+                torch.randn((H,), device=devs[0], dtype=torch.bfloat16) * 0.25 + 1.0
+            ).contiguous()
+            inp0 = _make_runtime_inputs(m_tokens, oa, devs[0], seed=27000 + epoch * 131)
+
+            rank_in = []
+            for r, dev in enumerate(devs):
+                with torch.cuda.device(dev):
+                    g = torch.Generator(device=dev).manual_seed(
+                        28000 + epoch * 131 + r * 53
+                    )
+                    routes_r = (
+                        torch.randn(
+                            (m_tokens, top_k, H),
+                            dtype=torch.float32,
+                            device=dev,
+                            generator=g,
+                        )
+                        * 0.25
+                    ).contiguous()
+                    shared_r = (
+                        torch.randn(
+                            (m_tokens, H),
+                            dtype=torch.bfloat16,
+                            device=dev,
+                            generator=g,
+                        )
+                        * 0.4
+                    ).contiguous()
+                    rank_in.append(
+                        {
+                            "routes": routes_r,
+                            "shared_out": shared_r,
+                            "topk_ids": topk_ids_0.to(dev).contiguous(),
+                            "topk_w": topk_w_0.to(dev).contiguous(),
+                            "resid1": inp0["resid0"].to(dev).contiguous(),
+                            "ffn_post": inp0["attn_post"].to(dev).contiguous(),
+                            "ffn_comb": inp0["attn_comb"].to(dev).contiguous(),
+                            "ffn_pre": inp0["attn_pre"].to(dev).contiguous(),
+                            "next_norm": next_norm_0.to(dev).contiguous(),
+                        }
+                    )
+
+            out_reclaim = [_alloc_post_ffn_outputs(m_tokens, dev) for dev in devs]
+            out_ref = [_alloc_post_ffn_outputs(m_tokens, dev) for dev in devs]
+            for dev in devs:
+                torch.cuda.synchronize(dev)
+
+            def _launch_pair(
+                outs: list[dict[str, torch.Tensor]],
+                ws_list: list[torch.Tensor],
+                ptrs_list: list[torch.Tensor],
+                sm_c: int | None,
+                comps: list,
+            ) -> None:
+                def _run_rank(r: int) -> None:
+                    ri = rank_in[r]
+                    ro = outs[r]
+                    with torch.cuda.device(devs[r]):
+                        launch_trellismx_post_ffn(
+                            routes=ri["routes"],
+                            topk_weights=ri["topk_w"],
+                            topk_ids=ri["topk_ids"],
+                            shared_out=ri["shared_out"],
+                            ws=ws_list[r],
+                            combined_out=ro["combined_out"],
+                            num_experts=num_experts,
+                            top_k=top_k,
+                            intermediate=inter,
+                            oa=oa,
+                            full_tail=False,
+                            max_rows=max_rows,
+                            sm_count=sm_c,
+                            world_size=world_size,
+                            rank=r,
+                            allreduce_peer_ptrs=ptrs_list[r],
+                            fp16_route_output=False,
+                            pm_resid1=ri["resid1"],
+                            pm_ffn_post=ri["ffn_post"],
+                            pm_ffn_comb=ri["ffn_comb"],
+                            pm_ffn_pre=ri["ffn_pre"],
+                            pm_next_norm=ri["next_norm"],
+                            pm_next_resid=ro["next_resid"],
+                            pm_next_norm_out=ro["next_norm_out"],
+                            pm_next_a_vals=ro["next_a_vals"],
+                            pm_next_a_smma=ro["next_a_smma"],
+                            pm_norm_eps=NORM_EPS,
+                            compiled=comps[r],
+                        )
+
+                futs = [ex.submit(_run_rank, r) for r in range(world_size)]
+                for f in futs:
+                    f.result()
+                for dev in devs:
+                    torch.cuda.synchronize(dev)
+
+            _launch_pair(
+                out_reclaim,
+                ws_reclaim,
+                peer_ptrs_reclaim,
+                xf_reclaim_sms,
+                compiled_reclaim,
+            )
+            _launch_pair(out_ref, ws_ref, peer_ptrs_ref, None, compiled_ref)
+
+            for key in (
+                "combined_out",
+                "next_resid",
+                "next_norm_out",
+                "next_a_vals",
+                "next_a_smma",
+            ):
+                assert torch.equal(
+                    out_reclaim[0][key].cpu(), out_reclaim[1][key].cpu()
+                ), f"epoch={epoch}: GPU0 vs GPU1 mismatch on {key}"
+                assert torch.equal(out_reclaim[0][key].cpu(), out_ref[0][key].cpu()), (
+                    f"epoch={epoch}: sm_count=16 XF reclaim vs single-pass mismatch on {key}"
+                )
+
+            loc0 = _ref_p8_coupled_topk_fp32(
+                rank_in[0]["routes"],
+                rank_in[0]["topk_w"],
+                rank_in[0]["topk_ids"],
+                rank_in[0]["shared_out"],
+                num_experts=num_experts,
+                top_k=top_k,
+            )
+            loc1 = _ref_p8_coupled_topk_fp32(
+                rank_in[1]["routes"].to(devs[0]),
+                rank_in[0]["topk_w"],
+                rank_in[0]["topk_ids"],
+                rank_in[1]["shared_out"].to(devs[0]),
+                num_experts=num_experts,
+                top_k=top_k,
+            )
+            torch.cuda.synchronize(devs[0])
+            comb_p8_ref = (loc0.float() + loc1.float()).to(torch.bfloat16)
+            assert _cos_sim(out_reclaim[0]["combined_out"], comb_p8_ref) > 0.99995
+            nr_ref, nn_ref = _ref_post_mhc_and_norm(
+                out_reclaim[0]["combined_out"],
+                rank_in[0]["resid1"],
+                rank_in[0]["ffn_post"],
+                rank_in[0]["ffn_comb"],
+                rank_in[0]["ffn_pre"],
+                rank_in[0]["next_norm"],
+            )
+            assert _cos_sim(out_reclaim[0]["next_resid"], nr_ref) > 0.9999
+            assert _cos_sim(out_reclaim[0]["next_norm_out"], nn_ref) > 0.9999
+            deq_next = _dequant_mxfp8_mma_input(
+                out_reclaim[0]["next_a_vals"], out_reclaim[0]["next_a_smma"]
+            )
+            assert _cos_sim(deq_next, nn_ref) > 0.995
+
+
 # -----------------------------------------------------------------------------
 # Host-side contract, guard, and public-facade unit tests (CPU + optional CUDA)
 # -----------------------------------------------------------------------------
