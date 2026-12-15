@@ -338,8 +338,13 @@ def _persistent_layer_workspace_layout_cached(
         max_fc1_partial_slots = 640 if mr == 8 else 1152
     else:
         max_fc1_partial_slots = 960 if mr == 8 else 1728
-    oa_blocks = oa_dim // 64
-    oa_k128 = oa_dim // 128
+    # When TP=3 (inter=768) rotates unpadded attention heads across layers, oa=2048 and oa=3072
+    # layers share one forward-local pool0 workspace without inter-layer memsets. Aligning the
+    # oa-sized slots to max(oa_dim, 3072) keeps every self-clearing accumulator and atomic counter
+    # at identical byte offsets across rotated layers at 0 bytes extra pool0 VRAM.
+    layout_oa = 3072 if (inter == 768 and oa_dim < 3072) else oa_dim
+    oa_blocks = layout_oa // 64
+    oa_k128 = layout_oa // 128
 
     layout: Dict[str, Tuple[int, int]] = {}
     off = 0
@@ -354,7 +359,7 @@ def _persistent_layer_workspace_layout_cached(
     # Attention-tail buffers (only non-trivial when full_tail=True)
     # -------------------------------------------------------------------------
     if full_tail:
-        alloc("zacc", mr * oa_dim * 4)
+        alloc("zacc", mr * layout_oa * 4)
         alloc("z_fp8_ptx", mr * oa_k128 * 32 * 4)
         alloc("z_sf_u32", mr * oa_k128 * 4)
         alloc("y_wob_acc", mr * LAYER_HIDDEN * 4)
