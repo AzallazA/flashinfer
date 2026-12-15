@@ -362,6 +362,7 @@ class PCIeDCPKVGather(_IPCChannel):
             tuple(int(ptr) for ptr in staging1_ptrs),
         )
         self._next_slot = 0
+        self._last_slot: int | None = None
         self._capture_context_depth = 0
         self._capture_calls_in_ctx = 0
         scratch_shape = (self.max_rows, self.topk, self.record_bytes)
@@ -521,33 +522,45 @@ class PCIeDCPKVGather(_IPCChannel):
             raise RuntimeError("overlapping DCP KV gather capture contexts are not allowed")
         self._capture_context_depth = 1
         self._capture_calls_in_ctx = 0
+        self._last_slot = None
         try:
             yield self
         finally:
             self._capture_context_depth = 0
             self._capture_calls_in_ctx = 0
+            self._last_slot = None
 
     def _select_slot_and_entry_barrier(
         self,
         *,
         capturing: bool,
         wait_for_prior_consumer: bool | None,
+        slot: int | None = None,
     ) -> tuple[int, bool]:
         if capturing and self._capture_context_depth <= 0:
             raise RuntimeError(
                 "DCP KV gather CUDA graph capture requires an active channel.capture() context"
             )
-        slot = self._next_slot
-        self._next_slot ^= 1
+        if slot is not None:
+            resolved = int(slot)
+            if resolved not in (0, 1):
+                raise ValueError(f"slot must be 0 or 1, got {slot!r}")
+            same_as_last = self._last_slot is None or self._last_slot == resolved
+            self._next_slot = resolved ^ 1
+        else:
+            resolved = self._next_slot
+            same_as_last = self._last_slot == resolved
+            self._next_slot ^= 1
         if wait_for_prior_consumer is not None:
             entry_barrier = bool(wait_for_prior_consumer)
         elif self._capture_context_depth > 0:
-            entry_barrier = self._capture_calls_in_ctx == 0
+            entry_barrier = self._capture_calls_in_ctx == 0 or same_as_last
         else:
-            entry_barrier = False
+            entry_barrier = same_as_last if slot is not None else False
+        self._last_slot = resolved
         if self._capture_context_depth > 0:
             self._capture_calls_in_ctx += 1
-        return slot, entry_barrier
+        return resolved, entry_barrier
 
     def gather(
         self,
@@ -562,6 +575,7 @@ class PCIeDCPKVGather(_IPCChannel):
         threads: int = DEFAULT_THREADS,
         block_limit: int = DEFAULT_BLOCK_LIMIT,
         wait_for_prior_consumer: bool | None = None,
+        slot: int | None = None,
         launcher=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Push locally-owned NVFP4 records to all ranks' active ping-pong scratch slot.
@@ -706,6 +720,7 @@ class PCIeDCPKVGather(_IPCChannel):
         slot, entry_barrier = self._select_slot_and_entry_barrier(
             capturing=capturing,
             wait_for_prior_consumer=wait_for_prior_consumer,
+            slot=slot,
         )
 
         if launcher is None:
