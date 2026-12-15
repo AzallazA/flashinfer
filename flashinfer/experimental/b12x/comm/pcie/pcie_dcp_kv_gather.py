@@ -1,0 +1,760 @@
+"""Sender-Push PCIe transport for Architecture B DCP selected-KV NVFP4 gather.
+
+Each rank keeps its paged ``KV_PAGES`` strictly rank-local in ``Memory::Device``
+(never peer-mapped). For each of the 8 index-source layers (L2, L8, L14, L20,
+L24, L28, L32, L36), every rank reads only its locally-owned NVFP4 records
+(288 B = 18 x uint4) and issues coalesced 16 B posted PCIe writes
+(``st.global.v4.u32``) into all ranks' active 13.5 MiB ping-pong ``Memory::Peer``
+scratch slot (``27 MiB`` total payload for ``max_rows=96, topk=512``), followed
+by ``block_pair_barrier`` and contiguous raw-slot ``scratch_indices``.
+
+The resulting ``[rows, 512, 288]`` uint8 buffer views zero-copy as
+``[rows * 8, 64 * 288]`` for ``PreparedCompressedMLA(indexed_page_size=64,
+page_table=None)`` with zero inner MLA kernel changes.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Optional, Sequence
+
+import torch
+import torch.distributed as dist
+from torch.distributed import ProcessGroup
+
+from ._cuda_ipc import CudaRTLibrary
+from ._dcp_cute_common import signal_bytes
+from ._dcp_kv_gather_cute import _MAX_BLOCKS, _get_compiled_kv_gather
+from .pcie_dcp_topk import (
+    _IPCChannel,
+    _release_failed_allocations,
+    _tensor_from_cuda_pointer,
+)
+from .pcie_oneshot import (
+    IPC_SLAB_ALIGNMENT,
+    PCIeOneshotAllReduce,
+    _align_up,
+    _device_guard,
+    _is_current_stream_capturing,
+    _normalize_device,
+    _OwnedSharedBuffer,
+)
+
+
+SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 16)
+NVFP4_LATENT_RECORD_BYTES = 288
+DEFAULT_TOPK = 512
+DEFAULT_MAX_ROWS = 96
+DEFAULT_THREADS = 256
+DEFAULT_BLOCK_LIMIT = 64
+_SIGNAL_BYTES = signal_bytes(_MAX_BLOCKS)
+
+
+def _validate_gather_launch_config(
+    *, threads: int, block_limit: int, world_size: int
+) -> None:
+    if threads < world_size or threads < 32 or threads > 512 or threads % 32 != 0:
+        raise ValueError("threads must be a multiple of 32 in [32, 512]")
+    if block_limit <= 0 or block_limit > _MAX_BLOCKS:
+        raise ValueError(f"block_limit must be in [1, {_MAX_BLOCKS}]")
+
+
+def compute_gather_blocks(
+    *, rows: int, topk: int, threads: int, block_limit: int
+) -> int:
+    """Compute a rank-invariant CUDA grid size for ``PCIeDCPKVGather``."""
+    if rows <= 0:
+        raise ValueError("rows must be positive")
+    if topk <= 0 or topk % 32 != 0:
+        raise ValueError("topk must be a positive multiple of 32")
+    warps_per_block = threads // 32
+    total_chunks = rows * (topk // 32)
+    return max(
+        1, min(int(block_limit), (total_chunks + warps_per_block - 1) // warps_per_block)
+    )
+
+
+@dataclass(frozen=True)
+class _KVGatherLayout:
+    signal_bytes: int
+    staging0_offset: int
+    staging1_offset: int
+    payload_bytes: int
+    slot_bytes: int
+    ping_pong_payload_bytes: int
+    slab_bytes: int
+
+
+def _kv_gather_layout(
+    *,
+    signal_bytes: int = _SIGNAL_BYTES,
+    max_rows: int = DEFAULT_MAX_ROWS,
+    topk: int = DEFAULT_TOPK,
+    record_bytes: int = NVFP4_LATENT_RECORD_BYTES,
+    world_size: int = 3,
+) -> _KVGatherLayout:
+    """Compute aligned ping-pong ``Memory::Peer`` slab layout for selected KV gather."""
+    if signal_bytes <= 0:
+        raise ValueError("signal_bytes must be positive")
+    if world_size not in SUPPORTED_WORLD_SIZES:
+        raise ValueError(f"unsupported world size {world_size}")
+    if max_rows <= 0:
+        raise ValueError("max_rows must be positive")
+    if topk <= 0 or topk % 32 != 0:
+        raise ValueError("topk must be a positive multiple of 32")
+    if record_bytes <= 0 or record_bytes % 16 != 0:
+        raise ValueError("record_bytes must be a positive multiple of 16")
+
+    payload_bytes = int(max_rows) * int(topk) * int(record_bytes)
+    slot_bytes = _align_up(payload_bytes, IPC_SLAB_ALIGNMENT)
+    staging0_offset = _align_up(int(signal_bytes), IPC_SLAB_ALIGNMENT)
+    staging1_offset = staging0_offset + slot_bytes
+    return _KVGatherLayout(
+        signal_bytes=int(signal_bytes),
+        staging0_offset=staging0_offset,
+        staging1_offset=staging1_offset,
+        payload_bytes=payload_bytes,
+        slot_bytes=slot_bytes,
+        ping_pong_payload_bytes=2 * slot_bytes,
+        slab_bytes=staging1_offset + slot_bytes,
+    )
+
+
+def as_compressed_mla_kv_view(
+    gathered_kv: torch.Tensor,
+    *,
+    indexed_page_size: int = 64,
+) -> torch.Tensor:
+    """View ``[rows, topk, record_bytes]`` gathered KV as ``[rows * pages, page_bytes]``.
+
+    Produces a zero-copy uint8 tensor directly consumable by
+    ``PreparedCompressedMLA(indexed_page_size=64, page_table=None)``.
+    """
+    if gathered_kv.ndim != 3 or gathered_kv.dtype != torch.uint8:
+        raise ValueError("gathered_kv must be uint8 [rows, topk, record_bytes]")
+    if not gathered_kv.is_contiguous():
+        raise ValueError("gathered_kv must be contiguous")
+    rows, topk, record_bytes = (int(v) for v in gathered_kv.shape)
+    page_size = int(indexed_page_size)
+    if page_size <= 0 or topk % page_size != 0:
+        raise ValueError(
+            f"topk ({topk}) must be a positive multiple of indexed_page_size ({page_size})"
+        )
+    return gathered_kv.view(rows * (topk // page_size), page_size * record_bytes)
+
+
+def kv_gather_reference(
+    global_indices: torch.Tensor,
+    rank_latent_caches: Sequence[torch.Tensor],
+    rank_page_tables: Sequence[torch.Tensor],
+    *,
+    group_records: int,
+    local_page_records: int,
+    record_bytes: int = NVFP4_LATENT_RECORD_BYTES,
+    request_ids: torch.Tensor | None = None,
+    initial_buffer: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch Sender-Push reference for multi-rank selected-KV NVFP4 gather.
+
+    Simulates every rank ``r in [0, world_size)`` reading strictly from its own
+    rank-local ``rank_latent_caches[r]`` and pushing its owned records into the
+    shared destination buffer ``[rows, topk, record_bytes]``.
+
+    Returns ``(gathered_kv, scratch_indices)`` where:
+    - ``gathered_kv`` is ``uint8 [rows, topk, record_bytes]``
+    - ``scratch_indices`` is ``int32 [rows, topk]`` with raw physical slot
+      ``row * topk + k`` for valid ``global_indices[row, k] >= 0`` and ``-1``
+      for invalid/padding slots.
+    """
+    world_size = len(rank_latent_caches)
+    if world_size not in SUPPORTED_WORLD_SIZES:
+        raise ValueError(f"unsupported world size {world_size}")
+    if len(rank_page_tables) != world_size:
+        raise ValueError("rank_page_tables length must match rank_latent_caches")
+    if global_indices.ndim != 2 or global_indices.dtype != torch.int32:
+        raise ValueError("global_indices must be int32 [rows, topk]")
+    if group_records <= 0 or local_page_records <= 0:
+        raise ValueError("group_records and local_page_records must be positive")
+    if record_bytes <= 0 or record_bytes % 16 != 0:
+        raise ValueError("record_bytes must be a positive multiple of 16")
+
+    rows, topk = (int(v) for v in global_indices.shape)
+    device = global_indices.device
+    if request_ids is not None:
+        if (
+            request_ids.ndim != 1
+            or int(request_ids.shape[0]) != rows
+            or request_ids.dtype != torch.int32
+        ):
+            raise ValueError(f"request_ids must be int32 ({rows},)")
+
+    if initial_buffer is not None:
+        if (
+            tuple(initial_buffer.shape) != (rows, topk, record_bytes)
+            or initial_buffer.dtype != torch.uint8
+        ):
+            raise ValueError(
+                f"initial_buffer must be uint8 ({rows}, {topk}, {record_bytes})"
+            )
+        gathered = initial_buffer.clone()
+    else:
+        gathered = torch.zeros(
+            (rows, topk, record_bytes), dtype=torch.uint8, device=device
+        )
+
+    flat_slots = torch.arange(rows * topk, dtype=torch.int32, device=device).view(
+        rows, topk
+    )
+    scratch_indices = torch.where(
+        global_indices >= 0,
+        flat_slots,
+        torch.full_like(flat_slots, -1),
+    )
+
+    g_i64 = global_indices.to(torch.int64)
+    valid = g_i64 >= 0
+    safe_g = torch.where(valid, g_i64, torch.zeros_like(g_i64))
+    global_group = torch.div(safe_g, int(group_records), rounding_mode="trunc")
+    owners = global_group % world_size
+    cycle = torch.div(global_group, world_size, rounding_mode="trunc")
+    rem = safe_g - global_group * int(group_records)
+    local_rec_all = cycle * int(group_records) + rem
+
+    row_ids = torch.arange(rows, dtype=torch.int64, device=device).unsqueeze(1).expand(rows, topk)
+    k_ids = torch.arange(topk, dtype=torch.int64, device=device).unsqueeze(0).expand(rows, topk)
+
+    for rank in range(world_size):
+        cache = rank_latent_caches[rank]
+        if cache.dtype != torch.uint8:
+            raise ValueError(f"rank {rank} latent cache must be uint8")
+        if cache.ndim == 2:
+            if int(cache.shape[1]) < int(local_page_records) * int(record_bytes):
+                raise ValueError(
+                    f"rank {rank} latent cache page stride too small for "
+                    f"{local_page_records} x {record_bytes} B"
+                )
+            cache_pages = cache[:, : int(local_page_records) * int(record_bytes)].view(
+                int(cache.shape[0]), int(local_page_records), int(record_bytes)
+            )
+        elif cache.ndim == 3:
+            if (
+                int(cache.shape[1]) != int(local_page_records)
+                or int(cache.shape[2]) != int(record_bytes)
+            ):
+                raise ValueError(
+                    f"rank {rank} 3D latent cache must have shape "
+                    f"[num_pages, {local_page_records}, {record_bytes}]"
+                )
+            cache_pages = cache
+        else:
+            raise ValueError(f"rank {rank} latent cache must be 2D or 3D")
+
+        pt = rank_page_tables[rank]
+        if pt.ndim != 2 or pt.dtype != torch.int32:
+            raise ValueError(f"rank {rank} page_table must be int32 2D")
+        num_pages = int(cache_pages.shape[0])
+        page_width = int(pt.shape[1])
+        pt_rows = int(pt.shape[0])
+
+        owned = valid & (owners == rank)
+        if not bool(owned.any()):
+            continue
+
+        r_sel = row_ids[owned]
+        k_sel = k_ids[owned]
+        lrec_sel = local_rec_all[owned]
+        if request_ids is not None:
+            pt_r = request_ids.to(torch.int64)[r_sel]
+        elif pt_rows == 1:
+            pt_r = torch.zeros_like(r_sel)
+        else:
+            pt_r = r_sel
+
+        lpage = torch.div(lrec_sel, int(local_page_records), rounding_mode="trunc")
+        off_in_page = lrec_sel - lpage * int(local_page_records)
+        in_bounds = (pt_r >= 0) & (pt_r < pt_rows) & (lpage >= 0) & (lpage < page_width)
+        if not bool(in_bounds.any()):
+            continue
+
+        r_sel = r_sel[in_bounds]
+        k_sel = k_sel[in_bounds]
+        pt_r = pt_r[in_bounds]
+        lpage = lpage[in_bounds]
+        off_in_page = off_in_page[in_bounds]
+
+        phys = pt[pt_r, lpage].to(torch.int64)
+        phys_ok = (phys >= 0) & (phys < num_pages)
+        if not bool(phys_ok.any()):
+            continue
+
+        gathered[r_sel[phys_ok], k_sel[phys_ok]] = cache_pages[
+            phys[phys_ok], off_in_page[phys_ok]
+        ]
+
+    return gathered, scratch_indices
+
+
+class PCIeDCPKVGather(_IPCChannel):
+    """Sender-Push PCIe gather into ``27 MiB`` ping-pong ``Memory::Peer`` scratch.
+
+    Each rank reads only locally-owned NVFP4 records from its rank-local
+    ``latent_cache`` (``Memory::Device``) and pushes coalesced 16 B posted PCIe
+    writes into all peers' active ping-pong scratch slot.
+
+    Ping-pong slots strictly alternate ``0 -> 1 -> 0 -> 1`` across consecutive
+    calls (matching the 8 index-source layers ``L2, L8, L14, L20, L24, L28, L32,
+    L36`` so consumer MLA layers reading slot ``s`` never race with the next
+    layer pushing into slot ``s ^ 1``). Inside ``capture()``, the first call in
+    the capture context issues an entry ``block_pair_barrier`` so even 1-call or
+    odd-call CUDA graphs are safe under back-to-back replay.
+    """
+
+    def __init__(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        device: torch.device | int | str,
+        signal_ptrs: Sequence[int],
+        staging0_ptrs: Sequence[int],
+        staging1_ptrs: Sequence[int],
+        max_rows: int = DEFAULT_MAX_ROWS,
+        topk: int = DEFAULT_TOPK,
+        record_bytes: int = NVFP4_LATENT_RECORD_BYTES,
+        exchange_group: Optional[ProcessGroup] = None,
+        ipc: Optional[CudaRTLibrary] = None,
+        owned_buffers: Optional[Sequence[_OwnedSharedBuffer]] = None,
+        stream_affine: bool = True,
+    ) -> None:
+        if world_size not in SUPPORTED_WORLD_SIZES:
+            raise ValueError(f"unsupported world size {world_size}")
+        if not 0 <= rank < world_size:
+            raise ValueError(f"invalid rank {rank} for world size {world_size}")
+        layout = _kv_gather_layout(
+            signal_bytes=_SIGNAL_BYTES,
+            max_rows=max_rows,
+            topk=topk,
+            record_bytes=record_bytes,
+            world_size=world_size,
+        )
+        if not (
+            len(signal_ptrs) == len(staging0_ptrs) == len(staging1_ptrs) == world_size
+        ):
+            raise ValueError("signal and staging pointers must match world size")
+
+        self._init_channel(
+            device=device,
+            exchange_group=exchange_group,
+            ipc=ipc,
+            owned_buffers=owned_buffers,
+            stream_affine=stream_affine,
+        )
+        self.rank = int(rank)
+        self.world_size = int(world_size)
+        self.max_rows = int(max_rows)
+        self.topk = int(topk)
+        self.record_bytes = int(record_bytes)
+        self._layout = layout
+        self._signal_ptrs = tuple(int(ptr) for ptr in signal_ptrs)
+        self._staging_ptrs = (
+            tuple(int(ptr) for ptr in staging0_ptrs),
+            tuple(int(ptr) for ptr in staging1_ptrs),
+        )
+        self._next_slot = 0
+        self._capture_context_depth = 0
+        self._capture_calls_in_ctx = 0
+        scratch_shape = (self.max_rows, self.topk, self.record_bytes)
+        if self.device.type == "cuda":
+            self._scratch_views = tuple(
+                _tensor_from_cuda_pointer(
+                    slot_ptrs[self.rank],
+                    scratch_shape,
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                for slot_ptrs in self._staging_ptrs
+            )
+        else:
+            # CPU construction enables layout, validation, and ping-pong unit tests.
+            self._scratch_views = ()
+
+    @property
+    def next_slot(self) -> int:
+        """Return the ping-pong buffer slot (0 or 1) to be used by the next call."""
+        return self._next_slot
+
+    @property
+    def slot_bytes(self) -> int:
+        """Byte size of a single ping-pong scratch buffer (13.5 MiB for M=96, K=512)."""
+        return self._layout.slot_bytes
+
+    @property
+    def ping_pong_payload_bytes(self) -> int:
+        """Total byte size of both ping-pong buffers (27 MiB for M=96, K=512)."""
+        return self._layout.ping_pong_payload_bytes
+
+    @property
+    def slab_bytes(self) -> int:
+        """Total ``Memory::Peer`` slab bytes including signal header and both slots."""
+        return self._layout.slab_bytes
+
+    def _free_ipc_exports(self) -> None:
+        self._scratch_views = ()
+        super()._free_ipc_exports()
+
+    @classmethod
+    def from_exchange_group(
+        cls,
+        *,
+        exchange_group: ProcessGroup,
+        device: torch.device | int | str,
+        max_rows: int = DEFAULT_MAX_ROWS,
+        topk: int = DEFAULT_TOPK,
+        record_bytes: int = NVFP4_LATENT_RECORD_BYTES,
+        stream_affine: bool = True,
+        ipc=None,
+    ) -> "PCIeDCPKVGather":
+        """Allocate ``Memory::Peer`` ping-pong scratch via ``ipc`` recording allocator."""
+        rank = dist.get_rank(group=exchange_group)
+        world_size = dist.get_world_size(group=exchange_group)
+        device_obj = _normalize_device(device)
+        if device_obj.type != "cuda":
+            raise ValueError("DCP KV gather requires a CUDA device")
+        ipc = CudaRTLibrary() if ipc is None else ipc
+        ipc.cudaSetDevice(device_obj.index or 0)
+        layout = _kv_gather_layout(
+            signal_bytes=_SIGNAL_BYTES,
+            max_rows=max_rows,
+            topk=topk,
+            record_bytes=record_bytes,
+            world_size=world_size,
+        )
+        owned: list[_OwnedSharedBuffer] = []
+        try:
+            slab = PCIeOneshotAllReduce._allocate_shared_buffer(
+                exchange_group,
+                layout.slab_bytes,
+                zero_fill=True,
+                ipc=ipc,
+            )
+            owned.append(slab)
+            return cls(
+                rank=rank,
+                world_size=world_size,
+                device=device_obj,
+                signal_ptrs=slab.peer_ptrs,
+                staging0_ptrs=tuple(
+                    ptr + layout.staging0_offset for ptr in slab.peer_ptrs
+                ),
+                staging1_ptrs=tuple(
+                    ptr + layout.staging1_offset for ptr in slab.peer_ptrs
+                ),
+                max_rows=max_rows,
+                topk=topk,
+                record_bytes=record_bytes,
+                exchange_group=exchange_group,
+                ipc=ipc,
+                owned_buffers=owned,
+                stream_affine=stream_affine,
+            )
+        except Exception:
+            _release_failed_allocations(owned, ipc)
+            raise
+
+    @classmethod
+    def from_process_group(
+        cls,
+        *,
+        process_group: ProcessGroup,
+        device: torch.device | int | str,
+        max_rows: int = DEFAULT_MAX_ROWS,
+        topk: int = DEFAULT_TOPK,
+        record_bytes: int = NVFP4_LATENT_RECORD_BYTES,
+        stream_affine: bool = True,
+        ipc=None,
+    ) -> "PCIeDCPKVGather":
+        return cls.from_exchange_group(
+            exchange_group=process_group,
+            device=device,
+            max_rows=max_rows,
+            topk=topk,
+            record_bytes=record_bytes,
+            stream_affine=stream_affine,
+            ipc=ipc,
+        )
+
+    def scratch_view(self, rows: int, *, slot: int | None = None) -> torch.Tensor:
+        """Return this rank's ``uint8 [rows, topk, record_bytes]`` view for ``slot``."""
+        if not 0 < rows <= self.max_rows:
+            raise ValueError(f"rows must be in (0, {self.max_rows}]")
+        if self._closed or not self._scratch_views:
+            raise RuntimeError("scratch_view requires an open CUDA channel")
+        resolved = self._next_slot if slot is None else int(slot)
+        if resolved not in (0, 1):
+            raise ValueError(f"slot must be 0 or 1, got {resolved}")
+        return self._scratch_views[resolved][:rows]
+
+    def mla_kv_view(
+        self,
+        rows: int,
+        *,
+        slot: int | None = None,
+        indexed_page_size: int = 64,
+    ) -> torch.Tensor:
+        """Return zero-copy ``[rows * pages, page_bytes]`` view for ``PreparedCompressedMLA``."""
+        return as_compressed_mla_kv_view(
+            self.scratch_view(rows, slot=slot),
+            indexed_page_size=indexed_page_size,
+        )
+
+    @contextmanager
+    def capture(self):
+        """Serialize CUDA graph capture with ping-pong slot alternation.
+
+        The first ``gather()`` inside a capture context issues an entry
+        ``block_pair_barrier`` so single-call or odd-call graphs remain safe
+        across back-to-back replays; subsequent calls within the same capture
+        alternate slots ``0 <-> 1`` with zero extra entry barriers.
+        """
+        if self._capture_context_depth:
+            raise RuntimeError("overlapping DCP KV gather capture contexts are not allowed")
+        self._capture_context_depth = 1
+        self._capture_calls_in_ctx = 0
+        try:
+            yield self
+        finally:
+            self._capture_context_depth = 0
+            self._capture_calls_in_ctx = 0
+
+    def _select_slot_and_entry_barrier(
+        self,
+        *,
+        capturing: bool,
+        wait_for_prior_consumer: bool | None,
+    ) -> tuple[int, bool]:
+        if capturing and self._capture_context_depth <= 0:
+            raise RuntimeError(
+                "DCP KV gather CUDA graph capture requires an active channel.capture() context"
+            )
+        slot = self._next_slot
+        self._next_slot ^= 1
+        if wait_for_prior_consumer is not None:
+            entry_barrier = bool(wait_for_prior_consumer)
+        elif self._capture_context_depth > 0:
+            entry_barrier = self._capture_calls_in_ctx == 0
+        else:
+            entry_barrier = False
+        if self._capture_context_depth > 0:
+            self._capture_calls_in_ctx += 1
+        return slot, entry_barrier
+
+    def gather(
+        self,
+        global_indices: torch.Tensor,
+        latent_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        *,
+        group_records: int,
+        local_page_records: int,
+        scratch_indices: torch.Tensor | None = None,
+        request_ids: torch.Tensor | None = None,
+        threads: int = DEFAULT_THREADS,
+        block_limit: int = DEFAULT_BLOCK_LIMIT,
+        wait_for_prior_consumer: bool | None = None,
+        launcher=None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Push locally-owned NVFP4 records to all ranks' active ping-pong scratch slot.
+
+        Args:
+            global_indices: ``int32 [rows, topk]`` global selected record IDs (``< 0`` for padding).
+            latent_cache: Rank-local ``uint8 [num_pages, page_stride_bytes]`` (or
+                ``[num_pages, local_page_records, record_bytes]``) NVFP4 KV pool.
+            page_table: ``int32 [pt_rows, page_width]`` local page table.
+            group_records: Records per rank interleaving chunk (16 for L20 ratio=1,
+                8 for L2/L8/L14 ratio=2).
+            local_page_records: Records per local page (128 for L20 ratio=1,
+                64 for L2/L8/L14 ratio=2).
+            scratch_indices: Optional preallocated ``int32 [rows, topk]`` output for
+                raw-slot addresses (``row * topk + k`` or ``-1``).
+            request_ids: Optional ``int32 [rows]`` request row index into ``page_table``.
+            threads: Threads per CTA (multiple of 32 in ``[32, 512]``).
+            block_limit: Maximum CTAs launched (in ``[1, 128]``).
+            wait_for_prior_consumer: Override entry ``block_pair_barrier`` behavior.
+            launcher: Optional compiled/mock launcher override.
+
+        Returns:
+            ``(gathered_kv, scratch_indices)`` where ``gathered_kv`` is this rank's
+            active ping-pong view ``uint8 [rows, topk, record_bytes]``.
+        """
+        if self._closed:
+            raise RuntimeError("PCIeDCPKVGather is closed")
+        if (
+            global_indices.device != self.device
+            or latent_cache.device != self.device
+            or page_table.device != self.device
+        ):
+            raise ValueError("inputs must be on the runtime device")
+        if global_indices.ndim != 2 or global_indices.dtype != torch.int32:
+            raise ValueError("global_indices must be int32 [rows, topk]")
+        if not global_indices.is_contiguous():
+            raise ValueError("global_indices must be contiguous")
+        rows, topk = (int(v) for v in global_indices.shape)
+        if rows <= 0 or rows > self.max_rows:
+            raise ValueError(f"rows must be in (0, {self.max_rows}]")
+        if topk != self.topk:
+            raise ValueError(f"topk {topk} does not match configured topk {self.topk}")
+
+        if group_records <= 0 or local_page_records <= 0:
+            raise ValueError("group_records and local_page_records must be positive")
+
+        if latent_cache.dtype != torch.uint8:
+            raise ValueError("latent_cache must be uint8")
+        if latent_cache.ndim == 2:
+            if latent_cache.stride(1) != 1:
+                raise ValueError("2D latent_cache must have unit inner stride")
+            num_pages = int(latent_cache.shape[0])
+            page_stride_bytes = int(latent_cache.stride(0))
+            min_page_bytes = int(local_page_records) * self.record_bytes
+            if int(latent_cache.shape[1]) < min_page_bytes:
+                raise ValueError(
+                    f"latent_cache page width ({latent_cache.shape[1]}) < "
+                    f"local_page_records * record_bytes ({min_page_bytes})"
+                )
+        elif latent_cache.ndim == 3:
+            if (
+                int(latent_cache.shape[1]) != int(local_page_records)
+                or int(latent_cache.shape[2]) != self.record_bytes
+                or not latent_cache.is_contiguous()
+            ):
+                raise ValueError(
+                    f"3D latent_cache must be contiguous [num_pages, "
+                    f"{local_page_records}, {self.record_bytes}]"
+                )
+            num_pages = int(latent_cache.shape[0])
+            page_stride_bytes = int(local_page_records) * self.record_bytes
+        else:
+            raise ValueError("latent_cache must be 2D or 3D uint8")
+
+        if page_stride_bytes % 16 != 0:
+            raise ValueError("latent_cache page_stride_bytes must be 16-byte aligned")
+        if (
+            self.device.type == "cuda"
+            and not hasattr(latent_cache, "fake_mode")
+            and latent_cache.data_ptr() % 16 != 0
+        ):
+            raise ValueError("latent_cache base pointer must be 16-byte aligned")
+
+        if (
+            page_table.ndim != 2
+            or page_table.dtype != torch.int32
+            or page_table.stride(1) != 1
+            or page_table.stride(0) < 0
+        ):
+            raise ValueError("page_table must be int32 2D with unit inner stride")
+        page_width = int(page_table.shape[1])
+        if request_ids is not None:
+            if (
+                request_ids.device != self.device
+                or request_ids.dtype != torch.int32
+                or request_ids.shape != (rows,)
+                or not request_ids.is_contiguous()
+            ):
+                raise ValueError(
+                    f"request_ids must be contiguous int32 ({rows},) on {self.device}"
+                )
+            page_row_stride = int(page_table.stride(0))
+        else:
+            if page_table.shape[0] not in (1, rows):
+                raise ValueError(
+                    "page_table must have 1 shared row or one row per query when request_ids is None"
+                )
+            page_row_stride = 0 if page_table.shape[0] == 1 else int(page_table.stride(0))
+
+        if scratch_indices is None:
+            scratch_indices = torch.empty(
+                (rows, topk), dtype=torch.int32, device=self.device
+            )
+        else:
+            if (
+                scratch_indices.device != self.device
+                or scratch_indices.dtype != torch.int32
+                or scratch_indices.shape != (rows, topk)
+                or not scratch_indices.is_contiguous()
+            ):
+                raise ValueError(
+                    f"scratch_indices must be contiguous int32 ({rows}, {topk}) on {self.device}"
+                )
+
+        _validate_gather_launch_config(
+            threads=int(threads),
+            block_limit=int(block_limit),
+            world_size=self.world_size,
+        )
+        self._bind_stream()
+        blocks = compute_gather_blocks(
+            rows=rows,
+            topk=topk,
+            threads=int(threads),
+            block_limit=int(block_limit),
+        )
+        capturing = (
+            _is_current_stream_capturing(self.device)
+            if self.device.type == "cuda"
+            else False
+        )
+        slot, entry_barrier = self._select_slot_and_entry_barrier(
+            capturing=capturing,
+            wait_for_prior_consumer=wait_for_prior_consumer,
+        )
+
+        if launcher is None:
+            if self.device.type != "cuda":
+                raise RuntimeError("DCP KV gather launch requires a CUDA device")
+            launcher = _get_compiled_kv_gather(
+                world_size=self.world_size,
+                rank=self.rank,
+                topk=self.topk,
+                record_bytes=self.record_bytes,
+                threads=int(threads),
+                has_request_ids=request_ids is not None,
+                write_scratch_indices=True,
+            )
+
+        with _device_guard(self.device):
+            launcher(
+                global_indices.data_ptr(),
+                latent_cache.data_ptr(),
+                page_table.data_ptr(),
+                None if request_ids is None else request_ids.data_ptr(),
+                scratch_indices.data_ptr(),
+                self._staging_ptrs[slot],
+                self._signal_ptrs,
+                rows=rows,
+                group_records=int(group_records),
+                local_page_records=int(local_page_records),
+                page_width=page_width,
+                page_row_stride=page_row_stride,
+                page_stride_bytes=page_stride_bytes,
+                num_pages=num_pages,
+                blocks=blocks,
+                wait_for_prior_consumer=entry_barrier,
+            )
+
+        if not self._scratch_views:
+            raise RuntimeError("DCP KV gather scratch views require a CUDA device")
+        return self._scratch_views[slot][:rows], scratch_indices
+
+
+__all__ = [
+    "DEFAULT_BLOCK_LIMIT",
+    "DEFAULT_MAX_ROWS",
+    "DEFAULT_THREADS",
+    "DEFAULT_TOPK",
+    "NVFP4_LATENT_RECORD_BYTES",
+    "PCIeDCPKVGather",
+    "SUPPORTED_WORLD_SIZES",
+    "as_compressed_mla_kv_view",
+    "compute_gather_blocks",
+    "kv_gather_reference",
+]
