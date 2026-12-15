@@ -670,12 +670,24 @@ def _ordinary_arguments(
     return (*args, current_cuda_stream(), (*operands, Int32(score_width)))
 
 
-def _hierarchical_arguments(values, views, width, ctas):
+def _hierarchical_arguments(
+    values, views, width, ctas, *, has_force_newest_rows: bool = False
+):
     from .mxfp4 import _ptr
 
     rows = values["q_mxfp4"].shape[0]
     page_table = values["page_table"]
     stride = 0 if page_table.shape[0] == 1 else page_table.stride(0)
+    block_indices_t = (
+        values["output_block_indices"]
+        if values.get("output_block_indices") is not None
+        else views["block_indices"]
+    )
+    block_values_t = (
+        values["output_block_scores"]
+        if values.get("output_block_scores") is not None
+        else views["block_values"]
+    )
     tensors = (
         values["q_mxfp4"],
         values["q_scales"],
@@ -686,8 +698,8 @@ def _hierarchical_arguments(values, views, width, ctas):
         values["active_width"],
         values["output_indices"],
         values["output_scores"],
-        views["block_indices"],
-        views["block_values"],
+        block_indices_t,
+        block_values_t,
         views["partial_indices"],
         views["partial_values"],
         views["partial_counts"],
@@ -710,19 +722,35 @@ def _hierarchical_arguments(values, views, width, ctas):
         Int32,
         Int32,
     )
-    local = tuple(_ptr(t, d) for t, d in zip(tensors, dtypes, strict=True))
-    local = (
-        *local,
-        Int32(rows),
-        Int32(width),
-        Int32(page_table.shape[1]),
-        Int64(stride),
-        Int64(values["index_k_cache"].stride(0)),
-        Int64(values["index_k_cache"].shape[0]),
-    )
-    merge = None
-    if ctas > 1:
-        merge = (*local[5:14], Int32(rows))
+    local_ptrs = tuple(_ptr(t, d) for t, d in zip(tensors, dtypes, strict=True))
+    if has_force_newest_rows:
+        newest_ptr = _ptr(values["force_newest_rows"], Int32)
+        local = (
+            *local_ptrs,
+            newest_ptr,
+            Int32(rows),
+            Int32(width),
+            Int32(page_table.shape[1]),
+            Int64(stride),
+            Int64(values["index_k_cache"].stride(0)),
+            Int64(values["index_k_cache"].shape[0]),
+        )
+        merge = None
+        if ctas > 1:
+            merge = (*local_ptrs[5:14], newest_ptr, Int32(rows))
+    else:
+        local = (
+            *local_ptrs,
+            Int32(rows),
+            Int32(width),
+            Int32(page_table.shape[1]),
+            Int64(stride),
+            Int64(values["index_k_cache"].stride(0)),
+            Int64(values["index_k_cache"].shape[0]),
+        )
+        merge = None
+        if ctas > 1:
+            merge = (*local_ptrs[5:14], Int32(rows))
     return local, merge
 
 
@@ -828,7 +856,15 @@ def _multiquery_dense_arguments(values, views, width, ctas):
     return local, merge
 
 
-def _multiquery_hierarchical_arguments(values, views, width, ctas):
+def _multiquery_hierarchical_arguments(
+    values,
+    views,
+    width,
+    ctas,
+    *,
+    emit_block_outputs: bool = False,
+    has_force_newest_rows: bool = False,
+):
     from .mxfp4 import _ptr
 
     rows = values["q_mxfp4"].shape[0]
@@ -871,27 +907,70 @@ def _multiquery_hierarchical_arguments(values, views, width, ctas):
         Uint16,
         Int32,
     )
-    local = tuple(_ptr(t, d) for t, d in zip(tensors, dtypes, strict=True))
-    local = (
-        *local,
-        Int32(rows),
-        Int32(width),
-        Int32(page_table.shape[1]),
-        Int64(stride),
-        Int64(values["index_k_cache"].stride(0)),
-        Int64(values["index_k_cache"].shape[0]),
-        block_row_stride,
-        request_mode,
-        num_requests,
+    local_ptrs = tuple(_ptr(t, d) for t, d in zip(tensors, dtypes, strict=True))
+    newest_ptr = (
+        _ptr(values["force_newest_rows"], Int32)
+        if has_force_newest_rows
+        else _ptr(values["cache_lengths"], Int32)
     )
-    merge_expand = (
-        *local[6:14],
-        _ptr(values["candidate_output"], Int32),
-        _ptr(values["candidate_output_lengths"], Int32),
-        Int32(rows),
-        Int32(width),
-        block_row_stride,
-    )
+    if has_force_newest_rows:
+        local = (
+            *local_ptrs,
+            newest_ptr,
+            Int32(rows),
+            Int32(width),
+            Int32(page_table.shape[1]),
+            Int64(stride),
+            Int64(values["index_k_cache"].stride(0)),
+            Int64(values["index_k_cache"].shape[0]),
+            block_row_stride,
+            request_mode,
+            num_requests,
+        )
+    else:
+        local = (
+            *local_ptrs,
+            Int32(rows),
+            Int32(width),
+            Int32(page_table.shape[1]),
+            Int64(stride),
+            Int64(values["index_k_cache"].stride(0)),
+            Int64(values["index_k_cache"].shape[0]),
+            block_row_stride,
+            request_mode,
+            num_requests,
+        )
+    if emit_block_outputs or has_force_newest_rows:
+        blk_idx_ptr = (
+            _ptr(values["output_block_indices"], Int32)
+            if emit_block_outputs
+            else _ptr(values["candidate_output"], Int32)
+        )
+        blk_val_ptr = (
+            _ptr(values["output_block_scores"], Float32)
+            if emit_block_outputs
+            else _ptr(values["output_scores"], Float32)
+        )
+        merge_expand = (
+            *local_ptrs[6:14],
+            _ptr(values["candidate_output"], Int32),
+            _ptr(values["candidate_output_lengths"], Int32),
+            blk_idx_ptr,
+            blk_val_ptr,
+            newest_ptr,
+            Int32(rows),
+            Int32(width),
+            block_row_stride,
+        )
+    else:
+        merge_expand = (
+            *local_ptrs[6:14],
+            _ptr(values["candidate_output"], Int32),
+            _ptr(values["candidate_output_lengths"], Int32),
+            Int32(rows),
+            Int32(width),
+            block_row_stride,
+        )
     return local, merge_expand
 
 
@@ -1082,6 +1161,9 @@ def _compile_multiquery_hierarchical(
     ballot_emit = dsa_hier_merge_ballot_emit_enabled()
     prefilter = dsa_hier_prefilter_enabled()
     long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
+    force_newest = bool(getattr(query, "force_newest", True))
+    has_force_newest_rows = bool(getattr(query, "dynamic_force_newest", False))
+    emit_block_outputs = bool(getattr(query, "emit_block_outputs", False))
     obj = MultiQueryHierarchicalMXFP4(
         query.num_q_heads,
         query.page_size,
@@ -1099,6 +1181,9 @@ def _compile_multiquery_hierarchical(
         specialize_pool_vec_aligned=specialize_pool_vec_aligned,
         hoist_qs_scales=hoist_qs_scales,
         hier_port_w309=hier_port_w309,
+        force_newest=force_newest,
+        has_force_newest_rows=has_force_newest_rows,
+        emit_block_outputs=emit_block_outputs,
     )
     dtypes = (
         Uint8,
@@ -1132,6 +1217,8 @@ def _compile_multiquery_hierarchical(
         bool(obj.hoist_qs_scales),
         *(("hier_port_w309",) if obj.hier_port_w309 else ()),
         *(("cut_f32",) if obj.cut_f32 else ()),
+        *(("force_newest", False) if not obj.force_newest else ()),
+        *(("dynamic_force_newest",) if obj.has_force_newest_rows else ()),
     )
     merge_spec_key = (
         *base_key,
@@ -1139,45 +1226,92 @@ def _compile_multiquery_hierarchical(
         bool(ballot_emit),
         bool(prefilter),
         ("w26_p1", int(obj.p1_splits_active)),
+        *(("emit_block_outputs",) if obj.emit_block_outputs else ()),
+        *(("force_newest", False) if not obj.force_newest else ()),
+        *(("dynamic_force_newest",) if obj.has_force_newest_rows else ()),
     )
-    local = b12x_compile(
-        obj.local,
-        *pointers,
-        Int32(query.max_q_rows),
-        Int32(1),
-        Int32(1),
-        Int64(1),
-        Int64(query.page_size * 68),
-        Int64(1),
-        Int64(1),
-        Int32(0),
-        Int32(1),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 20, local_spec_key
-        ),
-    )
-    merge_expand = b12x_compile(
-        obj.merge_expand,
-        *pointers[6:14],
-        make_ptr(Int32, 256, cute.AddressSpace.gmem, assumed_align=1),
-        make_ptr(Int32, 256, cute.AddressSpace.gmem, assumed_align=1),
-        Int32(query.max_q_rows),
-        Int32(1),
-        Int64(1),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_merge_expand", 11, merge_spec_key
-        ),
-    )
+    if obj.has_force_newest_rows:
+        local = b12x_compile(
+            obj.local_with_newest_mask,
+            *pointers,
+            make_ptr(Int32, 256, cute.AddressSpace.gmem, assumed_align=1),
+            Int32(query.max_q_rows),
+            Int32(1),
+            Int32(1),
+            Int64(1),
+            Int64(query.page_size * 68),
+            Int64(1),
+            Int64(1),
+            Int32(0),
+            Int32(1),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "attention.indexer.mxfp4_mq_hier_local", 20, local_spec_key
+            ),
+        )
+    else:
+        local = b12x_compile(
+            obj.local,
+            *pointers,
+            Int32(query.max_q_rows),
+            Int32(1),
+            Int32(1),
+            Int64(1),
+            Int64(query.page_size * 68),
+            Int64(1),
+            Int64(1),
+            Int32(0),
+            Int32(1),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "attention.indexer.mxfp4_mq_hier_local", 20, local_spec_key
+            ),
+        )
+    if obj.emit_block_outputs or obj.has_force_newest_rows:
+        merge_expand = b12x_compile(
+            obj.merge_expand_with_blocks,
+            *pointers[6:14],
+            make_ptr(Int32, 256, cute.AddressSpace.gmem, assumed_align=1),
+            make_ptr(Int32, 256, cute.AddressSpace.gmem, assumed_align=1),
+            make_ptr(Int32, 256, cute.AddressSpace.gmem, assumed_align=1),
+            make_ptr(Float32, 256, cute.AddressSpace.gmem, assumed_align=1),
+            make_ptr(Int32, 256, cute.AddressSpace.gmem, assumed_align=1),
+            Int32(query.max_q_rows),
+            Int32(1),
+            Int64(1),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "attention.indexer.mxfp4_mq_hier_merge_expand", 11, merge_spec_key
+            ),
+        )
+    else:
+        merge_expand = b12x_compile(
+            obj.merge_expand,
+            *pointers[6:14],
+            make_ptr(Int32, 256, cute.AddressSpace.gmem, assumed_align=1),
+            make_ptr(Int32, 256, cute.AddressSpace.gmem, assumed_align=1),
+            Int32(query.max_q_rows),
+            Int32(1),
+            Int64(1),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "attention.indexer.mxfp4_mq_hier_merge_expand", 11, merge_spec_key
+            ),
+        )
     return local, merge_expand
 
 
 def _compile_hierarchical(query, config, facts):
     from .hierarchical_fused import HierarchicalFusedMXFP4
 
+    force_newest = bool(getattr(query, "force_newest", True))
+    has_force_newest_rows = bool(getattr(query, "dynamic_force_newest", False))
     obj = HierarchicalFusedMXFP4(
-        query.num_q_heads, query.page_size, config.mxfp4.ctas_per_row
+        query.num_q_heads,
+        query.page_size,
+        config.mxfp4.ctas_per_row,
+        force_newest=force_newest,
+        has_force_newest_rows=has_force_newest_rows,
     )
     dtypes = (
         Uint8,
@@ -1199,37 +1333,76 @@ def _compile_hierarchical(query, config, facts):
     pointers = tuple(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
-    args = (
-        *pointers,
-        Int32(query.max_q_rows),
-        Int32(1),
-        Int32(1),
-        Int64(1),
-        Int64(query.page_size * 68),
-        Int64(1),
-        current_cuda_stream(),
-    )
     # HierarchicalFusedMXFP4 is pointer-only with runtime rows/widths/strides;
-    # only (num_q_heads, page_size, ctas_per_row) affect compiled code.
-    hier_spec_key = (query.num_q_heads, query.page_size, config.mxfp4.ctas_per_row)
-    local = b12x_compile(
-        obj.local,
-        *args,
-        compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_hierarchical_local", 6, hier_spec_key
-        ),
+    # only (num_q_heads, page_size, ctas_per_row) + newest gating affect compiled code.
+    hier_spec_key = (
+        query.num_q_heads,
+        query.page_size,
+        config.mxfp4.ctas_per_row,
+        *(("force_newest", False) if not obj.force_newest else ()),
+        *(("dynamic_force_newest",) if obj.has_force_newest_rows else ()),
     )
-    merge = None
-    if config.mxfp4.ctas_per_row > 1:
-        merge = b12x_compile(
-            obj.merge,
-            *pointers[5:14],
+    if obj.has_force_newest_rows:
+        newest_ptr = make_ptr(Int32, 256, cute.AddressSpace.gmem, assumed_align=1)
+        args = (
+            *pointers,
+            newest_ptr,
             Int32(query.max_q_rows),
+            Int32(1),
+            Int32(1),
+            Int64(1),
+            Int64(query.page_size * 68),
+            Int64(1),
             current_cuda_stream(),
+        )
+        local = b12x_compile(
+            obj.local_with_newest_mask,
+            *args,
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_hierarchical_merge", 4, hier_spec_key
+                "attention.indexer.mxfp4_hierarchical_local", 6, hier_spec_key
             ),
         )
+        merge = None
+        if config.mxfp4.ctas_per_row > 1:
+            merge = b12x_compile(
+                obj.merge_with_newest_mask,
+                *pointers[5:14],
+                newest_ptr,
+                Int32(query.max_q_rows),
+                current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key(
+                    "attention.indexer.mxfp4_hierarchical_merge", 4, hier_spec_key
+                ),
+            )
+    else:
+        args = (
+            *pointers,
+            Int32(query.max_q_rows),
+            Int32(1),
+            Int32(1),
+            Int64(1),
+            Int64(query.page_size * 68),
+            Int64(1),
+            current_cuda_stream(),
+        )
+        local = b12x_compile(
+            obj.local,
+            *args,
+            compile_spec=KernelCompileSpec.from_key(
+                "attention.indexer.mxfp4_hierarchical_local", 6, hier_spec_key
+            ),
+        )
+        merge = None
+        if config.mxfp4.ctas_per_row > 1:
+            merge = b12x_compile(
+                obj.merge,
+                *pointers[5:14],
+                Int32(query.max_q_rows),
+                current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key(
+                    "attention.indexer.mxfp4_hierarchical_merge", 4, hier_spec_key
+                ),
+            )
     return local, merge
 
 
@@ -1601,6 +1774,9 @@ class MXFP4PreparedState:
         candidate_lengths=None,
         candidate_output=None,
         candidate_output_lengths=None,
+        output_block_indices=None,
+        output_block_scores=None,
+        force_newest_rows=None,
         score_width=None,
         request_ids=None,
         query_start_loc=None,
@@ -1649,6 +1825,9 @@ class MXFP4PreparedState:
             candidate_lengths=candidate_lengths,
             candidate_output=candidate_output,
             candidate_output_lengths=candidate_output_lengths,
+            output_block_indices=output_block_indices,
+            output_block_scores=output_block_scores,
+            force_newest_rows=force_newest_rows,
             request_ids=request_ids,
             query_start_loc=query_start_loc,
         )
@@ -1698,7 +1877,16 @@ class MXFP4PreparedState:
                     else self.multiquery_hierarchical[1]
                 )
                 args, merge_args = _multiquery_hierarchical_arguments(
-                    values, runtime.scratch, runtime.score_width, eff_ctas
+                    values,
+                    runtime.scratch,
+                    runtime.score_width,
+                    eff_ctas,
+                    emit_block_outputs=bool(
+                        getattr(self.caps, "emit_block_outputs", False)
+                    ),
+                    has_force_newest_rows=bool(
+                        getattr(self.caps, "dynamic_force_newest", False)
+                    ),
                 )
             else:
                 if request_ids is not None or query_start_loc is not None:
@@ -1706,13 +1894,29 @@ class MXFP4PreparedState:
                         "explicit request mapping requires the multi-query MXFP4 path"
                     )
                 args, merge_args = _hierarchical_arguments(
-                    values, runtime.scratch, runtime.score_width, fused.ctas_per_row
+                    values,
+                    runtime.scratch,
+                    runtime.score_width,
+                    fused.ctas_per_row,
+                    has_force_newest_rows=bool(
+                        getattr(self.caps, "dynamic_force_newest", False)
+                    ),
+                )
+                blk_idx_t = (
+                    values["output_block_indices"]
+                    if values.get("output_block_indices") is not None
+                    else runtime.scratch["block_indices"]
+                )
+                blk_val_t = (
+                    values["output_block_scores"]
+                    if values.get("output_block_scores") is not None
+                    else runtime.scratch["block_values"]
                 )
                 sort_tensors = (
-                    runtime.scratch["block_indices"],
-                    runtime.scratch["block_values"],
+                    blk_idx_t,
+                    blk_val_t,
                     candidate_output,
-                    runtime.scratch["block_values"],
+                    blk_val_t,
                     cache_lengths,
                     active_width,
                     candidate_output_lengths,
