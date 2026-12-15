@@ -2264,6 +2264,7 @@ class _FusedMoeState:
                 self.compact_launches,
                 self.nvfp4_decode_tc_launches,
                 self.trellismx_programs,
+                self.trellismx_smallm_plan,
             )
             if dep is not None
         )
