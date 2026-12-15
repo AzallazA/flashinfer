@@ -4,9 +4,17 @@ import pytest
 import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
+from b12x.attention import qsa
 from b12x.attention.qsa._kernels import launch_stabilize_topk
 from b12x.attention.qsa._stable_select_cute import _CACHE
 from ..conftest import require_b12x
+from .test_qsa_contract import (
+    _allocate_binding,
+    _caps,
+    _dynamic_inputs,
+    _rebind,
+    _retain_qsa_test_resources,
+)
 
 
 @pytest.mark.parametrize("budget", [512, 2048])
@@ -140,3 +148,44 @@ def test_stable_selection_exact_replay(budget, group_offset, pattern):
             assert torch.all(ids[live_rows:] == -98765)
         assert _CACHE.keys() == resolved.keys()
         assert all(_CACHE[key] is value for key, value in resolved.items())
+
+
+@pytest.mark.parametrize(
+    ("rows", "context"), [(1, 64), (2, 64), (3, 64), (1, 4096), (1, 6144)]
+)
+def test_prepared_stable_selection_scratch(rows, context):
+    # Each block of 512 scores needs two int32 counts per workspace row.
+    # Odd row and block counts used to misalign the prepared vector loads.
+    device = require_b12x()
+    caps = _caps(
+        device,
+        max_batch=1,
+        max_raw_state_slots=1,
+        max_q_rows=rows,
+        max_seq_len=context,
+        num_main_cache_pages=context // 32,
+        num_compressed_cache_pages=context // 32,
+        budget=8192,
+    )
+    binding = _allocate_binding(caps)
+    binding.main_block_table[0, 0] = 0
+    binding.compressed_block_table[0, 0] = 0
+    binding.main_k_cache.zero_()
+    binding.main_v_cache.fill_(1)
+    dynamic = _dynamic_inputs(binding, positions=(0,), request_ids=(0,))
+
+    result = qsa.run(binding, **dynamic)
+
+    assert torch.all(result == 1)
+    assert binding.selected_positions[0, 0] == 0
+    assert torch.all(binding.selected_positions[0, 1:] == -1)
+
+
+def test_prepared_stable_selection_rejects_unaligned_scratch():
+    binding = _allocate_binding(_caps())
+    (spec,) = binding.state.scratch_specs()
+    assert spec.alignment == 16
+    storage = torch.empty(spec.nbytes + 16, dtype=spec.dtype, device=spec.device)
+    _rebind(binding, scratch=storage[16:])
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        _rebind(binding, scratch=storage[8:])
