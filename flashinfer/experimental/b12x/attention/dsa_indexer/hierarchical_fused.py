@@ -922,6 +922,8 @@ class HierarchicalFusedMXFP4:
                 value, index = Float32(-float("inf")), Int32(-1)
                 if valid:
                     value, index = Float32(bv[i]), Int32(bi[i])
+                    if newest >= Int32(0) and index == newest:
+                        value = Float32(float("inf"))
                 base = Int64(row) * Int64(2048) + Int64(i)
                 block_values[base] = value
                 block_indices[base] = index
