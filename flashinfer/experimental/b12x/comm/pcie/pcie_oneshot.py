@@ -16,7 +16,11 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
-from b12x._lib.utils.device import get_visible_sm_count, require_min_compute_sms
+from b12x._lib.utils.device import (
+    _physical_sm_count,
+    get_visible_sm_count,
+    require_min_compute_sms,
+)
 from b12x.preparation.types import Plan, require_prepared
 from ._cuda_ipc import CudaRTError, CudaRTLibrary
 
@@ -849,6 +853,103 @@ def _exchange_setup_failures(
     return tuple(statuses)
 
 
+def _test_visible_sm_count() -> int:
+    """Return test-only SM ceiling from ``B12X_PCIE_TEST_VISIBLE_SM_COUNT``, or 0."""
+    return int(os.getenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", "0") or "0")
+
+
+def _bound_visible_sm_count(visible_sms: Optional[int]) -> Optional[int]:
+    """Bound ``visible_sms`` by ``B12X_PCIE_TEST_VISIBLE_SM_COUNT`` without CUDA."""
+    effective = None if visible_sms is None else int(visible_sms)
+    test_visible_sms = _test_visible_sm_count()
+    if test_visible_sms > 0:
+        effective = (
+            test_visible_sms if effective is None else min(effective, test_visible_sms)
+        )
+    return effective
+
+
+def _clamp_resident_block_capacity(
+    visible_sms: Optional[int],
+    *,
+    max_blocks: int,
+    max_concurrent_channels: int = 1,
+) -> int:
+    """Return per-channel resident CTA capacity ``min(max_blocks, sms // channels)``."""
+    hard_max = int(max_blocks)
+    effective_sms = _bound_visible_sm_count(visible_sms)
+    if effective_sms is None:
+        return hard_max
+    channels = max(1, int(max_concurrent_channels))
+    return min(hard_max, effective_sms // channels)
+
+
+def _visible_sm_count(device: torch.device) -> int:
+    """Return visible SM count for ``device``, bounded by any test override."""
+    visible_sms = int(get_visible_sm_count(device))
+    effective = _bound_visible_sm_count(visible_sms)
+    assert effective is not None
+    return effective
+
+
+def _partitioned_visible_sm_count(device: torch.device) -> Optional[int]:
+    """Return visible SMs when ``device`` exposes fewer SMs than physical hardware."""
+    if device.type != "cuda":
+        return None
+    try:
+        visible_sms = _visible_sm_count(device)
+    except (RuntimeError, AssertionError):
+        if not torch.cuda.is_available():
+            return None
+        raise
+    try:
+        physical_sms, _, _ = _physical_sm_count(device)
+    except (RuntimeError, AssertionError):
+        if not torch.cuda.is_available():
+            return visible_sms
+        raise
+    if visible_sms < physical_sms:
+        return visible_sms
+    return None
+
+
+def _resident_block_capacity(
+    device: torch.device,
+    *,
+    max_blocks: int,
+    max_concurrent_channels: int = 1,
+    owner: str = "PCIe collective",
+) -> int:
+    """Return the maximum resident per-channel CTA count on ``device``.
+
+    PCIe peer-waiting worker kernels use ``__launch_bounds__(512, 1)`` with no
+    dynamic shared memory, so each visible SM hosts at least one resident CTA.
+    The capacity never exceeds ``max_blocks``.
+    """
+    hard_max = int(max_blocks)
+    if device.type != "cuda":
+        return hard_max
+    try:
+        visible_sms = _visible_sm_count(device)
+    except (RuntimeError, AssertionError):
+        if not torch.cuda.is_available():
+            return hard_max
+        raise
+    channels = max(1, int(max_concurrent_channels))
+    capacity = _clamp_resident_block_capacity(
+        visible_sms,
+        max_blocks=hard_max,
+        max_concurrent_channels=channels,
+    )
+    if capacity <= 0:
+        raise RuntimeError(
+            f"{owner} requires at least {channels} visible SMs for "
+            f"{channels} concurrent channel(s); this device/MIG slice exposes "
+            f"{visible_sms}"
+        )
+    return capacity
+
+
 def _require_full_grid_residency(
     *,
     owner: str,
@@ -860,19 +961,16 @@ def _require_full_grid_residency(
 
     The PCIe worker kernels use ``__launch_bounds__(512, 1)`` and zero dynamic
     shared memory, so every visible SM can host at least one worker CTA.  A
-    device with at least the extension's maximum block count can therefore
-    make the complete grid resident regardless of block scheduling order.  We
-    intentionally reject smaller/MIG-like slices instead of assuming CUDA
+    device with at least ``required_sms`` visible SMs can therefore make the
+    complete peer-waiting grid resident regardless of block scheduling order.
+    We intentionally reject smaller/MIG-like slices instead of assuming CUDA
     schedules matching block indices in the same order on every rank.
     """
 
     local_error: BaseException | None = None
     visible_sms = 0
     try:
-        visible_sms = int(get_visible_sm_count(device))
-        test_visible_sms = int(os.getenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", "0") or "0")
-        if test_visible_sms > 0:
-            visible_sms = min(visible_sms, test_visible_sms)
+        visible_sms = _visible_sm_count(device)
         if visible_sms < required_sms:
             raise RuntimeError(
                 f"{owner} requires at least {required_sms} visible SMs so every "

@@ -55,10 +55,10 @@ from .pcie_oneshot import (
     _raise_local_cleanup_errors,
     _require_collective_contract,
     _require_full_grid_residency,
+    _resident_block_capacity as _pcie_resident_block_capacity,
     _run_collective_preallocation_setup,
 )
 from .pcie_twoshot import (
-    TWOSHOT_REQUIRED_SMS,
     _MAX_BLOCKS,
     _SIGNAL_BYTES,
     _pad_scalar_peer_ptrs,
@@ -431,6 +431,7 @@ class PCIeWireMxfp8RSAG:
         device: Optional[torch.device | int | str] = None,
         pairwise: bool = False,
         threads: int = _DEFAULT_THREADS,
+        grid_x: Optional[int] = None,
     ) -> None:
         rank = int(rank)
         world_size = int(world_size)
@@ -476,6 +477,15 @@ class PCIeWireMxfp8RSAG:
         self.rs_wire = str(rs_wire)
         self.pairwise = bool(pairwise)
         self.threads = int(threads)
+        if grid_x is None:
+            self._grid_x: Optional[int] = None
+        else:
+            requested_grid_x = int(grid_x)
+            if requested_grid_x <= 0 or requested_grid_x > _MAX_BLOCKS:
+                raise ValueError(
+                    f"grid_x must be in [1, {_MAX_BLOCKS}], got {requested_grid_x}"
+                )
+            self._grid_x = requested_grid_x
         self.exchange_group = exchange_group
         self._layout = layout
         self._ipc: Optional[CudaRTLibrary] = None
@@ -491,9 +501,14 @@ class PCIeWireMxfp8RSAG:
         self._closed_ipc_import_indices: set[tuple[int, int]] = set()
 
         if device_obj.type == "cuda":
+            if self._grid_x is None:
+                required_sms = 1
+            else:
+                max_shard_rows = max(1, self.max_rows // self.world_size)
+                required_sms = min(max_shard_rows, self._grid_x)
             _require_full_grid_residency(
                 owner="PCIe wire-mxfp8 RSAG",
-                required_sms=TWOSHOT_REQUIRED_SMS,
+                required_sms=required_sms,
                 device=device_obj,
                 exchange_group=exchange_group,
             )
@@ -526,6 +541,12 @@ class PCIeWireMxfp8RSAG:
                     self.rs_wire,
                     self.pairwise,
                     self.threads,
+                    _pcie_resident_block_capacity(
+                        device_obj,
+                        max_blocks=_MAX_BLOCKS,
+                        owner="PCIe wire-mxfp8 RSAG",
+                    ),
+                    self._grid_x,
                     self._layout.slab_bytes,
                 ),
             )
@@ -851,7 +872,15 @@ class PCIeWireMxfp8RSAG:
             for name_b, tensor_b in writable_outputs[idx + 1 :]:
                 _require_disjoint(tensor_a, tensor_b, source_name=name_b)
 
-        requested_blocks = _MAX_BLOCKS if grid_x is None else int(grid_x)
+        capacity = _pcie_resident_block_capacity(
+            self.device,
+            max_blocks=_MAX_BLOCKS,
+            owner="PCIe wire-mxfp8 RSAG",
+        )
+        effective_grid_x = getattr(self, "_grid_x", None) if grid_x is None else grid_x
+        requested_blocks = (
+            capacity if effective_grid_x is None else int(effective_grid_x)
+        )
         if requested_blocks <= 0 or requested_blocks > _MAX_BLOCKS:
             raise ValueError(
                 f"grid_x must be in [1, {_MAX_BLOCKS}], got {requested_blocks}"
@@ -860,6 +889,12 @@ class PCIeWireMxfp8RSAG:
         # trailing empty CTAs that would still rendezvous twice with every peer.
         rows_per_cta = (shard_rows + requested_blocks - 1) // requested_blocks
         blocks = (shard_rows + rows_per_cta - 1) // rows_per_cta
+        if blocks > capacity:
+            raise ValueError(
+                f"PCIe wire-mxfp8 RSAG resolved grid_x={blocks} (from requested "
+                f"grid_x={requested_blocks}) exceeds resident SM capacity {capacity} "
+                f"(max_blocks={_MAX_BLOCKS})"
+            )
         # Non-null fallback pointer for disabled optional outputs/inputs.
         dummy_ptr = int(out_values.data_ptr())
         with _device_guard(self.device):

@@ -152,6 +152,35 @@ def _validate_geometry(runtime, operation, payload, scale, output=None):
             raise ValueError("two-shot output must be contiguous and 16-byte aligned")
 
 
+def _resolve_twoshot_block_limit(
+    runtime,
+    *,
+    surface: str,
+    block_limit: int | None = None,
+) -> int:
+    configured = getattr(runtime, "_block_limit", None)
+    has_explicit = block_limit is not None or configured is not None
+    if block_limit is not None:
+        requested = int(block_limit)
+    elif configured is not None:
+        requested = int(configured)
+    else:
+        requested = 64
+    if requested <= 0 or requested > 64:
+        raise ValueError("block_limit must be in [1, 64]")
+    from .pcie_twoshot import _twoshot_resident_block_capacity
+
+    capacity = _twoshot_resident_block_capacity(runtime.device, owner=surface)
+    if requested > capacity:
+        if has_explicit:
+            raise ValueError(
+                f"{surface} block_limit={requested} exceeds resident "
+                f"SM capacity {capacity} (max_blocks=64)"
+            )
+        return capacity
+    return requested
+
+
 def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
     """Normalize exact tensor/launch ABI without retaining tensors or groups."""
     if surface not in _SURFACES:
@@ -199,11 +228,13 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
         scale_shape, scale_stride, scale_alignment = None, None, None
     transport = _transport(surface, values.get("transport", "push"))
     threads = int(values.get("threads", 512))
-    block_limit = int(values.get("block_limit", 64))
     if threads <= 0 or threads > 512 or threads % 32:
         raise ValueError("threads must be a warp-aligned value in [32, 512]")
-    if block_limit <= 0 or block_limit > 64:
-        raise ValueError("block_limit must be in [1, 64]")
+    block_limit = _resolve_twoshot_block_limit(
+        runtime,
+        surface=surface,
+        block_limit=values.get("block_limit"),
+    )
     output = values.get("out")
     if output is not None and not isinstance(output, torch.Tensor):
         raise TypeError("two-shot output must be a tensor when supplied")
@@ -247,18 +278,22 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
     # _OwnedSharedBuffer stores only pointers.  The pointer delta is exactly
     # the aligned signal prefix, followed by both fixed protocol slots.
     signal_ptr_count, staging_ptr_count, slab_nbytes = _runtime_slab_metadata(runtime)
-    setup = FrozenMapping(
-        {
-            "max_rows": int(runtime.max_rows),
-            "pack_stride": int(runtime._pack_stride),
-            "slot_bytes": int(runtime._slot_bytes),
-            "push_shard_nbytes": _push_shard_nbytes(runtime, surface, transport),
-            "slots": 2,
-            "signal_ptr_count": signal_ptr_count,
-            "staging_ptr_count": staging_ptr_count,
-            "slab_nbytes": slab_nbytes,
-        }
-    )
+    setup_fields = {
+        "max_rows": int(runtime.max_rows),
+        "pack_stride": int(runtime._pack_stride),
+        "slot_bytes": int(runtime._slot_bytes),
+        "push_shard_nbytes": _push_shard_nbytes(runtime, surface, transport),
+        "slots": 2,
+        "signal_ptr_count": signal_ptr_count,
+        "staging_ptr_count": staging_ptr_count,
+        "slab_nbytes": slab_nbytes,
+    }
+    from .pcie_oneshot import _partitioned_visible_sm_count
+
+    visible_sms = _partitioned_visible_sm_count(runtime.device)
+    if visible_sms is not None:
+        setup_fields["visible_sms"] = visible_sms
+    setup = FrozenMapping(setup_fields)
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -305,6 +340,7 @@ def query_from_metadata(
     if alignment < 16 or alignment & (alignment - 1):
         raise ValueError("two-shot metadata alignment must be a power of two >= 16")
     rows = (count + int(runtime.row_elems) - 1) // int(runtime.row_elems)
+    block_limit = _resolve_twoshot_block_limit(runtime, surface=surface)
     call_metadata = FrozenMapping(
         {
             "operation": "all_reduce",
@@ -324,23 +360,27 @@ def query_from_metadata(
             "output_alignment": alignment,
             "transport": transport,
             "threads": 512,
-            "block_limit": 64,
+            "block_limit": block_limit,
             "device_slot_variants": ((False, 0), (True, 0), (True, 1)),
         }
     )
     signal_ptr_count, staging_ptr_count, slab_nbytes = _runtime_slab_metadata(runtime)
-    setup = FrozenMapping(
-        {
-            "max_rows": int(runtime.max_rows),
-            "pack_stride": int(runtime._pack_stride),
-            "slot_bytes": int(runtime._slot_bytes),
-            "push_shard_nbytes": _push_shard_nbytes(runtime, surface, transport),
-            "slots": 2,
-            "signal_ptr_count": signal_ptr_count,
-            "staging_ptr_count": staging_ptr_count,
-            "slab_nbytes": slab_nbytes,
-        }
-    )
+    setup_fields = {
+        "max_rows": int(runtime.max_rows),
+        "pack_stride": int(runtime._pack_stride),
+        "slot_bytes": int(runtime._slot_bytes),
+        "push_shard_nbytes": _push_shard_nbytes(runtime, surface, transport),
+        "slots": 2,
+        "signal_ptr_count": signal_ptr_count,
+        "staging_ptr_count": staging_ptr_count,
+        "slab_nbytes": slab_nbytes,
+    }
+    from .pcie_oneshot import _partitioned_visible_sm_count
+
+    visible_sms = _partitioned_visible_sm_count(runtime.device)
+    if visible_sms is not None:
+        setup_fields["visible_sms"] = visible_sms
+    setup = FrozenMapping(setup_fields)
     if rows > int(runtime.max_rows):
         raise ValueError("two-shot metadata exceeds existing runtime capacity")
     return PcieQuery(

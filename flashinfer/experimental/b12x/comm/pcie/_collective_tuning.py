@@ -106,13 +106,43 @@ class CollectiveQuery:
     inplace: bool = False
 
 
+def _resident_block_cap(device, setup, *, max_blocks: int = 64) -> int:
+    """Return the per-channel resident CTA ceiling for candidate generation."""
+    from .pcie_oneshot import _clamp_resident_block_capacity
+
+    visible_sms: int | None = None
+    if device is not None:
+        sm_count = getattr(device, "sm_count", None)
+        if sm_count is not None and int(sm_count) > 0:
+            visible_sms = int(sm_count)
+    setup_visible_sms = setup.get("visible_sms")
+    if setup_visible_sms is not None and int(setup_visible_sms) > 0:
+        visible_sms = (
+            int(setup_visible_sms)
+            if visible_sms is None
+            else min(visible_sms, int(setup_visible_sms))
+        )
+    return max(
+        1,
+        _clamp_resident_block_capacity(
+            visible_sms,
+            max_blocks=max_blocks,
+            max_concurrent_channels=int(setup.get("max_concurrent_channels", 1)),
+        ),
+    )
+
+
 def _configs(query, device=None):
     for name, payload in query.alternatives.items():
         call = payload["call"]
         blocks = int(call.get("blocks", call.get("block_limit", 16)))
         threads = int(call["threads"])
         if name in ("dcp_route_separate", "dcp_route_row"):
-            if name == "dcp_route_separate" or pairwise_device(device):
+            if name == "dcp_route_separate" or (
+                pairwise_device(device)
+                and blocks
+                <= _resident_block_cap(device, payload["setup"], max_blocks=64)
+            ):
                 yield CollectiveConfig(
                     implementation=name, threads=threads, blocks=blocks
                 )
@@ -146,7 +176,8 @@ def _configs(query, device=None):
                     )
             continue
         if name in ("dcp_pairwise", "twoshot_pairwise"):
-            if pairwise_device(device):
+            block_cap = _resident_block_cap(device, payload["setup"], max_blocks=64)
+            if pairwise_device(device) and PAIRWISE_BLOCKS <= block_cap:
                 yield CollectiveConfig(
                     implementation=name,
                     threads=PAIRWISE_THREADS,
@@ -192,6 +223,10 @@ def _configs(query, device=None):
                 and int(call.get("block_limit", 8)) == 16
             )
             phys_blocks = 16 if (is_dcp8_selected or is_tp16_ring16) else 8
+            if phys_blocks > _resident_block_cap(
+                device, payload["setup"], max_blocks=64
+            ):
+                continue
             active_choices = (
                 (8, 16) if is_dcp8_selected else ((16,) if is_tp16_ring16 else (8,))
             )
@@ -216,6 +251,24 @@ def _configs(query, device=None):
             )
             yield CollectiveConfig(
                 implementation=name, threads=threads, blocks=min(blocks, pr_max)
+            )
+        elif name in (*TWOSHOT_ALTERNATIVES, "dcp", "dcp_word"):
+            if name == "dcp_word":
+                from ._word_exchange import MAX_BLOCKS as _WORD_MAX_BLOCKS
+
+                cap = _resident_block_cap(
+                    device, payload["setup"], max_blocks=_WORD_MAX_BLOCKS
+                )
+            else:
+                cap = _resident_block_cap(device, payload["setup"], max_blocks=64)
+            default_blocks = (
+                blocks
+                if name in ("dcp", "dcp_word")
+                and payload["setup"].get("blocks_override", 0)
+                else min(blocks, cap)
+            )
+            yield CollectiveConfig(
+                implementation=name, threads=threads, blocks=default_blocks
             )
         else:
             yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
@@ -264,6 +317,7 @@ def _configs(query, device=None):
             element_bytes = 1 if call["dtype"] == "torch.float8_e4m3fn" else 2
             chunks = (prod(call["shape"]) * element_bytes // 4 + 63) // 64
             setup = payload["setup"]
+            word_cap = _resident_block_cap(device, setup, max_blocks=_WORD_MAX_BLOCKS)
             thread_counts = (
                 (threads,) if setup.get("threads_override", 0) else (32, 64, 128, 256)
             )
@@ -274,9 +328,7 @@ def _configs(query, device=None):
                 grids = (
                     (blocks,)
                     if setup.get("blocks_override", 0)
-                    else sorted(
-                        {1, min(_WORD_MAX_BLOCKS, (chunks + warps - 1) // warps)}
-                    )
+                    else sorted({1, min(word_cap, (chunks + warps - 1) // warps)})
                 )
                 for count_blocks in grids:
                     yield CollectiveConfig(
@@ -287,17 +339,13 @@ def _configs(query, device=None):
 
             packs = prod(call["shape"]) // 8
             shard = -(-packs // query.world_size)
+            ts_cap = _resident_block_cap(device, payload["setup"], max_blocks=64)
+            base_counts = tuple(c for c in (1, 2, 4, 8, 16, 32, 64) if c <= ts_cap)
             for count_threads in (32, 64, 128, 256, 512):
                 for count in dict.fromkeys(
                     (
-                        1,
-                        2,
-                        4,
-                        8,
-                        16,
-                        32,
-                        64,
-                        min(64, max(1, -(-shard // count_threads))),
+                        *base_counts,
+                        min(ts_cap, max(1, -(-shard // count_threads))),
                     )
                 ):
                     yield CollectiveConfig(
@@ -314,7 +362,12 @@ def _configs(query, device=None):
                     else (128, 256, 512)
                 )
             )
-            block_values = (blocks,) if setup["blocks_override"] else (8, 16, 32, 64)
+            if setup["blocks_override"]:
+                block_values = (blocks,)
+            else:
+                dcp_cap = _resident_block_cap(device, setup, max_blocks=64)
+                filtered = tuple(c for c in (8, 16, 32, 64) if c <= dcp_cap)
+                block_values = tuple(dict.fromkeys((*filtered, min(blocks, dcp_cap))))
             for threads in thread_values:
                 for count in block_values:
                     yield CollectiveConfig(
@@ -494,13 +547,16 @@ def _validate_query(query, device):
 
 
 @lru_cache(maxsize=1)
-def _legal_configs(query, device):
+def _legal_configs(query, device, test_visible_sms: int = 0):
+    del test_visible_sms
     return frozenset(_configs(query, device))
 
 
 def _validate_config(query, config, device):
+    from .pcie_oneshot import _test_visible_sm_count
+
     if not isinstance(config, CollectiveConfig) or config not in _legal_configs(
-        query, device
+        query, device, _test_visible_sm_count()
     ):
         raise ValueError(
             "configuration is outside the native collective parameter space"
@@ -641,6 +697,8 @@ def _bucket(query):
             alternatives[name]["payload_ready_max_blocks"] = int(
                 setup["payload_ready_max_blocks"]
             )
+        if "visible_sms" in setup:
+            alternatives[name]["visible_sms"] = int(setup["visible_sms"])
     if len(sizes) != 1:
         raise ValueError("collective alternatives disagree on payload size")
     size = sizes.pop()

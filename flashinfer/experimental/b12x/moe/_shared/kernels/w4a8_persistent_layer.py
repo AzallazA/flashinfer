@@ -143,6 +143,7 @@ from .persistent_layer._layout import (
     materialize_default_executor,
     persistent_layer_workspace_layout,
     persistent_layer_workspace_nbytes,
+    require_persistent_min_compute_sms,
     resolve_cuda_device_index,
     resolve_layer_max_rows,
     resolve_persistent_sm_count,
@@ -1859,6 +1860,8 @@ def compile_w4a8_persistent_layer(
     device_index = resolve_cuda_device_index(device)
     if sm_count is None:
         sm_count = get_active_sm_count(torch.device(f"cuda:{device_index}"))
+    else:
+        sm_count = resolve_persistent_sm_count(sm_count)
     oa_dim = default_oa_for_intermediate(intermediate) if oa is None else int(oa)
     resolved_inbox_rows = int(max_rows if inbox_max_rows is None else inbox_max_rows)
     resolved_pack = normalize_w4a8_weight_pack(weight_pack)
@@ -1948,6 +1951,7 @@ def launch_w4a8_persistent_layer(
     norm_eps: float = 1e-6,
     hc_eps: float = 1e-6,
     ctas_per_sm: int = 2,
+    sm_count: int | None = None,
     use_pdl: bool = True,
     score_func: str = "sqrtsoftplus",
     csf_inline: bool = False,
@@ -2202,6 +2206,7 @@ def launch_w4a8_persistent_layer(
             oa=oa_dim,
             max_rows=resolved_max_rows,
             ctas_per_sm=ctas_per_sm,
+            sm_count=sm_count,
             use_pdl=use_pdl,
             score_func=score_func,
             csf_inline=csf_inline,
@@ -2232,11 +2237,21 @@ def launch_w4a8_persistent_layer(
             "two_shot_w1_min": int(two_shot_w1_min),
             "weight_pack": str(resolved_pack),
         }
+        if sm_count is not None:
+            expected_meta["sm_count"] = resolve_persistent_sm_count(sm_count)
         if inbox_max_rows is not None:
             expected_meta["inbox_max_rows"] = int(inbox_max_rows)
         validate_compiled_meta(compiled, "w4a8_persistent_layer", expected_meta)
 
     stream = current_cuda_stream()
+    require_persistent_min_compute_sms(
+        compiled,
+        "w4a8_persistent_layer",
+        device=combined_out.device,
+        stream=stream,
+        sm_count=sm_count,
+        owner="W4A8PersistentLayerMegakernel",
+    )
     run_compiled(
         compiled,
         (

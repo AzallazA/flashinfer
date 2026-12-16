@@ -165,12 +165,10 @@ class SelectedGatherState:
             raise ValueError(
                 "selected gather input differs from the prepared shape or dtype"
             )
-        if not runtime._device_slot_selection:
-            # Selected barrier kernels retire device epochs even in eager warmup.
-            # Enter the same bank sequence as ordinary captured DCP operations.
-            runtime._graph_base_slot = runtime._next_slot & 1
-            runtime._device_slot_selection = True
-        bank = runtime._graph_base_slot
+        needs_graph_slot = not runtime._device_slot_selection
+        # Selected barrier kernels retire device epochs even in eager warmup.
+        # Enter the same bank sequence as ordinary captured DCP operations.
+        bank = runtime._next_slot & 1 if needs_graph_slot else runtime._graph_base_slot
         self.launcher(
             source.data_ptr(),
             output.data_ptr(),
@@ -182,6 +180,9 @@ class SelectedGatherState:
             runtime._exchange_offset,
             runtime._exchange_counter_offset,
         )
+        if needs_graph_slot:
+            runtime._graph_base_slot = bank
+            runtime._device_slot_selection = True
         return output
 
     def run(self, *, local_input, out):
@@ -308,17 +309,19 @@ class VarlenGatherState:
         if out.shape[1] != self.query.call["capacity"]:
             raise ValueError("variable gather row capacity differs from its plan")
         runtime._check_stream()
-        if not runtime._device_slot_selection:
-            runtime._graph_base_slot = runtime._next_slot & 1
+        needs_graph_slot = not runtime._device_slot_selection
+        bank = runtime._next_slot & 1 if needs_graph_slot else runtime._graph_base_slot
+        with runtime._concurrent_residency_scope():
+            self.launcher(
+                out.data_ptr(),
+                counts.data_ptr(),
+                runtime._staging_ptrs[bank],
+                runtime._signal_ptrs,
+                runtime._slot_bytes if bank == 0 else -runtime._slot_bytes,
+            )
+        if needs_graph_slot:
+            runtime._graph_base_slot = bank
             runtime._device_slot_selection = True
-        bank = runtime._graph_base_slot
-        self.launcher(
-            out.data_ptr(),
-            counts.data_ptr(),
-            runtime._staging_ptrs[bank],
-            runtime._signal_ptrs,
-            runtime._slot_bytes if bank == 0 else -runtime._slot_bytes,
-        )
         return out
 
 

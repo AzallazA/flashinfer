@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
-from b12x._lib.utils.device import require_min_compute_sms
+from b12x._lib.utils.device import require_min_compute_sms, scale_min_compute_sms
 from b12x.preparation.types import Plan, require_prepared
 
 from ._tuning import PAIRWISE_BLOCKS
@@ -37,6 +37,7 @@ from .pcie_oneshot import (
     _finish_collective_unowned_runtime_setup,
     _require_collective_contract,
     _require_full_grid_residency,
+    _resident_block_capacity as _pcie_resident_block_capacity,
     _run_collective_preallocation_setup,
 )
 
@@ -63,6 +64,51 @@ def _env_int(name: str, fallback: int) -> int:
         return int(raw)
     except ValueError:
         return int(fallback)
+
+
+def _resident_block_capacity(
+    device: torch.device,
+    *,
+    max_concurrent_channels: int = 1,
+) -> int:
+    """Return the maximum resident per-channel CTA count for PCIe DCP A2A."""
+    return _pcie_resident_block_capacity(
+        device,
+        max_blocks=_MAX_BLOCKS,
+        max_concurrent_channels=max_concurrent_channels,
+        owner="PCIe DCP A2A",
+    )
+
+
+def _resolved_block_limit_override(block_limit: Optional[int]) -> int:
+    raw = (
+        _env_int("B12X_PCIE_DCP_BLOCK_LIMIT", 0)
+        if block_limit is None
+        else int(block_limit)
+    )
+    if raw <= 0:
+        return 0
+    return min(raw, _MAX_BLOCKS)
+
+
+def _construction_required_sms(
+    block_limit: Optional[int],
+    *,
+    max_concurrent_channels: int = 1,
+) -> int:
+    """Return the SM count required at construction time.
+
+    When ``block_limit`` is explicitly configured (or pinned via
+    ``B12X_PCIE_DCP_BLOCK_LIMIT``), that per-channel ceiling is fixed now and
+    must fit across ``max_concurrent_channels``. Otherwise no fixed grid is
+    known yet, so construction only requires one SM per concurrent channel and
+    actual launch grids are bounded by ``_resolve_launch_config`` and
+    launch-time ``require_min_compute_sms``.
+    """
+    channels = max(1, int(max_concurrent_channels))
+    explicit = _resolved_block_limit_override(block_limit)
+    per_channel = explicit if explicit > 0 else 1
+    return per_channel * channels
 
 
 def _is_supported_bhd_layout(tensor: torch.Tensor) -> bool:
@@ -520,7 +566,7 @@ class PCIeDCPA2A:
         if self.device.type == "cuda":
             _require_full_grid_residency(
                 owner="PCIe DCP A2A direct constructor",
-                required_sms=DCP_A2A_REQUIRED_SMS,
+                required_sms=_construction_required_sms(block_limit),
                 device=self.device,
                 exchange_group=self.exchange_group,
             )
@@ -538,6 +584,8 @@ class PCIeDCPA2A:
                     self.output_capacity_elems,
                     self.lse_offset,
                     self.lse_capacity,
+                    _resident_block_capacity(self.device),
+                    _resolved_block_limit_override(block_limit),
                 ),
             )
 
@@ -636,6 +684,7 @@ class PCIeDCPA2A:
             if block_limit is None
             else int(block_limit)
         )
+        self._max_concurrent_channels = 1
         self._stream_affine = bool(stream_affine)
         self._owner_stream_key: Optional[int] = None
         self._closed = False
@@ -732,7 +781,7 @@ class PCIeDCPA2A:
 
         _require_full_grid_residency(
             owner="PCIe DCP A2A",
-            required_sms=DCP_A2A_REQUIRED_SMS,
+            required_sms=_construction_required_sms(block_limit),
             device=device_obj,
             exchange_group=exchange_group,
         )
@@ -769,6 +818,8 @@ class PCIeDCPA2A:
                 int(total_heads),
                 int(head_dim),
                 int(query_head_dim),
+                _resident_block_capacity(device_obj),
+                _resolved_block_limit_override(block_limit),
                 layout,
             ),
         )
@@ -899,23 +950,67 @@ class PCIeDCPA2A:
             return
         self._bind_stream_key(_current_stream_key(self.device, stream))
 
+    def _concurrent_residency_scope(self):
+        channels = int(getattr(self, "_max_concurrent_channels", 1))
+        if channels > 1:
+            return scale_min_compute_sms(channels)
+        return nullcontext()
+
+    def _next_launch_slot(self, *, capturing: bool) -> tuple[int, bool, int]:
+        """Compute ``(slot, device_slot_selection, graph_base_slot)`` without mutating state."""
+        if self._device_slot_selection:
+            return self._graph_base_slot, True, self._graph_base_slot
+        if capturing:
+            base = self._next_slot & 1
+            return base, True, base
+        return self._next_slot, False, self._graph_base_slot
+
+    def _commit_launch_slot(
+        self, *, device_slot_selection: bool, graph_base_slot: int
+    ) -> None:
+        """Commit slot and graph-mode state after a launch passes pre-launch guards."""
+        if device_slot_selection:
+            if not self._device_slot_selection:
+                self._graph_base_slot = graph_base_slot
+                self._device_slot_selection = True
+        else:
+            self._next_slot ^= 1
+
     def _resolve_launch_config(
         self,
         *,
         threads: int,
         block_limit: int,
         max_threads: int = 512,
+        explicit_block_limit: bool = False,
+        check_block_limit: bool = True,
     ) -> tuple[int, int]:
         threads = int(threads)
         block_limit = int(block_limit)
         if self._threads_override > 0:
             threads = min(max_threads, max(64, (self._threads_override // 32) * 32))
-        if self._block_limit_override > 0:
-            block_limit = min(self._block_limit_override, _MAX_BLOCKS)
         if threads < self.world_size or threads > max_threads or threads % 32 != 0:
             raise ValueError(f"threads must be a multiple of 32 in [32, {max_threads}]")
+        if not check_block_limit:
+            return threads, block_limit
+        has_override = self._block_limit_override > 0
+        if has_override:
+            block_limit = min(self._block_limit_override, _MAX_BLOCKS)
         if block_limit <= 0 or block_limit > _MAX_BLOCKS:
             raise ValueError(f"block_limit must be in [1, {_MAX_BLOCKS}]")
+        channels = int(getattr(self, "_max_concurrent_channels", 1))
+        capacity = _resident_block_capacity(
+            self.device,
+            max_concurrent_channels=channels,
+        )
+        if block_limit > capacity:
+            if has_override or explicit_block_limit:
+                raise ValueError(
+                    f"PCIe DCP A2A block_limit={block_limit} exceeds resident "
+                    f"SM capacity {capacity} (max_blocks={_MAX_BLOCKS}, "
+                    f"max_concurrent_channels={channels})"
+                )
+            block_limit = capacity
         return threads, block_limit
 
     def _prepared_state(self, plan: Plan):
@@ -1026,6 +1121,7 @@ class PCIeDCPA2A:
             block_limit=state.query.call["block_limit"]
             if block_limit is None
             else block_limit,
+            explicit_block_limit=block_limit is not None,
         )
         if threads != state.query.call["threads"]:
             raise ValueError("DCP threads differ from the prepared launcher")
@@ -1034,12 +1130,9 @@ class PCIeDCPA2A:
         if state.query.call.get("payload_schedule") == "pairwise":
             blocks = PAIRWISE_BLOCKS
         capturing = _is_current_stream_capturing(self.device)
-        if capturing and not self._device_slot_selection:
-            self._graph_base_slot = self._next_slot & 1
-            self._device_slot_selection = True
-        slot = self._graph_base_slot if self._device_slot_selection else self._next_slot
-        if not self._device_slot_selection:
-            self._next_slot ^= 1
+        slot, device_slot_selection, graph_base_slot = self._next_launch_slot(
+            capturing=capturing
+        )
         self._launch_lse_reduce_scatter(
             partial_output,
             partial_lse,
@@ -1048,8 +1141,12 @@ class PCIeDCPA2A:
             natural_log=bool(is_lse_base_on_e),
             threads=threads,
             blocks=blocks,
-            device_slot_selection=self._device_slot_selection,
-            launcher=state.launcher(self._device_slot_selection),
+            device_slot_selection=device_slot_selection,
+            launcher=state.launcher(device_slot_selection),
+        )
+        self._commit_launch_slot(
+            device_slot_selection=device_slot_selection,
+            graph_base_slot=graph_base_slot,
         )
         return out
 
@@ -1069,7 +1166,7 @@ class PCIeDCPA2A:
         from ._dcp_a2a_cute import lse_reduce_scatter
 
         dtype_name = "fp16" if partial_output.dtype == torch.float16 else "bf16"
-        with torch.cuda.device(self.device):
+        with torch.cuda.device(self.device), self._concurrent_residency_scope():
             lse_reduce_scatter(
                 world_size=self.world_size,
                 rank=self.rank,
@@ -1207,6 +1304,7 @@ class PCIeDCPA2A:
             block_limit=state.query.call["block_limit"]
             if block_limit is None
             else block_limit,
+            explicit_block_limit=block_limit is not None,
         )
         if threads != state.query.call["threads"]:
             raise ValueError("DCP threads differ from the prepared launcher")
@@ -1217,7 +1315,8 @@ class PCIeDCPA2A:
                 )
             if block_limit != state.query.call["block_limit"]:
                 raise ValueError("DCP grid differs from the prepared gather")
-            return state.run_selected(local_input, out)
+            with self._concurrent_residency_scope():
+                return state.run_selected(local_input, out)
         if has_gate:
             if (
                 gate is None
@@ -1246,6 +1345,8 @@ class PCIeDCPA2A:
                 )
             gate_ptr = None
         if state.query.call.get("gather_transport") == "word_exchange":
+            if block_limit != state.query.call["block_limit"]:
+                raise ValueError("DCP grid differs from the prepared word exchange")
             if str(local_input.dtype) != state.query.call["dtype"]:
                 raise ValueError(
                     "word exchange dtype differs from its prepared word geometry"
@@ -1263,16 +1364,17 @@ class PCIeDCPA2A:
                         "word exchange plan does not match its owned state"
                     )
             gate_kwargs = {"gate_address": gate_ptr} if gate_ptr is not None else {}
-            state.launcher(False)(
-                local_input.data_ptr(),
-                out.data_ptr(),
-                self._staging0_ptrs,
-                self._slot_bytes,
-                self._exchange_offset,
-                self._exchange_counter_offset,
-                int(batch),
-                **gate_kwargs,
-            )
+            with self._concurrent_residency_scope():
+                state.launcher(False)(
+                    local_input.data_ptr(),
+                    out.data_ptr(),
+                    self._staging0_ptrs,
+                    self._slot_bytes,
+                    self._exchange_offset,
+                    self._exchange_counter_offset,
+                    int(batch),
+                    **gate_kwargs,
+                )
             return out
         rows = int(batch) * self.total_heads
         warps_per_block = threads // 32
@@ -1297,24 +1399,23 @@ class PCIeDCPA2A:
                     "cold PCIe DCP gather CUDA graph capture is not allowed; "
                     "call prepare_graph_all_gather_heads() before capture"
                 )
-        if capturing and not self._device_slot_selection:
-            self._graph_base_slot = self._next_slot & 1
-            self._device_slot_selection = True
-        if self._device_slot_selection:
-            slot = self._graph_base_slot
-        else:
-            slot = self._next_slot
-            self._next_slot ^= 1
+        slot, device_slot_selection, graph_base_slot = self._next_launch_slot(
+            capturing=capturing
+        )
         self._launch_all_gather_heads(
             local_input,
             out,
             slot=slot,
             threads=threads,
             blocks=blocks,
-            device_slot_selection=self._device_slot_selection,
-            launcher=state.launcher(self._device_slot_selection),
+            device_slot_selection=device_slot_selection,
+            launcher=state.launcher(device_slot_selection),
             gate_ptr=gate_ptr,
             rank_major_out=rank_major_out,
+        )
+        self._commit_launch_slot(
+            device_slot_selection=device_slot_selection,
+            graph_base_slot=graph_base_slot,
         )
         return out
 
@@ -1334,7 +1435,7 @@ class PCIeDCPA2A:
         from ._dcp_a2a_cute import all_gather_heads
 
         gate_kwargs = {"gate_ptr": gate_ptr} if gate_ptr is not None else {}
-        with torch.cuda.device(self.device):
+        with torch.cuda.device(self.device), self._concurrent_residency_scope():
             all_gather_heads(
                 world_size=self.world_size,
                 rank=self.rank,
@@ -1449,7 +1550,11 @@ class PCIeDCPA2A:
                 )
             if not output.is_contiguous():
                 raise ValueError(f"{name} output must be contiguous")
-        threads, _ = self._resolve_launch_config(threads=threads, block_limit=1)
+        threads, _ = self._resolve_launch_config(
+            threads=threads,
+            block_limit=1,
+            check_block_limit=False,
+        )
         row_blocks = state.query.call.get("row_blocks", 1)
         if row_blocks > 1 and not _pair_outputs_disjoint(
             local_first, local_second, out_first, out_second
@@ -1474,14 +1579,9 @@ class PCIeDCPA2A:
                     "cold PCIe DCP paired gather CUDA graph capture is not "
                     "allowed; call prepare_graph_all_gather_pair() before capture"
                 )
-        if capturing and not self._device_slot_selection:
-            self._graph_base_slot = self._next_slot & 1
-            self._device_slot_selection = True
-        if self._device_slot_selection:
-            slot = self._graph_base_slot
-        else:
-            slot = self._next_slot
-            self._next_slot ^= 1
+        slot, device_slot_selection, graph_base_slot = self._next_launch_slot(
+            capturing=capturing
+        )
         self._launch_all_gather_pair(
             local_first,
             local_second,
@@ -1489,8 +1589,12 @@ class PCIeDCPA2A:
             out_second,
             slot=slot,
             threads=threads,
-            device_slot_selection=self._device_slot_selection,
-            launcher=state.launcher(self._device_slot_selection),
+            device_slot_selection=device_slot_selection,
+            launcher=state.launcher(device_slot_selection),
+        )
+        self._commit_launch_slot(
+            device_slot_selection=device_slot_selection,
+            graph_base_slot=graph_base_slot,
         )
         return out_first, out_second
 
@@ -1508,7 +1612,7 @@ class PCIeDCPA2A:
     ) -> None:
         from ._dcp_a2a_cute import all_gather_pair
 
-        with torch.cuda.device(self.device):
+        with torch.cuda.device(self.device), self._concurrent_residency_scope():
             all_gather_pair(
                 world_size=self.world_size,
                 rank=self.rank,
@@ -1578,30 +1682,25 @@ class PCIeDCPA2A:
                 topk_weights,
                 topk_ids,
             )
-            if (
-                _is_current_stream_capturing(self.device)
-                and not self._device_slot_selection
-            ):
-                self._graph_base_slot = self._next_slot & 1
-                self._device_slot_selection = True
-            slot = (
-                self._graph_base_slot
-                if self._device_slot_selection
-                else self._next_slot
+            slot, device_slot_selection, graph_base_slot = self._next_launch_slot(
+                capturing=_is_current_stream_capturing(self.device)
             )
-            if not self._device_slot_selection:
-                self._next_slot ^= 1
-            state.launcher(self._device_slot_selection)(
-                local_down.data_ptr(),
-                local_router.data_ptr(),
-                correction_bias.data_ptr(),
-                out_down.data_ptr(),
-                out_logits.data_ptr(),
-                topk_weights.data_ptr(),
-                topk_ids.data_ptr(),
-                self._staging_ptrs[slot],
-                self._signal_ptrs,
-                (self._slot_bytes if slot == 0 else -self._slot_bytes) // 256,
+            with self._concurrent_residency_scope():
+                state.launcher(device_slot_selection)(
+                    local_down.data_ptr(),
+                    local_router.data_ptr(),
+                    correction_bias.data_ptr(),
+                    out_down.data_ptr(),
+                    out_logits.data_ptr(),
+                    topk_weights.data_ptr(),
+                    topk_ids.data_ptr(),
+                    self._staging_ptrs[slot],
+                    self._signal_ptrs,
+                    (self._slot_bytes if slot == 0 else -self._slot_bytes) // 256,
+                )
+            self._commit_launch_slot(
+                device_slot_selection=device_slot_selection,
+                graph_base_slot=graph_base_slot,
             )
             return out_down, topk_weights, topk_ids
         if out_logits is not None:
@@ -1653,15 +1752,9 @@ class PCIeDCPA2A:
                 raise ValueError(
                     f"{name} must be contiguous {shape} {dtype} on {self.device}"
                 )
-        if (
-            _is_current_stream_capturing(self.device)
-            and not self._device_slot_selection
-        ):
-            self._graph_base_slot = self._next_slot & 1
-            self._device_slot_selection = True
-        slot = self._graph_base_slot if self._device_slot_selection else self._next_slot
-        if not self._device_slot_selection:
-            self._next_slot ^= 1
+        slot, device_slot_selection, graph_base_slot = self._next_launch_slot(
+            capturing=_is_current_stream_capturing(self.device)
+        )
         self._launch_all_gather_pair_kimi_topk(
             local_down,
             local_router,
@@ -1670,8 +1763,12 @@ class PCIeDCPA2A:
             topk_weights,
             topk_ids,
             slot=slot,
-            device_slot_selection=self._device_slot_selection,
-            launcher=state.launcher(self._device_slot_selection),
+            device_slot_selection=device_slot_selection,
+            launcher=state.launcher(device_slot_selection),
+        )
+        self._commit_launch_slot(
+            device_slot_selection=device_slot_selection,
+            graph_base_slot=graph_base_slot,
         )
         return out_down, topk_weights, topk_ids
 
@@ -1690,7 +1787,7 @@ class PCIeDCPA2A:
     ) -> None:
         from ._dcp_a2a_cute import all_gather_pair_kimi_topk
 
-        with torch.cuda.device(self.device):
+        with torch.cuda.device(self.device), self._concurrent_residency_scope():
             all_gather_pair_kimi_topk(
                 world_size=self.world_size,
                 rank=self.rank,
@@ -2041,16 +2138,26 @@ class PCIeDCPA2APool:
         self._closed = False
         if channel_factory is None:
             assert self.exchange_group is not None
+            _require_full_grid_residency(
+                owner="PCIe DCP A2A pool",
+                required_sms=_construction_required_sms(
+                    self._block_limit_override,
+                    max_concurrent_channels=self.max_concurrent_channels,
+                ),
+                device=self.device,
+                exchange_group=self.exchange_group,
+            )
             _require_collective_contract(
                 owner="PCIe DCP A2A pool overlap contract",
                 exchange_group=self.exchange_group,
-                contract=self.max_concurrent_channels,
-            )
-            _require_full_grid_residency(
-                owner="PCIe DCP A2A pool",
-                required_sms=(DCP_A2A_REQUIRED_SMS * self.max_concurrent_channels),
-                device=self.device,
-                exchange_group=self.exchange_group,
+                contract=(
+                    self.max_concurrent_channels,
+                    _resident_block_capacity(
+                        self.device,
+                        max_concurrent_channels=self.max_concurrent_channels,
+                    ),
+                    _resolved_block_limit_override(self._block_limit_override),
+                ),
             )
         if channel_factory is None and self.single_channel:
             self.prepare_channels((_SINGLE_CHANNEL_ID,))
@@ -2134,6 +2241,7 @@ class PCIeDCPA2APool:
                 threads=self._threads_override,
                 block_limit=self._block_limit_override,
             )
+        channel._max_concurrent_channels = self.max_concurrent_channels
         channel._bind_stream_key(stream_key)
         self._all_channels.append(channel)
         return channel
@@ -2573,7 +2681,10 @@ class PCIeDCPA2APool:
         try:
             if self.max_concurrent_channels > 1:
                 require_min_compute_sms(
-                    DCP_A2A_REQUIRED_SMS * self.max_concurrent_channels,
+                    _construction_required_sms(
+                        self._block_limit_override,
+                        max_concurrent_channels=self.max_concurrent_channels,
+                    ),
                     device=self.device,
                     stream=stream,
                     owner="PCIe DCP A2A pool capture",

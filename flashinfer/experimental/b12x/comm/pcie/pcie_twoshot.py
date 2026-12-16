@@ -36,6 +36,7 @@ from .pcie_oneshot import (
     _OwnedSharedBuffer,
     _require_collective_contract,
     _require_full_grid_residency,
+    _resident_block_capacity as _pcie_resident_block_capacity,
     _run_collective_preallocation_setup,
 )
 
@@ -48,6 +49,27 @@ _FLAG_STRIDE = 32
 _SIGNAL_BYTES = (
     _MAX_BLOCKS * _MAX_RANKS * 4 + 2 * _MAX_BLOCKS * (_MAX_RANKS * _FLAG_STRIDE) * 4
 )
+
+
+def _twoshot_resident_block_capacity(
+    device: torch.device,
+    *,
+    owner: str = "PCIe twoshot",
+) -> int:
+    return _pcie_resident_block_capacity(
+        device,
+        max_blocks=_MAX_BLOCKS,
+        owner=owner,
+    )
+
+
+def _twoshot_construction_required_sms(block_limit: Optional[int]) -> int:
+    if block_limit is None:
+        return 1
+    limit = int(block_limit)
+    if limit <= 0 or limit > _MAX_BLOCKS:
+        raise ValueError(f"block_limit must be in [1, {_MAX_BLOCKS}], got {limit}")
+    return limit
 
 
 @dataclass(frozen=True)
@@ -136,6 +158,7 @@ class PCIeTwoShotSP:
         pack_stride: int,
         scale_offset: int,
         scale_stride: int,
+        block_limit: Optional[int] = None,
     ) -> "PCIeTwoShotSP":
         self = object.__new__(cls)
         self.rank = rank
@@ -164,6 +187,9 @@ class PCIeTwoShotSP:
             IPC_SLAB_ALIGNMENT,
         )
         self._slot = 0
+        self._block_limit: Optional[int] = (
+            None if block_limit is None else int(block_limit)
+        )
         self._device_slot_selection = False
         self._device_slot_bias = 0
         self._capture_context_depth = 0
@@ -183,6 +209,7 @@ class PCIeTwoShotSP:
         max_rows: int,
         row_elems: int,
         ext_module=None,
+        block_limit: Optional[int] = None,
     ) -> "PCIeTwoShotSP":
         del ext_module  # native-extension injection is obsolete
         rank = dist.get_rank(group=exchange_group)
@@ -202,17 +229,31 @@ class PCIeTwoShotSP:
                 raise ValueError("row_elems must be a positive multiple of 16")
             if normalized_max_rows % world_size != 0:
                 raise ValueError("max_rows must be divisible by world size")
-            return device_obj, normalized_max_rows, normalized_row_elems
+            normalized_block_limit = (
+                None
+                if block_limit is None
+                else _twoshot_construction_required_sms(block_limit)
+            )
+            return (
+                device_obj,
+                normalized_max_rows,
+                normalized_row_elems,
+                normalized_block_limit,
+            )
 
-        device_obj, max_rows, row_elems = _run_collective_preallocation_setup(
-            owner="PCIe twoshot argument validation",
-            exchange_group=exchange_group,
-            setup=validate_factory_arguments,
+        device_obj, max_rows, row_elems, normalized_block_limit = (
+            _run_collective_preallocation_setup(
+                owner="PCIe twoshot argument validation",
+                exchange_group=exchange_group,
+                setup=validate_factory_arguments,
+            )
         )
 
         _require_full_grid_residency(
             owner="PCIe twoshot",
-            required_sms=TWOSHOT_REQUIRED_SMS,
+            required_sms=(
+                1 if normalized_block_limit is None else normalized_block_limit
+            ),
             device=device_obj,
             exchange_group=exchange_group,
         )
@@ -233,6 +274,8 @@ class PCIeTwoShotSP:
             contract=(
                 int(max_rows),
                 int(row_elems),
+                _twoshot_resident_block_capacity(device_obj),
+                normalized_block_limit,
                 layout,
             ),
         )
@@ -275,6 +318,7 @@ class PCIeTwoShotSP:
                 pack_stride=layout.pack_stride,
                 scale_offset=layout.scale_offset,
                 scale_stride=layout.scale_stride,
+                block_limit=normalized_block_limit,
             )
         except Exception as exc:
             init_error = exc
@@ -344,7 +388,7 @@ class PCIeTwoShotSP:
         *,
         state,
         threads: int,
-        block_limit: int,
+        block_limit: Optional[int],
     ) -> None:
         operation = state.query.call["operation"]
         rows_per_rank = (
@@ -352,15 +396,20 @@ class PCIeTwoShotSP:
             if operation == "reduce_scatter"
             else payload.shape[0]
         )
+        effective_block_limit = (
+            state.query.call["block_limit"] if block_limit is None else int(block_limit)
+        )
         if (
             int(threads) != state.query.call["threads"]
-            or int(block_limit) != state.query.call["block_limit"]
+            or effective_block_limit != state.query.call["block_limit"]
         ):
             raise ValueError("two-shot launch controls differ from the prepared plan")
         shard_packs = rows_per_rank * (self.row_elems // 16)
         if shard_packs > self._pack_stride or rows_per_rank > self._scale_stride:
             raise ValueError("pcie_twoshot staging capacity exceeded")
-        blocks = max(1, min(int(block_limit), (shard_packs + threads - 1) // threads))
+        blocks = max(
+            1, min(effective_block_limit, (shard_packs + threads - 1) // threads)
+        )
         capturing = _is_current_stream_capturing(self.device)
         if capturing and self._capture_context_depth <= 0:
             raise RuntimeError(
@@ -399,7 +448,7 @@ class PCIeTwoShotSP:
         *,
         plan: Plan,
         threads: int = 512,
-        block_limit: int = 64,
+        block_limit: Optional[int] = None,
     ) -> torch.Tensor:
         """Sum per-token-quantized partials with a prepared native launcher."""
         state = require_prepared(plan, "comm.pcie", self.device)
@@ -424,7 +473,7 @@ class PCIeTwoShotSP:
         *,
         state,
         threads: int,
-        block_limit: int,
+        block_limit: Optional[int],
     ) -> torch.Tensor:
         rows = payload.shape[0]
         self._check(payload, scale, rows)
@@ -464,7 +513,7 @@ class PCIeTwoShotSP:
         *,
         plan: Plan,
         threads: int = 512,
-        block_limit: int = 64,
+        block_limit: Optional[int] = None,
     ) -> torch.Tensor:
         """Gather per-token-quantized shards with a prepared native launcher."""
         state = require_prepared(plan, "comm.pcie", self.device)
@@ -489,7 +538,7 @@ class PCIeTwoShotSP:
         *,
         state,
         threads: int,
-        block_limit: int,
+        block_limit: Optional[int],
     ) -> torch.Tensor:
         rows = payload.shape[0]
         self._check(payload, scale, rows)
