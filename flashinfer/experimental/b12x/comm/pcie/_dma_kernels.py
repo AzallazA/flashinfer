@@ -53,7 +53,7 @@ from ._dcp_cute_common import _fence_acquire_sys
 
 _THREADS = 256
 _MAX_GRID = 64
-DMA_COPY_MAX_GRID = 64
+DMA_COPY_MAX_GRID = 128
 _SM_COPY_MAX_GRID = DMA_COPY_MAX_GRID
 _ADD3_MAX_GRID = 188
 _QUANT_BLOCK = 128
@@ -826,15 +826,16 @@ class _SmCopyLaunch:
 class _Add3Launch:
     """Fused 3-input elementwise reduction with FP32 accumulation and one final round.
 
-    Supports opt-in streaming (.cs / evict-first) global loads and stores when
-    ``load_cs`` or ``store_cs`` is enabled.
+    Defaults to streaming (.cs / evict-first) global loads and stores so
+    single-use DMA scratch inputs and large reduction outputs do not pollute L2
+    during overlapped compute.
     """
 
     def __init__(
         self,
         dtype_name: str,
-        load_cs: bool = False,
-        store_cs: bool = False,
+        load_cs: bool = True,
+        store_cs: bool = True,
     ) -> None:
         self._dtype_name = dtype_name
         self._load_cs = bool(load_cs)
@@ -1528,7 +1529,7 @@ def _compiled_sm_copy() -> Callable:
 
 
 def _add3_compile_key(
-    dtype_name: str, load_cs: bool = False, store_cs: bool = False
+    dtype_name: str, load_cs: bool = True, store_cs: bool = True
 ) -> tuple[object, ...]:
     key: list[object] = [dtype_name]
     if load_cs:
@@ -1540,7 +1541,7 @@ def _add3_compile_key(
 
 @program_cache
 def _compiled_add3(
-    dtype_name: str, load_cs: bool = False, store_cs: bool = False
+    dtype_name: str, load_cs: bool = True, store_cs: bool = True
 ) -> Callable:
     dtype = _dtype_type(dtype_name)
     load_cs_flag = bool(load_cs)
@@ -1690,8 +1691,8 @@ def compile_launchers(
     *,
     world_size: int,
     wire_mode: str,
-    add3_load_cs: bool = False,
-    add3_store_cs: bool = False,
+    add3_load_cs: bool = True,
+    add3_store_cs: bool = True,
 ) -> DmaLaunchers:
     """Resolve the primitive programs reachable by declaration metadata."""
 

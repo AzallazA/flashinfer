@@ -95,13 +95,15 @@ def mhc_default_res_cs_store(
     """Resolve default streaming ``.cs`` residual store policy for ``_FusedPartial``.
 
     Decode always uses ``.cs`` stores; prefill enables ``.cs`` stores once
-    ``residual_bytes > _MHC_L2_SIZE_BYTES`` (96 MiB).
+    ``2 * residual_bytes > _MHC_L2_SIZE_BYTES`` (``residual_bytes > 48 MiB``,
+    e.g. ``T >= 1536`` at ``H = 5120``) so both read and write streams do not
+    evict the live working set from L2.
     """
     if is_decode:
         return True
     if not mhc_cs_store_enabled():
         return False
-    return int(residual_bytes) > _MHC_L2_SIZE_BYTES
+    return 2 * int(residual_bytes) > _MHC_L2_SIZE_BYTES
 
 
 @dsl_user_op

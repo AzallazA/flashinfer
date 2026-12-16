@@ -196,22 +196,18 @@ def test_dma_sm_copy_dispatches_aligned_and_falls_back_unaligned(
 
 
 def test_add3_opt_in_streaming_cs_and_grid_defaults(monkeypatch) -> None:
-    """Add3 keeps cached loads/stores and DMA_COPY_MAX_GRID=64 by default; .cs is opt-in."""
+    """Add3 defaults to streaming .cs loads/stores and DMA_COPY_MAX_GRID=128."""
     import inspect
 
     assert not hasattr(dma_kernels, "pcie_add3_load_cs_enabled")
     assert not hasattr(dma_kernels, "pcie_add3_store_cs_enabled")
-    assert dma_kernels.DMA_COPY_MAX_GRID == 64
+    assert dma_kernels.DMA_COPY_MAX_GRID == 128
 
     launch_default = dma_kernels._Add3Launch("bf16")
-    assert launch_default._load_cs is False
-    assert launch_default._store_cs is False
-    assert dma_kernels._add3_compile_key("bf16") == ("bf16",)
-    assert dma_kernels._add3_compile_key("bf16", True, True) == (
-        "bf16",
-        "load_cs",
-        "store_cs",
-    )
+    assert launch_default._load_cs is True
+    assert launch_default._store_cs is True
+    assert dma_kernels._add3_compile_key("bf16") == ("bf16", "load_cs", "store_cs")
+    assert dma_kernels._add3_compile_key("bf16", False, False) == ("bf16",)
 
     compiled: list[tuple[str, tuple[object, ...], object]] = []
 
@@ -223,19 +219,19 @@ def test_add3_opt_in_streaming_cs_and_grid_defaults(monkeypatch) -> None:
     dma_kernels._compiled_add3.cache_clear()
     try:
         dma_kernels._compiled_add3("bf16")
-        dma_kernels._compiled_add3("fp32", True, True)
+        dma_kernels._compiled_add3("fp32", False, False)
     finally:
         dma_kernels._compiled_add3.cache_clear()
 
     assert compiled[0][0] == "comm.pcie_dma.add3"
-    assert compiled[0][1] == ("bf16",)
-    assert compiled[0][2]._load_cs is False and compiled[0][2]._store_cs is False
-    assert compiled[1][1] == ("fp32", "load_cs", "store_cs")
-    assert compiled[1][2]._load_cs is True and compiled[1][2]._store_cs is True
+    assert compiled[0][1] == ("bf16", "load_cs", "store_cs")
+    assert compiled[0][2]._load_cs is True and compiled[0][2]._store_cs is True
+    assert compiled[1][1] == ("fp32",)
+    assert compiled[1][2]._load_cs is False and compiled[1][2]._store_cs is False
 
     sig = inspect.signature(dma_kernels.compile_launchers)
-    assert sig.parameters["add3_load_cs"].default is False
-    assert sig.parameters["add3_store_cs"].default is False
+    assert sig.parameters["add3_load_cs"].default is True
+    assert sig.parameters["add3_store_cs"].default is True
 
 
 def test_pcie_dma_direct_dst_targets_and_data_done_event_contract() -> None:

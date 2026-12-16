@@ -996,8 +996,8 @@ def test_pcie_dma_copy_max_grid_and_mla_cache_writer_pdl_decode_gate() -> None:
     from b12x.attention._shared.mla import kv_cache
     from b12x.comm.pcie import _dma_kernels
 
-    assert _dma_kernels.DMA_COPY_MAX_GRID == 64
-    assert _dma_kernels._SM_COPY_MAX_GRID == 64
+    assert _dma_kernels.DMA_COPY_MAX_GRID == 128
+    assert _dma_kernels._SM_COPY_MAX_GRID == 128
     assert kv_cache._CACHE_WRITER_PDL_MAX_TOKENS == 256
     assert "B12X_MLA_CACHE_WRITER_PDL" not in inspect.getsource(
         kv_cache._cache_writer_pdl_enabled

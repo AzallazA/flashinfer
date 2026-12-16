@@ -166,14 +166,14 @@ def test_dsa_compact_efficiency_predicate_prunes_default_and_lifts_in_audit() ->
 def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
     from b12x.norm.mhc import _fused_tf32, _tuning
 
-    # Default .cs threshold matches main (residual_bytes > 96 MiB across SM120/SM121).
-    t1024_bytes = 1024 * 4 * 5120 * 2  # 40 MiB <= 96 MiB
-    t1536_bytes = 1536 * 4 * 5120 * 2  # 60 MiB <= 96 MiB
-    t2048_bytes = 2048 * 4 * 5120 * 2  # 80 MiB <= 96 MiB
-    t3072_bytes = 3072 * 4 * 5120 * 2  # 120 MiB > 96 MiB
+    # Default .cs threshold uses 2 * residual_bytes > 96 MiB (residual_bytes > 48 MiB).
+    t1024_bytes = 1024 * 4 * 5120 * 2  # 40 MiB <= 48 MiB
+    t1536_bytes = 1536 * 4 * 5120 * 2  # 60 MiB > 48 MiB
+    t2048_bytes = 2048 * 4 * 5120 * 2  # 80 MiB > 48 MiB
+    t3072_bytes = 3072 * 4 * 5120 * 2  # 120 MiB > 48 MiB
     assert _fused_tf32.mhc_default_res_cs_store(t1024_bytes, is_decode=False) is False
-    assert _fused_tf32.mhc_default_res_cs_store(t1536_bytes, is_decode=False) is False
-    assert _fused_tf32.mhc_default_res_cs_store(t2048_bytes, is_decode=False) is False
+    assert _fused_tf32.mhc_default_res_cs_store(t1536_bytes, is_decode=False) is True
+    assert _fused_tf32.mhc_default_res_cs_store(t2048_bytes, is_decode=False) is True
     assert _fused_tf32.mhc_default_res_cs_store(t3072_bytes, is_decode=False) is True
     assert _fused_tf32.mhc_default_res_cs_store(t1024_bytes, is_decode=True) is True
     # SM121 preserves prior non-uniform k_splits legality (only ks=15 at total_steps=160).
@@ -245,13 +245,13 @@ def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
         cands = set(_tuning._fused_k_splits_candidates(q, SM120))
         assert expected_ks <= cands, f"M={tokens}: expected {expected_ks} in {cands}"
 
-    # T>=1024 with residual_bytes <= 96 MiB races fused_res_cs_store in (0, 1) on SM120;
-    # residual_bytes > 96 MiB (e.g. T=3072) uses auto (-1).
+    # T>=1024 with 2 * residual_bytes <= 96 MiB races fused_res_cs_store in (0, 1) on SM120;
+    # residual_bytes > 48 MiB (e.g. T=1536, T=3072) uses auto (-1).
     q1024 = make_mhc_query(1024)
     q1536 = make_mhc_query(1536)
     q3072 = make_mhc_query(3072)
     assert _tuning._fused_res_cs_store_candidates(q1024, SM120) == (0, 1)
-    assert _tuning._fused_res_cs_store_candidates(q1536, SM120) == (0, 1)
+    assert _tuning._fused_res_cs_store_candidates(q1536, SM120) == (-1,)
     assert _tuning._fused_res_cs_store_candidates(q3072, SM120) == (-1,)
     # SM121 preserves auto (-1) fused_res_cs_store.
     assert _tuning._fused_res_cs_store_candidates(q1024, SM121) == (-1,)
@@ -289,10 +289,10 @@ def test_dense_gemm_streamk_auto_swiglu_direct_and_compact_predicates() -> None:
         WoProjectionQuery,
     )
 
-    # Stream-K auto-policy retains 2-wave and 1-wave eligibility for short-K shapes
-    # (e.g. 6144x5120x768 2-wave SK) while still gating tiny-tail multi-wave shapes.
+    # Short-K multi-wave DP guard: full_waves >= 3 and k_tiles < 16 prefers DP
+    # (e.g. 4224/6144 x 5120 x 768 -> k_tiles=12), while K=1024 (k_tiles=16) stays SK.
     for m in (4224, 6144):
-        assert streamk_should_auto_enable(m, 5120, 1, 768, 188) is True
+        assert streamk_should_auto_enable(m, 5120, 1, 768, 188) is False
     assert streamk_should_auto_enable(4224, 5120, 1, 1024, 188) is True
 
     # Direct BF16 SwiGLU helper is present on Prefill128x256SwiGLUQuantKernel.

@@ -447,11 +447,11 @@ def test_fused_grid_pdl_wiring_and_no_env_vars_cpu(monkeypatch):
     assert wait_line is not None and launch_line is not None
     assert wait_line < launch_line
 
-    # Verify compile_norm keeps fused_grid=False by default and opt-in fused_grid=True
-    # forwards SWA/PDL/RoPE metadata to compile_fused_mla_norm_mxfp8.
+    # Verify compile_norm defaults to fused_grid=True and forwards SWA/PDL/RoPE metadata
+    # to compile_fused_mla_norm_mxfp8.
     assert (
         inspect.signature(_preparation.compile_norm).parameters["fused_grid"].default
-        is False
+        is True
     )
     compiled_calls: list[dict[str, object]] = []
     monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: contextlib.nullcontext())
@@ -464,9 +464,7 @@ def test_fused_grid_pdl_wiring_and_no_env_vars_cpu(monkeypatch):
     try:
         q = query(rows=8, affine=True, release=True)
         q_swa = replace(q, quantize_swa_kv=True, write_kv_bf16=False, kv_rope_dim=64)
-        prog = _preparation.compile_norm(
-            TUNING.encode_query(q_swa), True, 0, fused_grid=True
-        )
+        prog = _preparation.compile_norm(TUNING.encode_query(q_swa), True, 0)
         assert prog == "fused-program"
         assert len(compiled_calls) == 1
         assert compiled_calls[0]["incoming_pdl"] is True

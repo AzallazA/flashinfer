@@ -317,19 +317,33 @@ def _tc_gemv_default_config(query, device=None):
     # On SM121 (48 SMs, LPDDR5x), n_per_cta=32 halves N-tile parallelism into
     # split_k=4 partial reductions and doubles per-CTA accumulator registers,
     # whereas n_per_cta=16 already saturates 48 SMs at N >= 768 without split-K.
+    # On SM120, huge-N single-M-tile projections (e.g. Engram 2048->25600 at
+    # M <= 8) halve CTA launch bursts (1600 -> 800 CTAs) with n_per_cta=32 and
+    # split_k=1, clearing side-stream SM contention with L10 h24_split + mHC.
+    huge_n_sm120 = (
+        sm120
+        and query.num_tokens <= 8
+        and active_k >= 2048
+        and query.out_features >= 16384
+    )
     n_per_cta = (
         32
         if (
-            sm120
-            and query.num_tokens >= 17
-            and active_k >= 2048
-            and 512 <= query.out_features <= 2560
+            huge_n_sm120
+            or (
+                sm120
+                and query.num_tokens >= 17
+                and active_k >= 2048
+                and 512 <= query.out_features <= 2560
+            )
         )
         else 16
     )
     splits = mxfp8_a16_tc_gemv_splits(query, n_per_cta, device=device)
     n_blocks = (query.out_features + n_per_cta - 1) // n_per_cta
-    if n_per_cta == 32 and 4 in splits:
+    if huge_n_sm120:
+        sk = 1
+    elif n_per_cta == 32 and 4 in splits:
         sk = 4
     elif n_per_cta == 32 and 2 in splits:
         sk = 2
@@ -1437,6 +1451,15 @@ def _tuning_parameters(query, device):
             ):
                 return True
             if parameters["mode"] == "a16" and parameters["a16_backend"] == "auto":
+                # On decode (M <= 16), short-K MXFP8 projections (K <= 1536, e.g.
+                # DSA index_q K=1280/1536 N=4096 and MLA q_b K=1280/1536 N=12288..32768)
+                # rely on a16_backend="tc_gemv" so register_tc_gemv_rope can fuse Q-RoPE
+                # into the epilogue. TMA A16 (a16_backend="auto", DenseGemmKernel in
+                # mode="a16") is incompatible with both register_tc_gemv_rope and
+                # register_dense_gemm_rope, so letting it win standalone micro-races
+                # forces an extra Q-RoPE kernel launch per layer.
+                if query.num_tokens <= 16 and query.padded_in_features <= 1536:
+                    return False
                 return (
                     parameters["tile_m"] == 16
                     and parameters["tile_n"] in (32, 64, 128)
