@@ -193,6 +193,7 @@ class PCIeSmP2PAllGather(_IPCChannel):
         )
         self._blocks = resolved_blocks
         self._capture_context_depth = 0
+        self._prepared_launcher = None
 
     @property
     def group(self) -> Optional[ProcessGroup]:
@@ -307,11 +308,11 @@ class PCIeSmP2PAllGather(_IPCChannel):
         )
 
     def prepare_kernel(self) -> None:
-        """Eagerly compile and cache the CuTe DSL kernel before kernel freeze."""
+        """Eagerly compile and retain the CuTe DSL kernel across program-cache eviction."""
         if self._closed or self.device.type != "cuda":
             return
         with _device_guard(self.device):
-            _get_compiled_sm_p2p_all_gather(
+            self._prepared_launcher = _get_compiled_sm_p2p_all_gather(
                 world_size=self.world_size,
                 rank=self.rank,
                 threads=self._threads,
@@ -420,11 +421,9 @@ class PCIeSmP2PAllGather(_IPCChannel):
         if launcher is None:
             if self.device.type != "cuda":
                 raise RuntimeError("SM-P2P all_gather_to_dst launch requires a CUDA device")
-            launcher = _get_compiled_sm_p2p_all_gather(
-                world_size=self.world_size,
-                rank=self.rank,
-                threads=self._threads,
-            )
+            if self._prepared_launcher is None:
+                self.prepare_kernel()
+            launcher = self._prepared_launcher
 
         with _device_guard(self.device):
             launcher(
