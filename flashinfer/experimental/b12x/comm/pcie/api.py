@@ -26,6 +26,10 @@ from .pcie_dcp_kv_gather import (
     as_compressed_mla_kv_view,
     kv_gather_reference,
 )
+from .pcie_dcp_kv_reconstruct import (
+    PCIeDCPKVReconstruct as DcpKvReconstruct,
+    dcp_kv_reconstruct_reference,
+)
 from .pcie_sm_allgather import (
     PCIeSmP2PAllGather as SmP2PAllGather,
     sm_all_gather_reference,
@@ -140,6 +144,8 @@ __all__ = [
     "DCP_GATHER_PULL_SUPPORTS_RANK_MAJOR_OUT",
     "DcpTopKOwnerExchange",
     "DcpKvGather",
+    "DcpKvReconstruct",
+    "dcp_kv_reconstruct_reference",
     "SmP2PAllGather",
     "sm_all_gather_reference",
     "as_compressed_mla_kv_view",

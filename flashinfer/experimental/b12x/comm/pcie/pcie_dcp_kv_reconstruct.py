@@ -1,0 +1,574 @@
+"""Dynamic-``end_sp`` SM-P2P PCIe DCP Active-KV / Index Page Reconstructor.
+
+Provides ``PCIeDCPKVReconstruct``: a zero-DMA, CUDA-graph-safe CuTe DSL P2P
+channel that reads rank-local paged KV or index caches via ``page_table[0]``,
+exchanges ONLY the live superpage range ``[start_sp, end_sp)`` across DCP peers
+using coalesced 128-bit posted PCIe stores (``st.global.v4.u32``) +
+``block_pair_barrier``, and uninterleaves all ranks' ``group_bytes`` slices
+directly into the linear caller ``dst`` buffer.
+
+Key properties:
+- **Zero ``cudaMemcpyAsync`` / zero ``Node::Copy(Memory::Peer)``**
+  (``USES_DMA_COPY = False``): 100% compatible with Helios
+  ``Execution.async_transfers`` (``tiered_moe_offload``).
+- **Dynamic device-scalar bounds ``[start_sp, end_sp)``**: single persistent
+  CUDA-graph-safe launch that executes ``0`` loop iterations when
+  ``end_sp <= start_sp`` and loops in ``chunk_sp = shard_capacity // local_page_bytes``
+  batches up to 1M context without fixed-``max_superpages`` over-transfer or
+  transient ``send_u8`` / ``recv_u8`` staging allocations.
+- **Disjoint ``Memory::Peer`` slab**: owns its own symmetric staging + signal
+  slab allocated via ``ipc``, 100% disjoint from ``DmaAllReduce`` /
+  ``prefill_collective``.
+- **Retains compiled launchers across ``session.reclaim_programs()``**.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Callable, Optional, Sequence
+
+import torch
+import torch.distributed as dist
+from torch.distributed import ProcessGroup
+
+from b12x._lib.utils.device import get_visible_sm_count
+
+from ._cuda_ipc import CudaRTLibrary
+from ._dcp_cute_common import signal_bytes
+from ._dcp_kv_reconstruct_cute import (
+    _MAX_BLOCKS,
+    _get_compiled_dcp_kv_reconstruct,
+)
+from .pcie_dcp_topk import _IPCChannel, _release_failed_allocations
+from .pcie_oneshot import (
+    IPC_SLAB_ALIGNMENT,
+    PCIeOneshotAllReduce,
+    _align_up,
+    _device_guard,
+    _normalize_device,
+    _OwnedSharedBuffer,
+)
+
+
+SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 16)
+DEFAULT_MAX_SHARD_BYTES = 8 << 20  # 8 MiB/peer slot (455 sp @ 18,432 B r=2 KV)
+DEFAULT_THREADS = 256
+DEFAULT_BLOCK_LIMIT = 128
+SCRATCH_ALIGN = IPC_SLAB_ALIGNMENT
+_SIGNAL_BYTES = signal_bytes(_MAX_BLOCKS)
+
+
+def _validate_launch_config(
+    *, threads: int, blocks: int, world_size: int
+) -> None:
+    if threads < world_size or threads < 32 or threads > 512 or threads % 32 != 0:
+        raise ValueError("threads must be a multiple of 32 in [32, 512]")
+    if blocks <= 0 or blocks > _MAX_BLOCKS:
+        raise ValueError(f"blocks must be in [1, {_MAX_BLOCKS}]")
+
+
+@dataclass(frozen=True)
+class _DCPKVReconstructLayout:
+    signal_bytes: int
+    staging_offset: int
+    shard_capacity: int
+    staging_bytes: int
+    slab_bytes: int
+
+
+def _dcp_kv_reconstruct_layout(
+    *,
+    max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
+    world_size: int,
+    signal_bytes: int = _SIGNAL_BYTES,
+) -> _DCPKVReconstructLayout:
+    """Compute aligned ``Memory::Peer`` slab layout for ``PCIeDCPKVReconstruct``."""
+    if signal_bytes <= 0:
+        raise ValueError("signal_bytes must be positive")
+    if world_size not in SUPPORTED_WORLD_SIZES:
+        raise ValueError(
+            f"DCP KV reconstruct supports world sizes {SUPPORTED_WORLD_SIZES}, got {world_size}"
+        )
+    if max_shard_bytes <= 0:
+        raise ValueError("max_shard_bytes must be positive")
+
+    shard_capacity = _align_up(int(max_shard_bytes), SCRATCH_ALIGN)
+    staging_offset = _align_up(int(signal_bytes), SCRATCH_ALIGN)
+    staging_bytes = (int(world_size) - 1) * shard_capacity
+    return _DCPKVReconstructLayout(
+        signal_bytes=int(signal_bytes),
+        staging_offset=staging_offset,
+        shard_capacity=shard_capacity,
+        staging_bytes=staging_bytes,
+        slab_bytes=staging_offset + staging_bytes,
+    )
+
+
+def compute_chunk_superpages(
+    *,
+    shard_capacity: int,
+    local_page_bytes: int,
+    max_superpages: int,
+) -> int:
+    """Return number of superpages per chunk fitting within ``shard_capacity``."""
+    if shard_capacity <= 0:
+        raise ValueError("shard_capacity must be positive")
+    if local_page_bytes <= 0 or local_page_bytes % 16 != 0:
+        raise ValueError(
+            f"local_page_bytes must be a positive multiple of 16, got {local_page_bytes}"
+        )
+    if local_page_bytes > shard_capacity:
+        raise ValueError(
+            f"local_page_bytes ({local_page_bytes}) exceeds shard_capacity ({shard_capacity})"
+        )
+    if max_superpages <= 0:
+        raise ValueError("max_superpages must be positive")
+    return min(int(max_superpages), int(shard_capacity) // int(local_page_bytes))
+
+
+def dcp_kv_reconstruct_reference(
+    rank_caches: Sequence[torch.Tensor],
+    rank_page_tables: Sequence[torch.Tensor],
+    *,
+    start_sp: int | torch.Tensor,
+    end_sp: int | torch.Tensor,
+    max_superpages: int,
+    local_page_bytes: int,
+    group_bytes: int,
+    initial_dst: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pure-PyTorch reference matching ``PCIeDCPKVReconstruct.reconstruct`` bit-for-bit."""
+    world_size = len(rank_caches)
+    if world_size not in SUPPORTED_WORLD_SIZES:
+        raise ValueError(
+            f"DCP KV reconstruct supports world sizes {SUPPORTED_WORLD_SIZES}, got {world_size}"
+        )
+    if len(rank_page_tables) != world_size:
+        raise ValueError("rank_page_tables length must match rank_caches")
+    if local_page_bytes <= 0 or local_page_bytes % 16 != 0:
+        raise ValueError("local_page_bytes must be a positive multiple of 16")
+    if group_bytes <= 0 or group_bytes % 16 != 0 or local_page_bytes % group_bytes != 0:
+        raise ValueError(
+            f"group_bytes ({group_bytes}) must be a positive multiple of 16 dividing local_page_bytes ({local_page_bytes})"
+        )
+    cycles = local_page_bytes // group_bytes
+    total_dst_bytes = int(max_superpages) * world_size * local_page_bytes
+    device = rank_caches[0].device
+
+    if initial_dst is not None:
+        dst_u8 = initial_dst.contiguous().view(torch.uint8).reshape(-1).clone()
+        if int(dst_u8.numel()) < total_dst_bytes:
+            raise ValueError(
+                f"initial_dst bytes ({dst_u8.numel()}) < required ({total_dst_bytes})"
+            )
+    else:
+        dst_u8 = torch.zeros((total_dst_bytes,), dtype=torch.uint8, device=device)
+
+    s0 = int(start_sp.item()) if isinstance(start_sp, torch.Tensor) else int(start_sp)
+    e0 = int(end_sp.item()) if isinstance(end_sp, torch.Tensor) else int(end_sp)
+    s0 = max(0, min(int(max_superpages), s0))
+    e0 = max(0, min(int(max_superpages), e0))
+    if e0 <= s0:
+        return dst_u8[:total_dst_bytes].view(
+            int(max_superpages), cycles, world_size, group_bytes
+        )
+
+    dst_view = dst_u8[:total_dst_bytes].view(
+        int(max_superpages), cycles, world_size, group_bytes
+    )
+    for r in range(world_size):
+        cache_flat = rank_caches[r].contiguous().view(torch.uint8).reshape(-1)
+        num_pages = int(cache_flat.numel()) // local_page_bytes
+        cache_pages = cache_flat[: num_pages * local_page_bytes].view(
+            num_pages, cycles, group_bytes
+        )
+        pt = rank_page_tables[r]
+        pt_row = pt[0] if pt.ndim == 2 else pt
+        for sp in range(s0, e0):
+            phys = int(pt_row[sp].item())
+            if 0 <= phys < num_pages:
+                dst_view[sp, :, r, :].copy_(cache_pages[phys])
+            else:
+                dst_view[sp, :, r, :].zero_()
+    return dst_view
+
+
+class PCIeDCPKVReconstruct(_IPCChannel):
+    """Dynamic-``(start_sp, end_sp)`` CuTe DSL SM-P2P DCP page reconstructor.
+
+    Uses zero ``dma_copy`` / ``cudaMemcpyAsync`` transfers and zero auxiliary
+    streams, making it compatible with Helios ``Execution.async_transfers``
+    (``tiered_moe_offload``), subgroup DCP (e.g. ``TP=4 DCP=2``), and CUDA
+    graph capture/replay up to 1M context.
+    """
+
+    DYNAMIC_DCP_KV_RECONSTRUCT = True
+    USES_DMA_COPY = False
+
+    def __init__(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        device: torch.device | int | str,
+        max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
+        signal_ptrs: Sequence[int],
+        staging_ptrs: Sequence[int],
+        exchange_group: Optional[ProcessGroup] = None,
+        ipc: Optional[CudaRTLibrary] = None,
+        owned_buffers: Optional[Sequence[_OwnedSharedBuffer]] = None,
+        threads: int = DEFAULT_THREADS,
+        blocks: int | None = None,
+        stream_affine: bool = False,
+    ) -> None:
+        if world_size not in SUPPORTED_WORLD_SIZES:
+            raise ValueError(
+                f"DCP KV reconstruct supports world sizes {SUPPORTED_WORLD_SIZES}, got {world_size}"
+            )
+        if not 0 <= rank < world_size:
+            raise ValueError(f"invalid rank {rank} for world size {world_size}")
+        layout = _dcp_kv_reconstruct_layout(
+            max_shard_bytes=max_shard_bytes,
+            world_size=world_size,
+            signal_bytes=_SIGNAL_BYTES,
+        )
+        if len(signal_ptrs) != world_size or len(staging_ptrs) != world_size:
+            raise ValueError("signal and staging pointers must match world size")
+
+        self._init_channel(
+            device=device,
+            exchange_group=exchange_group,
+            ipc=ipc,
+            owned_buffers=owned_buffers,
+            stream_affine=stream_affine,
+        )
+        self.rank = int(rank)
+        self.world_size = int(world_size)
+        self.max_shard_bytes = int(max_shard_bytes)
+        self._layout = layout
+        self._signal_ptrs = tuple(int(ptr) for ptr in signal_ptrs)
+        self._staging_ptrs = tuple(int(ptr) for ptr in staging_ptrs)
+        self._threads = int(threads)
+        if blocks is None:
+            if self.device.type == "cuda":
+                resolved_blocks = min(
+                    DEFAULT_BLOCK_LIMIT,
+                    max(1, int(get_visible_sm_count(self.device))),
+                )
+            else:
+                resolved_blocks = DEFAULT_BLOCK_LIMIT
+        else:
+            resolved_blocks = int(blocks)
+        _validate_launch_config(
+            threads=self._threads,
+            blocks=resolved_blocks,
+            world_size=self.world_size,
+        )
+        self._blocks = resolved_blocks
+        self._capture_context_depth = 0
+        self._prepared_launchers: dict[bool, Callable] = {}
+
+    @property
+    def group(self) -> Optional[ProcessGroup]:
+        """ProcessGroup alias matching other PCIe collective channels."""
+        return self.exchange_group
+
+    @property
+    def shard_capacity(self) -> int:
+        """Maximum aligned per-peer staging slot byte capacity."""
+        return self._layout.shard_capacity
+
+    @property
+    def slab_bytes(self) -> int:
+        """Total ``Memory::Peer`` slab bytes including signal header and staging."""
+        return self._layout.slab_bytes
+
+    @property
+    def blocks(self) -> int:
+        """Fixed rank-invariant CTA grid size for race-free per-CTA barriers."""
+        return self._blocks
+
+    @property
+    def threads(self) -> int:
+        """Threads per CTA."""
+        return self._threads
+
+    def chunk_sp_for(self, *, local_page_bytes: int, max_superpages: int) -> int:
+        """Return superpages processed per barrier epoch for ``local_page_bytes``."""
+        return compute_chunk_superpages(
+            shard_capacity=self.shard_capacity,
+            local_page_bytes=local_page_bytes,
+            max_superpages=max_superpages,
+        )
+
+    @classmethod
+    def from_exchange_group(
+        cls,
+        *,
+        exchange_group: ProcessGroup,
+        device: torch.device | int | str,
+        max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
+        ipc=None,
+        threads: int = DEFAULT_THREADS,
+        block_limit: int | None = None,
+        stream_affine: bool = False,
+    ) -> "PCIeDCPKVReconstruct":
+        """Allocate symmetric ``Memory::Peer`` staging via ``ipc`` recording allocator."""
+        rank = dist.get_rank(group=exchange_group)
+        world_size = dist.get_world_size(group=exchange_group)
+        device_obj = _normalize_device(device)
+        if device_obj.type != "cuda":
+            raise ValueError("PCIeDCPKVReconstruct requires a CUDA device")
+        ipc = CudaRTLibrary() if ipc is None else ipc
+        ipc.cudaSetDevice(device_obj.index or 0)
+
+        local_sms = int(get_visible_sm_count(device_obj))
+        gathered_sms = [0] * world_size
+        dist.all_gather_object(gathered_sms, local_sms, group=exchange_group)
+        cap = DEFAULT_BLOCK_LIMIT if block_limit is None else int(block_limit)
+        fixed_blocks = min(_MAX_BLOCKS, cap, max(1, min(gathered_sms)))
+        _validate_launch_config(
+            threads=int(threads),
+            blocks=fixed_blocks,
+            world_size=world_size,
+        )
+        layout = _dcp_kv_reconstruct_layout(
+            max_shard_bytes=max_shard_bytes,
+            world_size=world_size,
+            signal_bytes=_SIGNAL_BYTES,
+        )
+        owned: list[_OwnedSharedBuffer] = []
+        try:
+            slab = PCIeOneshotAllReduce._allocate_shared_buffer(
+                exchange_group,
+                layout.slab_bytes,
+                zero_fill=True,
+                ipc=ipc,
+            )
+            owned.append(slab)
+            return cls(
+                rank=rank,
+                world_size=world_size,
+                device=device_obj,
+                max_shard_bytes=max_shard_bytes,
+                signal_ptrs=slab.peer_ptrs,
+                staging_ptrs=tuple(
+                    ptr + layout.staging_offset for ptr in slab.peer_ptrs
+                ),
+                exchange_group=exchange_group,
+                ipc=ipc,
+                owned_buffers=owned,
+                threads=threads,
+                blocks=fixed_blocks,
+                stream_affine=stream_affine,
+            )
+        except Exception:
+            _release_failed_allocations(owned, ipc)
+            raise
+
+    @classmethod
+    def from_process_group(
+        cls,
+        *,
+        process_group: ProcessGroup,
+        device: torch.device | int | str,
+        max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
+        ipc=None,
+        threads: int = DEFAULT_THREADS,
+        block_limit: int | None = None,
+        stream_affine: bool = False,
+    ) -> "PCIeDCPKVReconstruct":
+        return cls.from_exchange_group(
+            exchange_group=process_group,
+            device=device,
+            max_shard_bytes=max_shard_bytes,
+            ipc=ipc,
+            threads=threads,
+            block_limit=block_limit,
+            stream_affine=stream_affine,
+        )
+
+    def prepare_kernel(self, *, bounds_i64: bool = False) -> None:
+        """Eagerly compile and retain the CuTe DSL kernel across program-cache eviction."""
+        if self._closed or self.device.type != "cuda":
+            return
+        flag = bool(bounds_i64)
+        with _device_guard(self.device):
+            self._prepared_launchers[flag] = _get_compiled_dcp_kv_reconstruct(
+                world_size=self.world_size,
+                rank=self.rank,
+                threads=self._threads,
+                bounds_i64=flag,
+            )
+
+    @contextmanager
+    def capture(self, stream: object = None):
+        """Retain the channel while recording a CUDA graph."""
+        if self._closed:
+            raise RuntimeError("PCIeDCPKVReconstruct is closed")
+        if self._capture_context_depth:
+            raise RuntimeError(
+                "overlapping PCIeDCPKVReconstruct capture contexts are not allowed"
+            )
+        if stream is not None and getattr(stream, "device", None) is not None:
+            if _normalize_device(stream.device) != self.device:
+                raise ValueError(
+                    "PCIeDCPKVReconstruct capture stream must belong to the channel device"
+                )
+        self._capture_context_depth = 1
+        try:
+            yield self
+        finally:
+            self._capture_context_depth = 0
+
+    def reconstruct(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        dst: torch.Tensor,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        *,
+        max_superpages: int,
+        local_page_bytes: int,
+        group_bytes: int,
+        launcher: Callable | None = None,
+    ) -> torch.Tensor:
+        """Reconstruct active superpages ``[start_sp, end_sp)`` into linear ``dst``.
+
+        Executes a single persistent CUDA-graph-safe CuTe DSL launch that reads
+        the device scalars ``start_sp`` and ``end_sp``, runs ``0`` iterations
+        when ``end_sp <= start_sp``, and loops in chunks of
+        ``chunk_sp = min(max_superpages, shard_capacity // local_page_bytes)``.
+        """
+        if self._closed:
+            raise RuntimeError("PCIeDCPKVReconstruct is closed")
+        for name, tensor in (
+            ("cache", cache),
+            ("page_table", page_table),
+            ("dst", dst),
+            ("start_sp", start_sp),
+            ("end_sp", end_sp),
+        ):
+            if tensor.device != self.device:
+                raise ValueError(
+                    f"{name} device {tensor.device} does not match channel device {self.device}"
+                )
+            if not tensor.is_contiguous():
+                raise ValueError(f"PCIeDCPKVReconstruct requires contiguous {name}")
+
+        if page_table.dtype != torch.int32:
+            raise ValueError(
+                f"page_table must be int32, got {page_table.dtype}"
+            )
+        if page_table.ndim not in (1, 2):
+            raise ValueError(
+                f"page_table must be 1D or 2D, got shape {tuple(page_table.shape)}"
+            )
+        pt_width = int(page_table.shape[-1])
+        max_sp = int(max_superpages)
+        if max_sp <= 0 or pt_width < max_sp:
+            raise ValueError(
+                f"page_table width ({pt_width}) must be >= max_superpages ({max_sp}) > 0"
+            )
+
+        if start_sp.numel() != 1 or end_sp.numel() != 1:
+            raise ValueError("start_sp and end_sp must be 1-element device scalars")
+        if start_sp.dtype != end_sp.dtype or start_sp.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError(
+                f"start_sp ({start_sp.dtype}) and end_sp ({end_sp.dtype}) must both be int32 or both be int64"
+            )
+        bounds_i64 = start_sp.dtype == torch.int64
+
+        lp_bytes = int(local_page_bytes)
+        g_bytes = int(group_bytes)
+        if lp_bytes <= 0 or lp_bytes % 16 != 0:
+            raise ValueError(
+                f"local_page_bytes must be a positive multiple of 16, got {lp_bytes}"
+            )
+        if g_bytes <= 0 or g_bytes % 16 != 0 or lp_bytes % g_bytes != 0:
+            raise ValueError(
+                f"group_bytes ({g_bytes}) must be a positive multiple of 16 dividing local_page_bytes ({lp_bytes})"
+            )
+        cycles = lp_bytes // g_bytes
+        chunk_sp = compute_chunk_superpages(
+            shard_capacity=self.shard_capacity,
+            local_page_bytes=lp_bytes,
+            max_superpages=max_sp,
+        )
+
+        cache_bytes = int(cache.numel()) * int(cache.element_size())
+        if cache_bytes < lp_bytes or cache_bytes % lp_bytes != 0:
+            raise ValueError(
+                f"cache byte size ({cache_bytes}) must be a positive multiple of local_page_bytes ({lp_bytes})"
+            )
+        num_pages = cache_bytes // lp_bytes
+
+        dst_bytes = int(dst.numel()) * int(dst.element_size())
+        required_dst_bytes = max_sp * self.world_size * lp_bytes
+        if dst_bytes < required_dst_bytes:
+            raise ValueError(
+                f"dst byte size ({dst_bytes}) < required ({required_dst_bytes})"
+            )
+
+        cache_ptr = int(cache.data_ptr())
+        pt_ptr = int(page_table.data_ptr())
+        dst_ptr = int(dst.data_ptr())
+        start_ptr = int(start_sp.data_ptr())
+        end_ptr = int(end_sp.data_ptr())
+
+        if not hasattr(cache, "fake_mode") and not hasattr(dst, "fake_mode"):
+            if cache_ptr < dst_ptr + required_dst_bytes and dst_ptr < cache_ptr + cache_bytes:
+                raise ValueError("PCIeDCPKVReconstruct dst overlaps cache storage")
+            if self.device.type == "cuda":
+                if cache_ptr % 16 != 0 or dst_ptr % 16 != 0:
+                    raise ValueError(
+                        "PCIeDCPKVReconstruct requires 16-byte aligned cache and dst pointers"
+                    )
+
+        self._bind_stream()
+
+        if launcher is None:
+            if self.device.type != "cuda":
+                raise RuntimeError(
+                    "PCIeDCPKVReconstruct launch requires a CUDA device"
+                )
+            if bounds_i64 not in self._prepared_launchers:
+                self.prepare_kernel(bounds_i64=bounds_i64)
+            launcher = self._prepared_launchers[bounds_i64]
+
+        with _device_guard(self.device):
+            launcher(
+                cache_ptr,
+                pt_ptr,
+                dst_ptr,
+                start_ptr,
+                end_ptr,
+                self._staging_ptrs,
+                self._signal_ptrs,
+                max_superpages=max_sp,
+                num_pages=num_pages,
+                local_page_bytes=lp_bytes,
+                group_bytes=g_bytes,
+                cycles_per_superpage=cycles,
+                chunk_sp=chunk_sp,
+                shard_capacity=self._layout.shard_capacity,
+                blocks=self._blocks,
+            )
+        return dst
+
+
+__all__ = [
+    "DEFAULT_BLOCK_LIMIT",
+    "DEFAULT_MAX_SHARD_BYTES",
+    "DEFAULT_THREADS",
+    "PCIeDCPKVReconstruct",
+    "SCRATCH_ALIGN",
+    "SUPPORTED_WORLD_SIZES",
+    "compute_chunk_superpages",
+    "dcp_kv_reconstruct_reference",
+]
