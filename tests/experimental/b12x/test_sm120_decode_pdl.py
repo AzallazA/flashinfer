@@ -201,14 +201,16 @@ def test_pdl_helper_gating_and_env_precedence(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
     monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
     monkeypatch.delenv("B12X_TEST_OP_PDL", raising=False)
-    # Global helper defaults to opt-in (default=False); verified op families
-    # explicitly pass default=True, and both respect global and per-op overrides.
-    assert sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL") is False
+    # Global helper defaults to ON (default=True) on SM120+; callers may still
+    # pass default=False for opt-in behavior, and both respect global/per-op overrides.
+    assert sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL") is True
     assert (
-        sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL", default=True) is True
+        sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL", default=False)
+        is False
     )
 
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    assert sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL") is False
     assert (
         sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL", default=True) is False
     )
@@ -216,7 +218,7 @@ def test_pdl_helper_gating_and_env_precedence(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("B12X_TEST_OP_PDL", "1")
     assert sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL") is True
     assert (
-        sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL", default=True) is True
+        sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL", default=False) is True
     )
 
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
@@ -287,7 +289,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             compile_packed,
             ({"q": 1}, {"c": 1}, None, None, 0, 188, (12, 0)),
             "B12X_MXFP8_TC_GEMV_PDL",
-            False,
+            True,
             True,
         ),
         (
@@ -295,7 +297,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             compile_packed,
             ({"q": 2}, {"c": 2}, None, None, 0, 188, (12, 0)),
             "B12X_NVFP4_TC_GEMV_PDL",
-            False,
+            True,
             True,
         ),
         (
@@ -319,7 +321,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             compile_fused_mxfp4,
             ({"q": 1}, {"c": 1}, 0),
             "B12X_DSA_INDEXER_PDL",
-            False,
+            True,
             False,
         ),
         (

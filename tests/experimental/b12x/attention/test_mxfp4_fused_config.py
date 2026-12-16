@@ -709,6 +709,7 @@ def test_compile_indexer_context_key_and_merge_splits_mismatch_guard(monkeypatch
     monkeypatch.delenv("B12X_DSA_MQ_MERGE_SPLIT", raising=False)
     monkeypatch.delenv("B12X_DSA_INDEXER_PDL", raising=False)
     monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    monkeypatch.setattr(mxfp4_prep, "sm120_consumer_pdl_enabled", lambda *_a, **_k: False)
 
     mxfp4_payload = (("cache_format", "mxfp4"),)
     fp8_payload = (("cache_format", "fp8"),)

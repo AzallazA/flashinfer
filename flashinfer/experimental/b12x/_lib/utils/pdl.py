@@ -64,17 +64,15 @@ def sm120_consumer_pdl_enabled(
     device: int | torch.device | str | None = None,
     *,
     env_var: str | None = None,
-    default: bool = False,
+    default: bool = True,
 ) -> bool:
     """Return whether consumer-side SM120 PDL should be enabled for ``device``.
 
     Gated on SM120+ hardware capability (``get_sm_version(ordinal) >= 120``).
-    Verified non-regressing op families opt into default-ON behavior by passing
-    ``default=True`` explicitly; unpromoted families remain opt-in
-    (``default=False``). Set ``B12X_SM120_CONSUMER_PDL=0`` to disable consumer
-    PDL globally or set an op-specific ``env_var`` (which takes precedence over
-    the global toggle). Callers MUST fold the returned boolean into both the
-    kernel specialization and its ``KernelCompileSpec`` / ``@program_cache``
+    When an op-specific ``env_var`` is set it takes precedence over the global
+    ``B12X_SM120_CONSUMER_PDL`` toggle; when neither is set, ``default`` is
+    used on SM120+ devices. Callers MUST fold the returned boolean into both
+    the kernel specialization and its ``KernelCompileSpec`` / ``@program_cache``
     key because b12x compile caches do not hash raw environment variables.
     """
     try:

@@ -70,8 +70,18 @@ def test_prefill_128x256_pdl_env_gating_and_compile_keys(
     for var in (PREFILL_128X256_PDL_ENV, "B12X_SM120_CONSUMER_PDL"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.setattr("b12x._lib.utils.pdl.torch.cuda.is_available", lambda: True)
+    monkeypatch.setattr("b12x._lib.utils.pdl.torch.cuda.current_device", lambda: 0)
 
-    # Opt-in default=False preserves main behavior on SM120 and SM121 when unset.
+    # Default-ON on SM120+ when unset; Stream-K uses PDL while pure DP stays False.
+    assert prefill_128x256_pdl_enabled(0) is True
+    assert Prefill128x256Mxfp8Kernel(use_streamk=True).use_pdl is True
+    assert Prefill128x256Mxfp8Kernel(use_streamk=False).use_pdl is False
+    assert Prefill128x256SwiGLUQuantKernel(use_streamk=True).use_pdl is True
+    assert Prefill128x256SwiGLUQuantKernel(use_streamk=False).use_pdl is False
+
+    # Global B12X_SM120_CONSUMER_PDL=0 disables it when op-specific env is unset.
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
     assert prefill_128x256_pdl_enabled(0) is False
     assert Prefill128x256Mxfp8Kernel(use_streamk=True).use_pdl is False
     assert Prefill128x256SwiGLUQuantKernel(use_streamk=True).use_pdl is False
@@ -239,39 +249,39 @@ def test_prefill_128x256_outer_preparation_program_cache_pdl_isolation(
         with monkeypatch.context() as mp:
             mp.setattr(factory, "_function", _stub)
             with PreparationProgramCache().activate():
-                # Unset defaults to opt-in False and matches explicit "0".
+                # Unset defaults to ON (True) and matches explicit "1".
                 entry_unset = factory(*args)
                 assert len(calls) == 1
-                mp.setenv(PREFILL_128X256_PDL_ENV, "0")
+                mp.setenv(PREFILL_128X256_PDL_ENV, "1")
                 assert factory(*args) is entry_unset, (
-                    f"{label}: unset must match explicit {PREFILL_128X256_PDL_ENV}=0"
+                    f"{label}: unset must match explicit {PREFILL_128X256_PDL_ENV}=1"
                 )
                 assert len(calls) == 1
 
-                # Enabling op-specific PDL produces a distinct entry.
-                mp.setenv(PREFILL_128X256_PDL_ENV, "1")
-                entry_on = factory(*args)
-                assert entry_on is not entry_unset, (
-                    f"{label}: toggling {PREFILL_128X256_PDL_ENV}=1 served stale entry"
+                # Disabling op-specific PDL produces a distinct entry.
+                mp.setenv(PREFILL_128X256_PDL_ENV, "0")
+                entry_off = factory(*args)
+                assert entry_off is not entry_unset, (
+                    f"{label}: toggling {PREFILL_128X256_PDL_ENV}=0 served stale entry"
                 )
-                assert factory(*args) is entry_on
+                assert factory(*args) is entry_off
                 assert len(calls) == 2
 
-                # Switching back reuses the original OFF entry.
-                mp.setenv(PREFILL_128X256_PDL_ENV, "0")
+                # Switching back reuses the original ON entry.
+                mp.setenv(PREFILL_128X256_PDL_ENV, "1")
                 assert factory(*args) is entry_unset
                 assert len(calls) == 2
 
-                # Global B12X_SM120_CONSUMER_PDL=1 also isolates from OFF.
+                # Global B12X_SM120_CONSUMER_PDL=0 also isolates from ON.
                 mp.delenv(PREFILL_128X256_PDL_ENV, raising=False)
-                mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
-                entry_global_on = factory(*args)
-                assert entry_global_on is not entry_unset
+                mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+                entry_global_off = factory(*args)
+                assert entry_global_off is not entry_unset
                 if multi_key:
-                    assert entry_global_on is not entry_on
+                    assert entry_global_off is not entry_off
                     assert len(calls) == 3
                 else:
-                    assert entry_global_on is entry_on
+                    assert entry_global_off is entry_off
                     assert len(calls) == 2
 
     # Non-(128, 256) payloads in _compile_dense_lowering and compile_fixed share entries across PDL toggles.
