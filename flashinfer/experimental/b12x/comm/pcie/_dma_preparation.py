@@ -42,6 +42,8 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
             "wire_mode": str(runtime._fp8),
             "pieces_override": int(runtime._pieces_override),
             "a2a_chunks_override": int(runtime._a2a_chunks_override),
+            "add3_load_cs": True,
+            "add3_store_cs": True,
             **dict(call),
         }
     )
@@ -158,8 +160,8 @@ def compile_dma_surface(query_payload, ordinal: int) -> DmaLaunchers:
         return compile_launchers(
             world_size=query.world_size,
             wire_mode=str(values["wire_mode"]),
-            add3_load_cs=bool(values.get("add3_load_cs", False)),
-            add3_store_cs=bool(values.get("add3_store_cs", False)),
+            add3_load_cs=bool(values.get("add3_load_cs", True)),
+            add3_store_cs=bool(values.get("add3_store_cs", True)),
         )
 
 
