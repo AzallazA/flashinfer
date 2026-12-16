@@ -44,6 +44,12 @@ from ._sparse_gqa_cute_config import (
 
 _ALIGN_BYTES = 256
 _SCORE_WORKSPACE_LIMIT_BYTES = 128 * 1024 * 1024
+# The byte budget controls score width. Keep the row cap fixed so a larger
+# budget buys columns. At 128 MiB, 2048 vs 4096 rows fit 16384 vs 8192 FP32
+# scores each. With a 512-group carry that's 5 vs 9 chunks for 65536 groups.
+# Both the temporary merge and stable pairs cost rows * 512 * 8 bytes each
+# (8 vs 16 MiB). Smaller slices trade more row launches for wider scores.
+_MAX_WORKSPACE_Q_ROWS = 2048
 _MIN_TOPK_WORKSPACE_BYTES = 1024 * 1024
 _STABLE_TOPK_BLOCK = 512
 _MAX_SCORE_CHUNK_GROUPS = 65536
@@ -87,6 +93,7 @@ def _supports_chunk0_stripe(
     return (
         int(group_offset) == 0
         and int(dcp_size) == 1
+        # Independent of the workspace cap. Short groups-only tails use stabilization.
         and int(chunk_rows) >= 2048
         and int(group_count) >= 4096
     )
@@ -958,7 +965,7 @@ def _scratch_layout(
     *,
     split_cta_cap: int = 0,
 ) -> tuple[_ScratchLayout, int, int, int, int, int]:
-    workspace_q_rows = int(caps.max_q_rows)
+    workspace_q_rows = min(int(caps.max_q_rows), _MAX_WORKSPACE_Q_ROWS)
     score_width_limit = max(
         1,
         int(caps.score_workspace_bytes or _SCORE_WORKSPACE_LIMIT_BYTES)
@@ -1004,10 +1011,17 @@ def _scratch_layout(
     )
     eligible_counts_nbytes = workspace_q_rows * torch.int32.itemsize
     merge_lengths_nbytes = workspace_q_rows * torch.int32.itemsize
+    # select() and groups_only expose every row. Only the merge buffers are temporary.
     topk_values_nbytes = (
-        workspace_q_rows * int(caps.group_budget) * torch.float32.itemsize
+        int(caps.max_q_rows) * int(caps.group_budget) * torch.float32.itemsize
     )
     topk_indices_nbytes = (
+        int(caps.max_q_rows) * int(caps.group_budget) * torch.int32.itemsize
+    )
+    topk_values_b_nbytes = (
+        workspace_q_rows * int(caps.group_budget) * torch.float32.itemsize
+    )
+    topk_indices_b_nbytes = (
         workspace_q_rows * int(caps.group_budget) * torch.int32.itemsize
     )
     stable_topk_blocks = math.ceil(score_workspace_width / _STABLE_TOPK_BLOCK)
@@ -1036,9 +1050,9 @@ def _scratch_layout(
     topk_indices_offset = _align_up(offset)
     offset = topk_indices_offset + topk_indices_nbytes
     topk_values_b_offset = _align_up(offset)
-    offset = topk_values_b_offset + topk_values_nbytes
+    offset = topk_values_b_offset + topk_values_b_nbytes
     topk_indices_b_offset = _align_up(offset)
-    offset = topk_indices_b_offset + topk_indices_nbytes
+    offset = topk_indices_b_offset + topk_indices_b_nbytes
     topk_offset = _align_up(offset)
     offset = topk_offset + topk_workspace_nbytes
     partial_output_offset = _align_up(offset)
@@ -1071,9 +1085,9 @@ def _scratch_layout(
             topk_indices_offset_bytes=topk_indices_offset,
             topk_indices_nbytes=topk_indices_nbytes,
             topk_values_b_offset_bytes=topk_values_b_offset,
-            topk_values_b_nbytes=topk_values_nbytes,
+            topk_values_b_nbytes=topk_values_b_nbytes,
             topk_indices_b_offset_bytes=topk_indices_b_offset,
-            topk_indices_b_nbytes=topk_indices_nbytes,
+            topk_indices_b_nbytes=topk_indices_b_nbytes,
             topk_offset_bytes=topk_offset,
             topk_nbytes=topk_workspace_nbytes,
             partial_output_offset_bytes=partial_output_offset,
@@ -2436,13 +2450,13 @@ def _bind_materialized(
     topk_values = _scratch_view(
         scratch_storage,
         offset_bytes=layout.topk_values_offset_bytes,
-        shape=(workspace_q_rows, int(caps.group_budget)),
+        shape=(int(caps.max_q_rows), int(caps.group_budget)),
         dtype=torch.float32,
     )
     topk_group_ids = _scratch_view(
         scratch_storage,
         offset_bytes=layout.topk_indices_offset_bytes,
-        shape=(workspace_q_rows, int(caps.group_budget)),
+        shape=(int(caps.max_q_rows), int(caps.group_budget)),
         dtype=torch.int32,
     )
     topk_values_b = _scratch_view(
@@ -2769,13 +2783,13 @@ def _qsa_decode_impl(
     topk_values = _scratch_view(
         scratch,
         offset_bytes=int(topk_values_offset_bytes),
-        shape=(work_rows, group_budget),
+        shape=(rows, group_budget),
         dtype=torch.float32,
     )
     topk_ids = _scratch_view(
         scratch,
         offset_bytes=int(topk_indices_offset_bytes),
-        shape=(work_rows, group_budget),
+        shape=(rows, group_budget),
         dtype=torch.int32,
     )
     topk_values_b = _scratch_view(
@@ -2922,8 +2936,8 @@ def _qsa_decode_impl(
         chunk_scores = scores[:chunk_rows]
         chunk_eligible = eligible_counts[:chunk_rows]
         chunk_merge_lengths = merge_lengths[:chunk_rows]
-        chunk_topk_values = topk_values[:chunk_rows]
-        chunk_topk_ids = topk_ids[:chunk_rows]
+        chunk_topk_values = topk_values[row_slice]
+        chunk_topk_ids = topk_ids[row_slice]
         chunk_topk_values_b = topk_values_b[:chunk_rows]
         chunk_topk_ids_b = topk_ids_b[:chunk_rows]
         chunk_tie_counts = tie_counts[:chunk_rows]
