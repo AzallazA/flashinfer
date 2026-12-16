@@ -26,6 +26,10 @@ from .pcie_dcp_kv_gather import (
     as_compressed_mla_kv_view,
     kv_gather_reference,
 )
+from .pcie_sm_allgather import (
+    PCIeSmP2PAllGather as SmP2PAllGather,
+    sm_all_gather_reference,
+)
 from .pcie_dma import (
     PCIeDmaAllReduce as DmaAllReduce,
     SUPPORTS_DATA_DONE_EVENT,
@@ -136,6 +140,8 @@ __all__ = [
     "DCP_GATHER_PULL_SUPPORTS_RANK_MAJOR_OUT",
     "DcpTopKOwnerExchange",
     "DcpKvGather",
+    "SmP2PAllGather",
+    "sm_all_gather_reference",
     "as_compressed_mla_kv_view",
     "kv_gather_reference",
     "VocabParallelArgmax",
