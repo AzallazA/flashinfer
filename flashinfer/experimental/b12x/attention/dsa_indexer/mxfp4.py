@@ -436,7 +436,7 @@ def _mxfp4_mma(
         {$10}, {$11,$12}, {$13}, {$14,$15};
         """,
         "=f,=f,=f,=f,r,r,r,r,r,r,r,h,h,r,h,h,0,1,2,3",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -1220,6 +1220,10 @@ class _TensorCorePagedScore:
         if cutlass.const_expr(min(4, num_weight_pairs) >= 3):
             tot0 += cute.arch.shuffle_sync_down(tot0, offset=2)
             tot1 += cute.arch.shuffle_sync_down(tot1, offset=2)
+        if cutlass.const_expr(min(4, num_weight_pairs) < 2):
+            # Keep all 32 lanes converged across warp-uniform mma.sync before
+            # lane-0 stores; ptxas otherwise hoists the lane%4==0 branch above OMMA.
+            cute.arch.sync_warp()
         if lane % Int32(4) == Int32(0):
             if col < width:
                 value0 = BFloat16(tot0) if valid0 else BFloat16(-float("inf"))
@@ -1587,7 +1591,12 @@ class _PreparedFusedMXFP4:
             if self.reset_launcher is not None:
                 run_compiled(
                     self.reset_launcher,
-                    (self.reset_args[0], Int32(self.rows), Int32(self.rows), stream),
+                    (
+                        self.reset_args[0],
+                        Int32(self.rows),
+                        self.reset_args[2],
+                        stream,
+                    ),
                 )
             args = (*self.args[:13], stream, self.args[14])
             run_compiled(self.launcher, args)

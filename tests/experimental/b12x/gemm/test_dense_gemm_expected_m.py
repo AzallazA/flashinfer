@@ -843,7 +843,7 @@ def test_fp4_tile_k_override_reaches_compiler(
 def test_fp4_tile_k_override_rejects_invalid_depth() -> None:
     lhs, rhs = _packed_fp4_operands(1, 128, 512)
 
-    with pytest.raises(ValueError, match="must be 128, 256, or 512"):
+    with pytest.raises(ValueError, match="must be 128, 256, 512, or 1024"):
         dense_gemm(
             lhs,
             rhs,
@@ -949,7 +949,7 @@ def test_mxfp8_tile_k_override_reaches_compiler(
 def test_mxfp8_tile_k_override_rejects_invalid_depth() -> None:
     lhs, rhs = _unaligned_dense_operands(4, 4096, 4096, 1)
 
-    with pytest.raises(ValueError, match=r"MXFP8.*one of \(64, 128\)"):
+    with pytest.raises(ValueError, match=r"MXFP8.*one of \(64, 128, 256\)"):
         dense_gemm(
             lhs,
             rhs,
@@ -959,7 +959,7 @@ def test_mxfp8_tile_k_override_rejects_invalid_depth() -> None:
             sf_vec_size=32,
             sm_count=LOW_SM,
             mma_tiler_mn=(128, 128),
-            _tile_k_override=256,
+            _tile_k_override=192,
         )
 
 
@@ -1095,11 +1095,11 @@ def test_block_fp8_split_k_override_reaches_compiler(
     assert recorded["policy"].split_k_atomic_bf16
 
 
-@pytest.mark.parametrize("slices", (0, 3, 8))
+@pytest.mark.parametrize("slices", (0, 3, 6))
 def test_mxfp8_split_k_override_rejects_invalid_slice_count(slices: int) -> None:
     lhs, rhs = _unaligned_dense_operands(4, 4096, 4096, 1)
 
-    with pytest.raises(ValueError, match="must be 1, 2, or 4"):
+    with pytest.raises(ValueError, match="must be 1, 2, 4, 5, or 8"):
         dense_gemm(
             lhs,
             rhs,
@@ -1542,13 +1542,19 @@ def test_short_k_1024_and_2048_hints_have_stable_distinct_keys():
         return tile, tile_k, policy
 
     # Persistent live shapes share one specialization for a fixed hint.
+    # On HIGH_SM, expected_m >= 512 enables the (128, 128) BK64 prefill plan
+    # when the CTA grid covers at least 2 waves, while smaller hints stay on
+    # (64, 128) BK128.
+    hint_256 = {specialization(m, 256) for m in (16, 256)}
     hint_1024 = {specialization(m, 1024) for m in (16, 1024, 2048, 8192)}
     hint_2048 = {specialization(m, 2048) for m in (16, 1024, 2048, 8192)}
+    assert len(hint_256) == 1
     assert len(hint_1024) == 1
     assert len(hint_2048) == 1
-    assert next(iter(hint_1024))[:2] == ((64, 128), 128)
+    assert next(iter(hint_256))[:2] == ((64, 128), 128)
+    assert next(iter(hint_1024))[:2] == ((128, 128), 64)
     assert next(iter(hint_2048))[:2] == ((128, 128), 64)
-    assert hint_1024 != hint_2048
+    assert hint_256 != hint_1024
 
 
 def test_short_k_no_hint_does_not_cross_bk64_cache_boundary():
@@ -1693,22 +1699,24 @@ def _patch_dense_compiler(monkeypatch, compile_fn):
 
 
 @pytest.mark.parametrize(
-    "expected_m,tile_k,generalize,expected",
+    "expected_m,tile_k,k,generalize,expected",
     [
-        (4096, 64, True, True),
-        (8, 64, True, False),
-        (4096, 128, True, False),
-        (4096, 64, False, False),
+        (4096, 64, 2048, True, True),
+        (4096, 64, 6144, True, False),
+        (8, 64, 6144, True, False),
+        (4096, 128, 2048, True, False),
+        (4096, 64, 2048, False, False),
     ],
 )
 def test_mxfp8_raster_policy_follows_prepared_geometry(
-    expected_m, tile_k, generalize, expected
+    expected_m, tile_k, k, generalize, expected
 ):
+    live_rows = (2, 8) if expected_m == 8 else (8, 4096)
     policies = {
         _dense_gemm_policy_for(
             m=live_m,
             n=5120,
-            k=6144,
+            k=k,
             l=1,
             ab_dtype=cutlass.Float8E4M3FN,
             c_dtype=cutlass.BFloat16,
@@ -1719,7 +1727,7 @@ def test_mxfp8_raster_policy_follows_prepared_geometry(
             expected_m=expected_m,
             generalize_mxfp8_split_k=generalize,
         )
-        for live_m in (8, 4096)
+        for live_m in live_rows
     }
     assert len(policies) == 1
     assert next(iter(policies)).preserve_raster is expected

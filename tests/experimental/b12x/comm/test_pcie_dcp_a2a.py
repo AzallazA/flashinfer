@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import inspect
-import sys
 from contextlib import nullcontext
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 import torch
 
-from b12x.comm.pcie import kimi_topk16
+from b12x.comm.pcie import _dcp_preparation, kimi_topk16
 from b12x.comm.pcie.pcie_dcp_a2a import (
     PCIeDCPA2A,
     PCIeDCPA2APool,
@@ -16,6 +15,8 @@ from b12x.comm.pcie.pcie_dcp_a2a import (
     _staging_layout,
     lse_reduce_scatter_reference,
 )
+from b12x.comm.pcie.pcie_oneshot import IPC_SLAB_ALIGNMENT, _align_up
+from b12x.preparation.types import Plan
 
 
 class _FakeExt:
@@ -59,7 +60,9 @@ class _FakeRuntime(PCIeDCPA2A):
         threads,
         blocks,
         device_slot_selection,
+        launcher=None,
     ):
+        del launcher
         self.run_calls.append(
             (
                 slot,
@@ -82,7 +85,11 @@ class _FakeRuntime(PCIeDCPA2A):
         threads,
         blocks,
         device_slot_selection,
+        launcher=None,
+        gate_ptr=None,
+        rank_major_out=False,
     ):
+        del launcher, gate_ptr, rank_major_out
         self.run_calls.append(
             (
                 slot,
@@ -105,7 +112,9 @@ class _FakeRuntime(PCIeDCPA2A):
         slot,
         threads,
         device_slot_selection,
+        launcher=None,
     ):
+        del launcher
         self.run_calls.append(
             (
                 slot,
@@ -132,8 +141,9 @@ class _FakeKimiRuntime(PCIeDCPA2A):
         *,
         slot,
         device_slot_selection,
+        launcher=None,
     ):
-        del local_router, correction_bias, slot, device_slot_selection
+        del local_router, correction_bias, slot, device_slot_selection, launcher
         out_down.copy_(torch.cat((local_down,) * self.world_size, dim=1))
         topk_weights.fill_(1.0 / 16.0)
         topk_ids.copy_(torch.arange(16, dtype=torch.int32).view(1, 16))
@@ -146,8 +156,9 @@ class _FakeKimiRuntime(PCIeDCPA2A):
         output_ids,
         *,
         threads,
+        launcher=None,
     ):
-        del router_logits, correction_bias, threads
+        del router_logits, correction_bias, threads, launcher
         output_weights.fill_(1.0 / 16.0)
         output_ids.copy_(
             torch.arange(16, dtype=torch.int32)
@@ -158,6 +169,29 @@ class _FakeKimiRuntime(PCIeDCPA2A):
 
 def _make_runtime() -> PCIeDCPA2A:
     return _FakeRuntime()
+
+
+def _make_plan(
+    runtime: PCIeDCPA2A | None,
+    surface: str,
+    *,
+    launchers: dict[bool, object] | None = None,
+    **call,
+) -> Plan:
+    query = _dcp_preparation.query_from_runtime(runtime, surface=surface, call=call)
+    plan = _dcp_preparation.plan(query, runtime=runtime)
+    resolved_launchers = (
+        {False: object(), True: object()} if launchers is None else launchers
+    )
+    state = _dcp_preparation._DcpExecutionState(
+        query, runtime, MappingProxyType(resolved_launchers)
+    )
+    object.__setattr__(
+        plan,
+        "_prepared",
+        SimpleNamespace(closed=False, state=state, device=None),
+    )
+    return plan
 
 
 def _make_kimi_runtime(
@@ -197,7 +231,14 @@ def test_staging_layout_has_aligned_disjoint_slots():
     assert layout.staging0_offset % 256 == 0
     assert layout.staging1_offset == layout.staging0_offset + layout.slot_bytes
     assert layout.lse_offset % 256 == 0
-    assert layout.slab_bytes == layout.staging1_offset + layout.slot_bytes
+    counter_bytes = (
+        _align_up(layout.exchange_chunks * 4, IPC_SLAB_ALIGNMENT)
+        if layout.exchange_chunks
+        else 0
+    )
+    assert (
+        layout.slab_bytes == layout.staging1_offset + layout.slot_bytes + counter_bytes
+    )
     assert layout.output_capacity_elems >= 4 * 32 * 512
     assert layout.lse_capacity >= 4 * 32
 
@@ -335,7 +376,7 @@ def test_a2a_epoch_load_uses_gpu_scoped_ordering() -> None:
     from b12x.comm.pcie import _dcp_a2a_cute as kernels
 
     lse_source = inspect.getsource(kernels._LseReduceScatterLaunch.kernel)
-    gather_source = inspect.getsource(kernels._AllGatherHeadsLaunch.kernel)
+    gather_source = inspect.getsource(kernels._AllGatherHeadsLaunch.gather)
     assert "generation = ld_relaxed_gpu_u32(" in lse_source
     assert "generation = ld_relaxed_gpu_u32(" in gather_source
     assert "generation = ld_global_u32(" not in lse_source
@@ -355,7 +396,7 @@ def test_lse_log_base_is_a_runtime_kernel_argument() -> None:
         "natural_log"
         in inspect.signature(kernels._LseReduceScatterLaunch.kernel).parameters
     )
-    source = inspect.getsource(kernels._LseReduceScatterLaunch.kernel)
+    source = inspect.getsource(kernels._LseReduceScatterLaunch._generic_lse)
     assert source.count("if natural_log != Int32(0):") == 1
     branch = source.split("if natural_log != Int32(0):", maxsplit=1)[1]
     assert "cute.math.exp(delta, fastmath=False)" in branch
@@ -365,7 +406,7 @@ def test_lse_log_base_is_a_runtime_kernel_argument() -> None:
 def test_lse_uses_one_runtime_selected_lse_load_per_lane() -> None:
     from b12x.comm.pcie import _dcp_a2a_cute as kernels
 
-    source = inspect.getsource(kernels._LseReduceScatterLaunch.kernel)
+    source = inspect.getsource(kernels._LseReduceScatterLaunch._generic_lse)
     read_phase = source.split("block_pair_barrier(", maxsplit=1)[1]
     lse_phase = read_phase.split("weights = cute.make_rmem_tensor", maxsplit=1)[0]
 
@@ -388,7 +429,7 @@ def test_lse_uses_one_runtime_selected_lse_load_per_lane() -> None:
 def test_lse_payload_pack_loop_matches_native_generic_load_order() -> None:
     from b12x.comm.pcie import _dcp_a2a_cute as kernels
 
-    source = inspect.getsource(kernels._LseReduceScatterLaunch.kernel)
+    source = inspect.getsource(kernels._LseReduceScatterLaunch._generic_lse)
     read_phase = source.split("block_pair_barrier(", maxsplit=1)[1]
     payload = read_phase.split("staging_base = source_row", maxsplit=1)[1]
 
@@ -417,7 +458,7 @@ def test_lse_payload_pack_loop_matches_native_generic_load_order() -> None:
 def test_graph_lse_forms_remote_slot_addresses_after_the_barrier() -> None:
     from b12x.comm.pcie import _dcp_a2a_cute as kernels
 
-    source = inspect.getsource(kernels._LseReduceScatterLaunch.kernel)
+    source = inspect.getsource(kernels._LseReduceScatterLaunch._generic_lse)
     write_phase, read_phase = source.split("block_pair_barrier(", maxsplit=1)
 
     assert "local_staging = staging[self._rank] + slot_offset" in write_phase
@@ -429,7 +470,7 @@ def test_graph_lse_forms_remote_slot_addresses_after_the_barrier() -> None:
 def test_lse_payload_address_add_is_late_and_opaque() -> None:
     from b12x.comm.pcie import _dcp_a2a_cute as kernels
 
-    kernel_source = inspect.getsource(kernels._LseReduceScatterLaunch.kernel)
+    kernel_source = inspect.getsource(kernels._LseReduceScatterLaunch._generic_lse)
     write_phase, read_phase = kernel_source.split("block_pair_barrier(", maxsplit=1)
     assert "_add_u64_opaque(" not in write_phase
     assert read_phase.index("inv_weight_sum =") < read_phase.index(
@@ -467,7 +508,8 @@ def test_lse_launch_preserves_native_launch_bounds_contract() -> None:
 
     source = inspect.getsource(kernels._LseReduceScatterLaunch.__call__)
     assert "block=(self._threads, 1, 1)," in source
-    assert "max_number_threads=(512, 1, 1)," in source
+    assert "max_number_threads=(" in source
+    assert "self._threads if (self._hier_dcp8 or self._fast_dcp4) else 512," in source
     assert "min_blocks_per_mp=1," in source
 
 
@@ -504,11 +546,18 @@ def test_graph_lse_prepare_warms_shared_runtime_log_launcher(
     from b12x.comm.pcie import _dcp_a2a_cute as kernels
 
     runtime = _make_runtime()
-    calls = []
-    monkeypatch.setattr(
-        "b12x.comm.pcie.pcie_dcp_a2a._is_current_stream_capturing",
-        lambda device: False,
+    partial_output = torch.zeros(1, 32, 64, dtype=torch.bfloat16)
+    partial_lse = torch.zeros(1, 32, dtype=torch.float32)
+    query = _dcp_preparation.query_from_runtime(
+        runtime,
+        surface="DcpAllToAll.lse_reduce_scatter",
+        call={
+            "partial_output": partial_output,
+            "partial_lse": partial_lse,
+            "threads": 256,
+        },
     )
+    calls = []
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     monkeypatch.setattr(
         kernels,
@@ -516,9 +565,14 @@ def test_graph_lse_prepare_warms_shared_runtime_log_launcher(
         lambda *args: calls.append(args),
     )
 
-    runtime.prepare_graph_lse_reduce_scatter(dtype=torch.bfloat16, threads=256)
+    _dcp_preparation.compile_dcp_surface.__wrapped__(
+        _dcp_preparation.TUNING.encode_query(query), 0
+    )
 
-    assert calls == [(2, 0, "bf16", 256, True)]
+    assert calls == [
+        (2, 0, "bf16", 256, False, False, False),
+        (2, 0, "bf16", 256, True, False, False),
+    ]
 
 
 @pytest.mark.parametrize("natural_log", [False, True])
@@ -526,30 +580,30 @@ def test_graph_capture_checks_the_shared_runtime_log_launcher(
     monkeypatch,
     natural_log: bool,
 ) -> None:
-    from b12x.comm.pcie import _dcp_a2a_cute as kernels
-
     runtime = _make_runtime()
-    lookups = []
     partial_output = torch.zeros(1, 32, 64, dtype=torch.bfloat16)
     partial_lse = torch.zeros(1, 32, dtype=torch.float32)
+    plan = _make_plan(
+        runtime,
+        "DcpAllToAll.lse_reduce_scatter",
+        launchers={False: object()},
+        partial_output=partial_output,
+        partial_lse=partial_lse,
+        is_lse_base_on_e=natural_log,
+        threads=256,
+    )
     monkeypatch.setattr(
         "b12x.comm.pcie.pcie_dcp_a2a._is_current_stream_capturing",
         lambda device: True,
     )
-    monkeypatch.setattr(
-        kernels,
-        "is_lse_reduce_scatter_prepared",
-        lambda *args: lookups.append(args) or False,
-    )
 
-    with pytest.raises(RuntimeError, match="cold PCIe DCP LSE CUDA graph"):
+    with pytest.raises(RuntimeError, match="lacks its required eager/graph launcher"):
         runtime.lse_reduce_scatter(
             partial_output,
             partial_lse,
+            plan=plan,
             is_lse_base_on_e=natural_log,
         )
-
-    assert lookups == [(2, 0, "bf16", 256, True)]
 
 
 def test_reference_selects_destination_heads_and_combines_lse_weights():
@@ -594,9 +648,19 @@ def test_runtime_validates_and_dispatches_to_cute_plan():
     partial_output = torch.arange(2 * 32 * 64, dtype=torch.bfloat16).reshape(2, 32, 64)
     partial_lse = torch.zeros(2, 32, dtype=torch.float32)
 
+    lse_plan = _make_plan(
+        runtime,
+        "DcpAllToAll.lse_reduce_scatter",
+        partial_output=partial_output,
+        partial_lse=partial_lse,
+        is_lse_base_on_e=False,
+        threads=256,
+        block_limit=32,
+    )
     out = runtime.lse_reduce_scatter(
         partial_output,
         partial_lse,
+        plan=lse_plan,
         is_lse_base_on_e=False,
         threads=256,
         block_limit=32,
@@ -607,8 +671,16 @@ def test_runtime_validates_and_dispatches_to_cute_plan():
     assert runtime.run_calls == [(0, False, 256, 4, False, (2, 32, 64))]
 
     local_input = partial_output[:, :16].contiguous()
+    gather_plan = _make_plan(
+        runtime,
+        "DcpAllToAll.all_gather_heads",
+        local_input=local_input,
+        threads=64,
+        block_limit=16,
+    )
     gathered = runtime.all_gather_heads(
         local_input,
+        plan=gather_plan,
         threads=64,
         block_limit=16,
     )
@@ -625,16 +697,29 @@ def test_runtime_validates_and_dispatches_to_cute_plan():
 
     fp8_input = torch.arange(16 * 64, dtype=torch.float32).reshape(1, 16, 64)
     fp8_input = fp8_input.to(torch.float8_e4m3fn)
-    fp8_gathered = runtime.all_gather_heads(fp8_input)
+    fp8_plan = _make_plan(
+        runtime,
+        "DcpAllToAll.all_gather_heads",
+        local_input=fp8_input,
+    )
+    fp8_gathered = runtime.all_gather_heads(fp8_input, plan=fp8_plan)
     assert fp8_gathered.dtype == torch.float8_e4m3fn
     expected_fp8 = torch.cat((fp8_input, fp8_input), dim=1)
     assert torch.equal(fp8_gathered.view(torch.uint8), expected_fp8.view(torch.uint8))
 
     local_first = torch.arange(2 * 16, dtype=torch.bfloat16).reshape(2, 16)
     local_second = torch.arange(2 * 8, dtype=torch.float32).reshape(2, 8)
+    pair_plan = _make_plan(
+        runtime,
+        "DcpAllToAll.all_gather_pair",
+        local_first=local_first,
+        local_second=local_second,
+        threads=256,
+    )
     paired_first, paired_second = runtime.all_gather_pair(
         local_first,
         local_second,
+        plan=pair_plan,
         threads=256,
     )
     assert torch.equal(paired_first, torch.cat((local_first, local_first), dim=1))
@@ -655,6 +740,18 @@ def test_first_capture_freezes_the_next_eager_slot_as_graph_base(monkeypatch) ->
     runtime = _make_runtime()
     partial_output = torch.zeros(1, 32, 64, dtype=torch.bfloat16)
     partial_lse = torch.zeros(1, 32, dtype=torch.float32)
+    local_input = partial_output[:, :16].contiguous()
+    lse_plan = _make_plan(
+        runtime,
+        "DcpAllToAll.lse_reduce_scatter",
+        partial_output=partial_output,
+        partial_lse=partial_lse,
+    )
+    gather_plan = _make_plan(
+        runtime,
+        "DcpAllToAll.all_gather_heads",
+        local_input=local_input,
+    )
     capturing = [False]
     monkeypatch.setattr(
         "b12x.comm.pcie.pcie_dcp_a2a._is_current_stream_capturing",
@@ -662,20 +759,20 @@ def test_first_capture_freezes_the_next_eager_slot_as_graph_base(monkeypatch) ->
     )
     monkeypatch.setattr(
         "b12x.comm.pcie._dcp_a2a_cute.is_all_gather_heads_prepared",
-        lambda *args: True,
+        lambda *args, **kwargs: True,
     )
 
-    runtime.lse_reduce_scatter(partial_output, partial_lse)
+    runtime.lse_reduce_scatter(partial_output, partial_lse, plan=lse_plan)
     assert runtime._next_slot == 1
     capturing[0] = True
-    runtime.all_gather_heads(partial_output[:, :16].contiguous())
+    runtime.all_gather_heads(local_input, plan=gather_plan)
     assert runtime._device_slot_selection
     assert runtime._graph_base_slot == 1
     assert runtime._next_slot == 1
     assert runtime.run_calls[-1][0] == 1
 
     capturing[0] = False
-    runtime.lse_reduce_scatter(partial_output, partial_lse)
+    runtime.lse_reduce_scatter(partial_output, partial_lse, plan=lse_plan)
     assert runtime._graph_base_slot == 1
     assert runtime._next_slot == 1
     assert runtime.run_calls[-1][0] == 1
@@ -688,8 +785,17 @@ def test_runtime_accepts_head_major_input_and_output():
     partial_lse = torch.zeros(2, 32, dtype=torch.float32)
     output_storage = torch.empty(16, 2, 64, dtype=torch.bfloat16)
     out = output_storage.transpose(0, 1)
+    lse_plan = _make_plan(
+        runtime,
+        "DcpAllToAll.lse_reduce_scatter",
+        partial_output=partial_output,
+        partial_lse=partial_lse,
+        out=out,
+    )
 
-    actual = runtime.lse_reduce_scatter(partial_output, partial_lse, out=out)
+    actual = runtime.lse_reduce_scatter(
+        partial_output, partial_lse, out=out, plan=lse_plan
+    )
 
     assert actual is out
     assert actual.stride() == (64, 2 * 64, 1)
@@ -709,11 +815,19 @@ def test_kimi_pair_topk_dispatches_compact_outputs(world_size: int) -> None:
         1, local_router_width
     )
     correction_bias = torch.zeros(896, dtype=torch.float32)
+    pair_plan = _make_plan(
+        runtime,
+        "DcpAllToAll.all_gather_pair_kimi_topk",
+        local_down=local_down,
+        local_router=local_router,
+        correction_bias=correction_bias,
+    )
 
     down, weights, ids = runtime.all_gather_pair_kimi_topk(
         local_down,
         local_router,
         correction_bias,
+        plan=pair_plan,
     )
 
     assert down.shape == (1, 3584)
@@ -730,8 +844,9 @@ def test_kimi_topk16_dispatches_compact_outputs(world_size: int, rows: int) -> N
     runtime = _make_kimi_runtime(world_size)
     router_logits = torch.arange(rows * 896, dtype=torch.float32).view(rows, 896)
     correction_bias = torch.zeros(896, dtype=torch.float32)
+    topk_plan = _make_plan(runtime, "DcpAllToAll.kimi_topk16")
 
-    weights, ids = runtime.kimi_topk16(router_logits, correction_bias)
+    weights, ids = runtime.kimi_topk16(router_logits, correction_bias, plan=topk_plan)
 
     assert weights.shape == (rows, 16)
     assert ids.shape == (rows, 16)
@@ -748,10 +863,11 @@ def test_kimi_topk16_rejects_out_of_range_rows(rows: int) -> None:
     runtime = _make_kimi_runtime(2)
     router_logits = torch.zeros((rows, 896), dtype=torch.float32)
     correction_bias = torch.zeros(896, dtype=torch.float32)
+    topk_plan = _make_plan(runtime, "DcpAllToAll.kimi_topk16")
 
     try:
-        with pytest.raises(ValueError, match="must be between 1"):
-            runtime.kimi_topk16(router_logits, correction_bias)
+        with pytest.raises(ValueError, match="exceed prepared channel capacity"):
+            runtime.kimi_topk16(router_logits, correction_bias, plan=topk_plan)
     finally:
         runtime.close()
 
@@ -762,23 +878,27 @@ def test_kimi_topk16_capture_requires_caller_owned_outputs(
     runtime = _make_kimi_runtime(2)
     router_logits = torch.zeros((1, 896), dtype=torch.float32)
     correction_bias = torch.zeros(896, dtype=torch.float32)
+    topk_plan = _make_plan(runtime, "DcpAllToAll.kimi_topk16")
     monkeypatch.setattr(
         "b12x.comm.pcie.pcie_dcp_a2a._is_current_stream_capturing",
         lambda device: True,
     )
 
     try:
-        with pytest.raises(RuntimeError, match="caller-owned output_weights"):
-            runtime.kimi_topk16(router_logits, correction_bias)
+        with pytest.raises(RuntimeError, match="caller-owned outputs"):
+            runtime.kimi_topk16(router_logits, correction_bias, plan=topk_plan)
     finally:
         runtime.close()
 
 
 def test_stateless_kimi_topk16_rejects_cpu_tensors() -> None:
+    router_logits = torch.zeros((1, 896), dtype=torch.float32)
+    plan = _make_plan(None, "kimi_topk16", router_logits=router_logits)
     with pytest.raises(ValueError, match="requires CUDA tensors"):
         kimi_topk16(
-            torch.zeros((1, 896), dtype=torch.float32),
+            router_logits,
             torch.zeros(896, dtype=torch.float32),
+            plan=plan,
         )
 
 
@@ -802,24 +922,30 @@ def test_kimi_pair_topk_graph_prewarm_uses_runtime_world_size(
     monkeypatch: pytest.MonkeyPatch,
     world_size: int,
 ) -> None:
+    from b12x.comm.pcie import _dcp_a2a_cute as kernels
+
     runtime = _make_kimi_runtime(world_size)
+    query = _dcp_preparation.query_from_runtime(
+        runtime,
+        surface="DcpAllToAll.all_gather_pair_kimi_topk",
+        call={},
+    )
     compiled: list[tuple[int, int, int, bool, bool]] = []
-    monkeypatch.setattr(
-        "b12x.comm.pcie.pcie_dcp_a2a._is_current_stream_capturing",
-        lambda device: False,
-    )
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
-    monkeypatch.setitem(
-        sys.modules,
-        "b12x.comm.pcie._dcp_a2a_cute",
-        SimpleNamespace(
-            _get_compiled_all_gather_pair=lambda *args: compiled.append(args)
-        ),
+    monkeypatch.setattr(
+        kernels,
+        "_get_compiled_all_gather_pair",
+        lambda *args: compiled.append(args),
     )
 
-    runtime.prepare_graph_all_gather_pair_kimi_topk()
+    _dcp_preparation.compile_dcp_surface.__wrapped__(
+        _dcp_preparation.TUNING.encode_query(query), 0
+    )
 
-    assert compiled == [(world_size, 0, 512, True, True)]
+    assert compiled == [
+        (world_size, 0, 512, False, True),
+        (world_size, 0, 512, True, True),
+    ]
     runtime.close()
 
 
@@ -827,28 +953,49 @@ def test_runtime_rejects_shape_dtype_and_capacity_mismatches():
     runtime = _make_runtime()
     good_output = torch.zeros(1, 32, 64, dtype=torch.bfloat16)
     good_lse = torch.zeros(1, 32, dtype=torch.float32)
+    lse_plan = _make_plan(
+        runtime,
+        "DcpAllToAll.lse_reduce_scatter",
+        partial_output=good_output,
+        partial_lse=good_lse,
+    )
+    gather_plan = _make_plan(
+        runtime,
+        "DcpAllToAll.all_gather_heads",
+        local_input=good_output[:, :16].contiguous(),
+    )
+    pair_plan = _make_plan(
+        runtime,
+        "DcpAllToAll.all_gather_pair",
+        local_first=torch.zeros(1, 16, dtype=torch.bfloat16),
+        local_second=torch.zeros(1, 8, dtype=torch.float32),
+    )
 
     with pytest.raises(ValueError, match="float32"):
-        runtime.lse_reduce_scatter(good_output, good_lse.bfloat16())
+        runtime.lse_reduce_scatter(good_output, good_lse.bfloat16(), plan=lse_plan)
     with pytest.raises(ValueError, match="configured heads/head_dim"):
-        runtime.lse_reduce_scatter(good_output[:, :, :32], good_lse)
+        runtime.lse_reduce_scatter(good_output[:, :, :32], good_lse, plan=lse_plan)
     with pytest.raises(ValueError, match="exceeds configured capacity"):
         runtime.lse_reduce_scatter(
             torch.zeros(5, 32, 64, dtype=torch.bfloat16),
             torch.zeros(5, 32, dtype=torch.float32),
+            plan=lse_plan,
         )
     unsupported_view = torch.zeros(1, 33, 64, dtype=torch.bfloat16)[:, :32]
     with pytest.raises(ValueError, match="packed token-major or head-major"):
-        runtime.lse_reduce_scatter(unsupported_view, good_lse)
+        runtime.lse_reduce_scatter(unsupported_view, good_lse, plan=lse_plan)
 
     with pytest.raises(ValueError, match="configured local heads/head_dim"):
-        runtime.all_gather_heads(good_output[:, :8])
+        runtime.all_gather_heads(good_output[:, :8], plan=gather_plan)
     with pytest.raises(ValueError, match="exceeds configured capacity"):
-        runtime.all_gather_heads(torch.zeros(5, 16, 64, dtype=torch.bfloat16))
+        runtime.all_gather_heads(
+            torch.zeros(5, 16, 64, dtype=torch.bfloat16), plan=gather_plan
+        )
     with pytest.raises(ValueError, match="paired row bytes"):
         runtime.all_gather_pair(
             torch.zeros(1, 8, dtype=torch.bfloat16),
             torch.zeros(1, 8, dtype=torch.float32),
+            plan=pair_plan,
         )
 
 

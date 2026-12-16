@@ -255,7 +255,11 @@ class _EPState:
         plan = kwargs.pop("_plan", None)
         experts = kwargs.pop("experts", None)
         if not isinstance(experts, B12XFP4ExpertWeights):
-            raise TypeError("experts must come from prepare_b12x_fp4_moe_weights")
+            impl = getattr(experts, "_impl", None)
+            if isinstance(impl, B12XFP4ExpertWeights):
+                experts = impl
+            else:
+                raise TypeError("experts must come from prepare_b12x_fp4_moe_weights")
         if experts.plan != self.caps.weight_plan:
             raise ValueError("experts do not match the prepared EP weight plan")
         supplied_map = kwargs.pop("expert_map", self.expert_map)

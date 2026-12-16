@@ -30,7 +30,7 @@ def _owner_and_query():
         rank=0,
         topology="pcie_ipc",
         call=FrozenMapping(dict(threads=512, blocks=64, active_blocks=16)),
-        setup=FrozenMapping(),
+        setup=FrozenMapping(dict(slab_bytes=4096)),
     )
     return owner, query
 

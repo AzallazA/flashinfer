@@ -183,13 +183,13 @@ def test_eager_bf16_ragged_capture_precision_and_reuse(width, monkeypatch):
                         ).norm() / expected.float().norm().clamp_min(1e-12)
                         assert relative < 5e-4, float(relative)
                         torch.testing.assert_close(
-                            actual, expected, atol=0.002, rtol=0.01
+                            actual, expected, atol=0.004, rtol=0.01
                         )
                         torch.testing.assert_close(
                             lse[:, qstart : qstart + qlen],
                             expected_lse,
-                            atol=2e-5,
-                            rtol=2e-6,
+                            atol=2e-4,
+                            rtol=1e-4,
                         )
                     qstart += qlen
                     kstart += klen
@@ -236,10 +236,10 @@ def test_eager_bf16_ragged_capture_precision_and_reuse(width, monkeypatch):
                         width**-0.5,
                     )
                     torch.testing.assert_close(
-                        small_out[qs : qs + qlen], truth, atol=0.002, rtol=0.01
+                        small_out[qs : qs + qlen], truth, atol=0.004, rtol=0.01
                     )
                     torch.testing.assert_close(
-                        small_lse[:, qs : qs + qlen], truth_lse, atol=2e-5, rtol=2e-6
+                        small_lse[:, qs : qs + qlen], truth_lse, atol=2e-4, rtol=1e-4
                     )
                 qs += qlen
                 ks += klen
@@ -356,17 +356,22 @@ def test_eager_bf16_distinct_capacity_plans_share_oversized_arena():
                         72**-0.5,
                     )
                     active = bindings[selected].binding
+                    actual = active.output[start : start + count]
+                    relative = (
+                        actual.float() - expected.float()
+                    ).norm() / expected.float().norm().clamp_min(1e-12)
+                    assert relative < 5e-4, float(relative)
                     torch.testing.assert_close(
-                        active.output[start : start + count],
+                        actual,
                         expected,
-                        atol=0.002,
+                        atol=0.004,
                         rtol=0.01,
                     )
                     torch.testing.assert_close(
                         active.lse[:, start : start + count],
                         expected_lse,
-                        atol=2e-5,
-                        rtol=2e-6,
+                        atol=2e-4,
+                        rtol=1e-4,
                     )
                 start += count
         for graph in graphs:

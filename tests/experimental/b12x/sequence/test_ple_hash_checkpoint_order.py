@@ -81,25 +81,34 @@ def test_checkpoint_hash_crosses_chunk_boundaries_but_not_eos(max_order):
 def test_checkpoint_hash_gpu_and_graph_replay_use_lag_order():
     device = require_b12x()
     data = _fixture(device)
+    caps = ple_hash.Caps(
+        device=device,
+        max_tokens=3,
+        max_seqs=1,
+        vocab_size=100,
+        eos_token_id=99,
+        max_order=3,
+        heads_per_order=1,
+        dense_layer_ordinal=0,
+        base_table_size=101,
+    )
+    geometry = ple_hash.compute_geometry(
+        caps,
+        multipliers=data["multipliers"].cpu(),
+        prime_sizes=data["prime_sizes"].cpu(),
+        table_offsets=data["table_offsets"].cpu(),
+    )
     plan = ple_hash.plan(
-        ple_hash.Caps(
-            device=device,
-            max_tokens=3,
-            max_seqs=1,
-            vocab_size=100,
-            eos_token_id=99,
-            max_order=3,
-            heads_per_order=1,
-            dense_layer_ordinal=0,
-            base_table_size=101,
-        ),
+        caps,
+        geometry=geometry,
         multipliers=data["multipliers"],
         prime_sizes=data["prime_sizes"],
         table_offsets=data["table_offsets"],
     )
-    spec = plan.scratch_specs()[0]
+    spec = plan.memory_requirements().scratch[0]
     output = torch.empty(3, 2, dtype=torch.int64, device=device)
-    binding = plan.bind(
+    binding = ple_hash.bind(
+        plan,
         scratch=torch.empty(spec.shape, dtype=spec.dtype, device=spec.device),
         token_ids=data["token_ids"],
         query_start_loc=data["query_start_loc"],

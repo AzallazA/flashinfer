@@ -161,12 +161,39 @@ def _fake_runtime() -> PCIeVocabParallelArgmax:
     runtime.local_vocab_size = 16
     runtime.max_batch_size = 8
     runtime._closed = False
-    runtime._launcher = MagicMock()
     runtime._slab_ptrs = tuple(range(16))
     runtime._ipc = MagicMock()
     runtime._remote_ptrs = [456]
     runtime._local_ptr = 789
     return runtime
+
+
+def _stub_prepared_plan(
+    monkeypatch: pytest.MonkeyPatch,
+    runtime: PCIeVocabParallelArgmax,
+    *,
+    batch: int,
+):
+    launcher = MagicMock()
+    plan = object()
+
+    def require_runtime(actual):
+        assert actual is runtime
+
+    state = SimpleNamespace(
+        require_runtime=require_runtime,
+        launcher=lambda: launcher,
+        query=SimpleNamespace(call={"batch": batch}),
+    )
+
+    def fake_require_prepared(actual_plan, component_id, device=None):
+        assert actual_plan is plan
+        assert component_id == "comm.pcie"
+        assert device == runtime.device
+        return state
+
+    monkeypatch.setattr(vocab_argmax_module, "require_prepared", fake_require_prepared)
+    return plan, launcher
 
 
 def test_vocab_argmax_resolves_implicit_cuda_device(
@@ -192,11 +219,6 @@ def test_vocab_argmax_resolves_implicit_cuda_device(
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 16)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 7)
     monkeypatch.setattr(vocab_argmax_module, "CudaRTLibrary", lambda: ipc)
-    monkeypatch.setattr(
-        vocab_argmax_module,
-        "get_vocab_argmax_launcher",
-        lambda *args, **kwargs: launcher,
-    )
     monkeypatch.setattr(
         vocab_argmax_module,
         "_require_uniform_geometry",
@@ -231,7 +253,7 @@ def test_vocab_argmax_resolves_implicit_cuda_device(
         ipc=ipc,
         peer_ranks=(1, 2, 3, 4, 8, 12),
     )
-    assert ipc.cudaSetDevice.call_count == 2
+    ipc.cudaSetDevice.assert_called_once_with(7)
     assert runtime._slab_ptrs == tuple(range(16))
     assert runtime._remote_ptrs == list(range(2000, 2006))
     runtime._closed = True
@@ -252,7 +274,6 @@ def test_vocab_argmax_destructor_never_enters_collective_teardown(
     runtime._ipc.cudaIpcCloseMemHandle.assert_called_once_with(456)
     runtime._ipc.cudaFree.assert_called_once_with(789)
     assert runtime._closed
-    assert runtime._launcher is None
     assert runtime._slab_ptrs == ()
     assert runtime._remote_ptrs == []
     assert runtime._local_ptr == 0
@@ -273,22 +294,24 @@ def test_vocab_argmax_close_reaches_all_barriers_after_ipc_close_failure(
 
     assert barrier.call_count == 3
     runtime._ipc.cudaFree.assert_called_once_with(789)
-    assert runtime._launcher is None
     assert runtime._slab_ptrs == ()
     assert runtime._remote_ptrs == []
     assert runtime._local_ptr == 0
 
 
-def test_vocab_argmax_allocates_int64_output_and_dispatches() -> None:
+def test_vocab_argmax_allocates_int64_output_and_dispatches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     runtime = _fake_runtime()
+    plan, launcher = _stub_prepared_plan(monkeypatch, runtime, batch=4)
     base = torch.randn(4, 16, dtype=torch.bfloat16)
     bias = torch.randn_like(base)
 
-    output = runtime.fused_add_argmax(base, bias)
+    output = runtime.fused_add_argmax(base, bias, plan=plan)
 
     assert output.shape == (4,)
     assert output.dtype == torch.int64
-    runtime._launcher.assert_called_once_with(
+    launcher.assert_called_once_with(
         tuple(range(16)),
         base.data_ptr(),
         bias.data_ptr(),
@@ -300,8 +323,11 @@ def test_vocab_argmax_allocates_int64_output_and_dispatches() -> None:
     )
 
 
-def test_vocab_argmax_accepts_row_strided_inputs() -> None:
+def test_vocab_argmax_accepts_row_strided_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     runtime = _fake_runtime()
+    plan, launcher = _stub_prepared_plan(monkeypatch, runtime, batch=4)
     base_storage = torch.randn(4, 3, 16, dtype=torch.bfloat16)
     bias_storage = torch.randn(4, 5, 16, dtype=torch.bfloat16)
     base = base_storage[:, 1]
@@ -309,9 +335,9 @@ def test_vocab_argmax_accepts_row_strided_inputs() -> None:
 
     assert not base.is_contiguous()
     assert not bias.is_contiguous()
-    output = runtime.fused_add_argmax(base, bias)
+    output = runtime.fused_add_argmax(base, bias, plan=plan)
 
-    runtime._launcher.assert_called_once_with(
+    launcher.assert_called_once_with(
         tuple(range(16)),
         base.data_ptr(),
         bias.data_ptr(),
@@ -323,12 +349,16 @@ def test_vocab_argmax_accepts_row_strided_inputs() -> None:
     )
 
 
-def test_vocab_argmax_rejects_noncontiguous_last_dimension() -> None:
+def test_vocab_argmax_rejects_noncontiguous_last_dimension(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _fake_runtime()
+    plan, _ = _stub_prepared_plan(monkeypatch, runtime, batch=1)
     base = torch.zeros(1, 32, dtype=torch.bfloat16)[:, ::2]
     bias = torch.zeros_like(base)
 
     with pytest.raises(ValueError, match="last dimensions"):
-        _fake_runtime().fused_add_argmax(base, bias)
+        runtime.fused_add_argmax(base, bias, plan=plan)
 
 
 @pytest.mark.parametrize(
@@ -357,9 +387,12 @@ def test_vocab_argmax_rejects_noncontiguous_last_dimension() -> None:
     ],
 )
 def test_vocab_argmax_validates_inputs(
+    monkeypatch: pytest.MonkeyPatch,
     base: torch.Tensor,
     bias: torch.Tensor,
     error: str,
 ) -> None:
+    runtime = _fake_runtime()
+    plan, _ = _stub_prepared_plan(monkeypatch, runtime, batch=int(base.shape[0]))
     with pytest.raises(ValueError, match=error):
-        _fake_runtime().fused_add_argmax(base, bias)
+        runtime.fused_add_argmax(base, bias, plan=plan)

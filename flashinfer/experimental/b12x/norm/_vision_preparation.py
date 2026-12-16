@@ -68,6 +68,8 @@ def plan(
     target = torch.device(device)
     if target.type != "cuda":
         raise ValueError("native vision requires CUDA")
+    if target.index is None and torch.cuda.is_available():
+        target = torch.device("cuda", torch.cuda.current_device())
 
     def materialize(selection, detected):
         del selection

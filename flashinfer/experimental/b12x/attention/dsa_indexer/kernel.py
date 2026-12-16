@@ -2855,12 +2855,20 @@ def _run_paged_tiled_logits_kernel_common(
             (1,), dtype=torch.int32, device=q_fp8.device
         )
     else:
-        k_tma_desc_ptrs = torch.zeros((1,), dtype=torch.int64, device=q_fp8.device)
-        use_scalar_k_load_tensor = torch.full(
-            (1,),
-            int(use_scalar_k_load),
-            dtype=torch.int32,
-            device=q_fp8.device,
+        # k_tma_desc_ptrs is an unused ABI placeholder; stream_scorer also ignores
+        # use_scalar_k_load (single cp.async path). Alias existing input storage so
+        # eager replay and graph capture perform zero allocations without global
+        # CUDA-tensor caches.
+        k_tma_desc_ptrs = q_fp8.view(torch.uint8).reshape(-1)[:8].view(torch.int64)
+        use_scalar_k_load_tensor = (
+            seqlens_per_query.reshape(-1)[:1]
+            if stream_scorer
+            else torch.full(
+                (1,),
+                int(use_scalar_k_load),
+                dtype=torch.int32,
+                device=q_fp8.device,
+            )
         )
     if not q_fp8.is_contiguous():
         raise ValueError("paged tiled logits requires contiguous q_fp8")

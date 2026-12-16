@@ -530,6 +530,7 @@ def test_lagged_post_pre_tf32_small_projection_tile(
 ):
     if geometry:
         monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "audit")
+        monkeypatch.setenv("B12X_MHC_PREFILL_TF32_MMA", "1")
     device = require_sm120()
     hidden = 5120
     residual, x, fn, scale, bias = _make_inputs(
@@ -593,9 +594,7 @@ def test_lagged_post_pre_tf32_small_projection_tile(
     if geometry:
         from b12x.norm.mhc._tuning import TUNING
 
-        choice = config.to_dict()
-        del choice["projection_tile_m"]
-        TUNING.parameter_space(plan.query, None).validate(choice)
+        TUNING.validate_config(plan.query, config, None)
     args = (x, residual, prev_post, prev_comb, fn, scale, bias)
     prepare(mhc_session, "post_pre", args, options, plan=plan)
     predicted = torch.empty_like(incoming)

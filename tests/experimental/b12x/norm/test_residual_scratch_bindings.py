@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.norm import mhc
 from b12x.norm.mhc import _impl
 from b12x.preparation import (
@@ -105,6 +106,8 @@ def test_mhc_binding_rejects_unprepared_declarations_and_wrong_exact_m() -> None
     device = require_b12x()
     declaration, prepare, _ = _prepared_post_pre(device, tokens=1)
     with pytest.raises(TypeError):
+        mhc.bind(object(), scratch=torch.empty((1,), dtype=torch.uint8, device=device))
+    with kernel_resolution_guard("unprepared mhc bind"), pytest.raises(RuntimeError):
         mhc.bind(
             declaration, scratch=torch.empty((1,), dtype=torch.uint8, device=device)
         )
@@ -114,7 +117,7 @@ def test_mhc_binding_rejects_unprepared_declarations_and_wrong_exact_m() -> None
         session.prepare((declaration.request(name="exact-m", prepare_call=prepare),))
         plan = declaration
         spec = require_prepared(plan, "norm.mhc").scratch_specs()[0]
-        with pytest.raises(ValueError, match="exact planned nonempty M"):
+        with pytest.raises(ValueError, match="exceeds its planned token capacity"):
             mhc.bind(
                 plan,
                 scratch=torch.empty(spec.shape, dtype=torch.uint8, device=device),

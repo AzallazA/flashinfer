@@ -300,12 +300,24 @@ def test_trellis_dense_cuda_graph_replay_is_stable() -> None:
     gemm_output = torch.empty_like(x)
     rotated_f16 = torch.empty_like(x)
     c_tmp = torch.empty((1 << 20,), dtype=torch.float32, device=device)
+
+    def identity_hadamard(
+        source: torch.Tensor,
+        destination: torch.Tensor,
+        _left_scale,
+        _right_scale,
+        _scale: float,
+    ) -> None:
+        destination.copy_(source)
+
     kwargs = {
         "output": output,
         "gemm_output": gemm_output,
         "rotated_f16": rotated_f16,
     }
-    with _prepared_trellis(x, weight, c_tmp=c_tmp, **kwargs) as (plan, session, result):
+    with _prepared_trellis(
+        x, weight, c_tmp=c_tmp, hadamard_128=identity_hadamard, **kwargs
+    ) as (plan, session, result):
         expected = trellis_linear.run(x, plan=plan, **kwargs).clone()
         torch.cuda.synchronize(device)
         graph = torch.cuda.CUDAGraph()

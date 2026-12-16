@@ -12,7 +12,13 @@ def test_transient_panel_leaves_only_its_parent_display():
     from rich.live import Live
 
     output = io.StringIO()
-    console = Console(file=output, force_terminal=True, width=100, height=30)
+    console = Console(
+        file=output,
+        force_terminal=True,
+        width=100,
+        height=30,
+        _environ={"TERM": "xterm-256color"},
+    )
     with Live("Load weights", console=console, auto_refresh=False) as parent:
         with CheckpointDisplay(console=console, transient=True) as display:
             display.source(2)

@@ -169,6 +169,7 @@ def compressed_sparse_mla_decode_forward(
     indexed_indices=None,
     indexed_topk_lengths=None,
     indexed_page_table=None,
+    prepared=None,
     **kwargs,
 ):
     if workspace is not None:
@@ -180,7 +181,114 @@ def compressed_sparse_mla_decode_forward(
             indexed_lengths=indexed_topk_lengths,
             indexed_page_table=indexed_page_table,
         )
-        return _compressed_sparse_mla_decode_forward(binding=binding, **kwargs)
+        if prepared is None:
+            from b12x.attention import compressed_sparse_mla as csmla
+            from b12x.attention._shared.mla.compressed_reference import (
+                COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE,
+            )
+            from b12x.attention.compressed_sparse_mla._scratch import (
+                B12XCompressedSparseMLAScratchCaps,
+            )
+            from b12x.preparation.types import require_prepared
+
+            scratch = binding.scratch
+            swa_k_cache = kwargs["swa_k_cache"]
+            indexed_k_cache = kwargs.get("indexed_k_cache")
+            has_indexed = indexed_k_cache is not None
+            page_size = (
+                int(kwargs["swa_page_size"])
+                if kwargs.get("swa_page_size") is not None
+                else int(COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE)
+            )
+            indexed_page_size = (
+                int(kwargs["indexed_page_size"])
+                if kwargs.get("indexed_page_size") is not None
+                else int(scratch.indexed_page_size)
+            )
+            swa_w = int(binding.swa_indices.shape[-1])
+            if has_indexed:
+                idx_w = (
+                    int(binding.indexed_indices.shape[-1])
+                    if binding.indexed_indices is not None
+                    else int(scratch.max_indexed_width or scratch.topk)
+                )
+                indexed_width = max(idx_w, 1)
+                swa_width = swa_w
+                max_width = max(swa_width + indexed_width, 1)
+                shared_width = False
+            else:
+                indexed_width = 0
+                swa_width = swa_w
+                max_width = max(swa_width, 1)
+                shared_width = False
+            meta_swa_cache = (
+                swa_k_cache
+                if swa_k_cache.shape[0] > 0
+                else torch.empty(
+                    (1, *swa_k_cache.shape[1:]),
+                    dtype=swa_k_cache.dtype,
+                    device="meta",
+                )
+            )
+            caps = B12XCompressedSparseMLAScratchCaps(
+                device=scratch.device,
+                num_q_heads=scratch.num_q_heads,
+                max_q_rows=scratch.max_total_q,
+                max_width=max_width,
+                max_page_table_width=scratch.max_page_table_width,
+                dtype=scratch.dtype,
+                kv_dtype=scratch.kv_dtype,
+                head_dim=scratch.head_dim,
+                v_head_dim=scratch.v_head_dim,
+                max_batch=scratch.max_batch,
+                max_kv_rows=scratch.max_kv_rows,
+                max_chunks_per_row=scratch.max_chunks_per_row,
+                page_size=page_size,
+                layout=scratch.layout,
+                cache_format=scratch.cache_format,
+                mode=scratch.mode,
+                swa_width=swa_width,
+                indexed_width=indexed_width,
+                indexed_page_size=indexed_page_size,
+                shared_width_capacity=shared_width,
+                use_cuda_graph=scratch.use_cuda_graph,
+                fused_mxfp8_wo=scratch.fused_mxfp8_wo,
+                output_mode="provided" if kwargs.get("out") is not None else "internal",
+            )
+            inv = csmla.invocation_from_tensors(
+                q=binding.q,
+                swa_k_cache=meta_swa_cache,
+                indexed_k_cache=indexed_k_cache,
+                attn_sink=kwargs.get("attn_sink"),
+                return_lse=bool(kwargs.get("return_lse", False)),
+                lse_scale=kwargs.get("lse_scale", "base2"),
+                out=kwargs.get("out"),
+            )
+            plan = csmla.plan(caps, invocation=inv)
+            state = require_prepared(
+                plan, "attention.compressed_sparse_mla", binding.q.device
+            )
+            prepared = state.launch
+            needed = int(state.scratch_plan.layout.nbytes)
+            backing = (
+                scratch.shared_scratch[:needed]
+                if scratch.shared_scratch.numel() >= needed
+                else torch.empty(needed, dtype=torch.uint8, device=binding.q.device)
+            )
+            binding = state.scratch_plan.bind(
+                scratch=backing,
+                q=binding.q,
+                swa_indices=binding.swa_indices,
+                swa_lengths=binding.swa_lengths,
+                indexed_indices=binding.indexed_indices,
+                indexed_lengths=binding.indexed_lengths,
+                indexed_page_table=binding.indexed_page_table,
+                indexed_request_ids=binding.indexed_request_ids,
+                q_angles=binding.q_angles,
+            )
+        return _compressed_sparse_mla_decode_forward(
+            binding=binding, prepared=prepared, **kwargs
+        )
     return _compressed_sparse_mla_decode_forward(
         q_all=q_all,
         swa_indices=swa_indices,
@@ -188,6 +296,7 @@ def compressed_sparse_mla_decode_forward(
         indexed_indices=indexed_indices,
         indexed_topk_lengths=indexed_topk_lengths,
         indexed_page_table=indexed_page_table,
+        prepared=prepared,
         **kwargs,
     )
 
@@ -553,7 +662,7 @@ def _make_dsv4_scratch(device, *, topk, max_chunks):
     )
     layout = _compressed_sparse_mla_scratch_layout(caps)
     storage = torch.zeros(int(layout.nbytes), dtype=torch.uint8, device=device)
-    return _materialize_compressed_sparse_mla_scratch(caps, storage, layout)
+    return _materialize_compressed_sparse_mla_scratch(caps, storage, layout, None)
 
 
 @torch.inference_mode()
@@ -862,7 +971,7 @@ def _make_dsv4_scratch_heads(device, *, topk, max_chunks, num_heads):
     )
     layout = _compressed_sparse_mla_scratch_layout(caps)
     storage = torch.zeros(int(layout.nbytes), dtype=torch.uint8, device=device)
-    return _materialize_compressed_sparse_mla_scratch(caps, storage, layout)
+    return _materialize_compressed_sparse_mla_scratch(caps, storage, layout, None)
 
 
 def _run_unified_dsv4(device, *, topk, forced_num_splits, seed):
@@ -901,7 +1010,7 @@ def _run_unified_dsv4(device, *, topk, forced_num_splits, seed):
         num_heads=_UNIFIED_NUM_HEADS,
     )
 
-    out = run_unified_decode(
+    out, got_lse_all = run_unified_decode(
         q_all=q,
         swa_k_cache=swa_cache,
         swa_indices=idx,
@@ -910,17 +1019,14 @@ def _run_unified_dsv4(device, *, topk, forced_num_splits, seed):
         sm_scale=sm_scale,
         swa_page_size=_DSV4_PAGE,
         forced_num_splits=forced_num_splits,
+        return_lse=True,
+        lse_scale="base2",
     )
     torch.cuda.synchronize()
 
     eff_splits = min(forced_num_splits, n_chunks)
     got_O = out[0].float()  # [128, 512]
-    # Per-split base-2 LSE partials live in the workspace mid_lse after the call;
-    # the base-2 merge reconstructs the final LSE (= mid_lse[:, 0] when 1 split).
-    mid_lse = scratch.tmp_lse[:1, :_UNIFIED_NUM_HEADS, :eff_splits][
-        0
-    ]  # [128, eff_splits]
-    got_lse = _merge_base2_lse(mid_lse)  # [128]
+    got_lse = got_lse_all[0].float()  # [128]
     return got_O, got_lse, exp_O, exp_lse, eff_splits
 
 
@@ -2238,7 +2344,7 @@ def _run_unified_dsv4_multitoken(
     )
     layout = _compressed_sparse_mla_scratch_layout(caps)
     storage = torch.zeros(int(layout.nbytes), dtype=torch.uint8, device=device)
-    scratch = _materialize_compressed_sparse_mla_scratch(caps, storage, layout)
+    scratch = _materialize_compressed_sparse_mla_scratch(caps, storage, layout, None)
 
     out = run_unified_decode(
         q_all=q,
@@ -2443,7 +2549,7 @@ def test_unified_decode_dual_cache_multitoken_per_token_length(num_tokens) -> No
     )
     layout = _compressed_sparse_mla_scratch_layout(caps)
     storage = torch.zeros(int(layout.nbytes), dtype=torch.uint8, device=device)
-    scratch = _materialize_compressed_sparse_mla_scratch(caps, storage, layout)
+    scratch = _materialize_compressed_sparse_mla_scratch(caps, storage, layout, None)
 
     out = run_unified_decode(
         q_all=q,

@@ -1222,7 +1222,7 @@ def test_nvfp4_pdl_route_plan_compile_and_poison_replay_parity(
                 num_experts,
                 hidden,
                 intermediate,
-                quant_scale_math="reciprocal_multiply"
+                quant_scale_math="direct_division"
                 if tile_m is None
                 else "dynamic_precise",
             )

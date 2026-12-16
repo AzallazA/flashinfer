@@ -691,7 +691,7 @@ class TensorCoreVocabSummarySmallMKernel:
                 acc[mt, e] = Float32(0.0)
 
         for step in cutlass.range_constexpr(self.chunks_per_warp):
-            chunk = warp * self.chunks_per_warp + step
+            chunk = step * self.warps + warp
             if cutlass.const_expr(self.chunk_k == 64):
                 offset = Int64(chunk * 128 + quad * 32)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset

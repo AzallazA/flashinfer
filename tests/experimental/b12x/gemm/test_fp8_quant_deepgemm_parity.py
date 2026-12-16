@@ -22,6 +22,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from b12x.gemm import block_fp8_linear
 from b12x.gemm._shared.block_fp8 import (
     pack_block_fp8_linear_weight_mxfp8,
     quantize_block_fp8_linear_input_mxfp8,
@@ -29,6 +30,21 @@ from b12x.gemm._shared.block_fp8 import (
 from b12x.gemm._shared.wo_mxfp8 import dequantize_mxfp8_rows_torch
 
 from b12x.testing.reference.helpers import require_b12x
+
+
+def _quantize_input(source: torch.Tensor, *, block_size: tuple[int, int] = (128, 128)):
+    plan = block_fp8_linear.plan(
+        block_fp8_linear.Caps(
+            device=source.device,
+            max_tokens=int(source.shape[0]),
+            in_features=int(source.shape[1]),
+            out_features=128,
+            source_dtype=source.dtype,
+            output_dtype=source.dtype,
+            block_size=block_size,
+        )
+    )
+    return quantize_block_fp8_linear_input_mxfp8(source, plan=plan)
 
 
 # --- DeepGEMM reference (verbatim from deepgemm-other/deep_gemm/utils/math.py) ---
@@ -74,7 +90,7 @@ def test_activation_quant_byte_exact_with_deepgemm() -> None:
     M, K = 64, 5376  # Nemotron down-proj K (= 42 * 128)
     x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * 3.0
 
-    rows = quantize_block_fp8_linear_input_mxfp8(x)
+    rows = _quantize_input(x)
     b_vals = rows.values.view(torch.uint8)
     b_sf = rows.scale_rows.view(torch.uint8)[0]  # [M, K//32]
 
@@ -181,7 +197,7 @@ def test_v41_activation_floor_matches_reference(tokens, dtype) -> None:
     source = (peaks.float()[:, None] * pattern).to(dtype).reshape(1, 256)
     source = source.repeat(tokens, 1)
     expected_values, expected_scales = _per_token_cast_to_fp8(source, 32)
-    actual = quantize_block_fp8_linear_input_mxfp8(
+    actual = _quantize_input(
         source,
         block_size=(32, 32),
     )
@@ -198,5 +214,5 @@ def test_v41_activation_floor_matches_reference(tokens, dtype) -> None:
         atol=0,
     )
     # The older recipe deliberately retains its unit scale for a zero group.
-    legacy = quantize_block_fp8_linear_input_mxfp8(source)
+    legacy = _quantize_input(source)
     assert torch.all(legacy.scale_rows.view(torch.uint8)[0, :, 0] == 127)

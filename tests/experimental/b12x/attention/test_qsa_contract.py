@@ -186,17 +186,37 @@ def _allocate_binding(
         dtype=torch.int64,
         device=device,
     )
-    slot_ids = torch.arange(
-        caps.max_batch, dtype=torch.int64, device=device
-    ).contiguous()
-    q_weight = torch.zeros((caps.index_head_dim,), dtype=torch.float32, device=device)
-    k_weight = torch.zeros_like(q_weight)
-    rope_cos = torch.ones(
-        (caps.max_seq_len, caps.index_rotary_dim // 2),
-        dtype=torch.float32,
+    abi = declaration.query.abi["operands"]
+    slot_dtype = getattr(torch, abi["raw_state_slot_ids"]["dtype"])
+    slot_strides = tuple(abi["raw_state_slot_ids"]["strides"])
+    slot_ids = torch.empty_strided(
+        (caps.max_batch,), slot_strides, dtype=slot_dtype, device=device
+    )
+    slot_ids.copy_(torch.arange(caps.max_batch, dtype=slot_dtype, device=device))
+    q_weight = torch.zeros(
+        (caps.index_head_dim,),
+        dtype=getattr(torch, abi["index_q_norm_weight"]["dtype"]),
         device=device,
     )
-    rope_sin = torch.zeros_like(rope_cos)
+    k_weight = torch.zeros(
+        (caps.index_head_dim,),
+        dtype=getattr(torch, abi["index_k_norm_weight"]["dtype"]),
+        device=device,
+    )
+    rope_cos = torch.empty_strided(
+        (caps.max_seq_len, caps.index_rotary_dim // 2),
+        tuple(abi["rope_cos"]["strides"]),
+        dtype=getattr(torch, abi["rope_cos"]["dtype"]),
+        device=device,
+    )
+    rope_cos.fill_(1)
+    rope_sin = torch.empty_strided(
+        (caps.max_seq_len, caps.index_rotary_dim // 2),
+        tuple(abi["rope_sin"]["strides"]),
+        dtype=getattr(torch, abi["rope_sin"]["dtype"]),
+        device=device,
+    )
+    rope_sin.zero_()
     output = torch.empty(
         (caps.max_q_rows, caps.q_heads, caps.head_dim),
         dtype=torch.bfloat16,
@@ -325,8 +345,13 @@ def _allocate_shared_compressed_raw_binding(
     caps: qsa.Caps,
     *,
     initialize_metadata: bool = True,
+    plan: qsa.Plan | None = None,
 ) -> qsa.Binding:
-    declaration = qsa.plan(caps, invocation=_invocation(caps, shared_pool=True))
+    declaration = (
+        qsa.plan(caps, invocation=_invocation(caps, shared_pool=True))
+        if plan is None
+        else plan
+    )
     layout = qsa_contract._scratch_layout(caps)[0]
     scratch = torch.empty((layout.total_nbytes,), dtype=torch.uint8, device=caps.device)
     device = caps.device
@@ -405,17 +430,37 @@ def _allocate_shared_compressed_raw_binding(
         dtype=torch.int32,
         device=device,
     )
-    slot_ids = torch.arange(
-        caps.max_batch, dtype=torch.int64, device=device
-    ).contiguous()
-    q_weight = torch.zeros((caps.index_head_dim,), dtype=torch.float32, device=device)
-    k_weight = torch.zeros_like(q_weight)
-    rope_cos = torch.ones(
-        (caps.max_seq_len, caps.index_rotary_dim // 2),
-        dtype=torch.float32,
+    abi = declaration.query.abi["operands"]
+    slot_dtype = getattr(torch, abi["raw_state_slot_ids"]["dtype"])
+    slot_strides = tuple(abi["raw_state_slot_ids"]["strides"])
+    slot_ids = torch.empty_strided(
+        (caps.max_batch,), slot_strides, dtype=slot_dtype, device=device
+    )
+    slot_ids.copy_(torch.arange(caps.max_batch, dtype=slot_dtype, device=device))
+    q_weight = torch.zeros(
+        (caps.index_head_dim,),
+        dtype=getattr(torch, abi["index_q_norm_weight"]["dtype"]),
         device=device,
     )
-    rope_sin = torch.zeros_like(rope_cos)
+    k_weight = torch.zeros(
+        (caps.index_head_dim,),
+        dtype=getattr(torch, abi["index_k_norm_weight"]["dtype"]),
+        device=device,
+    )
+    rope_cos = torch.empty_strided(
+        (caps.max_seq_len, caps.index_rotary_dim // 2),
+        tuple(abi["rope_cos"]["strides"]),
+        dtype=getattr(torch, abi["rope_cos"]["dtype"]),
+        device=device,
+    )
+    rope_cos.fill_(1)
+    rope_sin = torch.empty_strided(
+        (caps.max_seq_len, caps.index_rotary_dim // 2),
+        tuple(abi["rope_sin"]["strides"]),
+        dtype=getattr(torch, abi["rope_sin"]["dtype"]),
+        device=device,
+    )
+    rope_sin.zero_()
     output = torch.empty(
         (caps.max_q_rows, caps.q_heads, caps.head_dim),
         dtype=torch.bfloat16,
@@ -537,11 +582,15 @@ def _dynamic_inputs(
         dtype=torch.float32,
         device="cpu",
     ).to(device=device, dtype=torch.bfloat16)
-    request_tensor = torch.tensor(request_ids, dtype=torch.int64, device=device)
+    abi = binding.state.abi["operands"]
+    request_dtype = getattr(torch, abi["request_ids"]["dtype"])
+    request_tensor = torch.tensor(request_ids, dtype=request_dtype, device=device)
     position_tensor = torch.tensor(positions, dtype=torch.int64, device=device)
-    rope_positions = (
-        position_tensor[:, None].expand(rows, caps.position_axes).contiguous()
+    rope_strides = tuple(abi["rope_positions"]["strides"])
+    rope_positions = torch.empty_strided(
+        (rows, caps.position_axes), rope_strides, dtype=torch.int64, device=device
     )
+    rope_positions.copy_(position_tensor[:, None].expand(rows, caps.position_axes))
     sequence_lengths = torch.zeros((caps.max_batch,), dtype=torch.int32, device=device)
     query_start_loc_values = [0]
     cursor = 0
@@ -822,7 +871,7 @@ def test_qsa_scaled_topk_scratch_executes_fixed_capacity_rows(rows: int) -> None
     result = qsa.run(binding, **dynamic)
 
     if rows > 204:
-        assert binding.plan._layout.topk_nbytes > 1024 * 1024
+        assert binding.state._layout.topk_nbytes > 1024 * 1024
     assert torch.isfinite(result).all()
     assert torch.all(binding.selected_positions[:rows, 0] == 0)
     assert torch.all(binding.selected_positions[:rows, 1:] == -1)
@@ -850,7 +899,17 @@ def test_qsa_binding_exposes_views_into_one_scratch_allocation() -> None:
 def test_qsa_binds_strided_int32_raw_state_column_and_int32_request_ids() -> None:
     device = require_sm120()
     caps = _caps(device)
-    binding = _allocate_binding(caps)
+    binding = _allocate_binding(
+        caps,
+        plan=qsa.plan(
+            caps,
+            invocation=_invocation(
+                caps,
+                raw_state_slot_ids={"dtype": "int32", "strides": (2,)},
+                request_ids={"dtype": "int32", "strides": (1,)},
+            ),
+        ),
+    )
     raw_block_table = torch.tensor([[2, 91], [1, 92]], dtype=torch.int32, device=device)
     raw_state_slot_ids = raw_block_table[:, 0]
     assert raw_state_slot_ids.stride() == (2,)
@@ -887,13 +946,13 @@ def test_qsa_separate_raw_storage_can_exceed_compressed_page_bytes() -> None:
         max_batch=1,
         max_raw_state_slots=1,
         max_q_rows=1,
-        main_page_size=32,
-        compressed_page_size=8,
+        main_page_size=16,
+        compressed_page_size=4,
         position_axes=3,
-        mrope_sections=(2, 1, 1),
+        mrope_sections=(11, 11, 10),
     )
-    assert caps.raw_page_nbytes == 264
-    assert caps.compressed_page_nbytes == 256
+    assert caps.raw_page_nbytes == 1160
+    assert caps.compressed_page_nbytes == 1024
     assert not caps.cache_requirements.shared_compressed_raw_storage_legal
     binding = _allocate_binding(caps)
     binding.main_block_table[0, 0] = 0
@@ -914,10 +973,10 @@ def test_qsa_shared_raw_storage_rejects_page_tail_overflow() -> None:
         max_batch=1,
         max_raw_state_slots=1,
         max_q_rows=1,
-        main_page_size=32,
-        compressed_page_size=8,
+        main_page_size=16,
+        compressed_page_size=4,
         position_axes=3,
-        mrope_sections=(2, 1, 1),
+        mrope_sections=(11, 11, 10),
     )
     binding = _allocate_binding(caps)
     page_nbytes = caps.compressed_page_nbytes
@@ -1238,6 +1297,7 @@ def test_qsa_prepare_query_matches_scalar_and_mrope_reference(
     device = require_sm120()
     caps = _caps(
         device,
+        index_rotary_dim=8 if sections is not None else 64,
         position_axes=position_axes,
         mrope_sections=sections,
         mrope_interleaved=interleaved,
@@ -1363,6 +1423,7 @@ def test_qsa_completed_group_compression_matches_bf16_rounding_and_rope(
     sections = (2, 1, 1) if interleaved else None
     caps = _caps(
         device,
+        index_rotary_dim=8 if sections is not None else 64,
         position_axes=position_axes,
         mrope_sections=sections,
         mrope_interleaved=interleaved,
@@ -1691,25 +1752,30 @@ def test_qsa_cute_scores_preserve_paged_contract_under_graph_replay(
         )
 
     invoke(launch_cute, 16, 0, groups, True)
-    with kernel_resolution_guard("QSA score rows and chunks are runtime quantities"):
-        for rows, offset, count in ((1, 0, 65), (4, 0, groups), (16, 32768, 32768)):
+    for rows, offset, count in ((1, 0, 65), (4, 0, groups), (16, 32768, 32768)):
+        with kernel_resolution_guard(
+            "QSA score rows and chunks are runtime quantities"
+        ):
             graph = _cuda_graph()
             with torch.cuda.graph(graph):
                 invoke(launch_cute, rows, offset, count, True)
-            for position in (1023, groups * 4 - 1):
-                positions.fill_(position)
-                if rows > 1:
-                    requests[rows - 1] = -1
-                output.fill_(123.0)
-                expected.fill_(123.0)
+        for position in (1023, groups * 4 - 1):
+            positions.fill_(position)
+            if rows > 1:
+                requests[rows - 1] = -1
+            output.fill_(123.0)
+            expected.fill_(123.0)
+            with kernel_resolution_guard(
+                "QSA score rows and chunks are runtime quantities"
+            ):
                 graph.replay()
-                invoke(launch_score_representatives, rows, offset, count, False)
-                torch.cuda.synchronize()
-                assert torch.equal(counts[:rows], expected_counts[:rows])
-                assert torch.equal(merges[:rows], expected_merges[:rows])
-                torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
-                assert torch.isfinite(output[0, : min(count, 256)]).any()
-                requests.copy_(torch.arange(16, device=device, dtype=request_dtype))
+            invoke(launch_score_representatives, rows, offset, count, False)
+            torch.cuda.synchronize()
+            assert torch.equal(counts[:rows], expected_counts[:rows])
+            assert torch.equal(merges[:rows], expected_merges[:rows])
+            torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
+            assert torch.isfinite(output[0, : min(count, 256)]).any()
+            requests.copy_(torch.arange(16, device=device, dtype=request_dtype))
     if high_page:
         assert first_page * cache.stride(0) > 2**31
 
@@ -2593,6 +2659,8 @@ def test_qsa_tp4_geometry_matches_reference_under_cuda_graph_replay() -> None:
             invocation=_invocation(
                 caps,
                 rope_positions={"dtype": "int64", "strides": (1, 3)},
+                rope_cos={"dtype": "bfloat16", "strides": (caps.index_rotary_dim, 1)},
+                rope_sin={"dtype": "bfloat16", "strides": (caps.index_rotary_dim, 1)},
             ),
         ),
     )
@@ -2774,7 +2842,25 @@ def test_qsa_run_streams_match_combined_across_graph_replay(
         )
         _require_free_cuda_bytes(device, pool_bytes + projection_bytes + 2**29)
     reference = allocate(caps)
-    candidate = allocate(caps)
+    if direct_views:
+        query_width = caps.index_heads * caps.index_head_dim
+        projection_width = query_width + caps.index_head_dim
+        row_stride = (2**31 + projection_width) if high_page else projection_width
+        candidate_plan = qsa.plan(
+            caps,
+            invocation=_invocation(
+                caps,
+                shared_pool=shared_pool,
+                index_query={
+                    "dtype": "bfloat16",
+                    "strides": (row_stride, caps.index_head_dim, 1),
+                },
+                raw_index_key={"dtype": "bfloat16", "strides": (row_stride, 1)},
+            ),
+        )
+        candidate = allocate(caps, plan=candidate_plan)
+    else:
+        candidate = allocate(caps)
     live_reqs = max(1, rows // 4)
     for request in range(live_reqs):
         page = first_page + request
@@ -3031,7 +3117,24 @@ def test_qsa_checkpoint_geometry_matches_eight_step_mrope_ring_oracle() -> None:
         mrope_sections=(11, 11, 10),
         mrope_interleaved=True,
     )
-    binding = _allocate_shared_compressed_raw_binding(caps)
+    binding = _allocate_shared_compressed_raw_binding(
+        caps,
+        plan=qsa.plan(
+            caps,
+            invocation=_invocation(
+                caps,
+                shared_pool=True,
+                rope_cos={
+                    "dtype": "bfloat16",
+                    "strides": (caps.index_rotary_dim // 2, 1),
+                },
+                rope_sin={
+                    "dtype": "bfloat16",
+                    "strides": (caps.index_rotary_dim // 2, 1),
+                },
+            ),
+        ),
+    )
     generator = torch.Generator(device="cpu").manual_seed(99127)
 
     def random_bf16(shape: tuple[int, ...]) -> torch.Tensor:
@@ -3318,39 +3421,42 @@ def test_qsa_run_prewarm_covers_bound_capacity_and_graph_replay(
         max_speculative_tokens=3,
         budget=budget,
     )
-    binding = _allocate_binding(caps)
-    binding = _rebind(
-        binding,
-        output=binding.output[:output_rows],
-        selection_stream=torch.cuda.Stream(device=device) if overlap else None,
-    )
-    binding.main_k_cache.zero_()
-    binding.main_v_cache.fill_(1)
-    binding.main_block_table[:, 0] = 0
-    binding.compressed_k_cache.zero_()
-    binding.raw_k_ring.zero_()
-    persistent = (
-        binding.main_k_cache,
-        binding.main_v_cache,
-        binding.compressed_k_cache,
-        binding.raw_k_ring,
-        binding.raw_logical_positions,
-        binding.raw_rope_positions,
-        binding.raw_interval_start_positions,
-    )
+    bindings = {}
+    for dtype in (torch.int32, torch.int64):
+        dtype_name = str(dtype).removeprefix("torch.")
+        binding = _allocate_binding(
+            caps,
+            plan=qsa.plan(
+                caps,
+                invocation=_invocation(
+                    caps, request_ids={"dtype": dtype_name, "strides": (1,)}
+                ),
+            ),
+        )
+        binding = _rebind(
+            binding,
+            output=binding.output[:output_rows],
+            selection_stream=torch.cuda.Stream(device=device) if overlap else None,
+        )
+        binding.main_k_cache.zero_()
+        binding.main_v_cache.fill_(1)
+        binding.main_block_table[:, 0] = 0
+        binding.compressed_k_cache.zero_()
+        binding.raw_k_ring.zero_()
+        bindings[dtype] = binding
     ready = torch.cuda.Event() if overlap else None
-    buffers = (binding.scratch, binding.output, binding.selected_positions)
-    pointers = tuple(t.data_ptr() for t in buffers)
-    completion_event = binding._selection_done
     with kernel_resolution_guard("QSA run uses prewarmed capacity across live rows"):
-        for dtype in (torch.int32, torch.int64):
+        for dtype, binding in bindings.items():
+            buffers = (binding.scratch, binding.output, binding.selected_positions)
+            pointers = tuple(t.data_ptr() for t in buffers)
+            completion_event = binding._selection_done
             for rows in sorted({1, min(4, output_rows), output_rows}):
                 dynamic = _dynamic_inputs(
                     binding,
                     positions=(0,) + (-1,) * (rows - 1),
                     request_ids=(0,) + (-1,) * (rows - 1),
                 )
-                dynamic["request_ids"] = dynamic["request_ids"].to(dtype)
+                assert dynamic["request_ids"].dtype == dtype
 
                 def invoke():
                     if ready is not None:
@@ -3473,7 +3579,6 @@ def test_qsa_run_stream_options_validate_before_mutation() -> None:
         qsa.run(binding, **{**dynamic, "query": None}, index_ready=ready)
     assert torch.all(binding.scratch == 173)
     assert torch.all(binding.output == 23)
-    assert not hasattr(qsa, "select")
     assert not hasattr(qsa, "run_selected")
 
 
@@ -3616,7 +3721,16 @@ def test_qsa_run_reuses_draft_anchors_without_mutating_selector_state(
             * caps.kv_dtype.itemsize
         )
         _require_free_cuda_bytes(device, pool_bytes + 2**29)
-    binding = _allocate_binding(caps)
+    request_dtype_name = str(request_dtype).removeprefix("torch.")
+    binding = _allocate_binding(
+        caps,
+        plan=qsa.plan(
+            caps,
+            invocation=_invocation(
+                caps, request_ids={"dtype": request_dtype_name, "strides": (1,)}
+            ),
+        ),
+    )
     state = _draft_selection_state(binding)
     binding = _rebind(binding, draft_selection=state)
     for request in range(4):
@@ -3656,7 +3770,13 @@ def test_qsa_run_reuses_draft_anchors_without_mutating_selector_state(
     )
     snapshots = tuple(tensor.clone() for tensor in persistent)
     if compiled:
-        reuse_plan = qsa.plan(replace(caps, max_q_rows=4))
+        reuse_caps = replace(caps, max_q_rows=4)
+        reuse_plan = qsa.plan(
+            reuse_caps,
+            invocation=_invocation(
+                reuse_caps, request_ids={"dtype": request_dtype_name, "strides": (1,)}
+            ),
+        )
         binding = _rebind(
             replace(binding, plan=reuse_plan),
             selected_positions=binding.selected_positions[:4],
@@ -3893,6 +4013,7 @@ def test_qsa_draft_storage_binding_is_caller_owned_and_preserves_contents():
     device = require_sm120()
     caps = _caps(
         device,
+        num_main_cache_pages=5,
         q_heads=24,
         head_dim=256,
         index_heads=4,
@@ -3973,6 +4094,12 @@ def test_qsa_draft_reuse_validates_live_input_contract_before_mutation():
     aliased_rows = binding.scratch[: 8 * binding.state.caps.max_batch].view(torch.int64)
     with pytest.raises(ValueError, match="overlap"):
         qsa.run(binding, **common, reuse=qsa.DraftSelectionReuse(aliased_rows))
+    with pytest.raises(ValueError, match="request_ids ABI"):
+        qsa.run(
+            binding,
+            **{**common, "request_ids": common["request_ids"].to(torch.int32)},
+            reuse=qsa.DraftSelectionReuse(source_rows),
+        )
     assert state.num_source_rows.item() == 0
 
 

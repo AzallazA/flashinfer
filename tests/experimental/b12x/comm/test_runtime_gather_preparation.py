@@ -85,7 +85,12 @@ def test_tp4_transport_race_retains_direct_candidate_and_default(
     )
     prepared = collective_plan(q, runtime=runtime_for_query(q))
     assert prepared.contract.collective_bucket(prepared.query) is None
-    assert set(prepared.query.alternatives) == {"dcp", alternative}
+    expected_alternatives = (
+        {"dcp", "dcp_ring", "dcp_recursive_pix_last", "dcp_switch_push"}
+        if operation == "all_gather_heads"
+        else {"dcp", alternative}
+    )
+    assert set(prepared.query.alternatives) == expected_alternatives
     assert prepared.query.default.implementation == "dcp"
     device = DeviceIdentity("nvidia", (12, 0), 148, "synthetic SM120")
     with autotune_effort("default"):
@@ -95,7 +100,7 @@ def test_tp4_transport_race_retains_direct_candidate_and_default(
                 prepared.contract.configure(prepared.query, device=device)
             )
         ]
-    assert {config.implementation for config in configs} == {"dcp", alternative}
+    assert {config.implementation for config in configs} == expected_alternatives
     assert {c.threads for c in configs if c.implementation == alternative} == (
         {128, 512} if alternative == "dcp_ring" else {128}
     )

@@ -128,9 +128,16 @@ class _Case:
             ).clamp(0, keys.shape[0] - 1)
             dots = (query[row] @ keys[key_rows].T).bfloat16().relu()
             products = (dots * weights[row, :, None]).bfloat16().float()
-            total = torch.zeros(positions.numel())
-            for head in range(query.shape[1]):
-                total += products[head]
+            num_heads = query.shape[1]
+            lanes = [torch.zeros(positions.numel()) for _ in range(4)]
+            for head_tile in range((num_heads + 7) // 8):
+                for lane in range(4):
+                    h0 = head_tile * 8 + lane * 2
+                    if h0 < num_heads:
+                        lanes[lane] = lanes[lane] + products[h0]
+                    if h0 + 1 < num_heads:
+                        lanes[lane] = lanes[lane] + products[h0 + 1]
+            total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
             result[row] = total.bfloat16().float().masked_fill(~valid, -torch.inf)
         return result, logical
 

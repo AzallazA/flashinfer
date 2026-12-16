@@ -159,11 +159,11 @@ def test_prefill_128x256_pdl_env_gating_and_compile_keys(
         inspect.signature(dense_compile._get_compiled_dense_gemm.__wrapped__).parameters
     )
     assert sig_params[14] == "mma_tiler_mn"
-    assert sig_params[42] == "device_ordinal"
+    assert sig_params[43] == "device_ordinal"
 
-    pos_args = [None] * 43
+    pos_args = [None] * 44
     pos_args[14] = (128, 256)
-    pos_args[42] = 0
+    pos_args[43] = 0
     monkeypatch.setenv(PREFILL_128X256_PDL_ENV, "0")
     assert dense_compile._dense_gemm_pdl_context_key(*pos_args) == (False,)
     assert dense_compile._dense_gemm_pdl_context_key(

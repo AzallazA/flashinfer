@@ -159,6 +159,14 @@ def plan_execution(
             "activation_mode": activation_mode,
             "smallm_max_tokens": smallm_max_tokens,
         }
+        if (
+            capacity.output_layout == "routes"
+            and routing is not None
+            and routing.apply_router_weight_on_input
+        ):
+            raise ValueError(
+                "unweighted route outputs cannot apply router weights on input"
+            )
         if capacity.output_layout == "routes" and not supports_route_output(
             experts,
             apply_router_weight_on_input=bool(
@@ -170,15 +178,6 @@ def plan_execution(
                 "expert-scale route outputs require NVFP4 A4, MXFP4 A8, or MXFP8 A8 preparation"
             )
         from ._preparation import plan
-
-    if (
-        capacity.output_layout == "routes"
-        and routing is not None
-        and routing.apply_router_weight_on_input
-    ):
-        raise ValueError(
-            "unweighted route outputs cannot apply router weights on input"
-        )
 
     return plan(
         experts,

@@ -32,8 +32,13 @@ def _produce_activation(
 
 
 @pytest.mark.parametrize("rows", (1, 7, 8))
-@pytest.mark.parametrize("pdl,evict", ((False, True), (True, False), (True, True)))
-def test_prepared_mxfp8_rhs_policy_matches_cute_and_full_domain(rows, pdl, evict):
+@pytest.mark.parametrize(
+    "pdl,evict,rhs_prefetch_ready",
+    ((False, True, False), (True, False, True)),
+)
+def test_prepared_mxfp8_rhs_policy_matches_cute_and_full_domain(
+    rows, pdl, evict, rhs_prefetch_ready
+):
     device = require_b12x()
     k, n = 1280, 8192
     a, a_bases = _rows(rows, k, device=device)
@@ -57,7 +62,7 @@ def test_prepared_mxfp8_rhs_policy_matches_cute_and_full_domain(rows, pdl, evict
         alpha_mode="unit",
         workspace_form="provided",
         workspace_nbytes=0,
-        rhs_prefetch_ready=True,
+        rhs_prefetch_ready=rhs_prefetch_ready,
     )
     control = gemm.DenseGemmConfig(
         backend="cutedsl",
@@ -234,7 +239,7 @@ def test_evict_first_preserves_split_k_mxfp8(rows):
         alpha_mode="unit",
         workspace_form="provided",
         workspace_nbytes=0,
-        rhs_prefetch_ready=True,
+        rhs_prefetch_ready=False,
     )
     config = gemm.DenseGemmConfig(
         backend="cutedsl",

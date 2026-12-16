@@ -152,6 +152,7 @@ def _control_snapshot(
     *,
     a4_prefill_terms_override: int | None = None,
     w4a16_small_m_occupancy_override: int | None = None,
+    exl3_roofline_allowed: bool = True,
 ) -> FrozenMapping:
     """Capture host controls once while declaring the immutable query."""
     if w4a16_small_m_occupancy_override is not None:
@@ -188,7 +189,7 @@ def _control_snapshot(
     tile = _impl._dynamic_tile_mn_override()
     raw_materialized = _impl.os.environ.get(_impl._DYNAMIC_NVFP4_MATERIALIZED_ENV)
     a4_enabled = a4_prefill_enabled() if a4_prefill is None else a4_prefill
-    roofline_on = exl3_roofline_enabled()
+    roofline_on = exl3_roofline_enabled() and bool(exl3_roofline_allowed)
     resolved_a4_terms = (
         int(a4_prefill_terms_override)
         if a4_enabled and a4_prefill_terms_override is not None
@@ -2805,7 +2806,7 @@ class _FusedMoeState:
                     "first call per scratch layout (pools with a shared arena are "
                     "frozen at creation and are not supported by prepared sparse)"
                 )
-            if torch.cuda.is_current_stream_capturing():
+            if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
                     "prepared sparse scratch buffers are not allocated for CUDA "
                     "graph capture; make one call with this pool before capture"
@@ -3030,10 +3031,26 @@ def plan(
                 "execution activation_mode cannot be combined with a4_prefill=True"
             )
         invocation = FrozenMapping({**invocation.to_dict(), "a4_prefill": False})
+    roofline_allowed = True
+    if "w4a16" in experts._impl.plan.quant_modes:
+        w4a16_rep = experts._impl.representation_for("w4a16")
+        trellis = getattr(w4a16_rep, "trellis", None)
+        if trellis is not None and getattr(trellis, "intermediate_hadamard", False):
+            hidden_size = int(experts._impl.plan.hidden_size)
+            if (
+                w4a16_rep.gate_suh is None
+                or w4a16_rep.up_suh is None
+                or w4a16_rep.down_svh is None
+                or w4a16_rep.gate_suh.numel() != hidden_size
+                or w4a16_rep.up_suh.data_ptr() != w4a16_rep.gate_suh.data_ptr()
+                or w4a16_rep.down_svh.numel() != hidden_size
+            ):
+                roofline_allowed = False
     controls = _control_snapshot(
         experts.plan.activation.a4_prefill,
         a4_prefill_terms_override=a4_terms_override,
         w4a16_small_m_occupancy_override=invocation.get("w4a16_small_m_occupancy"),
+        exl3_roofline_allowed=roofline_allowed,
     )
     if a4_terms_override is not None and (
         invocation.get("a4_prefill") is False

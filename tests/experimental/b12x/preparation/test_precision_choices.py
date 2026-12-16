@@ -84,7 +84,15 @@ def test_dense_nvfp4_auto_races_a4_and_a16(rows):
         activation_scale_available=True,
     )
     configs = [config for _, config in TUNING.eligible_plan(query, DEVICE).candidates]
-    assert {config.mode for config in configs} == {"a16", "quantized"}
+    expected_modes = {"a16", "quantized"} if rows <= 32 else {"quantized"}
+    assert {config.mode for config in configs} == expected_modes
+    audit_configs = [
+        config
+        for _, config in TUNING.eligible_plan(
+            replace(query, autotune_effort="audit"), DEVICE
+        ).candidates
+    ]
+    assert {config.mode for config in audit_configs} == {"a16", "quantized"}
     assert TUNING.configure(query, device=DEVICE).default.mode == (
         "a16" if rows <= 8 else "quantized"
     )
@@ -93,7 +101,7 @@ def test_dense_nvfp4_auto_races_a4_and_a16(rows):
         assert {
             config.mode for _, config in TUNING.eligible_plan(forced, DEVICE).candidates
         } == {mode}
-        selected = next(config for config in configs if config.mode == mode)
+        selected = next(config for config in audit_configs if config.mode == mode)
         assert (
             TUNING.configure(query, device=DEVICE, override=selected).default
             == selected
@@ -163,12 +171,23 @@ def test_super3_mamba_tuning_can_select_wide_k_without_changing_precision(k, n, 
     device = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     configs = [config for _, config in TUNING.eligible_plan(query, device).candidates]
     assert {config.mode for config in configs} == {"a16"}
-    # Every production decode tile/K-split combination must survive filtering;
-    # prefill additionally admits the larger row tiles supported by this path.
-    row_tiles = (16,) if rows <= 16 else (16, 32, 64)
-    assert {(c.tile_m, c.tile_n, c.tile_k, c.split_k) for c in configs} == set(
-        product(row_tiles, (64, 128), (64, 128, 256), (1, 2, 4, 8))
-    )
+    if rows <= 16:
+        assert all(config.a16_backend == "tc_gemv" for config in configs)
+        audit_configs = [
+            config
+            for _, config in TUNING.eligible_plan(
+                replace(query, autotune_effort="audit"), device
+            ).candidates
+            if config.a16_backend == "auto" and config.tile_m == 16
+        ]
+        assert {
+            (c.tile_m, c.tile_n, c.tile_k, c.split_k) for c in audit_configs
+        } == set(product((16,), (64, 128), (64, 128, 256), (1, 2, 4, 8, 16)))
+    else:
+        expected = set(
+            product((16, 32, 64), (64, 128), (64, 128, 256), (1, 2, 4, 8, 16))
+        ) | set(product((128,), (128,), (64, 128, 256), (1, 2, 4, 8, 16)))
+        assert {(c.tile_m, c.tile_n, c.tile_k, c.split_k) for c in configs} == expected
 
 
 def _nvfp4_query():
@@ -491,6 +510,7 @@ def test_compact_w4a8_has_only_its_supported_dynamic_routes():
     } == {
         (16, "grouped", "internal"),
         (64, "grouped", "internal"),
+        (128, "grouped", "internal"),
     }
     # The compact micro backend is a legal alternative to the dynamic routes.
     assert {config.backend for config in configs} <= {"dynamic", "micro"}
@@ -601,10 +621,22 @@ def test_mxfp8_a16_races_compute_warps_without_merging_programs():
     )
     configs = [config for _, config in TUNING.eligible_plan(query, DEVICE).candidates]
     a16 = [config for config in configs if config.mode == "a16"]
-    assert {config.mma_warps for config in a16} == {2, 4}
-    for config in a16:
-        assert replace(config, mma_warps=2) in a16
-        assert replace(config, mma_warps=4) in a16
+    assert {config.mma_warps for config in a16 if config.a16_backend == "tc_gemv"} == {
+        2,
+        4,
+        8,
+    }
+    audit_a16_tma = [
+        config
+        for _, config in TUNING.eligible_plan(
+            replace(query, autotune_effort="audit"), DEVICE
+        ).candidates
+        if config.mode == "a16" and config.a16_backend == "auto"
+    ]
+    assert {config.mma_warps for config in audit_a16_tma} == {2, 4}
+    for config in audit_a16_tma:
+        assert replace(config, mma_warps=2) in audit_a16_tma
+        assert replace(config, mma_warps=4) in audit_a16_tma
         assert BlockscaledConfig.from_config(FrozenMapping(config.to_dict())) == config
     assert all(
         config.mma_warps is None for config in configs if config.mode == "quantized"
@@ -614,10 +646,12 @@ def test_mxfp8_a16_races_compute_warps_without_merging_programs():
             query,
             recipe=recipe,
             global_scale_kind="multiplier" if recipe == "nvfp4" else "none",
+            autotune_effort="audit",
         )
         assert all(
             config.mma_warps is None
             for _, config in TUNING.eligible_plan(restricted, DEVICE).candidates
+            if config.a16_backend != "tc_gemv"
         )
 
 

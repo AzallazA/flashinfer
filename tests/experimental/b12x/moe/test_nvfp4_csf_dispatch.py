@@ -118,7 +118,9 @@ def test_inline_scale_override_rejects_incompatible_storage_or_geometry(changes)
     config = next(
         c
         for _, c in TUNING.eligible_plan(query, DEVICE).candidates
-        if c.csf_inline_scales and c.backend == "dynamic"
+        if c.csf_inline_scales
+        and c.backend == "dynamic"
+        and c.dynamic_route_mode == "grouped"
     )
     with pytest.raises(ValueError, match="prepared compressed planes"):
         TUNING.configure(replace(query, **changes), device=DEVICE, override=config)

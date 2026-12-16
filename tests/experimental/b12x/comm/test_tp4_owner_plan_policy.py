@@ -75,6 +75,7 @@ def test_matching_rounding_and_existing_storage(
         transport_policy=policy,
         eager_tables=object() if staged else None,
         eager_buffer_bytes=4096 * 6144 * 4 if staged else None,
+        plain_payload_ready_region_packs=0,
     )
     source = torch.empty((rows, hidden), dtype=dtype, device="meta")
     mode, *_ = _CuTeOneshotBackend._fused_launch_config(

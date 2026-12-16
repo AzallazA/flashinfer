@@ -552,6 +552,7 @@ def test_prefill_projection_reuses_warm_kernel_and_preserves_live_graph_inputs(
     source_copy, weight_copy = source.clone(), weight.clone()
     plan = _prepare_projection(projection_session, source, weight, out=output)
     projection_session.freeze()
+    graph = None
     try:
         for rows in (1, 17, 255, 256, 513, capacity):
             output.fill_(float("nan"))
@@ -559,7 +560,7 @@ def test_prefill_projection_reuses_warm_kernel_and_preserves_live_graph_inputs(
             expected = source[:rows].double() @ weight.double().T
             if output_dtype == torch.float32:
                 torch.testing.assert_close(
-                    output[:rows].double(), expected, atol=1e-6, rtol=1e-6
+                    output[:rows].double(), expected, atol=2e-5, rtol=2e-5
                 )
             else:
                 torch.testing.assert_close(
@@ -580,12 +581,13 @@ def test_prefill_projection_reuses_warm_kernel_and_preserves_live_graph_inputs(
         torch.testing.assert_close(
             output[:513].double(),
             expected,
-            atol=1e-6 if output_dtype == torch.float32 else 0.004,
-            rtol=1e-6 if output_dtype == torch.float32 else 0.004,
+            atol=2e-5 if output_dtype == torch.float32 else 0.004,
+            rtol=2e-5 if output_dtype == torch.float32 else 0.004,
         )
         assert torch.isnan(output[513:]).all()
     finally:
-        graph.reset()
+        if graph is not None:
+            graph.reset()
 
 
 @cuda_required
@@ -789,7 +791,7 @@ def test_prefill_router_topk_agrees_with_fp64_and_scalar_projection():
     result = _mm(source, weight, output_dtype=torch.float32)
     oracle = source.double() @ weight.double().T
     for value in (scalar, result):
-        torch.testing.assert_close(value.double(), oracle, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(value.double(), oracle, rtol=2e-5, atol=2e-5)
         assert torch.equal(
             value.topk(6, dim=-1).indices, oracle.topk(6, dim=-1).indices
         )

@@ -58,13 +58,29 @@ def _query():
 
 
 def _audit(query):
-    return replace(query, controls=FrozenMapping({"B12X_AUTOTUNE_EFFORT": "audit"}))
+    return replace(
+        query,
+        controls=FrozenMapping({**query.controls, "B12X_AUTOTUNE_EFFORT": "audit"}),
+    )
+
+
+def _tf32_query(**changes):
+    return replace(
+        _query(),
+        controls=FrozenMapping({"B12X_MHC_PREFILL_TF32_MMA": "1"}),
+        **changes,
+    )
 
 
 def _choice(**changes):
     return (
         dict(
             backend="tf32_tma",
+            gram_proj_tile_m=16,
+            gram_proj_k_splits=1,
+            fused_tile_m=16,
+            fused_k_splits=16,
+            fused_res_cs_store=-1,
             lagged_prepare=False,
             partials_per_cta=4,
             projection_tile_n=24,
@@ -76,6 +92,17 @@ def _choice(**changes):
         )
         | changes
     )
+
+
+def _tf32_config_from_choice(choice):
+    from b12x.norm.mhc._tuning import MhcConfig
+
+    fields = {
+        key: value
+        for key, value in choice.items()
+        if key in MhcConfig.__dataclass_fields__
+    }
+    return MhcConfig(projection_tile_m=16 * choice["projection_num_m_warps"], **fields)
 
 
 @pytest.mark.parametrize(
@@ -98,17 +125,15 @@ def _choice(**changes):
     ],
 )
 def test_mhc_dominance_rules_hold_at_every_effort_and_allow_pins(changes):
-    from b12x.norm.mhc._tuning import MhcConfig, TUNING
+    from b12x.norm.mhc._tuning import TUNING
 
     device = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
-    query = _query()
+    query = _tf32_query()
     choice = _choice(**changes)
     for active in (query, _audit(query)):
         with pytest.raises(ValueError, match="correctness predicates"):
             TUNING.parameter_space(active, device).validate(choice)
-    config = MhcConfig(
-        projection_tile_m=16 * choice["projection_num_m_warps"], **choice
-    )
+    config = _tf32_config_from_choice(choice)
     assert TUNING.configure(query, device=device, override=config).pinned == config
 
 
@@ -130,15 +155,15 @@ def test_mhc_audit_preserves_correctness_rules(changes):
     from b12x.norm.mhc._tuning import TUNING
 
     with pytest.raises(ValueError, match="correctness predicates"):
-        TUNING.parameter_space(_audit(_query()), None).validate(_choice(**changes))
+        TUNING.parameter_space(_audit(_tf32_query()), None).validate(_choice(**changes))
 
 
 def test_mhc_grid_fill_scales_with_sm_count_and_preserves_pins():
-    from b12x.norm.mhc._tuning import MhcConfig, TUNING
+    from b12x.norm.mhc._tuning import TUNING
 
     # Eight K splits over four 16-row M tiles fill two thirds of a 48-SM device
     # and a sixth of a 188-SM device; the default tier wants at least 40%.
-    query = _query()
+    query = _tf32_query()
     choice = _choice(
         projection_num_m_warps=1,
         projection_num_n_warps=3,
@@ -151,7 +176,7 @@ def test_mhc_grid_fill_scales_with_sm_count_and_preserves_pins():
     with pytest.raises(ValueError, match="efficiency predicates"):
         TUNING.parameter_space(query, large).validate(choice)
     TUNING.parameter_space(_audit(query), large).validate(choice)
-    config = MhcConfig(projection_tile_m=16, **choice)
+    config = _tf32_config_from_choice(choice)
     assert TUNING.configure(query, device=large, override=config).pinned == config
     # A K split never extends the grid past one wave on either device.
     wide = {**choice, "projection_k_splits": 64}
@@ -229,20 +254,18 @@ def test_effort_does_not_change_compiled_program_identity(monkeypatch):
     ],
 )
 def test_mhc_long_m_boundary_swaps_warp_layout_and_preserves_pins(short, long):
-    from b12x.norm.mhc._tuning import MhcConfig, TUNING
+    from b12x.norm.mhc._tuning import TUNING
 
     device = DeviceIdentity("nvidia", (12, 0), 188, "Blackwell")
-    below = replace(_query(), max_tokens=383)
-    above = replace(_query(), max_tokens=384)
+    below = _tf32_query(max_tokens=383)
+    above = _tf32_query(max_tokens=384)
     for favored, other, choice in ((below, above, short), (above, below, long)):
         choice = _choice(projection_num_stages=3, **choice)
         TUNING.parameter_space(favored, device).validate(choice)
         with pytest.raises(ValueError, match="efficiency predicates"):
             TUNING.parameter_space(other, device).validate(choice)
         TUNING.parameter_space(_audit(other), device).validate(choice)
-        config = MhcConfig(
-            projection_tile_m=16 * choice["projection_num_m_warps"], **choice
-        )
+        config = _tf32_config_from_choice(choice)
         assert TUNING.configure(other, device=device, override=config).pinned == config
     assert (
         TUNING.parameter_space(below, device).knobs
@@ -271,9 +294,7 @@ def test_mhc_default_tier_retains_measured_winner_geometries(
 ):
     from b12x.norm.mhc._tuning import TUNING
 
-    query = replace(
-        _query(), max_tokens=tokens, hidden_size=hidden, split_k=hidden // 64
-    )
+    query = _tf32_query(max_tokens=tokens, hidden_size=hidden, split_k=hidden // 64)
     choice = _choice(
         projection_num_m_warps=m_warps,
         projection_tile_n=tn,

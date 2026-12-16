@@ -273,6 +273,7 @@ def _check_small_m(
                 else (
                     fused_moe.WeightPacking.SOURCE_NATIVE
                     if direct_schedule == "split"
+                    or (route_mode == "direct" and rows > 6)
                     else None
                 )
             ),

@@ -415,7 +415,8 @@ def test_sm_count_96_threshold_and_1mib_boundary():
     }
     assert 2 in tc_splits_95
     assert 2 in tc_splits_gb10
-    assert tc_splits_96 and all(21 * sk >= 96 for sk in tc_splits_96)
+    assert tc_splits_96 and all(21 * sk >= 96 for sk in tc_splits_96 if sk > 1)
+    assert 1 in tc_splits_96
     assert TUNING.default_config(q_dram, sm96) == GemvConfig(backend="tc", split_k=5)
 
     # 1 MiB boundary: 512 * 896 * 2 = 917,504 B (< 1 MiB) vs 512 * 1024 * 2 = 1 MiB.
@@ -445,9 +446,10 @@ def test_dram_split_k_floor_exempts_split_k_1_and_preserves_simt():
 
     for device in (pro5000, pro6000):
         for n, k, expect_sk1, expect_pruned_sk2 in (
-            (336, 10240, False, True),
+            (336, 10240, True, True),
             (512, 2560, True, True),
-            (384, 5120, False, True),
+            (384, 5120, True, True),
+            (384, 5760, False, True),
             (1024, 512, True, False),
             (752, 2560, True, True),
         ):
@@ -633,7 +635,10 @@ def test_low_sm_and_none_default_membership_across_tc_pruned_regime():
             out_features=384,
             autotune_effort="default",
         )
-        assert 1 not in _tc_split_k_candidates(q_router, device)
+        assert 1 in _tc_split_k_candidates(q_router, device)
+        assert 1 not in _tc_split_k_candidates(
+            replace(q_router, in_features=5248), device
+        )
         assert TUNING.default_config(q_router, device) == GemvConfig(
             backend="tc", split_k=2
         )
@@ -1125,7 +1130,7 @@ def test_sm121_small_and_medium_n_decode_defaults():
             backend="simt", rows_per_tile=1, block_threads=128
         )
         assert TUNING.default_config(q_gate, rtx_pro) == GemvConfig(
-            backend="tc", split_k=16
+            backend="tc", split_k=1
         )
         assert TUNING.default_config(q_gate, rtx_5080) == GemvConfig(
             backend="simt", rows_per_tile=8, block_threads=128

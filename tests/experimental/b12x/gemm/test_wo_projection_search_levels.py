@@ -230,6 +230,14 @@ def test_a16_split_k_flags_zeroed_on_current_stream_when_stream_none(
 
     monkeypatch.setattr(torch.cuda, "ExternalStream", fail_external_stream)
 
+    zero_calls = []
+
+    def fake_zero_u32_async(tensor, stream=None):
+        zero_calls.append((tensor, stream))
+        tensor.zero_()
+
+    monkeypatch.setattr("b12x._lib.utils.device.zero_u32_async", fake_zero_u32_async)
+
     calls = []
     flags = torch.full((4,), 0xFFFFFFFF, dtype=torch.uint32)
     binding = SimpleNamespace(
@@ -259,6 +267,7 @@ def test_a16_split_k_flags_zeroed_on_current_stream_when_stream_none(
         a16_split_k=2,
     )
     getattr(state, method)(binding)
+    assert zero_calls == [(flags, None)]
     assert calls[0][0] == "a" and calls[0][2] is None
     assert torch.equal(calls[0][1], torch.zeros_like(flags))
     assert calls[1] == ("b", None)

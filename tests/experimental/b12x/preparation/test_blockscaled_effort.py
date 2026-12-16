@@ -78,6 +78,10 @@ def test_performance_filters_lift_at_audit_and_dominance_rules_hold(
         tile_k=tile_k,
         split_k=1,
         mma_warps=mma_warps,
+        a16_backend="auto",
+        fuse_swiglu=False,
+        dense_config=None,
+        prefill_variant=None,
     )
     with pytest.raises(ValueError, match=rule):
         TUNING.lower(replace(q, autotune_effort="default"), DEVICE, choice)
@@ -91,17 +95,53 @@ def test_performance_filters_lift_at_audit_and_dominance_rules_hold(
 
 @pytest.mark.parametrize("level", LEVELS)
 def test_mxfp8_row_support_precision_and_workspace_stay_mandatory(level):
+    from b12x.gemm.blockscaled._tuning import BlockscaledConfig
+
     q = query("mxfp8", m=64, autotune_effort=level)
-    choice = dict(mode="a16", tile_m=32, tile_n=64, tile_k=64, split_k=1, mma_warps=4)
+    choice = dict(
+        mode="a16",
+        tile_m=32,
+        tile_n=64,
+        tile_k=64,
+        split_k=1,
+        mma_warps=4,
+        a16_backend="auto",
+        fuse_swiglu=False,
+        dense_config=None,
+        prefill_variant=None,
+    )
     with pytest.raises(ValueError):
         TUNING.lower(q, DEVICE, choice)
     with pytest.raises(ValueError):
         TUNING.lower(
             replace(q, activation_mode="quantized"), DEVICE, choice | dict(tile_m=16)
         )
-    with pytest.raises(ValueError, match="workspace"):
+    with pytest.raises(ValueError, match="correctness"):
         TUNING.lower(
-            replace(q, workspace_nbytes=0), DEVICE, choice | dict(tile_m=16, split_k=4)
+            replace(q, workspace_nbytes=0),
+            DEVICE,
+            choice
+            | dict(
+                tile_m=16,
+                tile_n=16,
+                tile_k=64,
+                split_k=4,
+                mma_warps=2,
+                a16_backend="tc_gemv",
+            ),
+        )
+    with pytest.raises(ValueError, match="workspace"):
+        TUNING.validate_config(
+            replace(q, workspace_nbytes=0),
+            BlockscaledConfig(
+                mode="a16",
+                tile_m=16,
+                tile_n=64,
+                tile_k=64,
+                split_k=4,
+                mma_warps=4,
+            ),
+            DEVICE,
         )
 
 

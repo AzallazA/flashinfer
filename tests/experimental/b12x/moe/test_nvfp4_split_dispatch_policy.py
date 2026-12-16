@@ -21,7 +21,7 @@ def test_split_rejects_other_source_tiles(tile):
         for _, config in TUNING.eligible_plan(query, DEVICE).candidates
         if config.nvfp4_materialize_intermediate
     )
-    with pytest.raises(ValueError, match="M128 contract"):
+    with pytest.raises(ValueError, match="SiLU M128"):
         TUNING.configure(
             query, device=DEVICE, override=replace(split, dynamic_tile_m=tile)
         )
@@ -76,7 +76,10 @@ def test_preparation_resolves_determinism_before_selecting_split(
         hidden_size=512,
         intermediate_size=512,
         device=torch.device("cuda:0"),
-        _impl=SimpleNamespace(can_share_input=lambda **kwargs: True),
+        _impl=SimpleNamespace(
+            can_share_input=lambda **kwargs: True,
+            w1_alphas=SimpleNamespace(ndim=1),
+        ),
     )
     query = _query(
         experts,

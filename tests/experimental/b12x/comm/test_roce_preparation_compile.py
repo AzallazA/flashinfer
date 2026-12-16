@@ -51,8 +51,11 @@ def test_compile_declared_dtypes():
 
 
 def test_declaration_rejects_nonserializable_dtypes():
-    with pytest.raises(TypeError, match="JSON-compatible"):
-        FrozenMapping({"dtypes": (torch.float16,)})
+    import json
+
+    mapping = FrozenMapping({"dtypes": (torch.float16,)})
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        json.dumps(mapping.to_dict())
 
 
 def test_materialization_does_not_consume_a_shared_program_dictionary(monkeypatch):
@@ -84,6 +87,7 @@ def test_materialization_does_not_consume_a_shared_program_dictionary(monkeypatc
     )
     programs = {torch.bfloat16: object(), "gather": object()}
     monkeypatch.setattr(module.compile_roce, "_function", lambda *_: programs)
+    monkeypatch.setattr(module, "load_programs", lambda value: None)
     runtimes = (Runtime(), Runtime())
     plans = [module.plan(query, runtime=runtime) for runtime in runtimes]
     with PreparationProgramCache().activate():

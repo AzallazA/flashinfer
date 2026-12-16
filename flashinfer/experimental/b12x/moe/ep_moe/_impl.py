@@ -36,6 +36,7 @@ from b12x.moe._shared.kernels.w4a16.host import (
     packed_gemm_scratch_elements,
     route_block_sizes_for_capacity,
     route_pack_token_capacity,
+    select_route_block_size_m,
 )
 
 # NOTE(one-time port): upstream, ep_moe and tp_moe were siblings in
@@ -185,8 +186,13 @@ class EPMoEScratchCaps:
             "apply_router_weight_on_input",
             bool(self.apply_router_weight_on_input),
         )
-        if not isinstance(self.weight_plan, MoEWeightPreparationPlan):
-            raise TypeError("weight_plan must be a MoEWeightPreparationPlan")
+        weight_plan = self.weight_plan
+        if not isinstance(weight_plan, MoEWeightPreparationPlan):
+            impl = getattr(weight_plan, "_impl", None)
+            if isinstance(impl, MoEWeightPreparationPlan):
+                object.__setattr__(self, "weight_plan", impl)
+            else:
+                raise TypeError("weight_plan must be a MoEWeightPreparationPlan")
         if self.global_num_experts <= 0:
             raise ValueError("global_num_experts must be positive")
         if self.weight_plan.num_experts <= 0:
@@ -292,7 +298,11 @@ class _EPMoELayout:
         _plan=None,
     ) -> "EPMoEFP4Binding":
         if not isinstance(experts, B12XFP4ExpertWeights):
-            raise TypeError("experts must come from prepare_b12x_fp4_moe_weights")
+            impl = getattr(experts, "_impl", None)
+            if isinstance(impl, B12XFP4ExpertWeights):
+                experts = impl
+            else:
+                raise TypeError("experts must come from prepare_b12x_fp4_moe_weights")
         if experts.plan != self.caps.weight_plan:
             raise ValueError("experts do not match the EP scratch weight plan")
         if not isinstance(expert_map, EPExpertMap):
@@ -416,11 +426,27 @@ def _materialize_layout(
         caps.global_num_experts,
     )
     weight_layout = caps.weight_plan.w4a16_weight_layout or "packed"
+    direct_route_slots_by_block: dict[int, int] = {}
+    if weight_layout in ("packed", "iq2_xs", "iq2_xxs", "q8_0"):
+        for direct_m in range(1, min(int(caps.max_tokens), 8) + 1):
+            direct_block = select_route_block_size_m(
+                direct_m,
+                int(caps.num_topk),
+                int(caps.global_num_experts),
+            )
+            direct_route_slots_by_block[direct_block] = max(
+                direct_route_slots_by_block.get(direct_block, 0),
+                direct_m * int(caps.num_topk) * int(direct_block),
+            )
     for block_size in block_sizes:
         slots = max_packed_route_slots(
             route_capacity_rows,
             int(block_size),
             caps.global_num_experts,
+        )
+        scratch_slots = max(
+            slots,
+            direct_route_slots_by_block.get(int(block_size), 0),
         )
         blocks = (slots + int(block_size) - 1) // int(block_size)
         route_slots = max(route_slots, slots)
@@ -429,7 +455,7 @@ def _materialize_layout(
             fc1_tmp,
             packed_gemm_scratch_elements(
                 size_n=fc1_cols,
-                route_slots=slots,
+                route_slots=scratch_slots,
                 moe_block_size=int(block_size),
                 sms=sms,
                 weight_layout=weight_layout,
@@ -439,7 +465,7 @@ def _materialize_layout(
             fc2_tmp,
             packed_gemm_scratch_elements(
                 size_n=hidden_size,
-                route_slots=slots,
+                route_slots=scratch_slots,
                 moe_block_size=int(block_size),
                 sms=sms,
                 weight_layout=weight_layout,

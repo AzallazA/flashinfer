@@ -1,12 +1,69 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
+from contextvars import ContextVar
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from b12x.norm import hyperconnection as hc
+from b12x.norm.hyperconnection import _impl as hc_impl
+from b12x.norm.hyperconnection import _tuning as hc_tuning
+from b12x.preparation import PreparationSession, PreparedCall
 
 from ..conftest import require_b12x as require_sm120
+
+
+_hc_resources: ContextVar[ExitStack | None] = ContextVar(
+    "hc_test_resources", default=None
+)
+
+
+@pytest.fixture(autouse=True)
+def _retain_hc_test_resources():
+    with ExitStack() as resources:
+        token = _hc_resources.set(resources)
+        try:
+            yield
+        finally:
+            _hc_resources.reset(token)
+
+
+def _prepare_plan(
+    caps: hc.Caps,
+    *,
+    operation: str,
+    **invocation: object,
+) -> hc.Plan:
+    plan = hc.plan(caps, invocation={"operation": operation, **invocation})
+    resources = _hc_resources.get()
+    assert resources is not None
+    session = resources.enter_context(
+        PreparationSession(device=caps.device, autotune=False, compile_workers=0)
+    )
+    result = session.prepare(
+        (
+            plan.request(
+                name=f"hc-test-{operation}",
+                prepare_call=lambda _state: PreparedCall(run=lambda: None),
+            ),
+        )
+    )
+    resources.callback(result.close)
+    return plan
+
+
+def _cpu_state(
+    caps: hc.Caps, *, operation: str = "grouped_rmsnorm", **invocation: object
+):
+    plan = hc.plan(caps, invocation={"operation": operation, **invocation})
+    return hc_impl._HyperConnectionState(
+        caps=caps,
+        query=plan.query,
+        config=hc_tuning._default_config(plan.query, None),
+        launch=lambda *_args, **_kwargs: None,
+    )
 
 
 def _allocate_binding(
@@ -17,21 +74,20 @@ def _allocate_binding(
     hidden_size: int = 2560,
     streams: int = 4,
     lowrank: int = 320,
+    operation: str = "grouped_rmsnorm",
+    **invocation: object,
 ) -> hc.Binding:
     device = torch.device(device)
     capacity = tokens if max_tokens is None else max_tokens
-    plan = hc.plan(
-        hc.Caps(
-            device=device,
-            max_tokens=capacity,
-            hidden_size=hidden_size,
-            streams=streams,
-            lowrank=lowrank,
-        )
+    caps = hc.Caps(
+        device=device,
+        max_tokens=capacity,
+        hidden_size=hidden_size,
+        streams=streams,
+        lowrank=lowrank,
     )
     width = streams * hidden_size
-    return hc.bind(
-        plan,
+    outputs = dict(
         tokens=tokens,
         normalized=torch.empty((capacity, width), dtype=torch.bfloat16, device=device),
         bottleneck=torch.empty(
@@ -41,6 +97,10 @@ def _allocate_binding(
             (capacity, hidden_size), dtype=torch.bfloat16, device=device
         ),
     )
+    if device.type == "cpu":
+        return _cpu_state(caps, operation=operation, **invocation).bind(**outputs)
+    plan = _prepare_plan(caps, operation=operation, **invocation)
+    return hc.bind(plan, **outputs)
 
 
 def _direct_grouped_rmsnorm(
@@ -138,8 +198,8 @@ def test_plan_bind_uses_live_views_and_no_scratch() -> None:
         hidden_size=64,
         lowrank=16,
     )
-    assert binding.plan.scratch_specs() == ()
-    assert binding.plan.output_shapes(tokens=3) == {
+    assert binding.state.scratch_specs() == ()
+    assert binding.state.output_shapes(tokens=3) == {
         "normalized": (3, 256),
         "bottleneck": (3, 16),
         "block_input": (3, 64),
@@ -160,9 +220,19 @@ def test_projection_slices_match_packed_inputs_under_frozen_replay() -> None:
 
     device = require_sm120()
     capacity, streams, lowrank, hidden = 16, 4, 320, 2560
-    binding = _allocate_binding(device=device, tokens=capacity)
+    caps = hc.Caps(
+        device=device,
+        max_tokens=capacity,
+        hidden_size=hidden,
+        streams=streams,
+        lowrank=lowrank,
+    )
+    silu_binding = _allocate_binding(
+        device=device, tokens=capacity, operation="scaled_silu"
+    )
+    combine_plan = _prepare_plan(caps, operation="combine")
+    combine_norm_plan = _prepare_plan(caps, operation="combine_norm", eps=1e-6)
     weights = torch.randn(streams * hidden, device=device, dtype=torch.bfloat16)
-    _cute.clear_caches()
 
     def check(rows: int, padding: int) -> None:
         merged = torch.randn(
@@ -172,18 +242,19 @@ def test_projection_slices_match_packed_inputs_under_frozen_replay() -> None:
         injection = merged[:, lowrank : lowrank + streams]
         state = torch.randn(rows, streams * hidden, device=device, dtype=torch.bfloat16)
         block = torch.randn(rows, hidden, device=device, dtype=torch.bfloat16)
-        live = binding.plan.bind(
+        live = hc.bind(
+            silu_binding.plan,
             tokens=rows,
-            normalized=binding.normalized_capacity,
-            bottleneck=binding.bottleneck_capacity,
-            block_input=binding.block_input_capacity,
+            normalized=silu_binding.normalized_capacity,
+            bottleneck=silu_binding.bottleneck_capacity,
+            block_input=silu_binding.block_input_capacity,
         )
 
         def launch():
             silu = hc.run_scaled_silu(down, binding=live)
-            combined = hc.run_combine(state, block, injection, plan=live.plan)
+            combined = hc.run_combine(state, block, injection, plan=combine_plan)
             fused, normalized = hc.run_combine_norm(
-                state, block, injection, weights, eps=1e-6, plan=live.plan
+                state, block, injection, weights, eps=1e-6, plan=combine_norm_plan
             )
             return silu, combined, fused, normalized
 
@@ -208,7 +279,12 @@ def test_projection_slices_match_packed_inputs_under_frozen_replay() -> None:
                 4,
             )
             expected_pair = hc.run_combine_norm(
-                state, block, injection.contiguous(), weights, eps=1e-6, plan=live.plan
+                state,
+                block,
+                injection.contiguous(),
+                weights,
+                eps=1e-6,
+                plan=combine_norm_plan,
             )
             allocated = torch.cuda.memory_allocated(device)
             graph.replay()
@@ -230,10 +306,13 @@ def test_projection_slices_match_packed_inputs_under_frozen_replay() -> None:
 def test_projection_stride_alias_checks_cover_last_live_row() -> None:
     """An output alias in a strided source's final row must fail closed."""
     device = require_sm120()
-    binding = _allocate_binding(device=device, tokens=2, lowrank=8)
+    binding = _allocate_binding(
+        device=device, tokens=2, lowrank=8, operation="scaled_silu"
+    )
     storage = torch.empty(80, device=device, dtype=torch.bfloat16)
     projected = storage.as_strided((2, 8), (64, 1))
-    live = binding.plan.bind(
+    live = hc.bind(
+        binding.plan,
         normalized=binding.normalized_capacity,
         bottleneck=storage[64:80].view(2, 8),
         block_input=binding.block_input_capacity,
@@ -271,17 +350,30 @@ def test_projection_readers_address_rows_beyond_int32_elements() -> None:
     injection = storage.as_strided((2, streams), (stride, 1), storage_offset=8)
     projected.normal_()
     injection.normal_()
-    binding = _allocate_binding(device=device, tokens=2, lowrank=lowrank)
+    binding = _allocate_binding(
+        device=device, tokens=2, lowrank=lowrank, operation="scaled_silu"
+    )
+    combine_norm_plan = _prepare_plan(
+        hc.Caps(
+            device=device,
+            max_tokens=2,
+            hidden_size=2560,
+            streams=streams,
+            lowrank=lowrank,
+        ),
+        operation="combine_norm",
+        eps=1e-6,
+    )
     state = torch.randn(2, streams * 2560, device=device, dtype=torch.bfloat16)
     block = torch.randn(2, 2560, device=device, dtype=torch.bfloat16)
     weight = torch.randn(streams * 2560, device=device, dtype=torch.bfloat16)
     expected_silu = hc.run_scaled_silu(projected.contiguous(), binding=binding).clone()
     expected = hc.run_combine_norm(
-        state, block, injection.contiguous(), weight, eps=1e-6, plan=binding.plan
+        state, block, injection.contiguous(), weight, eps=1e-6, plan=combine_norm_plan
     )
     actual_silu = hc.run_scaled_silu(projected, binding=binding)
     actual = hc.run_combine_norm(
-        state, block, injection, weight, eps=1e-6, plan=binding.plan
+        state, block, injection, weight, eps=1e-6, plan=combine_norm_plan
     )
     torch.testing.assert_close(actual_silu, expected_silu, rtol=0, atol=0)
     for value, oracle in zip(actual, expected, strict=True):
@@ -293,7 +385,13 @@ def test_production_entry_point_never_falls_back_to_torch_on_cpu() -> None:
     state = torch.zeros((1, 256), dtype=torch.bfloat16)
     weight = torch.zeros((256,), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="require CUDA"):
-        hc.run_grouped_rmsnorm(state, weight, eps=1e-6, binding=binding)
+        hc_impl.run_grouped_rmsnorm_impl(
+            state,
+            weight,
+            eps=1e-6,
+            plan=binding.state,
+            out=binding.normalized_capacity,
+        )
 
 
 def test_cute_combine_norm_dispatch_contract_is_explicit() -> None:
@@ -320,12 +418,11 @@ def test_cute_combine_norm_dispatch_contract_is_explicit() -> None:
 
 def test_bind_rejects_overlapping_outputs() -> None:
     caps = hc.Caps(device="cpu", max_tokens=2, hidden_size=8, lowrank=8)
-    plan = hc.plan(caps)
+    state = _cpu_state(caps)
     storage = torch.empty((64,), dtype=torch.bfloat16)
     normalized = storage.view(2, 32)
     with pytest.raises(ValueError, match="must not overlap"):
-        hc.bind(
-            plan,
+        state.bind(
             normalized=normalized,
             bottleneck=storage[:16].view(2, 8),
             block_input=torch.empty((2, 8), dtype=torch.bfloat16),
@@ -335,7 +432,7 @@ def test_bind_rejects_overlapping_outputs() -> None:
 @pytest.mark.parametrize("overlap_name", ["bottleneck", "block_input"])
 def test_bind_rejects_normalized_live_range_alias(overlap_name: str) -> None:
     caps = hc.Caps(device="cpu", max_tokens=2, hidden_size=8, lowrank=8)
-    plan = hc.plan(caps)
+    state = _cpu_state(caps)
     storage = torch.empty((64,), dtype=torch.bfloat16)
     normalized = storage.view(2, 32)
     outputs = {
@@ -345,15 +442,14 @@ def test_bind_rejects_normalized_live_range_alias(overlap_name: str) -> None:
     }
     outputs[overlap_name] = storage[:16].view(2, 8)
     with pytest.raises(ValueError, match=f"normalized and {overlap_name}"):
-        hc.bind(plan, **outputs)
+        state.bind(**outputs)
 
 
 def test_bind_allows_outputs_with_disjoint_live_ranges_to_share_storage() -> None:
     caps = hc.Caps(device="cpu", max_tokens=2, hidden_size=8, lowrank=8)
-    plan = hc.plan(caps)
+    state = _cpu_state(caps)
     shared = torch.empty((2, 8), dtype=torch.bfloat16)
-    binding = hc.bind(
-        plan,
+    binding = state.bind(
         normalized=torch.empty((2, 32), dtype=torch.bfloat16),
         bottleneck=shared,
         block_input=shared,
@@ -365,15 +461,18 @@ def test_live_launches_preserve_capacity_tails_and_read_only_inputs() -> None:
     device = require_sm120()
     tokens, capacity, streams, hidden_size, lowrank = 2, 5, 4, 2560, 320
     width = streams * hidden_size
-    plan = hc.plan(
-        hc.Caps(
-            device=device,
-            max_tokens=capacity,
-            hidden_size=hidden_size,
-            streams=streams,
-            lowrank=lowrank,
-        )
+    caps = hc.Caps(
+        device=device,
+        max_tokens=capacity,
+        hidden_size=hidden_size,
+        streams=streams,
+        lowrank=lowrank,
     )
+    norm_plan = _prepare_plan(caps, operation="grouped_rmsnorm", eps=1e-6)
+    silu_plan = _prepare_plan(caps, operation="scaled_silu")
+    gate_plan = _prepare_plan(caps, operation="gate_mean")
+    combine_plan = _prepare_plan(caps, operation="combine")
+    combine_norm_plan = _prepare_plan(caps, operation="combine_norm", eps=1e-6)
 
     def randn(shape: tuple[int, ...]) -> torch.Tensor:
         return torch.randn(shape, dtype=torch.bfloat16, device=device).contiguous()
@@ -389,7 +488,9 @@ def test_live_launches_preserve_capacity_tails_and_read_only_inputs() -> None:
             (capacity, hidden_size), 7.0, dtype=torch.bfloat16, device=device
         ),
     }
-    binding = hc.bind(plan, tokens=tokens, **outputs)
+    norm_binding = hc.bind(norm_plan, tokens=tokens, **outputs)
+    silu_binding = hc.bind(silu_plan, tokens=tokens, **outputs)
+    gate_binding = hc.bind(gate_plan, tokens=tokens, **outputs)
     state = randn((tokens, width))
     norm_weight = randn((width,))
     projected_down = randn((tokens, lowrank))
@@ -407,17 +508,19 @@ def test_live_launches_preserve_capacity_tails_and_read_only_inputs() -> None:
     read_only_before = {name: tensor.clone() for name, tensor in read_only.items()}
     tails_before = {name: tensor[tokens:].clone() for name, tensor in outputs.items()}
 
-    normalized = hc.run_grouped_rmsnorm(state, norm_weight, eps=1e-6, binding=binding)
-    hc.run_scaled_silu(projected_down, binding=binding)
-    hc.run_gate_mean(normalized, gate_logits, binding=binding)
-    hc.run_combine(state, block_output, injection_logits, plan=plan)
+    normalized = hc.run_grouped_rmsnorm(
+        state, norm_weight, eps=1e-6, binding=norm_binding
+    )
+    hc.run_scaled_silu(projected_down, binding=silu_binding)
+    hc.run_gate_mean(normalized, gate_logits, binding=gate_binding)
+    hc.run_combine(state, block_output, injection_logits, plan=combine_plan)
     hc.run_combine_norm(
         state,
         block_output,
         injection_logits,
         norm_weight,
         eps=1e-6,
-        plan=plan,
+        plan=combine_norm_plan,
     )
     torch.cuda.synchronize(device)
 
@@ -480,30 +583,59 @@ def test_target_kernels_match_reference(tokens: int) -> None:
     gate_logits = randn((tokens, width), 2.0)
     block_output = randn((tokens, hidden_size), 4.0)
     injection_logits = randn((tokens, streams), 2.0)
-    binding = _allocate_binding(
+    caps = hc.Caps(
         device=device,
-        tokens=tokens,
+        max_tokens=tokens,
         hidden_size=hidden_size,
         streams=streams,
         lowrank=lowrank,
     )
     eps = 1e-6
+    norm_binding = _allocate_binding(
+        device=device,
+        tokens=tokens,
+        hidden_size=hidden_size,
+        streams=streams,
+        lowrank=lowrank,
+        operation="grouped_rmsnorm",
+        eps=eps,
+    )
+    silu_binding = _allocate_binding(
+        device=device,
+        tokens=tokens,
+        hidden_size=hidden_size,
+        streams=streams,
+        lowrank=lowrank,
+        operation="scaled_silu",
+    )
+    gate_binding = _allocate_binding(
+        device=device,
+        tokens=tokens,
+        hidden_size=hidden_size,
+        streams=streams,
+        lowrank=lowrank,
+        operation="gate_mean",
+    )
+    combine_plan = _prepare_plan(caps, operation="combine")
+    combine_norm_plan = _prepare_plan(caps, operation="combine_norm", eps=eps)
 
-    normalized = hc.run_grouped_rmsnorm(state, norm_weight, eps=eps, binding=binding)
+    normalized = hc.run_grouped_rmsnorm(
+        state, norm_weight, eps=eps, binding=norm_binding
+    )
     normalized_ref = hc.reference.grouped_rmsnorm(
         state, norm_weight, streams=streams, eps=eps
     )
     torch.testing.assert_close(normalized, normalized_ref, rtol=0, atol=2e-2)
 
-    bottleneck = hc.run_scaled_silu(projected_down, binding=binding)
+    bottleneck = hc.run_scaled_silu(projected_down, binding=silu_binding)
     bottleneck_ref = hc.reference.scaled_silu(projected_down, streams=streams)
     torch.testing.assert_close(bottleneck, bottleneck_ref, rtol=0, atol=8e-3)
 
-    block_input = hc.run_gate_mean(normalized, gate_logits, binding=binding)
+    block_input = hc.run_gate_mean(normalized, gate_logits, binding=gate_binding)
     block_input_ref = hc.reference.gate_mean(normalized, gate_logits, streams=streams)
     torch.testing.assert_close(block_input, block_input_ref, rtol=0, atol=8e-3)
 
-    combined = hc.run_combine(state, block_output, injection_logits, plan=binding.plan)
+    combined = hc.run_combine(state, block_output, injection_logits, plan=combine_plan)
     combined_ref = hc.reference.combine(
         state, block_output, injection_logits, streams=streams
     )
@@ -514,7 +646,7 @@ def test_target_kernels_match_reference(tokens: int) -> None:
         injection_logits,
         norm_weight,
         eps=eps,
-        plan=binding.plan,
+        plan=combine_norm_plan,
     )
     combined_ref, next_normalized_ref = hc.reference.combine_norm(
         state,
@@ -817,11 +949,11 @@ def test_cute_reference_helpers_reuse_binaries_across_live_counts(
 
     keys_by_name = {str(key[0]): key for key in compile_keys}
     assert len(compile_keys) == 5
-    assert keys_by_name["norm"][2:] == (streams, hidden_size)
-    assert keys_by_name["silu"][2:] == (streams, lowrank)
-    assert keys_by_name["gate"][2:] == (streams, hidden_size)
-    assert keys_by_name["combine"][2:] == (streams, hidden_size)
-    assert keys_by_name["combine_norm"][2:] == (
+    assert keys_by_name["norm"][1:] == (streams, hidden_size, "torch.bfloat16")
+    assert keys_by_name["silu"][1:] == (streams, lowrank)
+    assert keys_by_name["gate"][1:] == (streams, hidden_size)
+    assert keys_by_name["combine"][1:] == (streams, hidden_size)
+    assert keys_by_name["combine_norm"][1:] == (
         streams,
         hidden_size,
         "torch.bfloat16",
@@ -913,13 +1045,15 @@ def test_combine_norm_cuda_graph_replay_uses_stable_outputs() -> None:
         .contiguous(),
         requires_grad=False,
     )
-    plan = hc.plan(
+    plan = _prepare_plan(
         hc.Caps(
             device=device,
             max_tokens=tokens,
             hidden_size=hidden_size,
             streams=streams,
-        )
+        ),
+        operation="combine_norm",
+        eps=1e-6,
     )
 
     hc.run_combine_norm(
@@ -973,7 +1107,9 @@ def test_combine_norm_reuses_one_cute_binary_across_token_counts(
     streams, hidden_size = 4, 2560
     width = streams * hidden_size
     compile_keys: list[tuple[object, ...]] = []
+    cute_compiles: list[tuple[object, ...]] = []
     original_compile = _cute._compile
+    original_compile_cute = _cute.compile_cute
 
     def traced_compile(
         key: tuple[object, ...], *args: object, **kwargs: object
@@ -981,8 +1117,13 @@ def test_combine_norm_reuses_one_cute_binary_across_token_counts(
         compile_keys.append(key)
         return original_compile(key, *args, **kwargs)
 
+    def traced_compile_cute(*args: object, **kwargs: object) -> object:
+        cute_compiles.append(kwargs["compile_spec"])
+        return original_compile_cute(*args, **kwargs)
+
     _cute.clear_caches()
     monkeypatch.setattr(_cute, "_compile", traced_compile)
+    monkeypatch.setattr(_cute, "compile_cute", traced_compile_cute)
     try:
         for tokens in (1, 17):
             state = torch.randn(
@@ -997,13 +1138,15 @@ def test_combine_norm_reuses_one_cute_binary_across_token_counts(
             weight = torch.zeros(
                 (width,), dtype=torch.bfloat16, device=device
             ).contiguous()
-            plan = hc.plan(
+            plan = _prepare_plan(
                 hc.Caps(
                     device=device,
                     max_tokens=tokens,
                     hidden_size=hidden_size,
                     streams=streams,
-                )
+                ),
+                operation="combine_norm",
+                eps=1.0e-6,
             )
             combined, normalized = hc.run_combine_norm(
                 state,
@@ -1026,44 +1169,38 @@ def test_combine_norm_reuses_one_cute_binary_across_token_counts(
     finally:
         _cute.clear_caches()
 
-    assert len(compile_keys) == 1
+    assert len(cute_compiles) == 1
+    assert len(set(compile_keys)) == 1
     assert compile_keys[0][0] == "combine_norm_packed"
-    assert compile_keys[0][2:] == (streams, hidden_size, "torch.bfloat16", True)
+    assert compile_keys[0][1:5] == (streams, hidden_size, "torch.bfloat16", True)
 
 
 def test_combine_norm_uses_cute_and_rejects_non_qwen_geometry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from b12x.norm.hyperconnection import _cute, _kernels
+    from b12x.norm.hyperconnection import _kernels, _preparation
 
     device = require_sm120()
-    cute_shapes: list[tuple[int, int]] = []
+    launched_tokens: list[int] = []
+    original_run_compiled = _preparation.run_compiled
 
-    def fake_cute(
-        state: torch.Tensor,
-        block_output: torch.Tensor,
-        injection_logits: torch.Tensor,
-        next_norm_weight: torch.Tensor,
-        combined: torch.Tensor,
-        normalized: torch.Tensor,
-        **kwargs: object,
-    ) -> None:
-        del block_output, injection_logits, next_norm_weight, kwargs
-        cute_shapes.append((int(state.shape[0]), int(state.shape[1])))
-        combined.copy_(state)
-        normalized.copy_(state)
+    def traced_run_compiled(compiled: object, args: tuple[object, ...]) -> None:
+        launched_tokens.append(int(args[-3]))
+        original_run_compiled(compiled, args)
 
-    monkeypatch.setattr(_cute, "combine_norm", fake_cute)
+    monkeypatch.setattr(_preparation, "run_compiled", traced_run_compiled)
     for tokens, hidden_size in ((4, 2560), (64, 2560), (4, 2048)):
         streams = 4
         width = streams * hidden_size
-        plan = hc.plan(
+        plan = _prepare_plan(
             hc.Caps(
                 device=device,
                 max_tokens=tokens,
                 hidden_size=hidden_size,
                 streams=streams,
-            )
+            ),
+            operation="combine_norm",
+            eps=1.0e-6,
         )
         hc.run_combine_norm(
             torch.zeros((tokens, width), dtype=torch.bfloat16, device=device),
@@ -1078,13 +1215,15 @@ def test_combine_norm_uses_cute_and_rejects_non_qwen_geometry(
         )
     tokens, streams, hidden_size = 3, 4, 64
     width = streams * hidden_size
-    plan = hc.plan(
+    plan = _prepare_plan(
         hc.Caps(
             device=device,
             max_tokens=tokens,
             hidden_size=hidden_size,
             streams=streams,
-        )
+        ),
+        operation="combine_norm",
+        eps=1.0e-6,
     )
     with pytest.raises(
         ValueError,
@@ -1100,14 +1239,12 @@ def test_combine_norm_uses_cute_and_rejects_non_qwen_geometry(
         )
     torch.cuda.synchronize(device)
 
-    assert cute_shapes == [(4, 10240), (64, 10240), (4, 8192)]
+    assert launched_tokens == [4, 64, 4]
     assert not hasattr(_kernels, "_combine_norm_kernel")
 
 
 @pytest.mark.filterwarnings("ignore:The CUDA Graph is empty.*:UserWarning")
 def test_public_cute_combine_norm_rejects_cold_cuda_graph_capture() -> None:
-    from b12x.norm.hyperconnection import _cute
-
     device = require_sm120()
     tokens, streams, hidden_size = 1, 4, 2560
     width = streams * hidden_size
@@ -1125,15 +1262,15 @@ def test_public_cute_combine_norm_rejects_cold_cuda_graph_capture() -> None:
             max_tokens=tokens,
             hidden_size=hidden_size,
             streams=streams,
-        )
+        ),
+        invocation={"operation": "combine_norm", "eps": 1.0e-6},
     )
 
-    _cute.clear_caches()
     graph = torch.cuda.CUDAGraph()
     with (
         pytest.raises(
             RuntimeError,
-            match="compiled and warm-run before CUDA graph capture",
+            match="prepared",
         ),
         torch.cuda.graph(graph),
     ):
@@ -1155,13 +1292,29 @@ def test_target_full_chain_cuda_graph_replay_uses_stable_outputs() -> None:
     def randn(shape: tuple[int, ...]) -> torch.Tensor:
         return torch.randn(shape, dtype=torch.bfloat16, device=device).contiguous()
 
-    binding = _allocate_binding(
+    caps = hc.Caps(
         device=device,
-        tokens=tokens,
+        max_tokens=tokens,
         hidden_size=hidden_size,
         streams=streams,
         lowrank=lowrank,
     )
+    norm_plan = _prepare_plan(caps, operation="grouped_rmsnorm", eps=1e-6)
+    silu_plan = _prepare_plan(caps, operation="scaled_silu")
+    gate_plan = _prepare_plan(caps, operation="gate_mean")
+    combine_norm_plan = _prepare_plan(caps, operation="combine_norm", eps=1e-6)
+    outputs = dict(
+        tokens=tokens,
+        normalized=torch.empty((tokens, width), dtype=torch.bfloat16, device=device),
+        bottleneck=torch.empty((tokens, lowrank), dtype=torch.bfloat16, device=device),
+        block_input=torch.empty(
+            (tokens, hidden_size), dtype=torch.bfloat16, device=device
+        ),
+    )
+    norm_binding = hc.bind(norm_plan, **outputs)
+    silu_binding = hc.bind(silu_plan, **outputs)
+    gate_binding = hc.bind(gate_plan, **outputs)
+    binding = norm_binding
     state = randn((tokens, width))
     norm_weight = randn((width,)).div_(32)
     projected_down = randn((tokens, lowrank))
@@ -1171,17 +1324,17 @@ def test_target_full_chain_cuda_graph_replay_uses_stable_outputs() -> None:
 
     def launch() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         normalized = hc.run_grouped_rmsnorm(
-            state, norm_weight, eps=1e-6, binding=binding
+            state, norm_weight, eps=1e-6, binding=norm_binding
         )
-        bottleneck = hc.run_scaled_silu(projected_down, binding=binding)
-        block_input = hc.run_gate_mean(normalized, gate_logits, binding=binding)
+        bottleneck = hc.run_scaled_silu(projected_down, binding=silu_binding)
+        block_input = hc.run_gate_mean(normalized, gate_logits, binding=gate_binding)
         combined, next_normalized = hc.run_combine_norm(
             state,
             block_output,
             injection_logits,
             norm_weight,
             eps=1e-6,
-            plan=binding.plan,
+            plan=combine_norm_plan,
         )
         return bottleneck, block_input, combined, next_normalized
 
@@ -1244,13 +1397,15 @@ def test_combine_norm_torch_compile_fullgraph_returns_live_outputs() -> None:
     weight = (
         torch.randn((width,), dtype=torch.bfloat16, device=device).div_(32).contiguous()
     )
-    plan = hc.plan(
+    plan = _prepare_plan(
         hc.Caps(
             device=device,
             max_tokens=tokens,
             hidden_size=hidden_size,
             streams=streams,
-        )
+        ),
+        operation="combine_norm",
+        eps=1e-6,
     )
 
     def run(
@@ -1291,13 +1446,15 @@ def test_combine_norm_compile_avoids_recurrent_capacity_writebacks() -> None:
     device = require_sm120()
     tokens, capacity, streams, hidden_size = 2, 4096, 4, 2560
     width = streams * hidden_size
-    plan = hc.plan(
+    plan = _prepare_plan(
         hc.Caps(
             device=device,
             max_tokens=capacity,
             hidden_size=hidden_size,
             streams=streams,
-        )
+        ),
+        operation="combine_norm",
+        eps=1e-6,
     )
     state_capacity = torch.randn(
         (capacity, width), dtype=torch.bfloat16, device=device
@@ -1354,14 +1511,16 @@ def test_bind_inside_torch_compile_fullgraph_uses_live_views() -> None:
     device = require_sm120()
     tokens, capacity, streams, hidden_size, lowrank = 2, 8, 4, 64, 16
     width = streams * hidden_size
-    plan = hc.plan(
+    plan = _prepare_plan(
         hc.Caps(
             device=device,
             max_tokens=capacity,
             hidden_size=hidden_size,
             streams=streams,
             lowrank=lowrank,
-        )
+        ),
+        operation="grouped_rmsnorm",
+        eps=1e-6,
     )
     outputs = {
         "normalized": torch.empty(
@@ -1406,6 +1565,7 @@ def test_torch_compile_rejects_dynamic_input_aliasing_bound_output() -> None:
         tokens=1,
         hidden_size=64,
         lowrank=16,
+        operation="scaled_silu",
     )
     projected_down = torch.randn(
         (1, 16), dtype=torch.bfloat16, device=device
@@ -1435,7 +1595,12 @@ def test_stateless_swiglu_asymmetric_clamp_and_vision_rounding():
     )
     gate_up = torch.cat((gate, up)).reshape(1, -1)
     out = torch.empty(1, gate.numel(), device=device, dtype=torch.bfloat16)
-    hc.run_swiglu(gate_up, limit=2.0, out=out)
+    clamped_plan = _prepare_plan(
+        hc.Caps(device=device, max_tokens=1, hidden_size=gate.numel()),
+        operation="swiglu",
+        limit=2.0,
+    )
+    hc.run_swiglu(gate_up, limit=2.0, out=out, plan=clamped_plan)
     expected = (
         (F.silu(gate.float().clamp(max=2.0)) * up.float().clamp(-2.0, 2.0))
         .bfloat16()
@@ -1451,8 +1616,15 @@ def test_stateless_swiglu_asymmetric_clamp_and_vision_rounding():
     merged = torch.cat((gates, ups), dim=1)
     shared = torch.empty_like(gates)
     vision = torch.empty_like(gates)
-    hc.run_swiglu(merged, limit=float("inf"), out=shared)
-    hc.run_swiglu(merged, limit=float("inf"), out=vision, round_silu=True)
+    sweep_caps = hc.Caps(device=device, max_tokens=1, hidden_size=gates.shape[1])
+    shared_plan = _prepare_plan(sweep_caps, operation="swiglu", limit=float("inf"))
+    vision_plan = _prepare_plan(
+        sweep_caps, operation="swiglu", limit=float("inf"), round_silu=True
+    )
+    hc.run_swiglu(merged, limit=float("inf"), out=shared, plan=shared_plan)
+    hc.run_swiglu(
+        merged, limit=float("inf"), out=vision, round_silu=True, plan=vision_plan
+    )
     expected_shared = (F.silu(gates.float()) * ups.float()).bfloat16()
     expected_vision = F.silu(gates) * ups
     torch.testing.assert_close(shared, expected_shared, rtol=0, atol=0)
@@ -1466,7 +1638,14 @@ def test_stateless_add_retains_fp32_before_cancellation(output_dtype):
     left = torch.tensor([[256.5, -256.5, 0.00390625]], device=device)
     right = torch.tensor([[-256.0, 256.0, 1.0]], device=device, dtype=torch.bfloat16)
     out = torch.empty_like(left, dtype=output_dtype)
-    result = hc.run_add(left, right, out=out)
+    add_plan = _prepare_plan(
+        hc.Caps(device=device, max_tokens=1, hidden_size=left.shape[1]),
+        operation="add",
+        left_dtype="float32",
+        right_dtype="bfloat16",
+        output_dtype=str(output_dtype).removeprefix("torch."),
+    )
+    result = hc.run_add(left, right, out=out, plan=add_plan)
     assert result.data_ptr() == out.data_ptr()
     torch.testing.assert_close(
         out, (left + right.float()).to(output_dtype), rtol=0, atol=0
@@ -1474,8 +1653,8 @@ def test_stateless_add_retains_fp32_before_cancellation(output_dtype):
     assert out[0, 0] == 0.5 and out[0, 1] == -0.5
 
 
-def test_stateless_tails_frozen_live_counts_and_graph_mutation(request):
-    from b12x import freeze_kernel_resolution, unfreeze_kernel_resolution
+def test_stateless_tails_frozen_live_counts_and_graph_mutation():
+    from b12x._lib.runtime_control import kernel_resolution_guard
 
     device = require_sm120()
     capacity, width = 9, 257
@@ -1487,70 +1666,127 @@ def test_stateless_tails_frozen_live_counts_and_graph_mutation(request):
     added = torch.empty_like(residual)
     vision_added = torch.empty_like(residual)
     confidence = torch.empty_like(routed)
+    caps = hc.Caps(device=device, max_tokens=capacity, hidden_size=width)
+    shared_plan = _prepare_plan(caps, operation="swiglu", limit=2.0)
+    vision_plan = _prepare_plan(
+        caps, operation="swiglu", limit=float("inf"), round_silu=True
+    )
+    add_f32_plan = _prepare_plan(
+        caps,
+        operation="add",
+        left_dtype="float32",
+        right_dtype="bfloat16",
+        output_dtype="bfloat16",
+    )
+    add_bf16_plan = _prepare_plan(
+        caps,
+        operation="add",
+        left_dtype="bfloat16",
+        right_dtype="bfloat16",
+        output_dtype="bfloat16",
+    )
+    sigmoid_plan = _prepare_plan(
+        caps,
+        operation="sigmoid",
+        left_dtype="float32",
+        right_dtype="float32",
+        output_dtype="float32",
+    )
 
     def launch(rows):
-        hc.run_swiglu(gate_up[:rows], limit=2.0, out=shared[:rows])
+        hc.run_swiglu(gate_up[:rows], limit=2.0, out=shared[:rows], plan=shared_plan)
         hc.run_swiglu(
             gate_up[:rows],
             limit=float("inf"),
             out=vision[:rows],
             round_silu=True,
+            plan=vision_plan,
         )
-        hc.run_add(routed[:rows], shared[:rows], out=added[:rows])
-        hc.run_add(residual[:rows], vision[:rows], out=vision_added[:rows])
-        hc.run_sigmoid(routed[:rows], out=confidence[:rows])
+        hc.run_add(routed[:rows], shared[:rows], out=added[:rows], plan=add_f32_plan)
+        hc.run_add(
+            residual[:rows], vision[:rows], out=vision_added[:rows], plan=add_bf16_plan
+        )
+        hc.run_sigmoid(routed[:rows], out=confidence[:rows], plan=sigmoid_plan)
 
     launch(capacity)
     torch.cuda.synchronize(device)
-    request.addfinalizer(unfreeze_kernel_resolution)
-    freeze_kernel_resolution("stateless activation/add live row reuse")
     outputs = (shared, vision, added, vision_added, confidence)
     pointers = tuple(t.data_ptr() for t in outputs)
-    for rows in (0, 1, 7, capacity):
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            launch(rows)
-        gate_up.add_(0.125)
-        routed.add_(0.25)
-        residual.add_(0.5)
-        for tensor in outputs:
-            tensor.fill_(float("nan"))
-        allocations = torch.cuda.memory_stats(device)["allocation.all.allocated"]
-        graph.replay()
-        torch.cuda.synchronize(device)
-        assert (
-            torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocations
-        )
-        assert tuple(t.data_ptr() for t in outputs) == pointers
-        gate, up = gate_up[:rows].chunk(2, dim=1)
-        shared_ref = (
-            F.silu(gate.float().clamp(max=2.0)) * up.float().clamp(-2.0, 2.0)
-        ).bfloat16()
-        vision_ref = F.silu(gate) * up
-        references = (
-            shared_ref,
-            vision_ref,
-            (routed[:rows] + shared_ref.float()).bfloat16(),
-            (residual[:rows].float() + vision_ref.float()).bfloat16(),
-            routed[:rows].sigmoid(),
-        )
-        for actual, expected in zip(outputs, references, strict=True):
-            torch.testing.assert_close(actual[:rows], expected, rtol=1e-5, atol=0.008)
-            assert bool(torch.isnan(actual[rows:]).all())
+    with kernel_resolution_guard("stateless activation/add live row reuse"):
+        for rows in (0, 1, 7, capacity):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                launch(rows)
+            gate_up.add_(0.125)
+            routed.add_(0.25)
+            residual.add_(0.5)
+            for tensor in outputs:
+                tensor.fill_(float("nan"))
+            allocations = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert (
+                torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                == allocations
+            )
+            assert tuple(t.data_ptr() for t in outputs) == pointers
+            gate, up = gate_up[:rows].chunk(2, dim=1)
+            shared_ref = (
+                F.silu(gate.float().clamp(max=2.0)) * up.float().clamp(-2.0, 2.0)
+            ).bfloat16()
+            vision_ref = F.silu(gate) * up
+            references = (
+                shared_ref,
+                vision_ref,
+                (routed[:rows] + shared_ref.float()).bfloat16(),
+                (residual[:rows].float() + vision_ref.float()).bfloat16(),
+                routed[:rows].sigmoid(),
+            )
+            for actual, expected in zip(outputs, references, strict=True):
+                torch.testing.assert_close(
+                    actual[:rows], expected, rtol=1e-5, atol=0.008
+                )
+                assert bool(torch.isnan(actual[rows:]).all())
 
 
-def test_ordinary_rmsnorm_preserves_fp32_weights_and_pointer_abi(request):
-    from b12x import freeze_kernel_resolution, unfreeze_kernel_resolution
+def test_ordinary_rmsnorm_preserves_fp32_weights_and_pointer_abi():
+    from b12x._lib.runtime_control import kernel_resolution_guard
 
     device = require_sm120()
     capacity, streams, hidden = 7, 4, 256
     width = streams * hidden
-    binding = _allocate_binding(
+    bf16_binding = _allocate_binding(
         device=device,
         tokens=capacity,
         hidden_size=hidden,
         streams=streams,
         lowrank=16,
+        operation="grouped_rmsnorm",
+        eps=1e-6,
+        zero_centered=False,
+        weight_dtype="bfloat16",
+    )
+    fp32_binding = _allocate_binding(
+        device=device,
+        tokens=capacity,
+        hidden_size=hidden,
+        streams=streams,
+        lowrank=16,
+        operation="grouped_rmsnorm",
+        eps=1e-6,
+        zero_centered=False,
+        weight_dtype="float32",
+    )
+    zc_binding = _allocate_binding(
+        device=device,
+        tokens=capacity,
+        hidden_size=hidden,
+        streams=streams,
+        lowrank=16,
+        operation="grouped_rmsnorm",
+        eps=1e-6,
+        zero_centered=True,
+        weight_dtype="bfloat16",
     )
     state = (
         torch.linspace(-2.0, 3.0, capacity * width, device=device)
@@ -1565,7 +1801,9 @@ def test_ordinary_rmsnorm_preserves_fp32_weights_and_pointer_abi(request):
     assert bool((weights != rounded.float()).any())
 
     def launch(rows, weight):
-        live = binding.plan.bind(
+        binding = fp32_binding if weight.dtype == torch.float32 else bf16_binding
+        live = hc.bind(
+            binding.plan,
             tokens=rows,
             normalized=binding.normalized_capacity,
             bottleneck=binding.bottleneck_capacity,
@@ -1583,30 +1821,32 @@ def test_ordinary_rmsnorm_preserves_fp32_weights_and_pointer_abi(request):
     launch(capacity, rounded)
     launch(capacity, weights)
     torch.cuda.synchronize(device)
-    request.addfinalizer(unfreeze_kernel_resolution)
-    freeze_kernel_resolution("ordinary RMSNorm BF16/FP32 weight ABI")
-    for rows in (1, 3, capacity):
-        for weight in (rounded, weights):
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                output = launch(rows, weight)
-            state.add_(0.03125)
-            weight.add_(0.0003)
-            graph.replay()
-            grouped = state[:rows].float().reshape(rows, streams, hidden)
-            normalized = (
-                grouped * torch.rsqrt(grouped.square().mean(-1, keepdim=True) + 1e-6)
-            ).reshape(rows, width)
-            expected = (normalized * weight.float()).bfloat16()
-            torch.testing.assert_close(output, expected, rtol=0, atol=0.0001)
-            if weight.dtype == torch.float32:
-                rounded_expected = (normalized * weight.bfloat16().float()).bfloat16()
-                assert bool((output != rounded_expected).any())
+    with kernel_resolution_guard("ordinary RMSNorm BF16/FP32 weight ABI"):
+        for rows in (1, 3, capacity):
+            for weight in (rounded, weights):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    output = launch(rows, weight)
+                state.add_(0.03125)
+                weight.add_(0.0003)
+                graph.replay()
+                grouped = state[:rows].float().reshape(rows, streams, hidden)
+                normalized = (
+                    grouped
+                    * torch.rsqrt(grouped.square().mean(-1, keepdim=True) + 1e-6)
+                ).reshape(rows, width)
+                expected = (normalized * weight.float()).bfloat16()
+                torch.testing.assert_close(output, expected, rtol=0, atol=0.0001)
+                if weight.dtype == torch.float32:
+                    rounded_expected = (
+                        normalized * weight.bfloat16().float()
+                    ).bfloat16()
+                    assert bool((output != rounded_expected).any())
     with pytest.raises(ValueError, match="dtype"):
         hc.run_grouped_rmsnorm(
             state,
             weights,
             eps=1e-6,
-            binding=binding,
+            binding=zc_binding,
             zero_centered=True,
         )

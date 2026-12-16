@@ -102,6 +102,10 @@ def test_fused_quant_matches_unfused(m, n, k, monkeypatch):
     )
     x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") * 0.2
 
+    import b12x._lib.dense_gemm.execution as dense_execution
+    import b12x._lib.dense_gemm.kernel as dense_kernel
+    import b12x._lib.dense_gemm.preparation as dense_preparation
+
     # Require the m=1 arms to resolve distinct compiled kernels so the
     # comparison exercises both code paths. Live M is not itself a compile key.
     resolved: list[object] = []
@@ -113,14 +117,23 @@ def test_fused_quant_matches_unfused(m, n, k, monkeypatch):
         return compiled
 
     monkeypatch.setattr(dense_compile, "_get_compiled_dense_gemm_mxfp6", _spy)
+    monkeypatch.setattr(dense_execution, "_get_compiled_dense_gemm_mxfp6", _spy)
+    monkeypatch.setattr(dense_preparation, "_get_compiled_dense_gemm_mxfp6", _spy)
 
-    monkeypatch.setattr(dense_config, "_DENSE_FUSED_QUANT", False)
-    monkeypatch.setattr(_wmod, "_DENSE_FUSED_QUANT", False)
-    y_unfused = dense_fp6_linear(x, fp6w)
-
-    monkeypatch.setattr(dense_config, "_DENSE_FUSED_QUANT", True)
-    monkeypatch.setattr(_wmod, "_DENSE_FUSED_QUANT", True)
-    y_fused = dense_fp6_linear(x, fp6w)
+    for flag in (False, True):
+        for mod in (
+            dense_config,
+            dense_compile,
+            dense_kernel,
+            dense_execution,
+            dense_preparation,
+            _wmod,
+        ):
+            monkeypatch.setattr(mod, "_DENSE_FUSED_QUANT", flag)
+        if not flag:
+            y_unfused = dense_fp6_linear(x, fp6w)
+        else:
+            y_fused = dense_fp6_linear(x, fp6w)
 
     assert len(resolved) == 2, f"expected one GEMM per arm, got {len(resolved)}"
     if m == 1:

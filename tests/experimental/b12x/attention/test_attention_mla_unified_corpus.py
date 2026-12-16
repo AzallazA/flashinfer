@@ -293,7 +293,7 @@ def _make_decode_workspace(
     )
     layout = _compressed_sparse_mla_scratch_layout(caps)
     storage = torch.zeros(layout.nbytes, dtype=torch.uint8, device=device)
-    return _materialize_compressed_sparse_mla_scratch(caps, storage, layout)
+    return _materialize_compressed_sparse_mla_scratch(caps, storage, layout, None)
 
 
 @torch.inference_mode()
@@ -1101,7 +1101,7 @@ def test_unified_glm_decode_live_graph_oracle(entrypoint: str) -> None:
     )
     layout = _compressed_sparse_mla_scratch_layout(caps)
     storage = torch.zeros(layout.nbytes, dtype=torch.uint8, device=device)
-    workspace = _materialize_compressed_sparse_mla_scratch(caps, storage, layout)
+    workspace = _materialize_compressed_sparse_mla_scratch(caps, storage, layout, None)
     output = torch.empty(
         (rows, heads, _GLM_V_DIM),
         dtype=torch.bfloat16,

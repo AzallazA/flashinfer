@@ -59,7 +59,10 @@ def test_auto_packed_races_dense_configurations_and_replays(tmp_path, recipe, m,
         config
         for _, config in TUNING.choices(query, detect_device(source.device).identity)
     }
-    assert sum(config.mode == "quantized" for config in eligible) > 1
+    if recipe != "mxfp8" or m >= 64:
+        assert sum(config.mode == "quantized" for config in eligible) > 1
+    else:
+        assert any(config.mode == "a16" for config in eligible)
     values, scales, gain, _ = _a16._weight_parts(weight)
     if recipe == "nvfp4":
         from b12x._lib.intrinsics.reference import _fp4_quantize_values
@@ -126,7 +129,7 @@ def test_auto_packed_races_dense_configurations_and_replays(tmp_path, recipe, m,
                 ),
             )
         )
-        assert plan.selection.source == "tuned"
+        assert plan.selection.source == ("tuned" if len(eligible) > 1 else "fixed")
         assert seen == eligible
         print(
             f"M{m} N{n} K{k}: {len(seen)} validated candidates; selected {plan.selection.config}"
@@ -165,7 +168,7 @@ def test_auto_packed_races_dense_configurations_and_replays(tmp_path, recipe, m,
                 ),
             )
         )
-        assert restored.selection.source == "cached"
+        assert restored.selection.source == ("cached" if len(eligible) > 1 else "fixed")
         assert restored.selection.config == selected
 
 
@@ -283,9 +286,11 @@ def test_packed_split_reduction_policy_capture(atomic, provided, tile_k):
             )
         )
         state = plan.prepared.state
-        assert state.dense.lowering.policy.split_k_atomic_bf16 is (atomic is None)
+        slices = state.dense.lowering.policy.split_k_slices
+        assert state.dense.lowering.policy.split_k_atomic_bf16 is (
+            atomic is None and slices > 1
+        )
         if atomic is False:
-            slices = state.dense.lowering.policy.split_k_slices
             if slices > 1:
                 assert state.required_workspace >= slices * m * n * 4
         graph = torch.cuda.CUDAGraph()

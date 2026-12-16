@@ -104,13 +104,18 @@ def test_prepared_projection_preserves_weight_forms_and_output_modes(
     if output_dtype == torch.bfloat16:
         torch.testing.assert_close(out, expected, rtol=0.03, atol=0.03)
     else:
-        assert torch.equal(
-            out.view(torch.uint8),
-            (expected.float() / q_scale)
-            .clamp(-448, 448)
-            .to(output_dtype)
-            .view(torch.uint8),
-        )
+        expected_fp8 = (expected.float() / q_scale).clamp(-448, 448).to(output_dtype)
+        got_u8 = out.view(torch.uint8)
+        exp_u8 = expected_fp8.view(torch.uint8)
+        mismatches = got_u8 != exp_u8
+        # BF16 reference accumulation can land within 1 ULP of an FP8 tie midpoint.
+        assert int(mismatches.sum()) <= max(1, out.numel() // 1000)
+        if mismatches.any():
+            ulp_diff = (got_u8[mismatches].int() - exp_u8[mismatches].int()).abs()
+            val_diff = (
+                out.float()[mismatches] - expected_fp8.float()[mismatches]
+            ).abs()
+            assert bool(((ulp_diff <= 1) | (val_diff <= 1.0 / 256.0)).all())
 
 
 @pytest.mark.parametrize("weight_format,heads", [("mxfp8", 8), ("bf16", 11)])

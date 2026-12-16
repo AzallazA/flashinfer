@@ -24,7 +24,7 @@ from b12x.attention._shared.mla.compressed_reference import (
 )
 from b12x.attention._shared.mla.api import clear_mla_caches
 from b12x.attention._shared.mla.compressed_api import (
-    compressed_sparse_mla_decode_forward,
+    compressed_sparse_mla_decode_forward as _compressed_sparse_mla_decode_forward,
 )
 from b12x.attention._shared.mla.compressed_config import (
     compressed_sparse_mla_split_chunks_for_contract,
@@ -33,9 +33,7 @@ from b12x.attention._shared.mla.compressed_config import (
 from b12x.attention._shared.mla.kernel import _dsv4_h16_auto
 from b12x.attention.compressed_sparse_mla._scratch import (
     B12XCompressedSparseMLAScratchCaps,
-)
-from b12x.attention.compressed_sparse_mla import (
-    plan as plan_compressed_sparse_mla_scratch,
+    plan_compressed_sparse_mla_scratch,
 )
 from b12x._lib.compiler import clear_compile_cache, compile_cache_info
 
@@ -156,6 +154,129 @@ def test_split_sink_merge_live_rows_do_not_resolve_new_kernel() -> None:
 
     assert compile_cache_info()["compile_misses"] == warm_misses
     assert torch.isfinite(live_args[4].float()).all()
+
+
+def compressed_sparse_mla_decode_forward(*, binding=None, prepared=None, **kwargs):
+    if binding is not None and prepared is None:
+        from b12x.attention import compressed_sparse_mla as csmla
+        from b12x.preparation.types import require_prepared
+
+        scratch = binding.scratch
+        swa_k_cache = kwargs["swa_k_cache"]
+        indexed_k_cache = kwargs.get("indexed_k_cache")
+        key = (
+            id(scratch),
+            tuple(binding.q.shape),
+            tuple(swa_k_cache.shape),
+            None if indexed_k_cache is None else tuple(indexed_k_cache.shape),
+            kwargs.get("swa_page_size"),
+            kwargs.get("indexed_page_size"),
+            kwargs.get("attn_sink") is not None,
+            bool(kwargs.get("return_lse", False)),
+            kwargs.get("lse_scale", "base2"),
+            kwargs.get("out") is not None,
+        )
+        cache = getattr(scratch, "_test_prepared_launches", None)
+        if cache is None:
+            cache = {}
+            scratch._test_prepared_launches = cache
+        if key not in cache:
+            has_indexed = indexed_k_cache is not None
+            page_size = (
+                int(kwargs["swa_page_size"])
+                if kwargs.get("swa_page_size") is not None
+                else int(COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE)
+            )
+            indexed_page_size = (
+                int(kwargs["indexed_page_size"])
+                if kwargs.get("indexed_page_size") is not None
+                else int(scratch.indexed_page_size)
+            )
+            swa_w = int(binding.swa_indices.shape[-1])
+            if has_indexed:
+                idx_w = (
+                    int(binding.indexed_indices.shape[-1])
+                    if binding.indexed_indices is not None
+                    else int(scratch.max_indexed_width or scratch.topk)
+                )
+                indexed_width = max(idx_w, 1)
+                swa_width = swa_w
+                max_width = max(swa_width + indexed_width, 1)
+                shared_width = False
+            else:
+                indexed_width = 0
+                swa_width = swa_w
+                max_width = max(swa_width, 1)
+                shared_width = False
+            meta_swa_cache = (
+                swa_k_cache
+                if swa_k_cache.shape[0] > 0
+                else torch.empty(
+                    (1, *swa_k_cache.shape[1:]),
+                    dtype=swa_k_cache.dtype,
+                    device="meta",
+                )
+            )
+            caps = B12XCompressedSparseMLAScratchCaps(
+                device=scratch.device,
+                num_q_heads=scratch.num_q_heads,
+                max_q_rows=scratch.max_total_q,
+                max_width=max_width,
+                max_page_table_width=scratch.max_page_table_width,
+                dtype=scratch.dtype,
+                kv_dtype=scratch.kv_dtype,
+                head_dim=scratch.head_dim,
+                v_head_dim=scratch.v_head_dim,
+                max_batch=scratch.max_batch,
+                max_kv_rows=scratch.max_kv_rows,
+                max_chunks_per_row=scratch.max_chunks_per_row,
+                page_size=page_size,
+                layout=scratch.layout,
+                cache_format=scratch.cache_format,
+                mode=scratch.mode,
+                swa_width=swa_width,
+                indexed_width=indexed_width,
+                indexed_page_size=indexed_page_size,
+                shared_width_capacity=shared_width,
+                use_cuda_graph=scratch.use_cuda_graph,
+                fused_mxfp8_wo=scratch.fused_mxfp8_wo,
+                output_mode="provided" if kwargs.get("out") is not None else "internal",
+            )
+            inv = csmla.invocation_from_tensors(
+                q=binding.q,
+                swa_k_cache=meta_swa_cache,
+                indexed_k_cache=indexed_k_cache,
+                attn_sink=kwargs.get("attn_sink"),
+                return_lse=bool(kwargs.get("return_lse", False)),
+                lse_scale=kwargs.get("lse_scale", "base2"),
+                out=kwargs.get("out"),
+            )
+            plan = csmla.plan(caps, invocation=inv)
+            state = require_prepared(
+                plan, "attention.compressed_sparse_mla", binding.q.device
+            )
+            needed = int(state.scratch_plan.layout.nbytes)
+            backing = (
+                scratch.shared_scratch[:needed]
+                if scratch.shared_scratch.numel() >= needed
+                else torch.empty(needed, dtype=torch.uint8, device=binding.q.device)
+            )
+            cache[key] = (state.launch, state.scratch_plan, backing)
+        prepared, scratch_plan, backing = cache[key]
+        binding = scratch_plan.bind(
+            scratch=backing,
+            q=binding.q,
+            swa_indices=binding.swa_indices,
+            swa_lengths=binding.swa_lengths,
+            indexed_indices=binding.indexed_indices,
+            indexed_lengths=binding.indexed_lengths,
+            indexed_page_table=binding.indexed_page_table,
+            indexed_request_ids=binding.indexed_request_ids,
+            q_angles=binding.q_angles,
+        )
+    return _compressed_sparse_mla_decode_forward(
+        binding=binding, prepared=prepared, **kwargs
+    )
 
 
 def _make_compressed_binding(
@@ -623,7 +744,7 @@ def test_compressed_sparse_mla_fixed_workspace_split_plan_uses_contract_not_live
         torch.no_grad(),
         pytest.raises(ValueError, match="mapped indexed_page_table"),
     ):
-        compressed_api_impl.compressed_sparse_mla_decode_forward(
+        compressed_sparse_mla_decode_forward(
             swa_k_cache=swa_cache.view(torch.float8_e4m3fn),
             binding=binding,
             indexed_k_cache=indexed_cache,

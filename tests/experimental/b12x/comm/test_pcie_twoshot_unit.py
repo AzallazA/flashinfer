@@ -190,7 +190,7 @@ def test_twoshot_serialized_epoch_arrival_orders_reads_before_advance() -> None:
 def test_twoshot_graph_slot_size_is_a_precomputed_kernel_argument() -> None:
     call_source = inspect.getsource(_twoshot_cute._TwoShotLaunch.__call__)
     kernel_source = inspect.getsource(_twoshot_cute._TwoShotLaunch.kernel)
-    launch_source = inspect.getsource(PCIeTwoShotSP._launch)
+    launch_source = inspect.getsource(PCIeTwoShotSP._launch_prepared)
     assert "slot_bytes: Int64" in call_source
     assert "slot_bytes: Int64" in kernel_source
     assert "self._slot_bytes" in launch_source
@@ -254,42 +254,66 @@ def test_twoshot_explicit_close_unmaps_before_free() -> None:
 
 
 def test_twoshot_rejects_grid_larger_than_signal_capacity() -> None:
+    from b12x.comm.pcie._twoshot_preparation import query_from_runtime
+
     pool = object.__new__(PCIeTwoShotSP)
+    pool.device = torch.device("cpu")
+    pool.world_size = 2
+    pool.max_rows = 2
     pool.row_elems = 16
     pool._pack_stride = 64
     pool._scale_stride = 64
+    pool._block_limit = None
+    payload = torch.empty((2, 16), dtype=torch.uint8)
+    scale = torch.empty((2,), dtype=torch.float32)
     with pytest.raises(ValueError, match=r"block_limit must be in \[1, 64\]"):
-        pool._launch(
-            "reduce_scatter",
-            None,
-            None,
-            None,
-            rows_per_rank=1,
-            threads=32,
-            block_limit=65,
+        query_from_runtime(
+            pool,
+            surface="TwoShotReduceScatter.reduce_scatter_fp8",
+            call={
+                "payload": payload,
+                "scale": scale,
+                "threads": 32,
+                "block_limit": 65,
+            },
         )
 
 
 def test_twoshot_rejects_threads_above_native_launch_bound() -> None:
+    from b12x.comm.pcie._twoshot_preparation import query_from_runtime
+
     pool = object.__new__(PCIeTwoShotSP)
+    pool.device = torch.device("cpu")
+    pool.world_size = 2
+    pool.max_rows = 2
+    pool.row_elems = 16
+    pool._pack_stride = 64
+    pool._scale_stride = 64
+    pool._block_limit = None
+    payload = torch.empty((2, 16), dtype=torch.uint8)
+    scale = torch.empty((2,), dtype=torch.float32)
     with pytest.raises(ValueError, match=r"warp-aligned value in \[32, 512\]"):
-        pool._launch(
-            "all_gather",
-            None,
-            None,
-            None,
-            rows_per_rank=1,
-            threads=544,
-            block_limit=1,
+        query_from_runtime(
+            pool,
+            surface="TwoShotReduceScatter.all_gather_fp8",
+            call={
+                "payload": payload,
+                "scale": scale,
+                "threads": 544,
+                "block_limit": 1,
+            },
         )
 
 
 def test_twoshot_odd_eager_to_graph_transition_seeds_slot_bias(
     monkeypatch,
 ) -> None:
+    from types import SimpleNamespace
+
     class _Pointer:
-        def __init__(self, address: int) -> None:
+        def __init__(self, address: int, shape: tuple[int, ...]) -> None:
             self._address = address
+            self.shape = shape
 
         def data_ptr(self) -> int:
             return self._address
@@ -303,31 +327,22 @@ def test_twoshot_odd_eager_to_graph_transition_seeds_slot_bias(
     getters: list[tuple[bool, int]] = []
     launches: list[tuple[int, ...]] = []
 
-    def _get_launcher(
-        _operation,
-        _world_size,
-        _rank,
-        device_slot_selection,
-        slot_bias,
-        _threads,
-        _row_elems,
-        _device_index,
-    ):
-        getters.append((device_slot_selection, slot_bias))
+    class _PreparedState:
+        query = SimpleNamespace(
+            call={
+                "operation": "reduce_scatter",
+                "threads": 32,
+                "block_limit": 1,
+            }
+        )
 
-        def _launch(*args) -> None:
-            launches.append(tuple(args))
+        def launcher(self, device_slot_selection: bool, slot_bias: int):
+            getters.append((device_slot_selection, slot_bias))
 
-        return _launch
+            def _launch(*args) -> None:
+                launches.append(tuple(args))
 
-    monkeypatch.setattr(
-        "b12x.comm.pcie.pcie_twoshot.get_twoshot_launcher",
-        _get_launcher,
-    )
-    monkeypatch.setattr(
-        "b12x.comm.pcie.pcie_twoshot.is_twoshot_launcher_prepared",
-        lambda *args: True,
-    )
+            return _launch
 
     pool = object.__new__(PCIeTwoShotSP)
     pool.device = torch.device("cuda", 0)
@@ -347,28 +362,29 @@ def test_twoshot_odd_eager_to_graph_transition_seeds_slot_bias(
         (200, 201) + (200,) * 6,
         (300, 301) + (300,) * 6,
     )
-    payload, scale, output = _Pointer(400), _Pointer(500), _Pointer(600)
+    payload = _Pointer(400, (2, 16))
+    scale = _Pointer(500, (2,))
+    output = _Pointer(600, (1, 16))
+    state = _PreparedState()
 
-    pool._launch(
-        "reduce_scatter",
+    pool._launch_prepared(
         payload,
         scale,
         output,
-        rows_per_rank=1,
+        state=state,
         threads=32,
         block_limit=1,
     )
-    pool._launch(
-        "reduce_scatter",
+    pool._launch_prepared(
         payload,
         scale,
         output,
-        rows_per_rank=1,
+        state=state,
         threads=32,
         block_limit=1,
     )
 
-    assert getters == [(False, 0), (True, 0), (True, 1), (True, 1)]
+    assert getters == [(False, 0), (True, 1)]
     assert launches[0][2][0] == 200  # eager invocation consumed slot zero
     assert launches[1][2][0] == 200  # graph always receives slot zero
     assert launches[0][9] == 768

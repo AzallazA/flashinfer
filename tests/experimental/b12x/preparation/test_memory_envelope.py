@@ -77,7 +77,5 @@ def test_blockscaled_candidates_fit_the_workspace_cap(record):
             for config in configs
             if config.mode == "a16"
         }
-        assert splits == {1, 2}
-        assert (
-            max(_workspace_bytes(query, config) for config in configs) == 1_811_939_328
-        )
+        assert splits == {1}
+        assert max(_workspace_bytes(query, config) for config in configs) == 30_081_024

@@ -331,8 +331,8 @@ class TensorCoreRouterKernel(TensorCoreGemvKernel):
         acc1 = Float32(0.0)
         acc2 = Float32(0.0)
         acc3 = Float32(0.0)
-        for step in cutlass.range_constexpr(self.chunks_per_warp):
-            chunk = warp * self.chunks_per_warp + step
+        chunk = warp
+        while chunk < Int32(self.chunks_per_split):
             if cutlass.const_expr(self.chunk_k == 64):
                 offset = Int64(chunk * 128 + quad * 32)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
@@ -384,11 +384,10 @@ class TensorCoreRouterKernel(TensorCoreGemvKernel):
                         xs[2 * s],
                         xs[2 * s + 1],
                     )
+            chunk += Int32(self.warps)
 
         storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
-        partials = storage.partials.get_tensor(
-            cute.make_layout((self.warps * 32 * 4,))
-        )
+        partials = storage.partials.get_tensor(cute.make_layout((self.warps * 32 * 4,)))
         base = (warp * 32 + lane) * 4
         partials[base] = acc0
         partials[base + 1] = acc1

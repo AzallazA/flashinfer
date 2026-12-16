@@ -540,24 +540,23 @@ def test_standard_moe_micro_live_graph_oracle(
     _reset_dispatch_environment(monkeypatch)
     weights = _make_nvfp4_weights(device, seed=101)
     initial = _make_inputs(device, m=2, seed=102, route_shift=0)
-    # Seed 103 intentionally exercises an FP4 RN-even boundary.  For token 0,
-    # direct division produces exactly -2.5 while the micro kernel's explicit
-    # reciprocal-then-multiply is just below -2.5 and rounds to the adjacent
-    # FP4 value.  Preserve that boundary and model the production evaluation
-    # order instead of selecting an input that happens not to expose it.
+    # Seed 103 exercises an FP4 RN-even midpoint boundary where exact quotient
+    # fixup matches direct division rather than unfixed reciprocal multiply.
     changed = _make_inputs(device, m=2, seed=103, route_shift=2)
     initial_reference = _nvfp4_oracle(
         weights,
         initial,
-        quant_scale_math="reciprocal_multiply",
+        quant_scale_math="direct_division",
     )
     changed_reference = _nvfp4_oracle(
         weights,
         changed,
-        quant_scale_math="reciprocal_multiply",
+        quant_scale_math="direct_division",
     )
-    direct_division_reference = _nvfp4_oracle(weights, changed)
-    assert not torch.equal(changed_reference, direct_division_reference), (
+    reciprocal_reference = _nvfp4_oracle(
+        weights, changed, quant_scale_math="reciprocal_multiply"
+    )
+    assert not torch.equal(changed_reference, reciprocal_reference), (
         "seed 103 must retain the reciprocal/division FP4 tie boundary"
     )
     case = _prepare_and_bind(
@@ -565,7 +564,12 @@ def test_standard_moe_micro_live_graph_oracle(
         initial,
         quant_mode="nvfp4",
         source_format="modelopt_nvfp4",
-        decode_config=MoeDecodeConfig(backend="micro", route_planner="internal", max_active_clusters=None, nvfp4_decode_tc=False),
+        decode_config=MoeDecodeConfig(
+            backend="micro",
+            route_planner="internal",
+            max_active_clusters=None,
+            nvfp4_decode_tc=False,
+        ),
     )
     assert case.scratch_plan.caps.frozen
     assert case.scratch_plan.launch_plan.implementation == "micro"
@@ -622,7 +626,7 @@ def test_standard_moe_glm53_m1_rowpair_live_graph_oracle(
     initial_reference = _nvfp4_oracle(
         weights,
         initial,
-        quant_scale_math="reciprocal_multiply",
+        quant_scale_math="direct_division",
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -630,7 +634,7 @@ def test_standard_moe_glm53_m1_rowpair_live_graph_oracle(
     changed_reference = _nvfp4_oracle(
         weights,
         changed,
-        quant_scale_math="reciprocal_multiply",
+        quant_scale_math="direct_division",
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -641,7 +645,12 @@ def test_standard_moe_glm53_m1_rowpair_live_graph_oracle(
         quant_mode="nvfp4",
         source_format="modelopt_nvfp4",
         num_topk=topk,
-        decode_config=MoeDecodeConfig(backend="micro", route_planner="internal", max_active_clusters=None, nvfp4_decode_tc=False),
+        decode_config=MoeDecodeConfig(
+            backend="micro",
+            route_planner="internal",
+            max_active_clusters=None,
+            nvfp4_decode_tc=False,
+        ),
     )
     assert case.scratch_plan.launch_plan.implementation == "micro"
     assert case.binding.implementation == "micro"
@@ -703,7 +712,7 @@ def test_standard_moe_qwen38_nvfp4_padding_live_graph_oracle(
     initial_reference = _nvfp4_oracle(
         weights,
         initial,
-        quant_scale_math="reciprocal_multiply",
+        quant_scale_math="direct_division",
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -711,7 +720,7 @@ def test_standard_moe_qwen38_nvfp4_padding_live_graph_oracle(
     changed_reference = _nvfp4_oracle(
         weights,
         changed,
-        quant_scale_math="reciprocal_multiply",
+        quant_scale_math="direct_division",
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -724,6 +733,12 @@ def test_standard_moe_qwen38_nvfp4_padding_live_graph_oracle(
         quant_mode="nvfp4",
         source_format="modelopt_nvfp4",
         num_topk=topk,
+        decode_config=MoeDecodeConfig(
+            backend="micro",
+            route_planner="internal",
+            max_active_clusters=None,
+            nvfp4_decode_tc=False,
+        ),
     )
     assert tuple(initial.a.shape) == (m, hidden_size)
     assert tuple(weights.w1_fp4.shape) == (
@@ -797,7 +812,7 @@ def test_standard_moe_micro_masks_source_native_w2_tail(
     initial_reference = _nvfp4_oracle(
         weights,
         initial,
-        quant_scale_math="reciprocal_multiply",
+        quant_scale_math="direct_division",
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -805,7 +820,7 @@ def test_standard_moe_micro_masks_source_native_w2_tail(
     changed_reference = _nvfp4_oracle(
         weights,
         changed,
-        quant_scale_math="reciprocal_multiply",
+        quant_scale_math="direct_division",
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -1225,6 +1240,13 @@ def test_standard_moe_glm53_tp4_nvfp4_live_graph_replay(
         w13_layout="w31",
         fast_math=None,
         swiglu_limit=10.0,
+        decode_config=MoeDecodeConfig(
+            backend="dynamic",
+            route_planner="internal",
+            max_active_clusters=None,
+            dynamic_tile_m=16,
+            dynamic_route_mode="grouped",
+        ),
     )
     assert case.scratch_plan.launch_plan.implementation == "dynamic"
     assert case.binding.implementation == "dynamic"
@@ -1418,6 +1440,13 @@ def test_standard_moe_glm53_tp4_nvfp4_multishape_graph_replay(
                 device=owner.experts.w1_fp4.device,
                 weight_plan=owner.experts.plan,
                 quant_mode="nvfp4",
+                decode_config=MoeDecodeConfig(
+                    backend="dynamic",
+                    route_planner="internal",
+                    max_active_clusters=None,
+                    dynamic_tile_m=16,
+                    dynamic_route_mode="grouped",
+                ),
                 core_token_counts=(tokens,),
                 route_num_experts=0,
                 swiglu_limit=10.0,

@@ -330,7 +330,12 @@ def _patch_cpu_moe_session(monkeypatch, tmp_path):
         return programs, routing, task_programs, mapped_programs, mapped_routing
 
     def fake_compile_fused_moe(
-        query_payload, config_payload, weight_payload, scale_counts, ordinal
+        query_payload,
+        config_payload,
+        weight_payload,
+        scale_counts,
+        ordinal,
+        fp32_atomic_source=None,
     ):
         carrier = register(
             _program(

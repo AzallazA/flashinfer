@@ -55,45 +55,87 @@ class StageCompactScales:
     @cute.kernel
     def kernel(self, source, routes, output):
         tid = Int32(cute.arch.thread_idx()[0])
-        slot = SmemAllocator().allocate_tensor(Uint32, cute.make_layout(128), 16)
+        alloc = SmemAllocator()
+        slot = alloc.allocate_tensor(Uint32, cute.make_layout(64), 16)
+        bounds_words = (self.reader.csf_reader.compact_1bit_bounds_bytes + 3) // 4
+        bounds_smem = alloc.allocate_tensor(Uint32, cute.make_layout(bounds_words), 16)
         address = shared_ptr_to_u32(slot.iterator)
+        bounds_addr = shared_ptr_to_u32(bounds_smem.iterator)
+        words = cute.make_rmem_tensor((1,), Uint32)
         for task in range(self.experts * 2 * self.tiles):
             expert = routes[task % self.experts]
             projection = task // Int32(self.experts * self.tiles)
             tile = task // Int32(self.experts) % Int32(self.tiles)
             physical_tile = tile // Int32(128 // self.reader.tile_n)
+            packed_half = tile % Int32(128 // self.reader.tile_n)
             section = expert * Int32(2) + projection
-            bounds = self.reader.csf_reader.prefetch_column_bounds(
-                source.iterator, section, physical_tile
+            half_offset = (
+                packed_half * Int32(self.reader.tile_n)
+                if cutlass.const_expr(self.reader.tile_n == 64)
+                else Int32(0)
             )
-            bases = self.reader.csf_reader.prefetch_row_bases(
-                source.iterator, section, physical_tile, tid
+            csf_nr = Int32(128)
+            if physical_tile == Int32(self.n // 128):
+                csf_nr = Int32(64)
+            r0 = half_offset + tid
+            bases_packed = self.reader.csf_reader.load_lane_bases_packed(
+                source.iterator,
+                section,
+                physical_tile,
+                r0,
+                row_stride=1,
+                n_fragments=1,
             )
-            values = self.reader.csf_reader.plane.group_value_offset(source.iterator)
             for column in range(self.k // 128):
-                slot[tid] = Uint32(0xDEADBEEF)
+                if tid < Int32(64):
+                    slot[tid] = Uint32(0xDEADBEEF)
                 cute.arch.sync_threads()
-                self.reader._stage_n64_sfb(
-                    source,
-                    address,
-                    expert,
-                    projection,
-                    tile,
-                    Int32(column),
-                    tid,
-                    bounds,
-                    values,
-                    bases,
-                )
+                if column == Int32(0):
+                    self.reader._stage_n64_sfb(
+                        source,
+                        address,
+                        expert,
+                        projection,
+                        tile,
+                        Int32(0),
+                        tid,
+                        bounds_addr,
+                        prefetch_bounds=True,
+                    )
+                else:
+                    self.reader._stage_n64_sfb(
+                        source,
+                        address,
+                        expert,
+                        projection,
+                        tile,
+                        Int32(column),
+                        tid,
+                        bounds_addr,
+                        prefetch_bounds=False,
+                    )
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(0)
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.sync_threads()
-                self.reader.csf_reader.expand_slots(
-                    source.iterator, address, tid, 128, 1
-                )
-                cute.arch.sync_threads()
-                output[task, column, tid] = slot[tid]
+                words[0] = Uint32(0)
+                if tid < Int32(self.reader.tile_n):
+                    self.reader.csf_reader.decode_compact_1bit_words(
+                        source.iterator,
+                        address,
+                        bounds_addr,
+                        Int32(column),
+                        bases_packed,
+                        r0,
+                        words,
+                        row_stride=1,
+                        n_fragments=1,
+                        half_offset=half_offset
+                        if cutlass.const_expr(self.reader.tile_n == 64)
+                        else None,
+                        nr=csf_nr,
+                    )
+                output[task, column, tid] = words[0]
                 cute.arch.sync_threads()
 
 
@@ -139,8 +181,8 @@ def test_compact_prefetched_scale_bytes_follow_mutable_payload(tile_n):
                 expert = int(routes[task % 3])
                 projection = task // (3 * stager.tiles)
                 tile = task // 3 % stager.tiles
-                row = tile // (128 // tile_n) * 128
-                count = min(128, 576 - row)
+                row = tile * tile_n
+                count = min(tile_n, 576 - row)
                 expected[task, :, :count] = (
                     expected_scales[
                         expert, projection * 576 + row : projection * 576 + row + count

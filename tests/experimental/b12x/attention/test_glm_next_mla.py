@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from b12x.attention import sparse_mla
+from b12x.attention.sparse_mla._scratch import plan_sparse_mla_scratch
 from b12x.attention._shared.mla import api as mla_api
 from b12x.attention.sparse_mla import api as sparse_mla_api
 from b12x.attention._shared.mla.reference import (
@@ -604,42 +605,39 @@ def test_glm_next_nvfp4_cache_abi_is_fixed_by_plan_and_binding() -> None:
     assert caps.fp8_rope is False
     assert caps.latent_scale_per_token is True
 
-    plan = sparse_mla.plan(caps)
+    plan = plan_sparse_mla_scratch(caps)
     spec = plan.scratch_specs()[0]
     bind_kwargs = dict(
         scratch=torch.empty(spec.shape, dtype=spec.dtype),
         q=torch.empty((1, 8, 512), dtype=torch.bfloat16),
         selected_indices=torch.zeros((1, 1), dtype=torch.int32),
-        cache_lengths=torch.ones((1,), dtype=torch.int32),
-        selected_lengths=torch.ones((1,), dtype=torch.int32),
+        cache_seqlens_int32=torch.ones((1,), dtype=torch.int32),
+        nsa_cache_seqlens_int32=torch.ones((1,), dtype=torch.int32),
     )
     with pytest.raises(ValueError, match="does not match the sparse MLA plan"):
-        sparse_mla.bind(
-            plan,
+        plan.bind(
             kv_cache=torch.empty((1, 1, 528), dtype=torch.uint8),
             **bind_kwargs,
         )
     with pytest.raises(ValueError, match="page size does not match"):
-        sparse_mla.bind(
-            plan,
+        plan.bind(
             kv_cache=torch.empty(
                 (2, 2, _GLM_NEXT_NVFP4_RECORD_BYTES + 1), dtype=torch.uint8
             )[:, :, :_GLM_NEXT_NVFP4_RECORD_BYTES],
             **bind_kwargs,
         )
-    binding = sparse_mla.bind(
-        plan,
+    binding = plan.bind(
         kv_cache=torch.empty((1, 1, _GLM_NEXT_NVFP4_RECORD_BYTES), dtype=torch.uint8),
         **bind_kwargs,
     )
     assert binding.kv_cache is not None
-    assert binding.runtime.scratch.cache_traits == caps.cache_traits
+    assert binding.scratch.cache_traits == caps.cache_traits
 
 
 def test_binding_owned_cache_omits_runtime_recipe_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    plan = sparse_mla.plan(
+    plan = plan_sparse_mla_scratch(
         sparse_mla.Caps(
             device="cpu",
             num_q_heads=1,
@@ -657,33 +655,40 @@ def test_binding_owned_cache_omits_runtime_recipe_selection(
     )
     spec = plan.scratch_specs()[0]
     cache = torch.empty((1, 1, _GLM_NEXT_NVFP4_RECORD_BYTES), dtype=torch.uint8)
-    binding = sparse_mla.bind(
-        plan,
+    runtime = plan.bind(
         scratch=torch.empty(spec.shape, dtype=spec.dtype),
         q=torch.empty((1, 1, _GLM_NEXT_HEAD_DIM), dtype=torch.bfloat16),
         selected_indices=torch.zeros((1, 1), dtype=torch.int32),
-        cache_lengths=torch.ones((1,), dtype=torch.int32),
-        selected_lengths=torch.ones((1,), dtype=torch.int32),
+        cache_seqlens_int32=torch.ones((1,), dtype=torch.int32),
+        nsa_cache_seqlens_int32=torch.ones((1,), dtype=torch.int32),
         kv_cache=cache,
     )
-    calls: dict[str, object] = {}
-
-    def fake_run_decode(**kwargs: object) -> torch.Tensor:
-        calls.update(kwargs)
-        return torch.empty((1, 1, _GLM_NEXT_HEAD_DIM), dtype=torch.bfloat16)
-
-    monkeypatch.setattr(sparse_mla_api, "_run_decode", fake_run_decode)
+    fake_plan = SimpleNamespace(handle=7)
+    binding = sparse_mla.Binding(plan=fake_plan, runtime=runtime, kv_cache=cache)
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        sparse_mla_api,
+        "_state",
+        lambda *_args, **_kwargs: SimpleNamespace(caps=plan.caps, layout=plan),
+    )
+    monkeypatch.setattr(
+        sparse_mla_api._ops,
+        "attention",
+        lambda *args: calls.append(args),
+    )
 
     sparse_mla.run(binding)
 
+    assert len(calls) == 1
+    assert calls[0][1] is cache
+    assert calls[0][-1] == fake_plan.handle
     assert binding.runtime.kv_cache is cache
     assert binding.runtime.cache_traits == plan.caps.cache_traits
-    assert calls["binding"] is binding.runtime
-    assert "kv_cache" not in calls
-    assert "model_type" not in calls
-    assert "scale_format" not in calls
-    assert "fp8_rope" not in calls
-    assert "latent_scale_per_token" not in calls
+    op_params = inspect.signature(sparse_mla_api._ops.attention).parameters
+    assert "model_type" not in op_params
+    assert "scale_format" not in op_params
+    assert "fp8_rope" not in op_params
+    assert "latent_scale_per_token" not in op_params
 
 
 def test_glm_next_pooled_selection_maps_compact_physical_slots_and_replays() -> None:
@@ -881,7 +886,7 @@ def test_glm_next_cache_writer_rejects_invalid_contracts(
         raise AssertionError(f"unknown case {case}")
 
     with pytest.raises(error, match=match):
-        concat_and_cache_glm_next_mla(kv_c, cache, slots)
+        sparse_mla.plan_cache_writer(kv_c, cache, slots)
 
 
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
@@ -917,7 +922,8 @@ def test_glm_next_cache_writer_preserves_padded_tail_and_record_abi(
         device=device,
     )
 
-    sparse_mla.concat_and_cache_glm_next_mla(kv_c, cache, slots)
+    writer = sparse_mla.plan_cache_writer(kv_c, cache, slots)
+    sparse_mla.concat_and_cache_glm_next_mla(kv_c, cache, slots, plan=writer)
     torch.cuda.synchronize(device)
 
     assert torch.all(backing[:, semantic_page_bytes:] == sentinel)
@@ -965,8 +971,8 @@ def test_glm_next_nvfp4_writer_uses_inline_scale_record(
     latent = (torch.randn((4, 512), device=device) / 4).to(torch.bfloat16)
     slots = torch.tensor([0, -1, 65, 128], dtype=slot_dtype, device=device)
 
-    sparse_mla.compile_glm_next_mla_cache_writer(latent, cache, slots)
-    sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots)
+    writer = sparse_mla.plan_cache_writer(latent, cache, slots)
+    sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots, plan=writer)
     torch.cuda.synchronize(device)
 
     assert torch.all(cache[0, 1] == 0xA5)
@@ -1004,11 +1010,14 @@ def test_glm_next_nvfp4_writer_rejects_capture_compile_miss(
     )
     latent = torch.zeros((1, 512), dtype=torch.bfloat16, device=device)
     slots = torch.zeros((1,), dtype=torch.int64, device=device)
+    writer = sparse_mla.plan_cache_writer(latent, cache, slots)
     clear_glm_next_mla_kv_cache_kernel_cache()
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
 
-    with pytest.raises(RuntimeError, match="compile miss during CUDA graph capture"):
-        sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots)
+    with pytest.raises(
+        RuntimeError, match="must be declared and prepared before the capture"
+    ):
+        sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots, plan=writer)
 
 
 def test_glm_next_public_cpu_reference_path_preserves_model_identity() -> None:
@@ -1023,7 +1032,7 @@ def test_glm_next_public_cpu_reference_path_preserves_model_identity() -> None:
     cache_seqlens = torch.full((rows,), cache_tokens, dtype=torch.int32)
     active = torch.full((rows,), width, dtype=torch.int32)
 
-    plan = sparse_mla.plan(
+    plan = plan_sparse_mla_scratch(
         sparse_mla.Caps(
             device="cpu",
             num_q_heads=heads,
@@ -1040,21 +1049,23 @@ def test_glm_next_public_cpu_reference_path_preserves_model_identity() -> None:
     spec = plan.scratch_specs()[0]
     scratch = torch.full(spec.shape, 0xA5, dtype=spec.dtype)
     before = scratch.clone()
-    binding = sparse_mla.bind(
-        plan,
+    runtime = plan.bind(
         scratch=scratch,
         q=q,
         kv_cache=cache,
         selected_indices=selected,
-        cache_lengths=cache_seqlens,
-        selected_lengths=active,
+        cache_seqlens_int32=cache_seqlens,
+        nsa_cache_seqlens_int32=active,
     )
     torch.testing.assert_close(scratch, before)
     assert tuple(inspect.signature(sparse_mla.run).parameters) == ("binding",)
     assert "run_decode" not in sparse_mla.__all__
     assert "run_extend" not in sparse_mla.__all__
 
-    actual = sparse_mla.run(binding)
+    actual = mla_api.sparse_mla_decode_forward(
+        binding=runtime,
+        sm_scale=plan.caps.softmax_scale,
+    )
     expected = sparse_mla_reference(
         q_all=q,
         kv_cache=cache,
@@ -1066,12 +1077,12 @@ def test_glm_next_public_cpu_reference_path_preserves_model_identity() -> None:
     torch.testing.assert_close(actual, expected)
 
     assert sparse_mla.ModelType.GLM_NEXT == ModelType.GLM_NEXT
-    assert callable(sparse_mla.compile_glm_next_mla_cache_writer)
+    assert callable(sparse_mla.plan_cache_writer)
     assert callable(sparse_mla.concat_and_cache_glm_next_mla)
     assert callable(sparse_mla.concat_and_cache_glm_next_mla_fp8)
     assert callable(sparse_mla.concat_and_cache_glm_next_mla_nvfp4)
     with pytest.raises(TypeError, match="binding must be sparse_mla.Binding"):
-        sparse_mla.run(binding.runtime)
+        sparse_mla.run(runtime)
 
 
 @pytest.mark.parametrize("container_width", [2051, 2112])
@@ -1729,7 +1740,8 @@ def test_glm_next_hybrid_manager_page_replays_across_page_boundary() -> None:
         )
         / 4
     ).to(torch.bfloat16)
-    sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots)
+    writer = sparse_mla.plan_cache_writer(latent, cache, slots)
+    sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots, plan=writer)
 
     q = (
         torch.randn(
@@ -1778,7 +1790,7 @@ def test_glm_next_hybrid_manager_page_replays_across_page_boundary() -> None:
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots)
+        sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots, plan=writer)
         captured_output, captured_lse = sparse_mla.run(binding)
     assert captured_output.data_ptr() == actual.data_ptr()
     assert captured_lse.data_ptr() == actual_lse.data_ptr()
@@ -1799,7 +1811,7 @@ def test_glm_next_hybrid_manager_page_replays_across_page_boundary() -> None:
                 / 4
             ).to(torch.bfloat16)
         )
-        sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots)
+        sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots, plan=writer)
         flat_cache.copy_(
             cache.contiguous().view(num_pages * page_size, 1, _GLM_NEXT_RECORD_BYTES)
         )
@@ -2081,7 +2093,8 @@ def test_glm_next_tp4_hybrid_page_prefill_matches_oracle_and_replays() -> None:
         / 4
     ).to(torch.bfloat16)
     slots = 2 * page_size + torch.arange(rows, dtype=torch.int64, device=device)
-    sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots)
+    writer = sparse_mla.plan_cache_writer(latent, cache, slots)
+    sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots, plan=writer)
 
     q = (
         torch.randn(
@@ -2136,7 +2149,7 @@ def test_glm_next_tp4_hybrid_page_prefill_matches_oracle_and_replays() -> None:
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots)
+        sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots, plan=writer)
         captured_output, captured_lse = sparse_mla.run(binding)
     assert captured_output.data_ptr() == actual.data_ptr()
     assert captured_lse.data_ptr() == actual_lse.data_ptr()
@@ -2151,7 +2164,7 @@ def test_glm_next_tp4_hybrid_page_prefill_matches_oracle_and_replays() -> None:
             torch.bfloat16
         )
     )
-    sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots)
+    sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots, plan=writer)
     flat_cache.copy_(
         cache.contiguous().view(num_pages * page_size, 1, _GLM_NEXT_RECORD_BYTES)
     )
@@ -2224,7 +2237,8 @@ def test_glm_next_writer_and_reader_use_int64_for_live_high_page() -> None:
     )
     sources = torch.cat((torch.zeros_like(live_latent), live_latent))
     slots = torch.tensor([0, high_slot], dtype=torch.int64, device=device)
-    sparse_mla.concat_and_cache_glm_next_mla(sources, cache, slots)
+    writer = sparse_mla.plan_cache_writer(sources, cache, slots)
+    sparse_mla.concat_and_cache_glm_next_mla(sources, cache, slots, plan=writer)
 
     q = torch.randn((1, 8, _GLM_NEXT_HEAD_DIM), dtype=torch.bfloat16, device=device)
     selected = torch.tensor([[high_slot]], dtype=torch.int32, device=device)
@@ -2310,7 +2324,8 @@ def test_glm_next_nvfp4_writer_and_reader_use_int64_for_live_high_page() -> None
     )
     sources = torch.cat((torch.zeros_like(live_latent), live_latent))
     slots = torch.tensor([0, high_slot], dtype=torch.int64, device=device)
-    sparse_mla.concat_and_cache_glm_next_mla(sources, cache, slots)
+    writer = sparse_mla.plan_cache_writer(sources, cache, slots)
+    sparse_mla.concat_and_cache_glm_next_mla(sources, cache, slots, plan=writer)
 
     q = torch.randn((1, 8, _GLM_NEXT_HEAD_DIM), dtype=torch.bfloat16, device=device)
     selected = torch.tensor([[high_slot]], dtype=torch.int32, device=device)

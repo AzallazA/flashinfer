@@ -105,9 +105,11 @@ def test_packed_forced_a16_fallback_and_quantized_pin_remain_distinct():
     assert TUNING.configure(query, device=device).default == BlockscaledConfig(
         mode="a16",
         tile_m=16,
-        tile_n=128,
-        tile_k=128,
-        split_k=1,
+        tile_n=16,
+        tile_k=64,
+        split_k=2,
+        mma_warps=2,
+        a16_backend="tc_gemv",
     )
     padded = replace(query, num_tokens=1, in_features=192)
     assert TUNING.configure(padded, device=device).default.mode == "a16"
@@ -146,19 +148,24 @@ def test_packed_search_equivalence_uses_logical_k_split_clamping():
         padded_in_features=256,
         out_features=128,
         activation_scale_available=True,
+        autotune_effort="audit",
     )
     device = DeviceIdentity("nvidia", (12, 0), 148, "synthetic SM120")
     eligible = TUNING.eligible_plan(query, device)
     effective = [
         effective_a16_config(query, config)
         for _, config in eligible.candidates
-        if config.mode == "a16"
+        if config.mode == "a16" and config.a16_backend == "auto" and config.tile_m == 16
     ]
     assert (64, 64, 3) in effective
     assert (64, 256, 1) in effective
     assert (128, 256, 1) in effective
     assert len(effective) == len(set(effective)) == 12
-    assert len(eligible.candidates) == 13
+    assert any(
+        config.mode == "a16" and config.a16_backend == "tc_gemv"
+        for _, config in eligible.candidates
+    )
+    assert any(config.mode == "quantized" for _, config in eligible.candidates)
 
 
 @pytest.mark.parametrize("workspace_form", ["owned", "provided"])

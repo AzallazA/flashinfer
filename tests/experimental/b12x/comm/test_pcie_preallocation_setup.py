@@ -35,6 +35,9 @@ def test_oneshot_factory_coordinates_preallocation_failure_before_ipc(
     monkeypatch.setattr(oneshot.dist, "get_rank", lambda group=None: 0)
     monkeypatch.setattr(oneshot.dist, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(oneshot, "_require_full_grid_residency", lambda **kwargs: None)
+    monkeypatch.setattr(
+        oneshot, "_payload_ready_capability", lambda **kwargs: (False, 64)
+    )
     monkeypatch.setattr(oneshot, "CudaRTLibrary", _fail_cuda_runtime)
     monkeypatch.setattr(
         oneshot.PCIeOneshotAllReduce,
@@ -334,6 +337,9 @@ def test_oneshot_overlap_contract_mismatch_fails_before_channel_allocation(
     )
     monkeypatch.setattr(oneshot, "_require_full_grid_residency", lambda **kwargs: None)
     monkeypatch.setattr(
+        oneshot, "_payload_ready_capability", lambda **kwargs: (False, 64)
+    )
+    monkeypatch.setattr(
         oneshot,
         "_broadcast_gather_object",
         lambda contract, group: [contract, (*contract[:-2], 2, contract[-1])],
@@ -417,6 +423,9 @@ def test_oneshot_direct_cuda_constructor_executes_all_collective_gates(
         oneshot,
         "_require_full_grid_residency",
         lambda **kwargs: events.append("residency"),
+    )
+    monkeypatch.setattr(
+        oneshot, "_payload_ready_capability", lambda **kwargs: (False, 64)
     )
     monkeypatch.setattr(
         oneshot,

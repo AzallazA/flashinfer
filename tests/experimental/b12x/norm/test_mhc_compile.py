@@ -46,7 +46,8 @@ def test_bound_mhc_compiled_graph(tokens, normalized):
     ) as session:
         pre_plan = prepare(session, "pre", pre_args, options)
         post_pre_plan = prepare(session, "post_pre", post_pre_args, options)
-        pre_binding, post_pre_binding = bind(pre_plan), bind(post_pre_plan)
+        pre_binding = bind(pre_plan)
+        post_pre_binding = bind(post_pre_plan)
         post_plan = mhc.plan(
             mhc.Caps(device=device, max_tokens=tokens, hidden_size=hidden),
             invocation={"operation": "post", "output_mode": "provided"},
@@ -308,7 +309,11 @@ def test_bound_mxfp8_op_gpu_parity_and_cuda_graph(
         tokens=tokens, hidden_size=hidden, seed=9620 + tokens, device=device
     )
     norm_weight = torch.randn(hidden, device=device, dtype=torch.bfloat16)
+    pre_mix = torch.full((tokens, 4), 0.25, dtype=torch.float32, device=device)
+    pre_pre_out = torch.empty_like(pre_mix)
+    post_pre_out = torch.empty_like(pre_mix)
     options = dict(
+        pre_mix=pre_mix,
         rms_eps=1e-5,
         hc_eps=1e-6,
         sinkhorn_iters=20,
@@ -343,7 +348,8 @@ def test_bound_mxfp8_op_gpu_parity_and_cuda_graph(
     ) as session:
         pre_plan = prepare(session, "pre", pre_args, options)
         post_pre_plan = prepare(session, "post_pre", post_pre_args, options)
-        pre_binding, post_pre_binding = bind(pre_plan), bind(post_pre_plan)
+        pre_binding = bind(pre_plan, pre_out=pre_pre_out)
+        post_pre_binding = bind(post_pre_plan, pre_out=post_pre_out)
 
         pre_buffers = [
             pre_binding.partials,
@@ -351,6 +357,7 @@ def test_bound_mxfp8_op_gpu_parity_and_cuda_graph(
             pre_binding.post_buffer,
             pre_binding.comb_buffer,
             pre_binding.out,
+            pre_pre_out,
         ]
         post_buffers = [
             post_pre_binding.partials,
@@ -358,6 +365,7 @@ def test_bound_mxfp8_op_gpu_parity_and_cuda_graph(
             post_pre_binding.post_buffer,
             post_pre_binding.comb_buffer,
             post_pre_binding.out,
+            post_pre_out,
         ]
 
         def forward():
@@ -365,7 +373,7 @@ def test_bound_mxfp8_op_gpu_parity_and_cuda_graph(
                 list(pre_args),
                 pre_buffers,
                 norm_weight,
-                None,
+                pre_mix,
                 None,
                 pre_fp8_vals,
                 pre_fp8_smma,
@@ -383,7 +391,7 @@ def test_bound_mxfp8_op_gpu_parity_and_cuda_graph(
                 list(post_pre_args),
                 post_buffers,
                 norm_weight,
-                None,
+                pre_mix,
                 None,
                 post_fp8_vals,
                 post_fp8_smma,
@@ -414,11 +422,13 @@ def test_bound_mxfp8_op_gpu_parity_and_cuda_graph(
             pre_binding.out,
             pre_binding.post_buffer,
             pre_binding.comb_buffer,
+            pre_pre_out,
             pre_fp8_vals.view(torch.uint8),
             pre_fp8_smma,
             post_pre_binding.out,
             post_pre_binding.post_buffer,
             post_pre_binding.comb_buffer,
+            post_pre_out,
             post_fp8_vals.view(torch.uint8),
             post_fp8_smma,
         ]

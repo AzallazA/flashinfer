@@ -48,14 +48,43 @@ def _weight_plan(
     )
 
 
+def _default_decode_config(
+    *, quant_mode: str, max_tokens: int, num_topk: int
+) -> MoeDecodeConfig:
+    if quant_mode == "w4a16":
+        return MoeDecodeConfig(
+            backend="w4a16",
+            route_planner="internal",
+            max_active_clusters=None,
+        )
+    if max_tokens * num_topk <= 64 and quant_mode == "nvfp4":
+        return MoeDecodeConfig(
+            backend="micro",
+            route_planner="internal",
+            max_active_clusters=None,
+        )
+    return MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_route_mode="grouped",
+    )
+
+
 def _caps(**overrides) -> TPMoEScratchCaps:
     weight_plan = overrides.pop("weight_plan", None) or _weight_plan()
+    quant_mode = overrides.get("quant_mode", next(iter(weight_plan.quant_modes)))
+    max_tokens = overrides.get("max_tokens", 4)
+    num_topk = overrides.get("num_topk", 2)
     values = dict(
         device="cpu",
-        max_tokens=4,
-        num_topk=2,
+        max_tokens=max_tokens,
+        num_topk=num_topk,
         weight_plan=weight_plan,
-        quant_mode=next(iter(weight_plan.quant_modes)),
+        quant_mode=quant_mode,
+        decode_config=_default_decode_config(
+            quant_mode=quant_mode, max_tokens=max_tokens, num_topk=num_topk
+        ),
     )
     values.update(overrides)
     return TPMoEScratchCaps(**values)
@@ -413,6 +442,13 @@ def _experts(
             params_dtype=torch.bfloat16,
             is_gated=True,
         )
+        if weight_plan.source_format == "exl3":
+            defaults["gate_suh"] = torch.ones(
+                weight_plan.num_experts, weight_plan.hidden_size, dtype=torch.bfloat16
+            )
+            defaults["down_svh"] = torch.ones(
+                weight_plan.num_experts, weight_plan.hidden_size, dtype=torch.bfloat16
+            )
         for name, value in defaults.items():
             if not hasattr(payload, name):
                 setattr(payload, name, value)
@@ -508,6 +544,12 @@ def test_w4a8_mx_tp6_prefill_scratch_uses_repacked_n128_extent(
         device="cpu",
         weight_plan=weight_plan,
         quant_mode="w4a8_mx",
+        decode_config=MoeDecodeConfig(
+            backend="dynamic",
+            route_planner="internal",
+            max_active_clusters=None,
+            dynamic_route_mode="grouped",
+        ),
     )
     core = tp_moe_impl._plan_core_workspace(
         execution.implementation,
@@ -607,6 +649,11 @@ def test_w4a16_scratch_plan_uses_route_pack_capacity_buckets(
         device="cpu",
         weight_plan=weight_plan,
         quant_mode="w4a16",
+        decode_config=MoeDecodeConfig(
+            backend="w4a16",
+            route_planner="internal",
+            max_active_clusters=None,
+        ),
         num_topk=8,
         route_num_experts=0,
     )
@@ -658,6 +705,11 @@ def test_trellis_scratch_plan_preserves_exact_fixed_capacity(
             device="cpu",
             weight_plan=weight_plan,
             quant_mode="w4a16",
+            decode_config=MoeDecodeConfig(
+                backend="w4a16",
+                route_planner="internal",
+                max_active_clusters=None,
+            ),
             w4a16_block_size_m=64,
         )
     )
@@ -784,16 +836,21 @@ def test_trellis_launch_planner_compiles_fixed_launch_matrix() -> None:
             device="cuda",
             weight_plan=weight_plan,
             quant_mode="w4a16",
+            decode_config=MoeDecodeConfig(
+                backend="w4a16",
+                route_planner="internal",
+                max_active_clusters=None,
+            ),
             w4a16_block_size_m=8,
         )
     )
 
-    assert tuple(tokens for tokens, _launch in plan._prewarmed_fused_launches) == (
+    assert sorted({tokens for tokens, _launch in plan._prewarmed_fused_launches}) == [
         1,
         2,
         3,
         4,
-    )
+    ]
     assert {
         (ids_dtype, mapped)
         for ids_dtype, mapped, _launch in plan._prewarmed_topk_sum_launches
@@ -808,9 +865,11 @@ def test_trellis_launch_planner_compiles_fixed_launch_matrix() -> None:
 def test_trellis_scratch_plan_prewarms_without_forcing_runtime_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fused_launches = tuple((tokens, object()) for tokens in range(1, 5))
+    fused_launches = tuple(
+        (tokens, SimpleNamespace(broadcast_suh=False)) for tokens in range(1, 5)
+    )
     sums = tuple(
-        (ids_dtype, mapped, object())
+        (ids_dtype, mapped, SimpleNamespace(broadcast_svh=False))
         for ids_dtype in (torch.int32, torch.int64)
         for mapped in (False, True)
     )
@@ -841,6 +900,11 @@ def test_trellis_scratch_plan_prewarms_without_forcing_runtime_dispatch(
             device="cpu",
             weight_plan=weight_plan,
             quant_mode="w4a16",
+            decode_config=MoeDecodeConfig(
+                backend="w4a16",
+                route_planner="internal",
+                max_active_clusters=None,
+            ),
             w4a16_block_size_m=8,
         )
     )
@@ -848,8 +912,21 @@ def test_trellis_scratch_plan_prewarms_without_forcing_runtime_dispatch(
     captured = {}
 
     def _capture_binding(**kwargs):
+        from dataclasses import dataclass
+
+        @dataclass
+        class _DummyBinding:
+            scales_expanded: bool = False
+            skip_w1_csf_decode: bool = False
+            skip_zero_scatter: bool = False
+            pre_phase2_event: object = None
+            pre_phase2_stream: int = 0
+            trellismx_smallm_tokens: int = 0
+            trellismx_smallm_plan: object = None
+            trellismx_smallm_scratch: object = None
+
         captured.update(kwargs)
-        return SimpleNamespace()
+        return _DummyBinding()
 
     monkeypatch.setattr(
         tp_moe_impl,
@@ -865,8 +942,8 @@ def test_trellis_scratch_plan_prewarms_without_forcing_runtime_dispatch(
 
     assert plan._prewarmed_fused_launches == fused_launches
     assert plan._prewarmed_topk_sum_launches == sums
-    assert captured["fused_launch"] is None
-    assert captured["topk_sum_launch"] is None
+    assert captured["fused_launch"] is fused_launches[2][1]
+    assert captured["topk_sum_launch"] is sums[1][2]
 
 
 @pytest.mark.parametrize("tokens", (1, 2))

@@ -52,7 +52,7 @@ from b12x._lib.intrinsics.packed import byte_perm, pack_f32x2_to_bfloat2
 from b12x._lib.quant.csf_blocks import BlockStorageLayout, csf_group_bounds_nc
 
 
-from b12x.moe._shared.kernels.nvfp4_phase1 import (
+from b12x.moe._shared.kernels._nrv2_helpers import (
     W2S_TABLE_BYTES,
     _nrv2_pipeline,
     nrv2_b_fragments,

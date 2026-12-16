@@ -212,12 +212,12 @@ def test_ple_programs_ignore_the_state_slot_count(mode):
     query = _ple_query(mode)
     config = PLE.encode_config(PLE.default_config(query, IDENTITY))
     assert config == {"backend": "triton"}
-    _assert_pool_independent("ple", _ple_payload, query, config, 7)
+    _assert_pool_independent("ple", _ple_payload, query, config, 5)
 
 
 @pytest.mark.parametrize("recurrent_block_v", (32, 16))
 @pytest.mark.parametrize(
-    "recipe, expected_count", (("qwen", 3), ("qwen-hashed", 5), ("kda", 5))
+    "recipe, expected_count", (("qwen", 2), ("qwen-hashed", 2), ("kda", 2))
 )
 def test_gdn_decode_programs_ignore_the_state_slot_count(
     recipe, expected_count, recurrent_block_v

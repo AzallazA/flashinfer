@@ -67,8 +67,8 @@ def test_unpinned_four_row_route_keeps_complete_control_and_device_eligibility()
     assert set(_preparation.plan(limited, runtime=owner).query.alternatives) == {
         "dcp_route_separate"
     }
-    for world in (2, 4, 8):
-        with pytest.raises(ValueError, match="sixteen-rank"):
+    for world in (2, 4):
+        with pytest.raises(ValueError, match="8- or 16-rank"):
             NATIVE.validate_query(replace(query, world_size=world), None)
 
 

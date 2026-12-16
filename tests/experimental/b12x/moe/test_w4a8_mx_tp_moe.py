@@ -1909,6 +1909,7 @@ def test_compact_n64_micro_zero_and_tiny_blocks_use_common_mxfp8_scales(
         swiglu_limit=10.0,
         fast_math=False,
         fuse_input_quantization=fuse_input_quantization,
+        coalesced=False,
     )
     torch.cuda.synchronize()
 
@@ -1920,8 +1921,8 @@ def test_compact_n64_micro_zero_and_tiny_blocks_use_common_mxfp8_scales(
 
     if not fuse_input_quantization:
         input_scales = region("a_scales").view(capacity, _K // 32)
-        assert torch.count_nonzero(input_scales[0]).item() == 0
-        assert torch.count_nonzero(input_scales[1]).item() > 0
+        assert torch.all(input_scales[0] == 127)
+        assert torch.any(input_scales[1] != 127)
 
     pairs = capacity * _TOPK
     n_tiles = (n + 127) // 128

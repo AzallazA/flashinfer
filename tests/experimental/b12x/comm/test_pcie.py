@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+
+import pytest
 import torch
 
+from b12x.comm.pcie import pcie_oneshot
 from b12x.comm.pcie.pcie_oneshot import (
     PCIeOneshotAllReduce,
     PCIeOneshotAllReducePool,
+    _CuTeOneshotBackend,
+    _CuTeOneshotState,
     parse_pcie_oneshot_max_size,
 )
 
@@ -135,45 +141,172 @@ def test_register_buffer_is_idempotent_for_same_mapping():
     assert ext.register_buffer_calls == [(12345, (111, 222))]
 
 
-def test_all_reduce_registers_explicit_peer_ptrs_once():
-    runtime = _make_runtime()
-    ext = runtime._ext
-    inp = torch.arange(8, dtype=torch.bfloat16)
+def _cpu_prepared_backend(monkeypatch, runtime):
+    recorded = runtime._ext
+    backend = _CuTeOneshotBackend()
+    native = _CuTeOneshotState(
+        rank=runtime.rank,
+        world_size=runtime.world_size,
+        signal_ptrs=runtime.signal_ptrs,
+        rank_data=runtime.rank_data,
+        signal_table_address=runtime.rank_data.data_ptr(),
+        next_table_offset=128,
+        registered_tables={},
+    )
+    backend._states[runtime._ptr] = native
+    monkeypatch.setattr(runtime, "_ext", backend)
+    monkeypatch.setattr(backend, "_device_index", lambda device: device.index)
+    monkeypatch.setattr(
+        _CuTeOneshotBackend, "_device_index", staticmethod(lambda device: device.index)
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    register = backend.register_buffer
 
-    out0 = runtime.all_reduce(inp, peer_input_ptrs=(inp.data_ptr(), 222))
-    out1 = runtime.all_reduce(inp, peer_input_ptrs=(inp.data_ptr(), 222))
+    def record_registration(handle, pointers):
+        recorded.register_buffer(handle, pointers)
+        register(handle, pointers)
+
+    monkeypatch.setattr(backend, "register_buffer", record_registration)
+    if runtime._eager_ptrs is not None:
+        backend.register_pcie_buffers(
+            runtime._ptr, *runtime._eager_ptrs, runtime.eager_buffer_bytes
+        )
+    return recorded
+
+
+def _cpu_prepared_state(
+    monkeypatch,
+    runtime,
+    recorded,
+    inp,
+    out,
+    *,
+    residual=None,
+    weight=None,
+    residual_out=None,
+):
+    from b12x.comm.pcie._oneshot_preparation import (
+        _OneshotExecutionState,
+        _prepare_fused_call,
+        _prepare_plain_call,
+        query_from_runtime,
+    )
+
+    fused = residual is not None
+    surface = "OneshotAllReduce." + (
+        "all_reduce_fused_add_rms_norm" if fused else "all_reduce"
+    )
+    query = query_from_runtime(
+        runtime,
+        surface=surface,
+        call={
+            "inp": inp,
+            "out": out,
+            "residual": residual,
+            "weight": weight,
+        },
+    )
+
+    def launch(*args, **kwargs):
+        if fused:
+            recorded.all_reduce_fused_add_rms_norm(
+                runtime._ptr,
+                inp,
+                residual,
+                weight,
+                out,
+                residual_out,
+                args[12],
+                0,
+                0,
+            )
+        else:
+            recorded.all_reduce(runtime._ptr, inp, out, 0, 0)
+
+    state = _OneshotExecutionState(
+        query, runtime, {tuple(v): launch for v in query.setup["variants"]}
+    )
+    if fused:
+        _prepare_fused_call(
+            state,
+            inp=inp,
+            residual=residual,
+            weight=weight,
+            out=out,
+            residual_out=residual_out,
+            epsilon=1e-6,
+        )
+    else:
+        _prepare_plain_call(state, inp=inp, out=out)
+    monkeypatch.setattr(pcie_oneshot, "require_prepared", lambda *args: state)
+    return state
+
+
+def test_all_reduce_registers_explicit_peer_ptrs_once(monkeypatch):
+    runtime = _make_runtime()
+    ext = _cpu_prepared_backend(monkeypatch, runtime)
+    inp = torch.arange(8, dtype=torch.bfloat16)
+    runtime._prepare_input(inp, (inp.data_ptr(), 222))
+    runtime._prepare_input(inp, (inp.data_ptr(), 222))
+    out0 = torch.empty_like(inp)
+    out1 = torch.empty_like(inp)
+
+    plan0 = _cpu_prepared_state(monkeypatch, runtime, ext, inp, out0)
+    runtime.all_reduce(inp, plan=plan0, out=out0)
+    plan1 = _cpu_prepared_state(monkeypatch, runtime, ext, inp, out1)
+    runtime.all_reduce(inp, plan=plan1, out=out1)
 
     assert torch.equal(out0, inp)
     assert torch.equal(out1, inp)
     assert ext.register_buffer_calls == [(12345, (inp.data_ptr(), 222))]
     assert len(ext.all_reduce_calls) == 2
+    with pytest.raises(ValueError, match="registration belongs to oneshot preparation"):
+        runtime.all_reduce(inp, plan=plan0, peer_input_ptrs=(inp.data_ptr(), 222))
 
 
-def test_eager_buffers_allow_all_reduce_without_peer_ptrs():
+def test_eager_buffers_allow_all_reduce_without_peer_ptrs(monkeypatch):
     runtime = _make_runtime(eager=True)
-    ext = runtime._ext
+    ext = _cpu_prepared_backend(monkeypatch, runtime)
     inp = torch.arange(8, dtype=torch.bfloat16)
+    out = torch.empty_like(inp)
+    plan = _cpu_prepared_state(monkeypatch, runtime, ext, inp, out)
 
-    out = runtime.all_reduce(inp)
+    result = runtime.all_reduce(inp, plan=plan, out=out)
 
+    assert result is out
     assert torch.equal(out, inp)
     assert ext.register_pcie_buffers_calls == [(12345, (200, 201), (300, 301))]
     assert ext.register_buffer_calls == []
     assert len(ext.all_reduce_calls) == 1
 
 
-def test_fused_add_rms_norm_returns_norm_and_residual_outputs():
+def test_fused_add_rms_norm_returns_norm_and_residual_outputs(monkeypatch):
     runtime = _make_runtime(eager=True)
-    ext = runtime._ext
+    ext = _cpu_prepared_backend(monkeypatch, runtime)
     inp = torch.arange(16, dtype=torch.bfloat16).reshape(2, 8) / 8
     residual = torch.linspace(-0.5, 0.5, 16, dtype=torch.bfloat16).reshape(2, 8)
     weight = torch.linspace(0.75, 1.25, 8, dtype=torch.bfloat16)
+    out = torch.empty_like(inp)
+    residual_out = torch.empty_like(residual)
+    plan = _cpu_prepared_state(
+        monkeypatch,
+        runtime,
+        ext,
+        inp,
+        out,
+        residual=residual,
+        weight=weight,
+        residual_out=residual_out,
+    )
 
     out, residual_out = runtime.all_reduce_fused_add_rms_norm(
         inp,
         residual,
         weight,
         1e-6,
+        plan=plan,
+        out=out,
+        residual_out=residual_out,
     )
 
     expected_residual = inp + residual

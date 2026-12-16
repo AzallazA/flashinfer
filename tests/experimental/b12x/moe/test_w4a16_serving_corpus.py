@@ -16,6 +16,9 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import _DEFAULT_MAX_SHARED_MEM
 from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import compile_w4a16_fused_moe
 from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import compile_w4a16_topk_sum
 from b12x.moe._shared.kernels.w4a16.kernel.execution import run_w4a16_moe
+from b12x.moe._shared.kernels.w4a16.route_pack import (
+    compile_w4a16_route_pack_launches,
+)
 from b12x.moe._shared.kernels.w4a16.prepare import (
     make_w4a16_packed_buffers,
     prepare_w4a16_modelopt_nvfp4_weights,
@@ -314,6 +317,18 @@ def _run_nano35_serving_case(m: int, weights: _Nano35Weights) -> None:
         hidden_size=_NANO35_HIDDEN_SIZE,
         element_dtype="bf16",
     )
+    route_pack_launches = (
+        None
+        if direct_topk_routes
+        else compile_w4a16_route_pack_launches(
+            tokens=m,
+            topk=_NANO35_TOPK,
+            block_size=block_size,
+            num_experts=_NANO35_EXPERTS,
+            ordinal=torch.cuda.current_device(),
+            bucket_tokens=False,
+        )
+    )
     assert (
         fused.size_m,
         fused.hidden_size,
@@ -366,6 +381,7 @@ def _run_nano35_serving_case(m: int, weights: _Nano35Weights) -> None:
             expert_counts=buffers.expert_counts,
             fused_launch=fused,
             topk_sum_launch=topk_sum,
+            route_pack_launches=route_pack_launches,
         )
 
     eager = launch()

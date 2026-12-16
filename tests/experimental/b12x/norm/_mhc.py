@@ -6,7 +6,7 @@ import torch
 
 from b12x.norm import mhc
 from b12x.norm.mhc import _impl
-from b12x.norm.mhc._tuning import TUNING, _fused_config
+from b12x.norm.mhc._tuning import TUNING, _fused_config, _projection_default_config
 from b12x.preparation import FrozenMapping, PreparedCall
 
 
@@ -51,17 +51,30 @@ def declaration(
         or partials_per_cta is not None
     ):
         config = TUNING.configure(plan.query, device=None).default
-        if backend is not None:
+        if backend == "tf32_tma":
+            config = _projection_default_config(plan.query, None)
+        elif backend is not None:
             config = replace(
-                config, backend=backend, lagged_prepare=False, partials_per_cta=4
+                config,
+                backend=backend,
+                lagged_prepare=False,
+                partials_per_cta=4,
+                fused_res_cs_store=-1,
             )
         if backend == "tf32_fused":
             config = _fused_config(plan.query, fused_tile_m)
         if lagged_prepare is not None:
+            next_backend = (
+                "native" if (lagged_prepare and backend is None) else config.backend
+            )
             config = replace(
                 config,
+                backend=next_backend,
                 lagged_prepare=lagged_prepare,
                 partials_per_cta=config.partials_per_cta if lagged_prepare else 4,
+                fused_res_cs_store=(
+                    config.fused_res_cs_store if next_backend == "tf32_fused" else -1
+                ),
             )
         if partials_per_cta is not None:
             config = replace(config, partials_per_cta=partials_per_cta)

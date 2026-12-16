@@ -520,22 +520,29 @@ def test_default_dense_tile_selector_handles_small_m_wide_n(
 
 
 @pytest.mark.parametrize(
-    ("m", "n", "k", "expected_tile", "expected_swap"),
+    ("m", "n", "k", "sm_count", "expected_tile", "expected_swap"),
     [
-        (1, 4096, 5376, (64, 128), False),
-        (1, 2048, 5376, (64, 128), False),
-        (1, 1536, 4096, (64, 128), False),
-        (1, 1024, 5376, (64, 64), False),
-        (1, 512, 5376, (64, 32), True),
-        (1, 512, 4096, (64, 32), True),
-        (1, 512, 1024, (64, 64), False),
-        (2, 512, 5376, (64, 64), False),
+        (1, 4096, 5376, 188, (64, 64), False),
+        (1, 2048, 5376, 188, (64, 64), False),
+        (1, 1536, 4096, 188, (64, 64), False),
+        (1, 1024, 5376, 188, (64, 64), False),
+        (1, 512, 5376, 188, (64, 64), False),
+        (1, 512, 4096, 188, (64, 64), False),
+        (1, 512, 1024, 188, (64, 64), False),
+        (2, 512, 5376, 188, (64, 64), False),
+        (1, 4096, 5376, 48, (64, 128), False),
+        (1, 2048, 5376, 48, (64, 128), False),
+        (1, 1536, 4096, 48, (64, 128), False),
+        (1, 1024, 5376, 48, (64, 64), False),
+        (1, 512, 5376, 48, (64, 32), True),
+        (1, 512, 4096, 48, (64, 32), True),
     ],
 )
 def test_default_dense_fp4_plan_handles_m1_probe_regimes(
     m: int,
     n: int,
     k: int,
+    sm_count: int,
     expected_tile: tuple[int, int],
     expected_swap: bool,
 ) -> None:
@@ -543,7 +550,7 @@ def test_default_dense_fp4_plan_handles_m1_probe_regimes(
         m,
         n,
         k,
-        188,
+        sm_count,
         is_mxfp8=False,
     )
     assert plan.mma_tiler_mn == expected_tile

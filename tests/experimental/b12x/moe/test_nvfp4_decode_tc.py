@@ -227,22 +227,13 @@ def test_fused_moe_nvfp4_decode_tc_parity_and_inactive_rows(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             output=out_ref,
-            decode_config=(
-                MoeDecodeConfig(
-                    backend="micro",
-                    route_planner="internal",
-                    max_active_clusters=None,
-                    nvfp4_decode_tc=False,
-                )
-                if m <= 8
-                else MoeDecodeConfig(
-                    backend="dynamic",
-                    route_planner="internal",
-                    max_active_clusters=None,
-                    dynamic_tile_m=16,
-                    dynamic_route_mode="grouped",
-                    nvfp4_decode_tc=False,
-                )
+            decode_config=MoeDecodeConfig(
+                backend="dynamic",
+                route_planner="internal",
+                max_active_clusters=None,
+                dynamic_tile_m=16,
+                dynamic_route_mode="grouped",
+                nvfp4_decode_tc=False,
             ),
         ) as (b_ref, ref_state),
         _prepare_nvfp4_binding(
@@ -979,9 +970,11 @@ def test_fused_moe_nvfp4_decode_tc_sub_capacity_canary() -> None:
             topk_ids=ids_sub,
             output=out_ref,
             decode_config=MoeDecodeConfig(
-                backend="micro",
+                backend="dynamic",
                 route_planner="internal",
                 max_active_clusters=None,
+                dynamic_tile_m=16,
+                dynamic_route_mode="grouped",
                 nvfp4_decode_tc=False,
             ),
         ) as (b_ref, ref_state):
@@ -4082,8 +4075,8 @@ def test_nvfp4_decode_tc_qwen4_parallel_epilogue_and_pdl_kill_switch(
         topk_weights[live_m:, :] = 0.0
 
     # Independent reference oracle:
-    # - fast_math=False: pure-PyTorch exact-IEEE NVFP4 oracle (micro backend uses fast_math)
-    # - fast_math=True: non-TC fused_moe micro backend
+    # - fast_math=False: pure-PyTorch exact-IEEE NVFP4 oracle
+    # - fast_math=True: non-TC fused_moe dynamic backend (matches fast_math=True)
     if fast_math:
         experts = prepare_tp_moe_fp4_experts(
             a=x,
@@ -4110,9 +4103,11 @@ def test_nvfp4_decode_tc_qwen4_parallel_epilogue_and_pdl_kill_switch(
             topk_ids=topk_ids,
             output=out_ref,
             decode_config=MoeDecodeConfig(
-                backend="micro",
+                backend="dynamic",
                 route_planner="internal",
                 max_active_clusters=None,
+                dynamic_tile_m=16,
+                dynamic_route_mode="grouped",
                 nvfp4_decode_tc=False,
             ),
             fast_math=fast_math,
@@ -4319,9 +4314,11 @@ def test_nvfp4_decode_tc_narrow_k_scalar_epilogue_fallback(
             topk_ids=topk_ids,
             output=out_ref,
             decode_config=MoeDecodeConfig(
-                backend="micro",
+                backend="dynamic",
                 route_planner="internal",
                 max_active_clusters=None,
+                dynamic_tile_m=16,
+                dynamic_route_mode="grouped",
                 nvfp4_decode_tc=False,
             ),
             fast_math=fast_math,

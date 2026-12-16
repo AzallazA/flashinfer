@@ -2653,8 +2653,8 @@ def _dense_gemm_pdl_context_key(*args, **kwargs):
     if mma_tiler_mn != (128, 256):
         return ()
     device_ordinal = kwargs.get("device_ordinal")
-    if device_ordinal is None and len(args) > 42:
-        device_ordinal = args[42]
+    if device_ordinal is None and len(args) > 43:
+        device_ordinal = args[43]
     return (prefill_128x256_pdl_enabled(device_ordinal),)
 
 

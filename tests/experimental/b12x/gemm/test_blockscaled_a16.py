@@ -554,8 +554,8 @@ def test_quantized_nvfp4_activation_contract():
 def test_quantized_graph_and_dispatch(recipe):
     require_b12x()
     weight, _, _ = make_weight(recipe, 128, 256)
-    source = torch.randn(9, 256, device="cuda", dtype=torch.bfloat16)
-    output = torch.empty(9, 128, device="cuda", dtype=torch.bfloat16)
+    source = torch.randn(65, 256, device="cuda", dtype=torch.bfloat16)
+    output = torch.empty(65, 128, device="cuda", dtype=torch.bfloat16)
     options = (
         {"activation_global_scale": torch.tensor([128.0], device="cuda")}
         if recipe == "nvfp4"
@@ -1271,8 +1271,12 @@ def test_rounded_swiglu_rejects_incompatible_sources():
     query = blockscaled.query_from_call(
         source, other_weight, source_activation="swiglu_bf16"
     )
-    with pytest.raises(ValueError, match="NVFP4"):
-        _preparation.TUNING.validate_query(query, detect_device(source.device).identity)
+    device_identity = detect_device(source.device).identity
+    _preparation.TUNING.validate_query(query, device_identity)
+    with pytest.raises(ValueError, match="NVFP4 or MXFP8"):
+        _preparation.TUNING.validate_query(
+            replace(query, recipe="mxfp4"), device_identity
+        )
 
 
 @pytest.mark.parametrize("m", [33, 48, 64])

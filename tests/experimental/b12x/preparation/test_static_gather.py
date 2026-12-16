@@ -416,7 +416,7 @@ def test_selected_compile_and_materialization_use_the_winning_profile(
     monkeypatch.setattr(
         _launch_geometry,
         "validate_cluster_residency",
-        lambda *args: occupancy.append(args),
+        lambda *args, **kwargs: occupancy.append(args),
     )
     query, runtime = native_query(pins=(0, 8))
     plan = _preparation.plan(query, runtime=runtime)
@@ -446,7 +446,7 @@ def test_selected_compile_and_materialization_use_the_winning_profile(
         8,
     )
 
-    def reject(*args):
+    def reject(*args, **kwargs):
         raise CandidateResourceIneligibleError("compiled cluster does not fit")
 
     monkeypatch.setattr(_launch_geometry, "validate_cluster_residency", reject)

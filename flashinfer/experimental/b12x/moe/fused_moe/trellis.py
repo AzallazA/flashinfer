@@ -565,6 +565,9 @@ def _uniform_prepared(
         and activation == "situ"
         and hidden_size % 512 == 0
         and intermediate_size % 128 == 0
+        and gate_suh.numel() == hidden_size
+        and up_suh.data_ptr() == gate_suh.data_ptr()
+        and down_svh.numel() == hidden_size
     ):
         patterns_cpu = sign_patterns.detach().cpu()
         if bool(torch.any(patterns_cpu > 7)):

@@ -456,11 +456,11 @@ def test_sm120_prefill_dual_non_eligible_raises() -> None:
     __import__("b12x.attention._shared.mla.prefill")
     from b12x.attention._shared.mla.prefill import run_unified_prefill
 
-    topk = 64  # != 128 -> non-eligible dual
+    topk = 4096  # > 2048 -> non-eligible dual
     q = torch.empty((2, 32, 512), dtype=torch.bfloat16)
-    kv_cache = torch.empty((4, 1024), dtype=torch.uint8)
+    kv_cache = torch.empty((4, 37440), dtype=torch.uint8)
     topk_indices = torch.zeros((2, topk), dtype=torch.int32)
-    extra_kv_cache = torch.empty((4, 1024), dtype=torch.uint8)
+    extra_kv_cache = torch.empty((4, 1168), dtype=torch.uint8)
     extra_indices = torch.zeros((2, 64), dtype=torch.int32)
 
     with pytest.raises(ValueError, match="requires MG dispatch"):

@@ -222,7 +222,12 @@ def test_gemm_weight_selection_threshold(monkeypatch):
 def test_custom_op_accepts_packed_weight():
     """The opaque ``b12x::fp6_dense_linear`` op works with a packed weight arg."""
     import b12x.quantization.mxfp6.fp6_dense_op  # noqa: F401
-    from b12x.quantization.mxfp6.fp6_dense_weights import quantize_dense_weight_to_fp6
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.quantization.mxfp6 import Mxfp6DenseQuery, plan as plan_mxfp6
+    from b12x.quantization.mxfp6.fp6_dense_weights import (
+        _DENSE_PER_ROW_GS,
+        quantize_dense_weight_to_fp6,
+    )
 
     torch.manual_seed(0)
     n, k = 6144, 512
@@ -230,7 +235,63 @@ def test_custom_op_accepts_packed_weight():
     fp6w = quantize_dense_weight_to_fp6(w_bf16)
     x = (torch.randn(1, k, device="cuda") * 0.1).to(torch.bfloat16)
 
-    args = (fp6w.scale_storage, fp6w.global_scale, fp6w.fmt, n, k)
-    y_exp = torch.ops.b12x.fp6_dense_linear(x, fp6w.expanded_weight(), *args)
-    y_pk = torch.ops.b12x.fp6_dense_linear(x, fp6w.packed, *args)
-    torch.testing.assert_close(y_pk, y_exp, rtol=0.0, atol=0.0)
+    def _make_plan(weight_storage: str):
+        return plan_mxfp6(
+            Mxfp6DenseQuery(
+                max_tokens=1,
+                in_features=k,
+                out_features=n,
+                weight_format=fp6w.fmt,
+                activation_format=fp6w.act_fmt,
+                weight_storage=weight_storage,
+                global_scale_kind="multiplier",
+                output_mode="functional",
+                per_row_global_scale=_DENSE_PER_ROW_GS,
+            )
+        )
+
+    plan_exp = _make_plan("expanded")
+    plan_pk = _make_plan("packed")
+    out_exp = torch.empty((1, n), dtype=torch.bfloat16, device=x.device)
+    out_pk = torch.empty((1, n), dtype=torch.bfloat16, device=x.device)
+    with PreparationSession(device=x.device, autotune=False) as session:
+        session.prepare(
+            (
+                plan_exp.request(
+                    name="fp6-exp",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            x,
+                            fp6w.expanded_weight(),
+                            fp6w.scale_storage,
+                            fp6w.global_scale,
+                            out=out_exp.unsqueeze(-1),
+                        ),
+                        output=out_exp,
+                        owners=(x, out_exp),
+                    ),
+                ),
+                plan_pk.request(
+                    name="fp6-pk",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            x,
+                            fp6w.packed,
+                            fp6w.scale_storage,
+                            fp6w.global_scale,
+                            out=out_pk.unsqueeze(-1),
+                        ),
+                        output=out_pk,
+                        owners=(x, out_pk),
+                    ),
+                ),
+            )
+        )
+        args = (fp6w.scale_storage, fp6w.global_scale, fp6w.fmt, n, k)
+        y_exp = torch.ops.b12x.fp6_dense_linear(
+            x, fp6w.expanded_weight(), *args, plan_exp.handle, fp6w.act_fmt
+        )
+        y_pk = torch.ops.b12x.fp6_dense_linear(
+            x, fp6w.packed, *args, plan_pk.handle, fp6w.act_fmt
+        )
+        torch.testing.assert_close(y_pk, y_exp, rtol=0.0, atol=0.0)

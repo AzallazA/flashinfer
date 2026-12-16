@@ -212,6 +212,10 @@ def _compile_launch(domain, *, materialize: bool, spec_name: str):
         1,
         1,
         1,
+        0,
+        0,
+        int(K),
+        int(K) // 32,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_fields(
             spec_name,
@@ -292,6 +296,10 @@ def _make_launcher(compiled, domain, ws, scales=None):
             ws["max_tasks"],
             ws["phys_tiles"],
             mac,
+            0,
+            0,
+            int(K),
+            int(K) // 32,
             current_cuda_stream(),
         )
 

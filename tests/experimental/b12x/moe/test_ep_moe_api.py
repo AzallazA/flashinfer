@@ -17,11 +17,8 @@ from b12x.moe._shared.kernels.w4a16.host import (
     route_block_sizes_for_capacity,
     route_pack_token_capacity,
 )
+from b12x._lib.intrinsics.reference import swizzle_block_scale
 from b12x.testing.reference.helpers import prepare_tp_moe_fp4_experts, run_tp_moe_fp4
-
-swizzle_block_scale = (
-    None  # placeholder: undefined in the b12x migration; set the real value
-)
 
 
 def _weight_plan(*, local_experts: int = 4, dtype: torch.dtype = torch.bfloat16):

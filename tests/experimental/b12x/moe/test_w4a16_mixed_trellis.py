@@ -1742,7 +1742,9 @@ def test_full_rotation_prefill_capacity_reuses_native_launchers(
             codebook=codebook,
             num_experts=experts,
             hidden_size=hidden,
-            intermediate_size=intermediate,
+            intermediate_size=intermediate * 2
+            if intermediate_hadamard
+            else intermediate,
             moe_layer_indices=(0,),
             bits=3,
             per_expert_input_rotations=not broadcast,

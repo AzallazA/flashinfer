@@ -206,6 +206,9 @@ def _patched_dynamic_arguments(monkeypatch):
             mma_warps=4,
             materialized_fc1_cta_budget=2,
             raw_routes=False,
+            nrv2=False,
+            nrv2_rescale_scales=False,
+            fp32_atomic_output=False,
         ),
     )
 
@@ -233,6 +236,9 @@ def _spy_with_full_signature(monkeypatch, record):
         csf_inline_scales=False,
         csf_inline_phase2=False,
         separate_w13_halves=None,
+        nrv2=False,
+        nrv2_rescale_scales=False,
+        fp32_atomic_output=False,
         direct_routing=False,
         external_route_plan=False,
         share_input_across_experts=False,
@@ -255,6 +261,7 @@ def _spy_with_full_signature(monkeypatch, record):
         use_pdl=False,
         skip_zero_scatter=False,
         device=None,
+        w4a8_weight_pack=None,
     ):
         record.append(
             dict(

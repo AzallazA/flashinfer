@@ -288,6 +288,7 @@ class TPDynamicWorkspace(TPMoEWorkspace):
     tile_write_count: torch.Tensor
     input_gs_src_ptr: int = 0
     down_input_scale_src_ptr: int = 0
+    raw_routes: bool = False
 
 
 @dataclass(kw_only=True)
@@ -908,6 +909,7 @@ class _TPCoreWorkspacePlan:
     device: torch.device
     dtype: torch.dtype
     deterministic_output: bool = False
+    raw_routes: bool = False
     dynamic_physical_tiles: int | None = None
     dynamic_task_capacity: int | None = None
     dynamic_tile_m: int | None = None
@@ -5264,7 +5266,11 @@ def _build_tp_moe_fp4_binding_from_views(
         # capture the initialization is replayed with the graph as required.
         tensors["kernel_workspace"].zero_()
 
-    if "route_output" in tensors and tensors["route_output"].dtype == torch.float32:
+    if (
+        not plan.raw_routes
+        and "route_output" in tensors
+        and tensors["route_output"].dtype == torch.float32
+    ):
         experts._check_m1_fp32_atomic_scales()
     common_kwargs = dict(
         a=a,
@@ -6549,6 +6555,7 @@ def _plan_core_workspace(
         device=device,
         dtype=dtype,
         deterministic_output=deterministic_output,
+        raw_routes=raw_routes,
         dynamic_physical_tiles=dynamic_tiles,
         dynamic_task_capacity=dynamic_max_tasks,
         dynamic_tile_m=dynamic_tile_m,
@@ -6892,6 +6899,7 @@ def _materialize_workspace_from_core_arena(
         task_slice_count=tensors["task_slice_count"],
         task_valid_rows=tensors["task_valid_rows"],
         tile_write_count=tensors["tile_write_count"],
+        raw_routes=plan.raw_routes,
     )
     _refresh_dynamic_workspace_scales(
         workspace,
@@ -14034,6 +14042,7 @@ def build_tp_moe_fp4_binding(
             )
     if (
         isinstance(workspace, TPDynamicWorkspace)
+        and not workspace.raw_routes
         and workspace.route_output.dtype == torch.float32
     ):
         experts._check_m1_fp32_atomic_scales()
@@ -19122,7 +19131,11 @@ def b12x_moe_fp4(
 
     a = binding.a
     experts = binding.experts
-    if binding.route_output is not None and binding.route_output.dtype == torch.float32:
+    if (
+        binding.output_layout != "routes"
+        and binding.route_output is not None
+        and binding.route_output.dtype == torch.float32
+    ):
         experts._check_m1_fp32_atomic_scales()
     if binding.implementation == "trellis_mixed3":
         from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
@@ -19397,6 +19410,7 @@ def b12x_moe_fp4(
             ),
             task_capacity=_require_binding_field(binding, "task_capacity"),
             route_output=_require_binding_field(binding, "route_output"),
+            raw_routes=binding.output_layout == "routes",
             materialized_intermediate=_require_binding_field(
                 binding, "materialized_intermediate"
             ),

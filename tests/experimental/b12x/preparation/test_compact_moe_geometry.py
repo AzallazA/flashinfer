@@ -13,7 +13,8 @@ from .test_fused_moe_effort import DEVICES, query
 def test_native_compact_search_preserves_default_and_explores_fc1_tiles(device):
     q = replace(query(tokens=8), intermediate_size=576)
     configuration = TUNING.configure(q, device=device)
-    assert configuration.default.micro_fc1_tile_n == 128
+    expected_tile_n = 64 if device.compute_capability == (12, 1) else 128
+    assert configuration.default.micro_fc1_tile_n == expected_tile_n
     candidates = [config for _, config in TUNING.iterate(configuration)]
     assert {c.micro_fc1_tile_n for c in candidates if c.backend == "micro"} == {64, 128}
     assert all(c.micro_fc1_tile_n == 128 for c in candidates if c.backend != "micro")
@@ -195,7 +196,8 @@ def test_compact_geometry_copy_and_input_quantization_choices(device):
         for fuse in ((False, True) if tile == 128 else (False,))
         for inline in (False, True)
     }
-    assert configuration.default.micro_fc1_tile_n == 128
+    expected_tile_n = 64 if device.compute_capability == (12, 1) else 128
+    assert configuration.default.micro_fc1_tile_n == expected_tile_n
     assert configuration.default.micro_fc1_max_copy_groups == 2
     assert configuration.default.compact_fuse_input_quantization is False
     for _, config in TUNING.iterate(configuration):
@@ -231,6 +233,8 @@ def test_compact_input_quantization_rejects_unpaired_n64_tiles():
             fast_math=True,
             fc1_tile_n=64,
             fuse_input_quantization=True,
+            coalesced=False,
+            sm_count=148,
         )
 
 

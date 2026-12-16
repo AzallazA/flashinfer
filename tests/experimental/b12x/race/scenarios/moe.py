@@ -273,7 +273,7 @@ def moe_micro(device, case) -> Scenario:
         case,
         mode=case.get("mode", "nvfp4"),
         implementation="micro",
-        deterministic=False,
+        deterministic=True,
     )
 
 

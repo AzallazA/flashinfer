@@ -221,7 +221,9 @@ def test_qwen_pdl_toggle_cache_isolation_and_zero_live_safety(monkeypatch):
         inv = gdn_decode.invocation_from_tensors(caps, **tensors)
         plan = gdn_decode.plan(caps, invocation=inv)
         query = plan.query
-        config = TUNING.default_config(query, caps.device)
+        from b12x.preparation.device import detect_device
+
+        config = TUNING.default_config(query, detect_device(caps.device).identity)
         q_payload = query.to_dict()
         c_payload = TUNING.encode_config(config)
         ordinal = caps.device.index

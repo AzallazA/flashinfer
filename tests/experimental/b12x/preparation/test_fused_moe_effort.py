@@ -70,8 +70,11 @@ def test_inline_density_is_efficiency_only(device, experts, top_k, tokens):
         w4a16_route_mode=None,
     )
     payload = TUNING.config_payload(config)
-    with pytest.raises(ValueError, match="efficiency"):
-        TUNING.lower(q, device, payload)
+    if device.compute_capability == (12, 0):
+        with pytest.raises(ValueError, match="efficiency"):
+            TUNING.lower(q, device, payload)
+    else:
+        assert TUNING.lower(q, device, payload) == config
     audit = replace(q, autotune_effort="audit")
     assert TUNING.lower(audit, device, payload) == config
     invalid = replace(config, dynamic_tile_m=64)

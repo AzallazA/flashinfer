@@ -2365,6 +2365,7 @@ def test_csf_inline_phase2_compile_jobs_narrows_to_prepared_expansion_and_defers
         source_format="fp4_e8m0_k32",
         w1_fp4=SimpleNamespace(device=torch.device("cuda", 0)),
         device=torch.device("cuda", 0),
+        _micro_scale_counts=lambda: (1, 1),
     )
     fake_experts = object.__new__(_preparation.PreparedExperts)
     object.__setattr__(fake_experts, "_impl", fake_impl)

@@ -938,7 +938,7 @@ def test_dsa_indexer_config_and_merge_thresholds() -> None:
             {
                 "backend": "native",
                 "fused_merge": FUSED_MERGE_AUTO,
-                "mxfp4_score_kind": None,
+                "mxfp4": None,
             }
         )
     )

@@ -3,7 +3,6 @@ from __future__ import annotations
 import pytest
 import torch
 
-from b12x.attention import sparse_mla
 from b12x.attention._shared.mla.kernel import run_unified_decode
 from b12x.attention._shared.mla.kv_cache import (
     clear_nvfp4_mla_fp8_rope_kv_cache_kernel_cache,
@@ -37,10 +36,8 @@ _SENTINEL = 0xA5
 
 
 def test_nvfp4_mla_fp8_rope_writer_is_public() -> None:
-    assert (
-        sparse_mla.concat_and_cache_nvfp4_mla_fp8_rope
-        is concat_and_cache_nvfp4_mla_fp8_rope
-    )
+    assert callable(concat_and_cache_nvfp4_mla_fp8_rope)
+    assert hasattr(torch.ops.b12x, "concat_and_cache_nvfp4_mla_fp8_rope")
 
 
 @pytest.fixture(scope="module", autouse=True)

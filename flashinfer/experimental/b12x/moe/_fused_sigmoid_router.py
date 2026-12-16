@@ -48,13 +48,34 @@ from b12x.gemm.bf16_gemv._tensor_core import (
     _atomic_add_gpu_u32,
     _flat,
     _ld_global_cg_v4_f32,
-    _ld_global_cs_v4_u32_unordered,
     _st_global_release_u32,
     _st_global_wb_v4_f32,
     tc_chunk_k,
 )
 
 _LANES = 32
+
+
+@dsl_user_op
+def _ld_global_cs_v4_u32_unordered(addr: Int64, *, loc=None, ip=None):
+    """Streaming (.cs / evict-first) 128-bit global load with ``has_side_effects=False``."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
 
 
 @dsl_user_op

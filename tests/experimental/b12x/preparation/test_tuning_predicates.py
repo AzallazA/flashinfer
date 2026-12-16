@@ -132,6 +132,11 @@ def test_mhc_predicates_remove_inactive_work_without_rejecting_useful_tails():
     )
     choice = dict(
         backend="tf32_tma",
+        gram_proj_tile_m=16,
+        gram_proj_k_splits=1,
+        fused_tile_m=16,
+        fused_k_splits=16,
+        fused_res_cs_store=-1,
         lagged_prepare=False,
         partials_per_cta=4,
         projection_tile_n=8,
@@ -221,10 +226,17 @@ def test_mhc_tf32_rejects_short_weight_rows(tile_k, operation):
         rms_eps=1e-20,
         smem_limit=100 << 10,
         # The audit lifts the performance guesses, leaving the kernel's rules.
-        controls=FrozenMapping({"B12X_AUTOTUNE_EFFORT": "audit"}),
+        controls=FrozenMapping(
+            {"B12X_AUTOTUNE_EFFORT": "audit", "B12X_MHC_PREFILL_TF32_MMA": "1"}
+        ),
     )
     choice = dict(
         backend="tf32_tma",
+        gram_proj_tile_m=16,
+        gram_proj_k_splits=1,
+        fused_tile_m=16,
+        fused_k_splits=16,
+        fused_res_cs_store=-1,
         lagged_prepare=False,
         partials_per_cta=4,
         projection_tile_n=8,
@@ -237,7 +249,14 @@ def test_mhc_tf32_rejects_short_weight_rows(tile_k, operation):
     space = component.TUNING.parameter_space(query, None)
     with pytest.raises(ValueError, match="correctness predicates"):
         space.validate(choice)
-    config = component.MhcConfig(projection_tile_m=16, **choice)
+    config = component.MhcConfig(
+        projection_tile_m=16,
+        **{
+            k: v
+            for k, v in choice.items()
+            if k in component.MhcConfig.__dataclass_fields__
+        },
+    )
     with pytest.raises(ValueError, match="at least 32"):
         component.TUNING.validate_config(query, config, None)
     with pytest.raises(ValueError, match="at least 32"):
@@ -273,9 +292,10 @@ def test_mhc_prepared_post_pre_honors_partial_group_control(partials):
         rms_eps=1e-20,
         norm_eps=1e-20,
         controls=FrozenMapping(
-            {}
+            {"B12X_MHC_PREFILL_TF32_MMA": "0"}
             if partials is None
             else {
+                "B12X_MHC_PREFILL_TF32_MMA": "0",
                 "B12X_MHC_PARTIALS_PER_CTA": partials,
             }
         ),
@@ -364,6 +384,7 @@ def test_mhc_grouping_preserves_spark_pre_defaults(tokens, partials):
         operation="pre",
         lagged_mix=True,
         expanded_residual=True,
+        controls=FrozenMapping({"B12X_MHC_PREFILL_TF32_MMA": "0"}),
     )
     device = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     config = _tuning.TUNING.configure(query, device=device, search=False).default
@@ -521,11 +542,13 @@ def test_a16_small_m_mxfp8_wide_tile_remains_eligible():
         mode="a16",
         tile_m=16,
         tile_n=64,
-        tile_k=64,
+        tile_k=256,
         split_k=1,
         mma_warps=4,
         dense_config=None,
         a16_backend="auto",
+        fuse_swiglu=False,
+        prefill_variant=None,
     )
     space.validate(assignment)
     space.validate({**assignment, "tile_n": 128})
@@ -556,6 +579,8 @@ def test_iq2_transposed_tiles_are_raced_without_split_k():
         mma_warps=None,
         dense_config=None,
         a16_backend="auto",
+        fuse_swiglu=False,
+        prefill_variant=None,
     )
     TUNING.parameter_space(query, IDENTITY).validate(assignment)
     TUNING.validate_config(query, BlockscaledConfig(**assignment), IDENTITY)
@@ -599,13 +624,15 @@ def test_nvfp4_a16_races_k256_tiles():
             mma_warps=None,
             dense_config=None,
             a16_backend="auto",
+            fuse_swiglu=False,
+            prefill_variant=None,
         )
         TUNING.parameter_space(query, IDENTITY).validate(assignment)
         TUNING.validate_config(query, BlockscaledConfig(**assignment), IDENTITY)
     with pytest.raises(ValueError, match="predicates"):
         TUNING.parameter_space(
             replace(query, recipe="mxfp8", global_scale_kind="none"), IDENTITY
-        ).validate({**assignment, "tile_m": 16, "mma_warps": 4})
+        ).validate({**assignment, "tile_m": 32, "mma_warps": 4})
 
 
 def test_gate_mean_partitions_span_one_warp_to_the_covering_block():

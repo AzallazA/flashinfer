@@ -244,6 +244,7 @@ def test_nvfp4_fused_micro_graph_replay_with_prequeued_aux_work() -> None:
         output=output,
         input_scales_static=True,
         quant_mode="nvfp4",
+        deterministic_output=True,
     ) as binding:
         assert binding.implementation == "micro"
 

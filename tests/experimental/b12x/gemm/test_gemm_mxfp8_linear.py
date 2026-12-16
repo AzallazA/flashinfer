@@ -4,6 +4,7 @@ import cutlass.cute as cute
 import pytest
 import torch
 
+from b12x.gemm import block_fp8_linear
 from b12x.gemm._shared.block_fp8 import quantize_block_fp8_linear_input_mxfp8
 from b12x.gemm.mxfp8_linear._kernel import (
     mxfp8_linear,
@@ -60,7 +61,17 @@ def _reference_from_packed(source: torch.Tensor, packed_weight) -> torch.Tensor:
         source,
         int(packed_weight.padded_in_features),
     )
-    x_q = quantize_block_fp8_linear_input_mxfp8(source_padded)
+    plan = block_fp8_linear.plan(
+        block_fp8_linear.Caps(
+            device=source_padded.device,
+            max_tokens=int(source_padded.shape[0]),
+            in_features=int(source_padded.shape[1]),
+            out_features=128,
+            source_dtype=source_padded.dtype,
+            output_dtype=source_padded.dtype,
+        )
+    )
+    x_q = quantize_block_fp8_linear_input_mxfp8(source_padded, plan=plan)
     x_deq = dequantize_mxfp8_rows_torch(x_q.values, x_q.scale_rows)
     w_deq = dequantize_mxfp8_rows_torch(
         packed_weight.weight.values,
@@ -85,7 +96,12 @@ def test_mxfp8_linear_matches_quantized_reference_small_n() -> None:
     weight, weight_scale = _quantize_modelopt_mxfp8_rows(weight_bf16)
     packed = pack_mxfp8_linear_weight(weight, weight_scale)
 
-    actual = mxfp8_linear(source, packed)
+    from b12x.gemm import blockscaled
+
+    linear_plan = blockscaled.plan(
+        blockscaled.query_from_call(source, packed, activation_mode="quantized")
+    )
+    actual = mxfp8_linear(source, packed, plan=linear_plan)
     expected = _reference_from_packed(source, packed)
     torch.cuda.synchronize()
 
@@ -124,7 +140,12 @@ def test_mxfp8_linear_pads_k32_to_dense_tile() -> None:
     )
     assert torch.all(packed.weight.scale_rows.view(torch.uint8)[0, :, 5:] == 127)
 
-    actual = mxfp8_linear(source, packed)
+    from b12x.gemm import blockscaled
+
+    linear_plan = blockscaled.plan(
+        blockscaled.query_from_call(source, packed, activation_mode="quantized")
+    )
+    actual = mxfp8_linear(source, packed, plan=linear_plan)
     expected = _reference_from_packed(source, packed)
     torch.cuda.synchronize()
 
@@ -153,14 +174,19 @@ def test_mxfp8_linear_default_fused_path_captures_with_k_padding() -> None:
     weight, weight_scale = _quantize_modelopt_mxfp8_rows(weight_bf16)
     packed = pack_mxfp8_linear_weight(weight, weight_scale)
 
-    eager = mxfp8_linear(source, packed).clone()
+    from b12x.gemm import blockscaled
+
+    linear_plan = blockscaled.plan(
+        blockscaled.query_from_call(source, packed, activation_mode="quantized")
+    )
+    eager = mxfp8_linear(source, packed, plan=linear_plan).clone()
     torch.cuda.synchronize()
 
-    mxfp8_linear(source, packed)
+    mxfp8_linear(source, packed, plan=linear_plan)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = mxfp8_linear(source, packed)
+        actual = mxfp8_linear(source, packed, plan=linear_plan)
     for _ in range(3):
         graph.replay()
     torch.cuda.synchronize()

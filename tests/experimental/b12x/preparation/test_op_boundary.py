@@ -55,8 +55,11 @@ def _custom_op_functions(tree):
         for decorator in node.decorator_list:
             target = decorator.func if isinstance(decorator, ast.Call) else decorator
             name = ast.unparse(target)
-            if name.endswith("custom_op") or name.endswith("register_fake"):
-                yield node
+            if name.endswith("custom_op"):
+                yield node, True
+                break
+            if name.endswith("register_fake"):
+                yield node, False
                 break
 
 
@@ -64,9 +67,11 @@ def op_boundary_violations(root=PACKAGE):
     violations = []
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(), filename=str(path))
-        for function in _custom_op_functions(tree):
+        for function, require_annotation in _custom_op_functions(tree):
             for argument in (*function.args.args, *function.args.kwonlyargs):
                 annotation = _annotation(argument.annotation)
+                if annotation is None and not require_annotation:
+                    continue
                 if annotation not in ALLOWED:
                     violations.append(
                         f"{path.relative_to(root.parent)}:{function.lineno} "

@@ -1350,6 +1350,7 @@ def test_sm120_w4a8_routes_output_layout_smem_pdl_ld_parity(monkeypatch):
             w4a16_fast_math=False,
             split_fc1_scales=False,
             skip_zero_scatter=False,
+            nrv2_rescale_scales=False,
         )
         dev = torch.device("cuda", 1)
         plan = SimpleNamespace(
@@ -1432,7 +1433,7 @@ def test_sm120_w4a8_routes_output_layout_smem_pdl_ld_parity(monkeypatch):
     monkeypatch.setattr(
         _preparation,
         "plan_b12x_fp4_moe_weights",
-        lambda **_kw: SimpleNamespace(),
+        lambda **_kw: SimpleNamespace(source_format="fp4_e8m0_k32"),
     )
     monkeypatch.setattr(
         _preparation,
@@ -1451,7 +1452,7 @@ def test_sm120_w4a8_routes_output_layout_smem_pdl_ld_parity(monkeypatch):
     monkeypatch.setattr(
         _preparation, "plan_tp_moe_scratch", lambda *_a, **_kw: fake_scratch
     )
-    monkeypatch.setattr(_preparation, "_compact_launches", lambda *_a: None)
+    monkeypatch.setattr(_preparation, "_compact_launches", lambda *_a, **_kw: None)
     monkeypatch.setattr(_preparation, "_nvfp4_decode_tc_launches", lambda *_a: None)
     monkeypatch.setattr(_preparation, "_program_carriers", lambda *_a, **_kw: ())
     monkeypatch.setattr(_preparation, "attach_programs", lambda obj, *_a: obj)
@@ -1470,6 +1471,7 @@ def test_sm120_w4a8_routes_output_layout_smem_pdl_ld_parity(monkeypatch):
         weight_payload={"params_dtype": "torch.bfloat16"},
         scale_counts=(1, 1),
         ordinal=2,
+        fp32_atomic_source=_impl._m1_fp32_atomic_source("fp4_e8m0_k32"),
     )
     assert entered_ordinals == [2]
 

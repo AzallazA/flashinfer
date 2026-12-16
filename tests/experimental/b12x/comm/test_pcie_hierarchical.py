@@ -37,12 +37,16 @@ def _prepared_dispatch(manager, inp, **call):
 
     with (
         patch.object(
-            _preparation, "query_from_runtime", side_effect=lambda runtime, **_: runtime
+            _preparation,
+            "query_from_runtime",
+            side_effect=lambda runtime, **_: SimpleNamespace(
+                runtime=runtime, call={"stage_input": False}
+            ),
         ),
         patch.object(
             _preparation,
             "plan",
-            side_effect=lambda query, **_: SimpleNamespace(runtime=query),
+            side_effect=lambda query, **_: SimpleNamespace(runtime=query.runtime),
         ),
         patch.object(
             pcie_allreduce, "require_prepared", side_effect=lambda plan, *_: plan
@@ -74,11 +78,16 @@ def test_serialized_tp4_bf16_factory_requires_a_resident_grid_on_every_rank(
         lambda device: SimpleNamespace(multi_processor_count=rank_sms[0]),
     )
 
-    def gather(values, local, *, group):
-        assert local == rank_sms[0]
-        values[:] = rank_sms
-
-    monkeypatch.setattr(pcie_allreduce.dist, "all_gather_object", gather)
+    monkeypatch.setattr(
+        pcie_allreduce,
+        "_run_collective_preallocation_setup",
+        lambda **kwargs: kwargs["setup"](),
+    )
+    monkeypatch.setattr(
+        pcie_allreduce,
+        "_broadcast_gather_object",
+        lambda local, group: list(rank_sms),
+    )
     manager = PCIeAllReduce.from_exchange_group(
         exchange_group=group,
         device="cuda:0",
@@ -89,7 +98,11 @@ def test_serialized_tp4_bf16_factory_requires_a_resident_grid_on_every_rank(
     assert manager._runtime is runtime
     if min(rank_sms) >= 64:
         twoshot_factory.assert_called_once_with(
-            exchange_group=group, device="cuda:0", max_rows=131072, row_elems=8, ipc=ipc
+            exchange_group=group,
+            device="cuda:0",
+            max_rows=524288,
+            row_elems=8,
+            ipc=ipc,
         )
         assert manager._bf16_twoshot is twoshot_factory.return_value
     else:
@@ -135,7 +148,7 @@ def test_hierarchical_query_preserves_tensor_metadata(strided: bool) -> None:
     assert hash(query.call) == hash(FrozenMapping(query.call.to_dict()))
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 6, 8])
+@pytest.mark.parametrize("world_size", [2, 3, 4, 6, 8])
 def test_allreduce_uses_direct_path_for_peer_safe_worlds(world_size: int) -> None:
     assert _algorithm_for_world_size(world_size) == "oneshot"
 
@@ -184,6 +197,9 @@ def test_allreduce_factory_keeps_tp16_equal_quarter_opt_in(
         device="cuda:0",
         max_elements=8 * 1024,
         ext_module=None,
+        ipc=None,
+        threads=None,
+        deferred_consumption=None,
     )
     island_factory.assert_not_called()
     assert allreduce._island_rs is None
@@ -198,6 +214,7 @@ def test_allreduce_factory_keeps_tp16_equal_quarter_opt_in(
         exchange_group=exchange_group,
         device="cuda:0",
         max_elements=ISLAND_RS_MAX_BYTES // torch.bfloat16.itemsize,
+        ipc=None,
     )
     assert allreduce._island_rs is island_runtime
 
@@ -250,7 +267,12 @@ def test_tp16_auto_routes_by_message_size() -> None:
     island.should_allreduce.return_value = True
     allreduce = PCIeAllReduce(hierarchy, "hierarchical", island)
     small = torch.empty(pcie_allreduce.ISLAND_RS_CROSSOVER_ELEMENTS)
-    large = torch.empty(pcie_allreduce.ISLAND_RS_CROSSOVER_ELEMENTS * 2)
+    large = torch.empty(
+        max(
+            pcie_allreduce.ISLAND_RS_CROSSOVER_ELEMENTS * 2,
+            pcie_allreduce.ISLAND_RS_PREFERRED_ALIGNMENT_ELEMENTS * 2,
+        )
+    )
     small_out = torch.empty_like(small)
     large_out = torch.empty_like(large)
 
@@ -289,10 +311,11 @@ def test_island_capture_allocates_implicit_output(
     runtime.part_offset = 0
     runtime.final_offset = 0
     runtime.quarter_capacity = 2
+    runtime._group_timing_records = None
     inp = torch.empty(8, dtype=torch.bfloat16)
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     state = MagicMock()
-    state.query.call = {"inp": {"shape": (8,)}, "blocks": 1}
+    state.query.call = {"inp": {"shape": (8,)}, "blocks": 1, "active_blocks": 1}
     state.launcher.return_value = runtime._launcher
     monkeypatch.setattr(pcie_island_rs, "require_prepared", lambda *_: state)
 
@@ -317,6 +340,7 @@ def test_island_close_coordinates_ipc_teardown_and_is_idempotent(
     runtime._slab_ptrs = (101, 102, 303)
     runtime._remote_ptrs = [101, 102]
     runtime._local_ptr = 303
+    runtime._packet_transport = None
     runtime._ipc = MagicMock()
     events = []
 
@@ -390,7 +414,10 @@ def test_tp16_auto_implicit_output_uses_island_for_large_aligned_input() -> None
     island.should_allreduce.return_value = True
     allreduce = PCIeAllReduce(hierarchy, "hierarchical", island)
     inp = torch.empty(
-        pcie_allreduce.ISLAND_RS_CROSSOVER_ELEMENTS * 2,
+        max(
+            pcie_allreduce.ISLAND_RS_CROSSOVER_ELEMENTS * 2,
+            pcie_allreduce.ISLAND_RS_PREFERRED_ALIGNMENT_ELEMENTS * 2,
+        ),
         dtype=torch.bfloat16,
     )
 
@@ -460,7 +487,7 @@ def test_tp16_auto_uses_island_when_hierarchy_rejects_below_crossover() -> None:
     island = MagicMock()
     island.should_allreduce.return_value = True
     allreduce = PCIeAllReduce(hierarchy, "hierarchical", island)
-    inp = torch.empty(pcie_allreduce.ISLAND_RS_CROSSOVER_ELEMENTS - 2)
+    inp = torch.empty(pcie_allreduce.ISLAND_RS_CROSSOVER_ELEMENTS)
 
     assert allreduce.should_allreduce(inp)
     plan = _prepared_dispatch(allreduce, inp, stream="17", channel_id="target")
@@ -568,8 +595,9 @@ def test_allreduce_factory_forwards_oneshot_channel_capacity(
         device="cuda:0",
         eager_buffer_bytes=8388608,
         max_size=8388608,
-        rank_data_bytes=8388608,
+        rank_data_bytes=pcie_allreduce.DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
+        ipc=None,
         single_channel=False,
         max_concurrent_channels=3,
     )
@@ -623,6 +651,8 @@ def test_allreduce_oneshot_forwards_named_channel_contract() -> None:
         inp,
         plan=plan,
         out=out,
+        addend=None,
+        live_rows=None,
         peer_input_ptrs=None,
         stream=stream,
         channel_id="target",
@@ -681,7 +711,7 @@ def test_hierarchical_named_channel_surface_remains_serial() -> None:
         assert captured is runtime
 
 
-@pytest.mark.parametrize("world_size", [1, 3, 11, 14, 20])
+@pytest.mark.parametrize("world_size", [1, 5, 7, 11, 14, 20])
 def test_allreduce_rejects_unsupported_or_peer_unsafe_worlds(
     world_size: int,
 ) -> None:

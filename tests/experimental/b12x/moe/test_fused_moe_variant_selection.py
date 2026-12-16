@@ -1,6 +1,5 @@
 """Host-only selection rules for prepared fused-MoE variants and W4A16 launches."""
 
-import b12x._lib.compiler as _module__lib_compiler
 import b12x._lib.utils.device as _module__lib_utils_device
 import b12x.moe._shared.kernels.w4a16.kernel.config as w4a16_config
 import b12x.moe._shared.kernels.w4a16.kernel.direct_launch as w4a16_direct_launch
@@ -129,6 +128,9 @@ def test_non_trellis_layout_does_not_stage_trellis_table(monkeypatch, layout):
 class _Variant:
     def __init__(self, count):
         self.count = count
+
+    def _precision_choice(self, a4_prefill):
+        return a4_prefill
 
     def bind(self, **kwargs):
         return (self.count, kwargs)
@@ -452,11 +454,14 @@ def test_public_route_dispatch_selects_retained_capacity(monkeypatch, tokens, ex
     plan = object()
     binding = SimpleNamespace(plan=plan, hidden_states=torch.empty(tokens, 16))
     variants = {
-        count: SimpleNamespace(route=lambda bound, count=count: (count, bound))
+        count: SimpleNamespace(
+            _precision_choice=lambda a4_prefill: a4_prefill,
+            route=lambda bound, count=count: (count, bound),
+        )
         for count in (4, 128)
     }
     monkeypatch.setattr(
-        api, "require_prepared", lambda *_args: SimpleNamespace(variants=variants)
+        api, "require_prepared", lambda *_args: _FusedMoeCapacityState(variants)
     )
     assert api.route(plan, binding=binding) == (expected, binding)
 
@@ -558,6 +563,7 @@ def test_native_launch_metadata_tracks_capacity_when_packed_program_is_cached(
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(_module__lib_utils_device, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(w4a16_fused_launch, "current_cuda_stream", lambda: None)
     monkeypatch.setattr(w4a16_fused_launch, "_FUSED_CACHE", {})
     compiled = []
 
@@ -579,7 +585,10 @@ def test_native_launch_metadata_tracks_capacity_when_packed_program_is_cached(
             ),
         )
 
-    monkeypatch.setattr(_module__lib_compiler, "b12x_compile", compile_fused)
+    monkeypatch.setattr(w4a16_fused_launch, "b12x_compile", compile_fused)
+    monkeypatch.setattr(
+        w4a16_fused_launch, "_compile_w4a16_small_m_direct", compile_direct
+    )
     monkeypatch.setattr(
         w4a16_direct_launch, "_compile_w4a16_small_m_direct", compile_direct
     )

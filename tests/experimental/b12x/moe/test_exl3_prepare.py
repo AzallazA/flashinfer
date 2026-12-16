@@ -439,13 +439,29 @@ def test_canonical_exl3_preparation_preserves_source_extent(
     for name in (
         "w13",
         "w2",
-        "intermediate_rotations",
         "gate_suh",
         "up_suh",
         "down_svh",
     ):
         torch.testing.assert_close(
             getattr(actual, name), getattr(expected, name), rtol=0, atol=0
+        )
+    if actual.intermediate_sign_table is not None:
+        torch.testing.assert_close(
+            actual.intermediate_rotations,
+            expected.intermediate_rotations[:, : 3 * layer.local_intermediate_size],
+            rtol=0,
+            atol=0,
+        )
+        assert torch.equal(
+            actual.intermediate_sign_patterns, layer.sign_pattern.to(_device())
+        )
+    else:
+        torch.testing.assert_close(
+            actual.intermediate_rotations,
+            expected.intermediate_rotations,
+            rtol=0,
+            atol=0,
         )
     assert actual.intermediate_hadamard
     assert actual.gate_suh.data_ptr() == actual.up_suh.data_ptr()

@@ -62,11 +62,16 @@ def test_block_scaled_linear_searches_the_complete_dense_domain(m, block, audit)
         config for _, config in ordinary.candidates
     }
     configs = [config for _, config in wrapper.candidates]
-    assert {config.tile_k for config in configs} == {64, 128}
-    assert {config.swap_ab for config in configs} == {False, True}
+    expected_tile_k = {64, 128, 256} if (block == 32 and m <= 8) else {64, 128}
+    assert {config.tile_k for config in configs} == expected_tile_k
+    expected_swap_ab = {False} if (m == 4096 and not audit) else {False, True}
+    assert {config.swap_ab for config in configs} == expected_swap_ab
     assert {config.large_m_unroll for config in configs} == {False, True}
     if audit:
-        assert {config.tile_n for config in configs} == {16, 32, 64, 128}
+        expected_tile_n = (
+            {16, 32, 64, 128, 256} if (block == 32 and m == 4096) else {16, 32, 64, 128}
+        )
+        assert {config.tile_n for config in configs} == expected_tile_n
 
 
 @pytest.mark.parametrize("n", (6400, 25600))

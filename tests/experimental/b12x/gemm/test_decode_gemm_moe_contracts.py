@@ -271,6 +271,7 @@ def test_wo_a16_splitk_flags_live_in_caller_scratch_and_zero_per_launch(monkeypa
         wo_a_warps=4,
         wo_b_warps=4,
     )
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
     mem_sk2 = declaration._memory_requirements(cfg_sk2, dev)
     assert mem_sk2.persistent == ()
     assert mem_sk2.scratch[0].nbytes == wo_a16_tc_gemv_scratch_bytes(8, 2, 1024, 2)

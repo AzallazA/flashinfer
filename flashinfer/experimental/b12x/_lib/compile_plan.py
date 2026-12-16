@@ -424,6 +424,12 @@ def retain_compiled_programs():
     token = _RETAINED_PROGRAMS.set(retained)
     try:
         yield retained
+    except BaseException:
+        _LIVE_RETAINED_PROGRAMS.discard(retained)
+        retained.owners.clear()
+        retained.keys = frozenset()
+        retained.keyed_owners = 0
+        raise
     finally:
         _RETAINED_PROGRAMS.reset(token)
 

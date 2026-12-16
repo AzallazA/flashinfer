@@ -416,6 +416,8 @@ class _MXFP8RowsQuantLaunch:
                 if k0 >= source_k:
                     max_abs = cutlass.Float32(0.0)
                 payload, scale_byte = quantize_block_fp8_mx(values, max_abs)
+                if max_abs == cutlass.Float32(0.0):
+                    scale_byte = Uint32(127)
 
                 word0 = group * Int32(8)
                 for word in cutlass.range_constexpr(8):

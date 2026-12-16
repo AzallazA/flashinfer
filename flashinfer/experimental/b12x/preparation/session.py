@@ -2585,8 +2585,11 @@ class PreparationJob:
             if self.session.compile_workers == 0:
                 # No compiler workers: compile in this process, the way a
                 # kernel compiles on first use without startup preparation.
-                with self.session._gpu_scope():
-                    compile_in_process(missing)
+                with self.session._gpu_scope(), observe_programs() as compiled:
+                    try:
+                        compile_in_process(missing)
+                    finally:
+                        self._all_programs.update(compiled)
             else:
                 pool = self.session._compiler()
                 pool.submit_plans(missing, required=required)

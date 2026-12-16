@@ -47,7 +47,7 @@ def _q(
     )
 
 
-@pytest.mark.parametrize("n,expected_sk", [(32, 8), (384, 4), (512, 4)])
+@pytest.mark.parametrize("n,expected_sk", [(32, 1), (384, 4), (512, 4)])
 @pytest.mark.parametrize("out_dtype", ["float32", "bfloat16"])
 def test_sm121_k5120_routers_use_tc_at_m5_to_m8_and_keep_simt_for_m1_to_m4(
     n: int, expected_sk: int, out_dtype: str
@@ -80,8 +80,8 @@ def test_sm121_k5120_routers_use_tc_at_m5_to_m8_and_keep_simt_for_m1_to_m4(
 @pytest.mark.parametrize(
     "n,k,out_dtype,expected_sk",
     [
-        (32, 4096, "float32", 8),
-        (32, 5120, "float32", 8),
+        (32, 4096, "float32", 1),
+        (32, 5120, "float32", 1),
         (64, 4096, "float32", 4),
         (64, 4096, "bfloat16", 4),
         (128, 2048, "float32", 4),
@@ -164,7 +164,7 @@ def test_sm121_router_integer_row_sweep_stays_legal_and_reachable(
 @pytest.mark.parametrize(
     "m,n,k,out_dtype,expected_sk",
     [
-        (6, 32, 5120, "float32", 8),
+        (6, 32, 5120, "float32", 1),
         (6, 384, 5120, "float32", 4),
         (8, 384, 5120, "bfloat16", 4),
         (8, 512, 5120, "float32", 4),

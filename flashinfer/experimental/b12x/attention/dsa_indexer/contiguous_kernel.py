@@ -3060,7 +3060,7 @@ def run_contiguous_logits_kernel(
             else (
                 torch.empty((1,), dtype=torch.int64, device=q_fp8.device)
                 if compile_only_launches_enabled()
-                else torch.zeros((1,), dtype=torch.int64, device=q_fp8.device)
+                else q_bytes.reshape(-1)[:8].view(torch.int64)
             )
         )
     )
@@ -3346,7 +3346,7 @@ def run_contiguous_block_scores_kernel(
         k_tma_prefill_desc_ptrs = (
             torch.empty((1,), dtype=torch.int64, device=q_fp8.device)
             if compile_only_launches_enabled()
-            else torch.zeros((1,), dtype=torch.int64, device=q_fp8.device)
+            else q_bytes.reshape(-1)[:8].view(torch.int64)
         )
 
     output_num_k_tiles = max(1, (k_rows + _PREFILL_BLOCK_K - 1) // _PREFILL_BLOCK_K)

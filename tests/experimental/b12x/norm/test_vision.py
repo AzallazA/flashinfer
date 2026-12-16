@@ -10,11 +10,9 @@ from ..conftest import require_b12x
 def test_rectangular_rope_and_live_capacity_isolation():
     device = require_b12x()
     from b12x.attention import varlen
-    from b12x.norm.vision import run_rope_qkv
-    from b12x._lib.runtime_control import (
-        freeze_kernel_resolution,
-        unfreeze_kernel_resolution,
-    )
+    from b12x.norm.vision import VisionQuery, plan as plan_vision, run_rope_qkv
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from contextlib import nullcontext
 
     torch.manual_seed(414)
     capacity, heads, dim = 128, 2, 64
@@ -30,21 +28,26 @@ def test_rectangular_rope_and_live_capacity_isolation():
         )
     )
     cu = torch.zeros(2, dtype=torch.int32, device=device)
-    kp = varlen.create_plan(
-        q, k, v, cu, max_seqlen_q=capacity, max_seqlen_k=capacity, causal=False
+    sp = varlen.plan(
+        q, k, v, cu, cu, max_seqlen_q=capacity, max_seqlen_k=capacity, causal=False
     )
-    sp = varlen.plan(kp)
-    (spec,) = sp.scratch_specs()
+    (spec,) = sp.memory_requirements().scratch
     scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
-    binding = sp.bind(
+    binding = varlen.bind(
+        sp,
         scratch=scratch,
         q=q,
         k=k,
         v=v,
         cu_seqlens_q=cu,
+        cu_seqlens_k=cu,
         max_seqlen_q=capacity,
         max_seqlen_k=capacity,
         causal=False,
+    )
+    rope_plan = plan_vision(
+        VisionQuery(operation="rope", channels=heads * dim, heads=heads, ratio=1),
+        device=device,
     )
     for iteration, (height, width) in enumerate(((7, 11), (3, 5), (5, 3))):
         rows = height * width
@@ -54,13 +57,24 @@ def test_rectangular_rope_and_live_capacity_isolation():
         q.fill_(float("nan"))
         k.fill_(float("nan"))
         v.fill_(float("nan"))
-        if iteration:
-            freeze_kernel_resolution("vision live image sizes reuse planned attention")
-        try:
-            run_rope_qkv(qkv, height, width, inv, q=q, k=k, v=v, cu_seqlens=cu)
+        guard = (
+            kernel_resolution_guard("vision live image sizes reuse planned attention")
+            if iteration
+            else nullcontext()
+        )
+        with guard:
+            run_rope_qkv(
+                qkv,
+                height,
+                width,
+                inv,
+                q=q,
+                k=k,
+                v=v,
+                cu_seqlens=cu,
+                plan=rope_plan,
+            )
             actual, _ = varlen.run(binding=binding)
-        finally:
-            unfreeze_kernel_resolution()
         torch.testing.assert_close(
             cu, torch.tensor([0, rows], device=device, dtype=torch.int32)
         )
@@ -98,7 +112,7 @@ def test_rectangular_rope_and_live_capacity_isolation():
 @pytest.mark.parametrize("height,width", [(4, 7), (1, 5)])
 def test_channel_major_unfold_with_odd_padding(height, width):
     device = require_b12x()
-    from b12x.norm.vision import run_spatial_merge
+    from b12x.norm.vision import VisionQuery, plan as plan_vision, run_spatial_merge
 
     channels, ratio = 5, 3
     x = (
@@ -111,7 +125,11 @@ def test_channel_major_unfold_with_odd_padding(height, width):
         device=device,
         dtype=torch.bfloat16,
     )
-    run_spatial_merge(x, height, width, ratio=ratio, out=out)
+    merge_plan = plan_vision(
+        VisionQuery(operation="merge", channels=channels, heads=1, ratio=ratio),
+        device=device,
+    )
+    run_spatial_merge(x, height, width, ratio=ratio, out=out, plan=merge_plan)
     image = x.reshape(height, width, channels).permute(2, 0, 1)
     padded = F.pad(image, (0, -width % ratio, 0, -height % ratio))
     oracle = F.unfold(padded[None].float(), ratio, stride=ratio)[0].T.bfloat16()
@@ -120,14 +138,18 @@ def test_channel_major_unfold_with_odd_padding(height, width):
 
 def test_default_gelu_not_tanh_and_graph_replay():
     device = require_b12x()
-    from b12x.norm.vision import run_gelu
+    from b12x.norm.vision import VisionQuery, plan as plan_vision, run_gelu
 
     x = torch.linspace(-5, 5, 4096, device=device).bfloat16().reshape(16, 256)
     out = torch.empty_like(x)
-    run_gelu(x, out=out)
+    gelu_plan = plan_vision(
+        VisionQuery(operation="gelu", channels=x.shape[1], heads=1, ratio=1),
+        device=device,
+    )
+    run_gelu(x, out=out, plan=gelu_plan)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        run_gelu(x, out=out)
+        run_gelu(x, out=out, plan=gelu_plan)
     x.neg_()
     graph.replay()
     oracle = F.gelu(x, approximate="none")

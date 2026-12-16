@@ -84,9 +84,9 @@ def test_w4a16_ordered_domain_with_conditional_grid(multi, effort):
 def test_ladder_traversal_counts():
     device = DeviceIdentity("nvidia", (12, 0), 188, "Blackwell")
     for tokens, expected_raw, expected_legal, expected_audit in (
-        (8, 2444, 175, 325),
-        (16, 2288, 133, 247),
-        (24, 2288, 49, 91),
+        (8, 5040, 256, 448),
+        (16, 5040, 256, 448),
+        (24, 4368, 208, 364),
     ):
         q = replace(query(tokens=tokens), intermediate_size=576, csf_inline_scales=True)
         configuration = TUNING.configure(q, device=device)
@@ -104,9 +104,9 @@ def test_ladder_traversal_counts():
 def test_default_omits_small_caps_and_off_band_backends():
     device = DeviceIdentity("nvidia", (12, 0), 188, "Blackwell")
     for tokens, backends in (
-        (4, {"micro"}),
+        (4, {"micro", "dynamic"}),
         (12, {"micro", "dynamic"}),
-        (24, {"dynamic"}),
+        (24, {"micro", "dynamic"}),
     ):
         q = replace(query(tokens=tokens), intermediate_size=576, csf_inline_scales=True)
         raced = [config for _, config in TUNING.choices(q, device)]
@@ -119,7 +119,3 @@ def test_default_omits_small_caps_and_off_band_backends():
         ]
         assert {config.backend for config in audited} >= backends
         assert min({c.max_active_clusters for c in audited} - {None}) == 1
-    # Below eight tokens the dynamic kernel is legal but only the audit races it.
-    q = replace(query(tokens=4), intermediate_size=576, csf_inline_scales=True)
-    audited = TUNING.choices(replace(q, autotune_effort="audit"), device)
-    assert {config.backend for _, config in audited} == {"micro", "dynamic"}

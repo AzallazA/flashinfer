@@ -13,9 +13,10 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-import b12x
 from b12x._lib.runtime_control import kernel_resolution_guard
+from b12x.comm.pcie import _oneshot_preparation as one
 from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReducePool
+from b12x.preparation import CollectiveRequirement, PreparationSession
 
 
 pytestmark = pytest.mark.skipif(
@@ -64,7 +65,32 @@ def _worker(rank: int, port: int) -> None:
             inp = torch.full((4, 1024), rank + 1, device=device, dtype=torch.bfloat16)
             output = torch.empty_like(inp)
             retained = pool.for_stream(channel_id="eager:retained")
-            pool.all_reduce(inp, out=output, channel_id="eager:retained")
+            session = PreparationSession(
+                device=device, autotune=False, compile_workers=1
+            )
+            query = one.query_from_runtime(
+                retained,
+                surface="OneshotAllReduce.all_reduce",
+                call={"inp": inp, "out": output},
+            )
+            plan = one.plan(query, runtime=retained)
+            session.prepare(
+                (
+                    plan.request(
+                        name=f"teardown-cycle-{cycle}",
+                        collective=CollectiveRequirement(
+                            f"teardown-cycle-{cycle}", (0, 1)
+                        ),
+                        prepare_call=lambda state: one._prepare_plain_call(
+                            state, inp=inp, out=output
+                        ),
+                    ),
+                ),
+                coordinator=lambda progress: progress.ready_collectives[0].key
+                if progress.ready_collectives
+                else None,
+            )
+            pool.all_reduce(inp, out=output, channel_id="eager:retained", plan=plan)
             torch.cuda.synchronize(device)
             _check_reduction(output, 3)
             checkpoint = pool.checkpoint_channels()
@@ -79,13 +105,35 @@ def _worker(rank: int, port: int) -> None:
                 torch.cuda.stream(stream),
                 pool.capture(stream=stream, channel_id="graph:transient"),
             ):
+                transient_query = one.query_from_runtime(
+                    transient,
+                    surface="OneshotAllReduce.all_reduce",
+                    call={"inp": inp, "out": output},
+                )
+                transient_plan = one.plan(transient_query, runtime=transient)
+                session.prepare(
+                    (
+                        transient_plan.request(
+                            name=f"teardown-transient-{cycle}",
+                            collective=CollectiveRequirement(
+                                f"teardown-transient-{cycle}", (0, 1)
+                            ),
+                            prepare_call=lambda state: one._prepare_plain_call(
+                                state, inp=inp, out=output
+                            ),
+                        ),
+                    ),
+                    coordinator=lambda progress: progress.ready_collectives[0].key
+                    if progress.ready_collectives
+                    else None,
+                )
                 for _ in range(2):
-                    pool.all_reduce(inp, out=output)
+                    pool.all_reduce(inp, out=output, plan=transient_plan)
                 stream.synchronize()
                 dist.barrier(group=group, device_ids=[rank])
                 with kernel_resolution_guard("PCIe teardown graph preparation"):
                     with torch.cuda.graph(graph, stream=stream):
-                        pool.all_reduce(inp, out=output)
+                        pool.all_reduce(inp, out=output, plan=transient_plan)
             torch.cuda.synchronize(device)
             addresses = (inp.data_ptr(), output.data_ptr())
             for step in range(3):
@@ -127,9 +175,10 @@ def _worker(rank: int, port: int) -> None:
 
             torch.cuda.set_device(rank)
             inp.fill_(rank + 1)
-            pool.all_reduce(inp, out=output, channel_id="eager:retained")
+            pool.all_reduce(inp, out=output, channel_id="eager:retained", plan=plan)
             torch.cuda.synchronize(device)
             _check_reduction(output, 3)
+            session.close()
             barriers.clear()
             torch.cuda.set_device(other_device)
             with patch.object(dist, "barrier", record_barrier):

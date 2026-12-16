@@ -130,24 +130,25 @@ def _compile_topology(
     reset = None
     reset_args = ()
     if ctas > 1:
+        contiguous = kernel.state_words_per_group != fused._COOP_STATE_WORDS
         reset_args = (
-            _to_kernel_tensor(state, cutlass.Int32, assumed_align=16),
+            _to_kernel_tensor(state, cutlass.Int32, assumed_align=16, dynamic_1d=True),
+            cutlass.Int32(rows),
             cutlass.Int32(rows),
         )
         reset = b12x_compile(
             mxfp4._FusedStateReset(
-                rows,
                 kernel.state_words_per_group,
                 fused._FUSED_COARSE1,
                 fused._FUSED_STATE_ARRIVAL,
-                contiguous=kernel.state_words_per_group != fused._COOP_STATE_WORDS,
+                contiguous=contiguous,
             ),
             *reset_args,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "attention.indexer.mxfp4_topology_reset_test",
-                2,
-                (rows, kernel.state_words_per_group),
+                3,
+                (kernel.state_words_per_group, bool(contiguous)),
             ),
         )
     prepared = mxfp4._PreparedFusedMXFP4(

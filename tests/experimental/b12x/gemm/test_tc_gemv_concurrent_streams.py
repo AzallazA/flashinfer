@@ -180,25 +180,41 @@ def test_blockscaled_tc_gemv_dual_stream_cuda_graph_poisoned_workspace(
             for item in mem.persistent
         ), f"unexpected TC-GEMV persistent state: {mem.persistent}"
         from b12x.gemm.blockscaled._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
+        from b12x.gemm.blockscaled._nvfp4_tc_gemv import _nvfp4_tc_gemv_auto_dsmem
 
-        uses_dsmem = recipe == "mxfp8" and _mxfp8_tc_gemv_auto_dsmem(
-            dev.index or 0,
-            n,
-            split_k,
-            override.tile_n or 16,
-            max_rows=m,
-            warps=override.mma_warps or 8,
-            in_features=k,
-            padded_k=k,
-        )
+        if recipe == "mxfp8":
+            uses_dsmem = _mxfp8_tc_gemv_auto_dsmem(
+                dev.index or 0,
+                n,
+                split_k,
+                override.tile_n or 16,
+                max_rows=m,
+                warps=override.mma_warps or 8,
+                in_features=k,
+                padded_k=k,
+            )
+        else:
+            uses_dsmem = _nvfp4_tc_gemv_auto_dsmem(
+                dev.index or 0,
+                n,
+                split_k,
+                override.tile_n or 16,
+                max_rows=m,
+                warps=override.mma_warps or 4,
+                padded_k=k,
+            )
         if uses_dsmem:
             assert mem.scratch_nbytes == 0
             ws_a = None
             ws_b = None
         else:
             assert mem.scratch_nbytes > 0
-            ws_a = torch.full((mem.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
-            ws_b = torch.full((mem.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
+            ws_a = torch.full(
+                (mem.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev
+            )
+            ws_b = torch.full(
+                (mem.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev
+            )
 
         # Ensure plan_b is prepared too (shared=True hits the same materialized state).
         plan_b = plan_a
