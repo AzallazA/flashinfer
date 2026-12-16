@@ -219,6 +219,25 @@ def _uses_sharded_eager_storage(
     )
 
 
+def _uses_tagged_eager_storage(
+    world_size: int,
+    transport_policy: Optional[tuple[bool, bool, bool, bool, bool]] = None,
+) -> bool:
+    """Return whether eager slots reserve ``2 * (world_size - 1)`` tagged shards.
+
+    TP=3 relies on Lamport payload-ready storage (``plain_payload_incoming``)
+    for both fused ``ClusterMhcAllReducePostYNorm`` and BF16 remote-push
+    collectives; reserving separate 2x-padded tagged shards on TP=3 wastes
+    ``8 * eager_buffer_bytes`` across the two ping-pong slots without enabling
+    any default TP=3 transport.
+    """
+
+    policy = (
+        _transport_policy_contract() if transport_policy is None else transport_policy
+    )
+    return bool(policy[2]) and int(world_size) != 3
+
+
 def _eager_storage_shards(
     world_size: int,
     transport_policy: Optional[tuple[bool, bool, bool, bool, bool]] = None,
@@ -228,9 +247,9 @@ def _eager_storage_shards(
     """Return fixed-size shards required by each eager staging slot.
 
     Topology transports reserve one source shard per rank. Tagged plain
-    peer-push reserves two capacity shards per remote source. Payload-ready
-    push reserves one incoming shard per source. Their readiness markers cannot alias payloads
-    retained by fused or pull collectives.
+    peer-push reserves two capacity shards per remote source (omitted on TP=3).
+    Payload-ready push reserves one incoming shard per source. Their readiness
+    markers cannot alias payloads retained by fused or pull collectives.
     """
 
     policy = (
@@ -241,7 +260,11 @@ def _eager_storage_shards(
     # occupy 32 bytes of incoming scratch so readiness is carried in the same
     # PCIe transactions as the payload instead of a separate peer atomic.
     # Eager channels use only the first incoming shard.
-    tagged_incoming = 2 * (world_size - 1) if policy[2] else 0
+    tagged_incoming = (
+        2 * (world_size - 1)
+        if _uses_tagged_eager_storage(world_size, policy)
+        else 0
+    )
     plain_payload_incoming = world_size if policy[3] and sentinel else 0
     return base_shards + tagged_incoming + plain_payload_incoming
 
@@ -1688,7 +1711,7 @@ class _CuTeOneshotBackend:
             state.world_size,
             state.transport_policy,
         )
-        if state.transport_policy[2]:
+        if _uses_tagged_eager_storage(state.world_size, state.transport_policy):
             base_shards = state.world_size if state.sharded_eager_storage else 1
             state.plain_remote_push_region_packs = (
                 base_shards * int(state.eager_buffer_bytes or 0) // 16
@@ -2662,7 +2685,9 @@ class PCIeOneshotAllReduce:
                         )
                         tagged_shards = (
                             2 * (self.world_size - 1)
-                            if self._transport_policy[2]
+                            if _uses_tagged_eager_storage(
+                                self.world_size, self._transport_policy
+                            )
                             else 0
                         )
                         payload_offset = base_shards + tagged_shards

@@ -2964,8 +2964,77 @@ def test_payload_ready_storage_is_disjoint_from_tagged_records(world_size, tagge
     without_payload = _eager_storage_shards(world_size, policy, sentinel=False)
     with_payload = _eager_storage_shards(world_size, policy, sentinel=True)
     base = world_size if world_size == 4 else 1
-    assert without_payload == base + (2 * (world_size - 1) if tagged else 0)
+    uses_tagged = tagged and world_size != 3
+    assert without_payload == base + (2 * (world_size - 1) if uses_tagged else 0)
     assert with_payload == without_payload + world_size
+
+
+def test_tp3_eager_storage_omits_tagged_shards_but_keeps_payload_ready():
+    default_policy = (False, False, True, True, True)
+    # TP=3 drops the 4 unused 2x-padded tagged shards per slot (8x eager_buffer_bytes
+    # across 2 ping-pong slots) while retaining the 3 payload-ready Lamport sentinel
+    # shards required by ClusterMhcAllReducePostYNorm and BF16 remote_push_full/rsag.
+    assert _eager_storage_shards(3, default_policy, sentinel=False) == 1
+    assert _eager_storage_shards(3, default_policy, sentinel=True) == 4
+    # TP=2, TP=4, and TP=8 remain completely unaffected.
+    assert _eager_storage_shards(2, default_policy, sentinel=False) == 3
+    assert _eager_storage_shards(2, default_policy, sentinel=True) == 5
+    assert _eager_storage_shards(4, default_policy, sentinel=False) == 10
+    assert _eager_storage_shards(4, default_policy, sentinel=True) == 14
+    assert _eager_storage_shards(8, default_policy, sentinel=False) == 22
+    assert _eager_storage_shards(8, default_policy, sentinel=True) == 30
+
+    # Verify _initialize_native_runtime computes payload_offset=1 (disjoint from base
+    # shard 0, fitting inside the 4*capacity slab) so plain_payload_ready_region_packs > 0.
+    capacity = 4096
+    slab_bytes = _eager_storage_shards(3, default_policy, sentinel=True) * capacity
+    assert slab_bytes == 4 * capacity
+
+    from b12x.comm.pcie.pcie_oneshot import _OwnedSharedBuffer
+
+    class _CpuOneshotBackend(_CuTeOneshotBackend):
+        def init_custom_ar(self, signal_ptrs, rank_data, rank):
+            state = _make_cute_state(len(signal_ptrs))
+            state.rank_data = rank_data
+            self._states[1] = state
+            return 1
+
+    cpu_backend = _CpuOneshotBackend()
+    runtime = object.__new__(PCIeOneshotAllReduce)
+    runtime._initialize_prepared_state(
+        rank=0,
+        world_size=3,
+        device=torch.device("cpu"),
+        signal_ptrs=(100, 200, 300),
+        eager_buffer_ptrs0=(0x10000, 0x20000, 0x30000),
+        eager_buffer_ptrs1=(
+            0x10000 + slab_bytes,
+            0x20000 + slab_bytes,
+            0x30000 + slab_bytes,
+        ),
+        eager_buffer_bytes=capacity,
+        transport_policy=default_policy,
+        owned_buffers=(
+            _OwnedSharedBuffer(
+                local_ptr=0x10000,
+                peer_ptrs=(0x10000, 0x20000, 0x30000),
+                remote_ptrs=(0x20000, 0x30000),
+                nbytes=2 * slab_bytes,
+            ),
+        ),
+        exchange_group=None,
+        ipc=None,
+        max_size=capacity,
+        rank_data_bytes=1024,
+        ext_module=cpu_backend,
+        stream_affine=False,
+        sentinel_supported=True,
+    )
+    init_err = runtime._initialize_native_runtime()
+    assert init_err is None
+    native = cpu_backend._state(runtime._ptr)
+    assert native.plain_remote_push_region_packs == 0
+    assert native.plain_payload_ready_region_packs == capacity // 16
 
 
 @pytest.mark.parametrize("world_size", (2, 3, 4, 6, 8, 10))
@@ -2984,7 +3053,8 @@ def test_tagged_registration_preserves_payload_region(world_size):
         policy,
     )
     base = world_size if world_size == 4 else 1
-    assert state.plain_remote_push_region_packs == base * capacity // 16
+    expected_remote_push = 0 if world_size == 3 else base * capacity // 16
+    assert state.plain_remote_push_region_packs == expected_remote_push
     assert state.plain_payload_ready_region_packs == 0
     assert state.eager_tables[1] - state.eager_tables[0] == 16 * 8
     first = state.rank_data[128:256].view(torch.int64)
