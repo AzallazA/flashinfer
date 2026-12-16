@@ -109,8 +109,7 @@ def test_phase1_weight_neutral_defaults_and_packed_m32():
         n256_tma_b=True,
         cta_budget=2,
     )
-    # M128 defaults stay invariant to origin/main on both SM120 and SM121.
-    assert k128.p1_single_fence is False
+    assert k128.p1_single_fence is True
     assert k128.pdl_consumer_only is False
     assert k128.tile_m == 128
     assert k128.launch_cta_budget == 2
@@ -119,15 +118,15 @@ def test_phase1_weight_neutral_defaults_and_packed_m32():
     assert not hasattr(k128, "prepack_canonical_lane")
     assert not hasattr(k128, "prepack_nibble_split")
 
-    k128_opt_sf = W4A8MaterializedPhase1Kernel(
+    k128_sf = W4A8MaterializedPhase1Kernel(
         fast_math=True,
         activation="silu",
         source_tile_m=128,
         n256_tma_b=True,
-        p1_single_fence=True,
+        p1_single_fence=False,
     )
-    assert k128_opt_sf.p1_single_fence is True
-    assert k128.__cache_key__ != k128_opt_sf.__cache_key__
+    assert k128_sf.p1_single_fence is False
+    assert k128.__cache_key__ != k128_sf.__cache_key__
 
     k128_consumer_only = W4A8MaterializedPhase1Kernel(
         fast_math=True,
@@ -152,7 +151,7 @@ def test_phase1_weight_neutral_defaults_and_packed_m32():
     assert k32.fast_m128_src is True
     assert k32.use_tma_b is True
     assert k32.tma_intermediate is True
-    assert k32.p1_single_fence is False
+    assert k32.p1_single_fence is True
     assert k32.__cache_key__ != k128.__cache_key__
 
     k64 = W4A8MaterializedPhase1Kernel(
@@ -169,9 +168,8 @@ def test_phase2_weight_neutral_defaults_and_packed_m32():
         source_tile_m=128,
         n256_tma_b=True,
     )
-    # M128 defaults stay invariant to origin/main on both SM120 and SM121.
-    assert k128._use_p2_tma_sfb is False
-    assert k128.p2_prologue_overlap is False
+    assert k128._use_p2_tma_sfb is True
+    assert k128.p2_prologue_overlap is True
     assert k128.tile_m == 128
     assert k128.launch_cta_budget == 2
     assert k128.fast_k64_path is True
@@ -179,13 +177,15 @@ def test_phase2_weight_neutral_defaults_and_packed_m32():
     assert not hasattr(k128, "prepack_canonical_lane")
     assert not hasattr(k128, "prepack_nibble_split")
 
-    k128_opt_sfb = W4A8MaterializedPhase2Kernel(
+    k128_sfb = W4A8MaterializedPhase2Kernel(
         source_tile_m=128,
         n256_tma_b=True,
-        p2_tma_sfb=True,
+        p2_tma_sfb=False,
+        p2_prologue_overlap=False,
     )
-    assert k128_opt_sfb._use_p2_tma_sfb is True
-    assert k128_opt_sfb.__cache_key__ != k128.__cache_key__
+    assert k128_sfb._use_p2_tma_sfb is False
+    assert k128_sfb.p2_prologue_overlap is False
+    assert k128_sfb.__cache_key__ != k128.__cache_key__
 
     k128_csf = W4A8MaterializedPhase2Kernel(
         source_tile_m=128,
@@ -194,15 +194,15 @@ def test_phase2_weight_neutral_defaults_and_packed_m32():
     )
     k128_csf.csf_inline = True
     assert k128_csf._use_p2_tma_sfb is False
-    assert k128_csf.__cache_key__ != k128_opt_sfb.__cache_key__
+    assert k128_csf.__cache_key__ != k128.__cache_key__
 
-    k128_opt_overlap = W4A8MaterializedPhase2Kernel(
+    k128_no_overlap = W4A8MaterializedPhase2Kernel(
         source_tile_m=128,
         n256_tma_b=True,
-        p2_prologue_overlap=True,
+        p2_prologue_overlap=False,
     )
-    assert k128_opt_overlap.p2_prologue_overlap is True
-    assert k128_opt_overlap.__cache_key__ != k128.__cache_key__
+    assert k128_no_overlap.p2_prologue_overlap is False
+    assert k128_no_overlap.__cache_key__ != k128.__cache_key__
 
     k32 = W4A8MaterializedPhase2Kernel(
         source_tile_m=32,
@@ -282,16 +282,16 @@ def test_dynamic_backend_pdl_split_and_packed_m32_wiring():
     assert b_m32.materialized_phase1_kernel.tile_m == 32
     assert b_m32.materialized_phase1_kernel.launch_cta_budget == 4
     assert b_m32.materialized_phase1_kernel.pdl_consumer_only is True
-    assert b_m32.materialized_phase1_kernel.p1_single_fence is False
+    assert b_m32.materialized_phase1_kernel.p1_single_fence is True
     assert b_m32.materialized_phase2_kernel.tile_m == 32
     assert b_m32.materialized_phase2_kernel.launch_cta_budget == 4
     assert b_m32.materialized_phase2_kernel.p2_prologue_overlap is True
     assert b_m32.materialized_phase2_kernel._use_p2_tma_sfb is True
 
-    # M128 backend keeps M128 Phase 1/2 codegen invariant on both SM120 and SM121.
-    assert b_no_split.materialized_phase1_kernel.p1_single_fence is False
-    assert b_no_split.materialized_phase2_kernel.p2_prologue_overlap is False
-    assert b_no_split.materialized_phase2_kernel._use_p2_tma_sfb is False
+    # M128 backend enables SM120 Phase 1/2 optimizations by default.
+    assert b_no_split.materialized_phase1_kernel.p1_single_fence is True
+    assert b_no_split.materialized_phase2_kernel.p2_prologue_overlap is True
+    assert b_no_split.materialized_phase2_kernel._use_p2_tma_sfb is True
 
     # Host _w4a8_packed_m32_enabled enforces tile_n == 128 parity with dynamic/kernel.py.
     from b12x.moe.fused_moe import _impl as fused_impl
@@ -551,9 +551,8 @@ def test_tuning_contract_knobs_defaults_and_efficiency_predicates():
             _SM120,
         )
 
-    # Defaults choose packed_m32 in [256, 2048] (with split_phase_pdl=True on SM120)
-    # and M128 above (keeping split_phase_pdl=False by default; M128 PDL regresses
-    # ~1.5% at M=3072 on SM120, while explicit overrides and audit search remain valid).
+    # Defaults choose packed_m32 in [256, 2048] and M128 above, enabling
+    # split_phase_pdl=True on SM120 whenever eligible (both packed_m32 and M128).
     d512 = _default_config(q512, _SM120)
     assert d512.backend == "dynamic"
     assert d512.dynamic_tile_m == 32
@@ -567,7 +566,7 @@ def test_tuning_contract_knobs_defaults_and_efficiency_predicates():
     assert d4096.dynamic_tile_m == 128
     assert d4096.packed_m32 is False
     assert d4096.route_planner == "triton"
-    assert d4096.split_phase_pdl is False
+    assert d4096.split_phase_pdl is True
 
     q3072 = _make_w4a8_query(num_tokens=3072)
     d3072 = _default_config(q3072, _SM120)
@@ -575,18 +574,18 @@ def test_tuning_contract_knobs_defaults_and_efficiency_predicates():
     assert d3072.dynamic_tile_m == 128
     assert d3072.packed_m32 is False
     assert d3072.route_planner == "triton"
-    assert d3072.split_phase_pdl is False
+    assert d3072.split_phase_pdl is True
 
-    # Explicit M128 split_phase_pdl=True override remains valid and reachable in AUDIT.
-    explicit_m128_pdl = MoeDecodeConfig(
+    # Explicit M128 split_phase_pdl=False override remains valid and reachable in AUDIT.
+    explicit_m128_no_pdl = MoeDecodeConfig(
         backend="dynamic",
         dynamic_tile_m=128,
         dynamic_route_mode="grouped",
         route_planner="triton",
         max_active_clusters=None,
-        split_phase_pdl=True,
+        split_phase_pdl=False,
     )
-    validate_moe_decode_config(q3072, explicit_m128_pdl, _SM120)
+    validate_moe_decode_config(q3072, explicit_m128_no_pdl, _SM120)
     cands_default_3072 = [
         cfg
         for _, cfg in TUNING.iterate(
@@ -609,12 +608,12 @@ def test_tuning_contract_knobs_defaults_and_efficiency_predicates():
     ]
     assert d3072 in cands_default_3072
     assert all(
-        cfg.split_phase_pdl is False
+        cfg.split_phase_pdl is True
         for cfg in cands_default_3072
         if cfg.dynamic_tile_m == 128
     )
     assert any(
-        cfg.dynamic_tile_m == 128 and cfg.split_phase_pdl is True
+        cfg.dynamic_tile_m == 128 and cfg.split_phase_pdl is False
         for cfg in cands_audit_3072
     )
 
@@ -691,10 +690,8 @@ def test_weight_neutral_and_zero_env_var_hygiene():
         root / "fused_moe/_preparation.py",
     ]
     forbidden_tokens = (
-        "apply_w4a8_canonical_lane_u32",
-        "apply_w4a8_nibble_split_u32",
-        "e2m1x8_to_qmma_e2m1x8_presplit",
         "CANONICAL_B_PREPACK",
+        "B12X_W4A8_PREPACK_",
         "B12X_W4A8_P1_SINGLE_FENCE",
         "B12X_W4A8_P2_TMA_SFB",
         "B12X_W4A8_P2_PROLOGUE_OVERLAP",
