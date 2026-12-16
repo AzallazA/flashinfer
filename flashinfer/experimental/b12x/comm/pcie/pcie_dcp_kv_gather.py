@@ -23,6 +23,8 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from b12x._lib.utils.device import get_visible_sm_count
+
 from ._cuda_ipc import CudaRTLibrary
 from ._dcp_cute_common import signal_bytes
 from ._dcp_kv_gather_cute import _MAX_BLOCKS, _get_compiled_kv_gather
@@ -47,7 +49,7 @@ NVFP4_LATENT_RECORD_BYTES = 288
 DEFAULT_TOPK = 512
 DEFAULT_MAX_ROWS = 96
 DEFAULT_THREADS = 256
-DEFAULT_BLOCK_LIMIT = 64
+DEFAULT_BLOCK_LIMIT = 188
 _SIGNAL_BYTES = signal_bytes(_MAX_BLOCKS)
 
 
@@ -73,6 +75,54 @@ def compute_gather_blocks(
     return max(
         1, min(int(block_limit), (total_chunks + warps_per_block - 1) // warps_per_block)
     )
+
+
+def compute_gather_launch_config(
+    *,
+    rows: int,
+    topk: int,
+    threads: int | None = None,
+    block_limit: int | None = None,
+    max_resident_blocks: int = _MAX_BLOCKS,
+    world_size: int = 3,
+) -> tuple[int, int]:
+    """Select rank-invariant ``(threads, blocks)`` maximizing SM120 occupancy without tail waves.
+
+    When ``threads`` is omitted:
+    - Uses ``128`` threads (4 warps/CTA) whenever ``total_chunks <= 4 * resolved_block_limit``
+      (e.g., ``rows <= 47`` on 188-SM SM120), doubling active SMs at C=1/C=4 while keeping
+      exactly 1 chunk/warp.
+    - Switches to ``256`` threads (8 warps/CTA) above that threshold (e.g., ``rows=48..96``
+      at C=16), giving ``96``/``128``/``188`` CTAs with zero 2-wave load-imbalance tail at
+      ``rows=48`` and ``rows=64``.
+    """
+    if rows <= 0:
+        raise ValueError("rows must be positive")
+    if topk <= 0 or topk % 32 != 0:
+        raise ValueError("topk must be a positive multiple of 32")
+    resident_cap = min(_MAX_BLOCKS, max(1, int(max_resident_blocks)))
+    resolved_block_limit = (
+        min(DEFAULT_BLOCK_LIMIT, resident_cap)
+        if block_limit is None
+        else int(block_limit)
+    )
+    if threads is None:
+        total_chunks = int(rows) * (int(topk) // 32)
+        resolved_threads = 128 if total_chunks <= 4 * resolved_block_limit else DEFAULT_THREADS
+    else:
+        resolved_threads = int(threads)
+    _validate_gather_launch_config(
+        threads=resolved_threads,
+        block_limit=resolved_block_limit,
+        world_size=int(world_size),
+    )
+    blocks = compute_gather_blocks(
+        rows=int(rows),
+        topk=int(topk),
+        threads=resolved_threads,
+        block_limit=resolved_block_limit,
+    )
+    return resolved_threads, blocks
 
 
 @dataclass(frozen=True)
@@ -326,6 +376,7 @@ class PCIeDCPKVGather(_IPCChannel):
         ipc: Optional[CudaRTLibrary] = None,
         owned_buffers: Optional[Sequence[_OwnedSharedBuffer]] = None,
         stream_affine: bool = True,
+        max_resident_blocks: int | None = None,
     ) -> None:
         if world_size not in SUPPORTED_WORLD_SIZES:
             raise ValueError(f"unsupported world size {world_size}")
@@ -365,6 +416,14 @@ class PCIeDCPKVGather(_IPCChannel):
         self._last_slot: int | None = None
         self._capture_context_depth = 0
         self._capture_calls_in_ctx = 0
+        if max_resident_blocks is None:
+            if self.device.type == "cuda":
+                resolved_resident = get_visible_sm_count(self.device)
+            else:
+                resolved_resident = _MAX_BLOCKS
+        else:
+            resolved_resident = int(max_resident_blocks)
+        self._max_resident_blocks = min(_MAX_BLOCKS, max(1, resolved_resident))
         scratch_shape = (self.max_rows, self.topk, self.record_bytes)
         if self.device.type == "cuda":
             self._scratch_views = tuple(
@@ -424,6 +483,10 @@ class PCIeDCPKVGather(_IPCChannel):
             raise ValueError("DCP KV gather requires a CUDA device")
         ipc = CudaRTLibrary() if ipc is None else ipc
         ipc.cudaSetDevice(device_obj.index or 0)
+        local_sms = int(get_visible_sm_count(device_obj))
+        gathered_sms = [0] * world_size
+        dist.all_gather_object(gathered_sms, local_sms, group=exchange_group)
+        max_resident_blocks = min(_MAX_BLOCKS, max(1, min(gathered_sms)))
         layout = _kv_gather_layout(
             signal_bytes=_SIGNAL_BYTES,
             max_rows=max_rows,
@@ -458,6 +521,7 @@ class PCIeDCPKVGather(_IPCChannel):
                 ipc=ipc,
                 owned_buffers=owned,
                 stream_affine=stream_affine,
+                max_resident_blocks=max_resident_blocks,
             )
         except Exception:
             _release_failed_allocations(owned, ipc)
@@ -572,8 +636,8 @@ class PCIeDCPKVGather(_IPCChannel):
         local_page_records: int,
         scratch_indices: torch.Tensor | None = None,
         request_ids: torch.Tensor | None = None,
-        threads: int = DEFAULT_THREADS,
-        block_limit: int = DEFAULT_BLOCK_LIMIT,
+        threads: int | None = None,
+        block_limit: int | None = None,
         wait_for_prior_consumer: bool | None = None,
         slot: int | None = None,
         launcher=None,
@@ -592,8 +656,10 @@ class PCIeDCPKVGather(_IPCChannel):
             scratch_indices: Optional preallocated ``int32 [rows, topk]`` output for
                 raw-slot addresses (``row * topk + k`` or ``-1``).
             request_ids: Optional ``int32 [rows]`` request row index into ``page_table``.
-            threads: Threads per CTA (multiple of 32 in ``[32, 512]``).
-            block_limit: Maximum CTAs launched (in ``[1, 128]``).
+            threads: Threads per CTA (multiple of 32 in ``[32, 512]``; ``None``
+                auto-selects ``128`` or ``256`` to maximize SM occupancy without tail waves).
+            block_limit: Maximum CTAs launched (in ``[1, 192]``; ``None`` defaults to
+                ``min(DEFAULT_BLOCK_LIMIT, max_resident_blocks)``).
             wait_for_prior_consumer: Override entry ``block_pair_barrier`` behavior.
             launcher: Optional compiled/mock launcher override.
 
@@ -700,18 +766,15 @@ class PCIeDCPKVGather(_IPCChannel):
                     f"scratch_indices must be contiguous int32 ({rows}, {topk}) on {self.device}"
                 )
 
-        _validate_gather_launch_config(
-            threads=int(threads),
-            block_limit=int(block_limit),
+        resolved_threads, blocks = compute_gather_launch_config(
+            rows=rows,
+            topk=topk,
+            threads=threads,
+            block_limit=block_limit,
+            max_resident_blocks=self._max_resident_blocks,
             world_size=self.world_size,
         )
         self._bind_stream()
-        blocks = compute_gather_blocks(
-            rows=rows,
-            topk=topk,
-            threads=int(threads),
-            block_limit=int(block_limit),
-        )
         capturing = (
             _is_current_stream_capturing(self.device)
             if self.device.type == "cuda"
@@ -731,7 +794,7 @@ class PCIeDCPKVGather(_IPCChannel):
                 rank=self.rank,
                 topk=self.topk,
                 record_bytes=self.record_bytes,
-                threads=int(threads),
+                threads=resolved_threads,
                 has_request_ids=request_ids is not None,
                 write_scratch_indices=True,
             )
@@ -771,5 +834,6 @@ __all__ = [
     "SUPPORTED_WORLD_SIZES",
     "as_compressed_mla_kv_view",
     "compute_gather_blocks",
+    "compute_gather_launch_config",
     "kv_gather_reference",
 ]

@@ -20,7 +20,7 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_u32,
-    ld_global_v4_u32,
+    ld_global_nc_v4_u32_pure,
     st_global_u32,
     st_global_v4_u32,
 )
@@ -32,8 +32,63 @@ from b12x._lib.utils.pointers import make_ptr
 from ._dcp_cute_common import block_pair_barrier
 
 
-_MAX_BLOCKS = 128
+_MAX_BLOCKS = 192
 _MAX_PEERS = 16
+
+
+@cute.jit
+def _store_record_all_peers(
+    dsts: Sequence[cute.Pointer],
+    dst_byte_off: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    *,
+    rank: int,
+    world_size: int,
+) -> None:
+    """Issue staggered remote-peer posted 128-bit writes first, then local rank."""
+    if cutlass.const_expr(world_size <= 4):
+        for step in cutlass.range_constexpr(1, world_size):
+            peer = (rank + step) % world_size
+            st_global_v4_u32(
+                Int64(dsts[peer].toint()) + dst_byte_off,
+                v0,
+                v1,
+                v2,
+                v3,
+            )
+        st_global_v4_u32(
+            Int64(dsts[rank].toint()) + dst_byte_off,
+            v0,
+            v1,
+            v2,
+            v3,
+        )
+    else:
+        step_rt = Int32(1)
+        while step_rt < Int32(world_size):
+            peer_rt = (Int32(rank) + step_rt) % Int32(world_size)
+            peer_addr = Int64(dsts[0].toint())
+            for p in cutlass.range_constexpr(1, world_size):
+                if peer_rt == Int32(p):
+                    peer_addr = Int64(dsts[p].toint())
+            st_global_v4_u32(
+                peer_addr + dst_byte_off,
+                v0,
+                v1,
+                v2,
+                v3,
+            )
+            step_rt += Int32(1)
+        st_global_v4_u32(
+            Int64(dsts[rank].toint()) + dst_byte_off,
+            v0,
+            v1,
+            v2,
+            v3,
+        )
 
 
 class _DCPKVGatherLaunch:
@@ -299,13 +354,14 @@ class _DCPKVGatherLaunch:
                 )
 
             is_owned = cutlass.Boolean(False)
+            global_group = Int32(0)
             if g >= Int32(0):
                 global_group = g // group_records
                 if (global_group % Int32(self._world_size)) == Int32(self._rank):
                     is_owned = cutlass.Boolean(True)
 
-            mask = Uint32(cute.arch.vote_ballot_sync(is_owned))
-            if mask != Uint32(0):
+            owned_mask = Uint32(cute.arch.vote_ballot_sync(is_owned))
+            if owned_mask != Uint32(0):
                 pt_row = row
                 if cutlass.const_expr(self._has_request_ids):
                     pt_row = Int64(
@@ -313,126 +369,147 @@ class _DCPKVGatherLaunch:
                     )
                 if pt_row >= Int64(0):
                     pt_row_base = page_table_base + pt_row * page_row_stride * Int64(4)
-                    while mask != Uint32(0):
-                        lowest = mask & (Uint32(0) - mask)
-                        src_lane = Int32(cute.arch.popc(lowest - Uint32(1)))
-                        mask = mask & (mask - Uint32(1))
-                        g_owned = cute.arch.shuffle_sync(g, src_lane)
-                        k_owned = k_base + Int64(src_lane)
-                        global_group_o = g_owned // group_records
+                    # Resolve owned records' page-table entries in parallel across all
+                    # owned lanes in the warp (1 parallel batch instead of ~11 serial stalls).
+                    offset_in_page = Int32(0)
+                    phys_page_i32 = Int32(-1)
+                    lane_valid = cutlass.Boolean(False)
+                    if is_owned:
                         local_rec = (
-                            global_group_o // Int32(self._world_size)
-                        ) * group_records + (g_owned - global_group_o * group_records)
+                            global_group // Int32(self._world_size)
+                        ) * group_records + (g - global_group * group_records)
                         local_page = local_rec // local_page_records
                         offset_in_page = local_rec - local_page * local_page_records
                         if (local_page >= Int32(0)) & (local_page < page_width):
-                            phys_page = Int64(
-                                Int32(
-                                    ld_global_nc_u32(
-                                        pt_row_base + Int64(local_page) * Int64(4)
-                                    )
+                            phys_page_i32 = Int32(
+                                ld_global_nc_u32(
+                                    pt_row_base + Int64(local_page) * Int64(4)
                                 )
                             )
-                            if (phys_page >= Int64(0)) & (phys_page < num_pages):
+                            if (Int64(phys_page_i32) >= Int64(0)) & (
+                                Int64(phys_page_i32) < num_pages
+                            ):
+                                lane_valid = cutlass.Boolean(True)
+
+                    valid_mask = Uint32(cute.arch.vote_ballot_sync(lane_valid))
+                    if valid_mask != Uint32(0):
+                        row_dst_base = row * Int64(self._topk) + k_base
+                        if cutlass.const_expr(self._vec16_per_record <= 32):
+                            lane_active = lane < Int32(self._vec16_per_record)
+                            lane_off = Int64(lane) * Int64(16)
+
+                            # Prologue: pop first valid record and issue its 128-bit load.
+                            lowest = valid_mask & (Uint32(0) - valid_mask)
+                            src_lane = Int32(cute.arch.popc(lowest - Uint32(1)))
+                            valid_mask = valid_mask & (valid_mask - Uint32(1))
+                            phys_o = cute.arch.shuffle_sync(phys_page_i32, src_lane)
+                            off_o = cute.arch.shuffle_sync(offset_in_page, src_lane)
+                            cur_src = (
+                                cache_base
+                                + Int64(phys_o) * page_stride_bytes
+                                + Int64(off_o) * Int64(self._record_bytes)
+                            )
+                            cur_dst_off = (
+                                row_dst_base + Int64(src_lane)
+                            ) * Int64(self._record_bytes)
+                            v0 = Uint32(0)
+                            v1 = Uint32(0)
+                            v2 = Uint32(0)
+                            v3 = Uint32(0)
+                            if lane_active:
+                                v0, v1, v2, v3 = ld_global_nc_v4_u32_pure(
+                                    cur_src + lane_off
+                                )
+
+                            # Steady state: prefetch next record's KV load before storing
+                            # current record so HBM/L2 fetch overlaps posted PCIe writes.
+                            while valid_mask != Uint32(0):
+                                lowest = valid_mask & (Uint32(0) - valid_mask)
+                                next_lane = Int32(cute.arch.popc(lowest - Uint32(1)))
+                                valid_mask = valid_mask & (valid_mask - Uint32(1))
+                                n_phys = cute.arch.shuffle_sync(
+                                    phys_page_i32, next_lane
+                                )
+                                n_off = cute.arch.shuffle_sync(
+                                    offset_in_page, next_lane
+                                )
+                                next_src = (
+                                    cache_base
+                                    + Int64(n_phys) * page_stride_bytes
+                                    + Int64(n_off) * Int64(self._record_bytes)
+                                )
+                                next_dst_off = (
+                                    row_dst_base + Int64(next_lane)
+                                ) * Int64(self._record_bytes)
+                                nv0 = Uint32(0)
+                                nv1 = Uint32(0)
+                                nv2 = Uint32(0)
+                                nv3 = Uint32(0)
+                                if lane_active:
+                                    nv0, nv1, nv2, nv3 = ld_global_nc_v4_u32_pure(
+                                        next_src + lane_off
+                                    )
+                                    _store_record_all_peers(
+                                        dsts,
+                                        cur_dst_off + lane_off,
+                                        v0,
+                                        v1,
+                                        v2,
+                                        v3,
+                                        rank=self._rank,
+                                        world_size=self._world_size,
+                                    )
+                                v0, v1, v2, v3 = nv0, nv1, nv2, nv3
+                                cur_dst_off = next_dst_off
+
+                            # Epilogue: store final record to all peers.
+                            if lane_active:
+                                _store_record_all_peers(
+                                    dsts,
+                                    cur_dst_off + lane_off,
+                                    v0,
+                                    v1,
+                                    v2,
+                                    v3,
+                                    rank=self._rank,
+                                    world_size=self._world_size,
+                                )
+                        else:
+                            while valid_mask != Uint32(0):
+                                lowest = valid_mask & (Uint32(0) - valid_mask)
+                                src_lane = Int32(cute.arch.popc(lowest - Uint32(1)))
+                                valid_mask = valid_mask & (valid_mask - Uint32(1))
+                                phys_o = cute.arch.shuffle_sync(
+                                    phys_page_i32, src_lane
+                                )
+                                off_o = cute.arch.shuffle_sync(
+                                    offset_in_page, src_lane
+                                )
                                 src_base = (
                                     cache_base
-                                    + phys_page * page_stride_bytes
-                                    + Int64(offset_in_page) * Int64(self._record_bytes)
+                                    + Int64(phys_o) * page_stride_bytes
+                                    + Int64(off_o) * Int64(self._record_bytes)
                                 )
                                 dst_byte_off = (
-                                    row * Int64(self._topk) + k_owned
+                                    row_dst_base + Int64(src_lane)
                                 ) * Int64(self._record_bytes)
-
-                                if cutlass.const_expr(self._vec16_per_record <= 32):
-                                    if lane < Int32(self._vec16_per_record):
-                                        lane_off = Int64(lane) * Int64(16)
-                                        v0, v1, v2, v3 = ld_global_v4_u32(
-                                            src_base + lane_off
-                                        )
-                                        if cutlass.const_expr(self._world_size <= 4):
-                                            for step in cutlass.range_constexpr(
-                                                self._world_size
-                                            ):
-                                                peer = (
-                                                    self._rank + step
-                                                ) % self._world_size
-                                                st_global_v4_u32(
-                                                    Int64(dsts[peer].toint())
-                                                    + dst_byte_off
-                                                    + lane_off,
-                                                    v0,
-                                                    v1,
-                                                    v2,
-                                                    v3,
-                                                )
-                                        else:
-                                            step_rt = Int32(0)
-                                            while step_rt < Int32(self._world_size):
-                                                peer_rt = (
-                                                    Int32(self._rank) + step_rt
-                                                ) % Int32(self._world_size)
-                                                peer_addr = Int64(dst0.toint())
-                                                for p in cutlass.range_constexpr(
-                                                    1, self._world_size
-                                                ):
-                                                    if peer_rt == Int32(p):
-                                                        peer_addr = Int64(
-                                                            dsts[p].toint()
-                                                        )
-                                                st_global_v4_u32(
-                                                    peer_addr + dst_byte_off + lane_off,
-                                                    v0,
-                                                    v1,
-                                                    v2,
-                                                    v3,
-                                                )
-                                                step_rt += Int32(1)
-                                else:
-                                    v_idx = lane
-                                    while v_idx < Int32(self._vec16_per_record):
-                                        lane_off = Int64(v_idx) * Int64(16)
-                                        v0, v1, v2, v3 = ld_global_v4_u32(
-                                            src_base + lane_off
-                                        )
-                                        if cutlass.const_expr(self._world_size <= 4):
-                                            for step in cutlass.range_constexpr(
-                                                self._world_size
-                                            ):
-                                                peer = (
-                                                    self._rank + step
-                                                ) % self._world_size
-                                                st_global_v4_u32(
-                                                    Int64(dsts[peer].toint())
-                                                    + dst_byte_off
-                                                    + lane_off,
-                                                    v0,
-                                                    v1,
-                                                    v2,
-                                                    v3,
-                                                )
-                                        else:
-                                            step_rt = Int32(0)
-                                            while step_rt < Int32(self._world_size):
-                                                peer_rt = (
-                                                    Int32(self._rank) + step_rt
-                                                ) % Int32(self._world_size)
-                                                peer_addr = Int64(dst0.toint())
-                                                for p in cutlass.range_constexpr(
-                                                    1, self._world_size
-                                                ):
-                                                    if peer_rt == Int32(p):
-                                                        peer_addr = Int64(
-                                                            dsts[p].toint()
-                                                        )
-                                                st_global_v4_u32(
-                                                    peer_addr + dst_byte_off + lane_off,
-                                                    v0,
-                                                    v1,
-                                                    v2,
-                                                    v3,
-                                                )
-                                                step_rt += Int32(1)
-                                        v_idx += Int32(32)
+                                v_idx = lane
+                                while v_idx < Int32(self._vec16_per_record):
+                                    lane_off = Int64(v_idx) * Int64(16)
+                                    v0, v1, v2, v3 = ld_global_nc_v4_u32_pure(
+                                        src_base + lane_off
+                                    )
+                                    _store_record_all_peers(
+                                        dsts,
+                                        dst_byte_off + lane_off,
+                                        v0,
+                                        v1,
+                                        v2,
+                                        v3,
+                                        rank=self._rank,
+                                        world_size=self._world_size,
+                                    )
+                                    v_idx += Int32(32)
 
             chunk += stride_chunks
 
@@ -510,7 +587,7 @@ def _get_compiled_kv_gather(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_kv_gather.sender_push",
-            1,
+            2,
             key,
             labels=(
                 "world_size",

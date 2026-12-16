@@ -6,8 +6,13 @@ import inspect
 import pytest
 import torch
 
-from b12x.comm.pcie._dcp_kv_gather_cute import _DCPKVGatherLaunch
+from b12x.comm.pcie._dcp_kv_gather_cute import (
+    _DCPKVGatherLaunch,
+    _MAX_BLOCKS,
+    _store_record_all_peers,
+)
 from b12x.comm.pcie.pcie_dcp_kv_gather import (
+    DEFAULT_BLOCK_LIMIT,
     DEFAULT_MAX_ROWS,
     DEFAULT_TOPK,
     NVFP4_LATENT_RECORD_BYTES,
@@ -16,6 +21,7 @@ from b12x.comm.pcie.pcie_dcp_kv_gather import (
     _kv_gather_layout,
     as_compressed_mla_kv_view,
     compute_gather_blocks,
+    compute_gather_launch_config,
     kv_gather_reference,
 )
 
@@ -373,7 +379,56 @@ def test_cute_kernel_structure_and_grid_invariance():
 
     # Inspect CuTe kernel source for required posted PCIe vector ops & barrier.
     src = inspect.getsource(_DCPKVGatherLaunch.kernel)
-    assert "ld_global_v4_u32" in src
-    assert "st_global_v4_u32" in src
+    helper_src = inspect.getsource(_store_record_all_peers)
+    assert "ld_global_nc_v4_u32_pure" in src
+    assert "_store_record_all_peers" in src
+    assert "st_global_v4_u32" in helper_src
     assert "block_pair_barrier" in src
     assert "vote_ballot_sync" in src
+    assert _MAX_BLOCKS == 192
+    assert DEFAULT_BLOCK_LIMIT == 188
+
+
+def test_sm120_adaptive_launch_config_and_sm_clamping():
+    # On 188-SM SM120, small/medium batches use 128 threads (4 warps/CTA, 2x SMs)
+    # and large batches switch to 256 threads (8 warps/CTA) to avoid 2-wave tails.
+    assert compute_gather_launch_config(rows=1, topk=512, max_resident_blocks=188) == (
+        128,
+        4,
+    )
+    assert compute_gather_launch_config(rows=5, topk=512, max_resident_blocks=188) == (
+        128,
+        20,
+    )
+    assert compute_gather_launch_config(rows=16, topk=512, max_resident_blocks=188) == (
+        128,
+        64,
+    )
+    assert compute_gather_launch_config(rows=32, topk=512, max_resident_blocks=188) == (
+        128,
+        128,
+    )
+    assert compute_gather_launch_config(rows=48, topk=512, max_resident_blocks=188) == (
+        256,
+        96,
+    )
+    assert compute_gather_launch_config(rows=64, topk=512, max_resident_blocks=188) == (
+        256,
+        128,
+    )
+    assert compute_gather_launch_config(rows=96, topk=512, max_resident_blocks=188) == (
+        256,
+        188,
+    )
+
+    # Smaller SM count (e.g. GB10 48 SMs or Green Context) clamps cleanly so
+    # cooperative block_pair_barrier never exceeds resident SM capacity.
+    assert compute_gather_launch_config(rows=64, topk=512, max_resident_blocks=48) == (
+        256,
+        48,
+    )
+
+    # Explicit overrides remain strictly honored for backward compatibility.
+    assert compute_gather_launch_config(
+        rows=64, topk=512, threads=256, block_limit=64, max_resident_blocks=188
+    ) == (256, 64)
