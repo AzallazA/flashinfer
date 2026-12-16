@@ -113,6 +113,7 @@ class BlockscaledConfig:
     a16_backend: str = "auto"
     fuse_swiglu: bool = False
     prefill_variant: str | None = None
+    tc_gemv_dsmem: bool | None = None
 
     def __post_init__(self):
         if self.dense_config is not None:
@@ -132,7 +133,8 @@ class BlockscaledConfig:
             "a16_backend",
             "fuse_swiglu",
         }
-        if keys != base_keys and keys != (base_keys | {"prefill_variant"}):
+        optional_keys = {"prefill_variant", "tc_gemv_dsmem"}
+        if not (base_keys <= keys <= (base_keys | optional_keys)):
             raise ValueError(
                 "packed precision config requires mode, A16 backend/knobs, and dense_config"
             )
@@ -973,6 +975,16 @@ def _validate_config(query, config, device):
                 else config.mma_warps not in valid_kwarp_warps
             )
             or config.dense_config is not None
+            # Explicit overrides allow tc_gemv_dsmem across MXFP8 split_k in (2, 4)
+            # (including tile_n=32 or non-SM121), broader than SM121 candidate search.
+            or (
+                config.tc_gemv_dsmem is not None
+                and (
+                    type(config.tc_gemv_dsmem) is not bool
+                    or query.recipe != "mxfp8"
+                    or config.split_k not in (2, 4)
+                )
+            )
         ):
             raise ValueError(
                 f"invalid {query.recipe.upper()} TC-GEMV A16 configuration"
@@ -987,6 +999,8 @@ def _validate_config(query, config, device):
                     f"caller workspace is too small for {query.recipe.upper()} TC-GEMV split-K"
                 )
         return
+    if config.tc_gemv_dsmem is not None:
+        raise ValueError("tc_gemv_dsmem requires MXFP8 TC-GEMV split-K execution")
     if config.dense_config is not None:
         if config.mode != "quantized" or query.recipe not in (
             "nvfp4",
@@ -1275,7 +1289,8 @@ def _tuning_parameters(query, device):
                 parameters["tile_k"],
                 parameters["split_k"],
                 parameters["mma_warps"],
-            ) == (16, 64, 64, 1, 4)
+                parameters["tc_gemv_dsmem"],
+            ) == (16, 64, 64, 1, 4, None)
         if parameters["mode"] != "a16":
             pv = parameters["prefill_variant"]
             if race_prefill_variants and _is_128x256_dense(parameters["dense_config"]):
@@ -1295,6 +1310,8 @@ def _tuning_parameters(query, device):
             elif parameters["tile_n"] == 64 and tc_n64_ok:
                 if parameters["split_k"] not in tc_splits_64:
                     return False
+                if parameters["tc_gemv_dsmem"] is not None:
+                    return False
                 if query.num_tokens > 32:
                     return parameters["mma_warps"] in (4, 8)
                 return parameters["mma_warps"] == 4
@@ -1302,16 +1319,37 @@ def _tuning_parameters(query, device):
                 return False
             chunks_per_split = (tc_active_k // 64) // parameters["split_k"]
             if nvfp4_tc_gemv:
+                if parameters["tc_gemv_dsmem"] is not None:
+                    return False
                 if chunks_per_split <= 8:
                     return parameters["mma_warps"] in (2, 4)
                 return parameters["mma_warps"] in (4, 8)
+            sm121_n16 = _is_sm121_device(device) and parameters["tile_n"] == 16
+            if sm121_n16 and parameters["split_k"] in (2, 4):
+                dev_sm_count = (
+                    int(device.sm_count)
+                    if device is not None and device.sm_count
+                    else 0
+                )
+                if (
+                    parameters["tc_gemv_dsmem"] is True
+                    and dev_sm_count > 0
+                    and dev_sm_count < parameters["split_k"]
+                ):
+                    return False
+            elif parameters["tc_gemv_dsmem"] is not None:
+                return False
             if chunks_per_split <= 4:
                 return parameters["mma_warps"] in (2, 4)
             if chunks_per_split % 8 == 0 and (
                 query.num_tokens <= 16 or (device is not None and device.sm_count <= 64)
             ):
                 return parameters["mma_warps"] in (4, 8)
+            if sm121_n16 and chunks_per_split % 4 == 0 and chunks_per_split % 8 != 0:
+                return parameters["mma_warps"] in (2, 4)
             return parameters["mma_warps"] == 4
+        if parameters["tc_gemv_dsmem"] is not None:
+            return False
         if query.recipe == "mxfp4":
             return False
         if query.recipe == "nvfp4" and parameters["mma_warps"] is not None:
@@ -1452,6 +1490,14 @@ def _tuning_parameters(query, device):
     else:
         mxfp4_modes = ()
 
+    def compact_tc_gemv_dsmem(parameters):
+        return parameters["tc_gemv_dsmem"] is not True
+
+    sm121_mxfp8_dsmem_race = (
+        mxfp8_tc_gemv
+        and _is_sm121_device(device)
+        and any(sk in (2, 4) for sk in tc_splits_16)
+    )
     values = {
         "mode": mxfp4_modes
         if query.recipe == "mxfp4"
@@ -1473,6 +1519,7 @@ def _tuning_parameters(query, device):
         if race_prefill_variants
         else (None,),
         "a16_backend": a16_backends,
+        "tc_gemv_dsmem": (None, False, True) if sm121_mxfp8_dsmem_race else (None,),
     }
     preds = (
         eligible,
@@ -1488,6 +1535,7 @@ def _tuning_parameters(query, device):
         expanded_a16,
         dense_tile_n,
         prefer_tc_gemv,
+        compact_tc_gemv_dsmem,
     )
     from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
 
@@ -1657,6 +1705,7 @@ def _equivalence(query, device, config):
             "warps": effective_mxfp8_tc_gemv_warps(
                 active_k, config.split_k, config.mma_warps or 8
             ),
+            "dsmem": config.tc_gemv_dsmem,
         }
     if mxfp8_a16_dequant(query, config):
         return {"mode": "a16", "backend": "dequant"}
@@ -1674,7 +1723,7 @@ def _equivalence(query, device, config):
 TUNING = TuningContract(
     component_id="gemm.blockscaled_precision",
     query_schema_version=26,
-    config_schema_version=28,
+    config_schema_version=29,
     query_fields=frozenset(BlockscaledQuery.__dataclass_fields__),
     config_fields=frozenset(BlockscaledConfig.__dataclass_fields__),
     encode_query=lambda query: {
@@ -1685,7 +1734,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=78,
+    candidate_contract_version=80,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
@@ -1717,6 +1766,13 @@ TUNING = TuningContract(
             values=("auto",),
             when=FrozenMapping({"mode": "a16"}),
             otherwise="auto",
+        ),
+        Knob(
+            name="tc_gemv_dsmem",
+            values=(None, False, True),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"mode": "a16"}),
+            otherwise=None,
         ),
         Knob(
             name="fuse_swiglu",
