@@ -286,8 +286,6 @@ class _DCPKVReconstructLaunch:
         if e0 > max_superpages:
             e0 = max_superpages
         active_sp = e0 - s0
-        if active_sp <= Int64(0):
-            return
 
         tidx_u, _, _ = cute.arch.thread_idx()
         bidx_u, _, _ = cute.arch.block_idx()

@@ -45,6 +45,7 @@ from .pcie_oneshot import (
     IPC_SLAB_ALIGNMENT,
     PCIeOneshotAllReduce,
     _align_up,
+    _cuda_device_index,
     _device_guard,
     _normalize_device,
     _OwnedSharedBuffer,
@@ -184,6 +185,10 @@ def dcp_kv_reconstruct_reference(
             num_pages, cycles, group_bytes
         )
         pt = rank_page_tables[r]
+        if pt.ndim not in (1, 2) or (pt.ndim == 2 and pt.shape[0] != 1):
+            raise ValueError(
+                f"rank {r} page_table must be 1D or 2D with shape (1, width), got {tuple(pt.shape)}"
+            )
         pt_row = pt[0] if pt.ndim == 2 else pt
         for sp in range(s0, e0):
             phys = int(pt_row[sp].item())
@@ -321,7 +326,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         if device_obj.type != "cuda":
             raise ValueError("PCIeDCPKVReconstruct requires a CUDA device")
         ipc = CudaRTLibrary() if ipc is None else ipc
-        ipc.cudaSetDevice(device_obj.index or 0)
+        ipc.cudaSetDevice(_cuda_device_index(device_obj))
 
         local_sms = int(get_visible_sm_count(device_obj))
         gathered_sms = [0] * world_size
@@ -465,6 +470,10 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         if page_table.ndim not in (1, 2):
             raise ValueError(
                 f"page_table must be 1D or 2D, got shape {tuple(page_table.shape)}"
+            )
+        if page_table.ndim == 2 and page_table.shape[0] != 1:
+            raise ValueError(
+                f"2D page_table must have shape (1, width), got {tuple(page_table.shape)}"
             )
         pt_width = int(page_table.shape[-1])
         max_sp = int(max_superpages)

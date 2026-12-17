@@ -250,6 +250,23 @@ def test_dcp_kv_reconstruct_source_has_zero_dma_copy_and_zero_wait_pdl_false():
             assert "ld_global_cg_v4_u32" in src
             assert "st_global_v4_u32" in src
             assert "while base < active_sp:" in src
+            # Guard against cutlass 4.8.1 UNSUP_EARLY_EXIT: kernel must have zero returns.
+            for cls_node in ast.walk(tree):
+                if (
+                    isinstance(cls_node, ast.ClassDef)
+                    and cls_node.name == "_DCPKVReconstructLaunch"
+                ):
+                    for fn_node in cls_node.body:
+                        if (
+                            isinstance(fn_node, ast.FunctionDef)
+                            and fn_node.name == "kernel"
+                        ):
+                            returns = [
+                                n for n in ast.walk(fn_node) if isinstance(n, ast.Return)
+                            ]
+                            assert (
+                                returns == []
+                            ), "_DCPKVReconstructLaunch.kernel must have zero early returns"
 
 
 @pytest.mark.parametrize("world_size", SUPPORTED_WORLD_SIZES)
@@ -522,6 +539,30 @@ def test_dcp_kv_reconstruct_constructor_validation_and_lifecycle():
     s0 = torch.tensor([0], dtype=torch.int32)
     e0 = torch.tensor([2], dtype=torch.int32)
 
+    # Multi-row 2D page_table rejected (must be 1D or shape (1, width)).
+    with pytest.raises(ValueError, match="2D page_table must have shape"):
+        ch.reconstruct(
+            cache,
+            torch.zeros((2, 4), dtype=torch.int32),
+            dst,
+            s0,
+            e0,
+            max_superpages=4,
+            local_page_bytes=4096,
+            group_bytes=512,
+            launcher=lambda *a, **kw: None,
+        )
+    with pytest.raises(ValueError, match="shape \\(1, width\\)"):
+        dcp_kv_reconstruct_reference(
+            [cache, cache, cache],
+            [torch.zeros((2, 4), dtype=torch.int32) for _ in range(3)],
+            start_sp=0,
+            end_sp=2,
+            max_superpages=4,
+            local_page_bytes=4096,
+            group_bytes=512,
+        )
+
     # Mismatched start/end dtypes rejected.
     with pytest.raises(ValueError, match="must both be int32 or both be int64"):
         ch.reconstruct(
@@ -588,3 +629,108 @@ def test_dcp_kv_reconstruct_retains_prepared_launcher(monkeypatch):
     assert ch._prepared_launchers[False] is compile_calls[0][-1]
     # Simulate program cache eviction: launcher remains retained on channel.
     ch._prepared_launchers[False]()
+
+
+def test_allocate_shared_buffer_syncs_stream0_after_zero_fill_before_ipc_export(
+    monkeypatch,
+):
+    """Audit [MEDIUM]: _allocate_shared_buffer must sync Stream 0 after cudaMemset before IPC export."""
+    from b12x.comm.pcie._cuda_ipc import CudaRTLibrary
+    from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReduce
+
+    assert any(
+        spec.name == "cudaStreamSynchronize" for spec in CudaRTLibrary._FUNCTIONS
+    )
+    assert hasattr(CudaRTLibrary, "cudaStreamSynchronize")
+
+    events: list[tuple] = []
+
+    class RecordingIPC:
+        def cudaMalloc(self, size):
+            events.append(("cudaMalloc", size))
+            return 0x10000
+
+        def cudaMemset(self, ptr, value, size):
+            events.append(("cudaMemset", ptr, value, size))
+
+        def cudaStreamSynchronize(self, stream=0):
+            events.append(("cudaStreamSynchronize", stream))
+
+        def cudaIpcGetMemHandleBytes(self, ptr):
+            events.append(("cudaIpcGetMemHandleBytes", ptr))
+            return b"local"
+
+        def cudaIpcOpenMemHandleBytes(self, handle):
+            events.append(("cudaIpcOpenMemHandleBytes", handle))
+            return 0x20000
+
+        def cudaIpcCloseMemHandle(self, ptr):
+            events.append(("cudaIpcCloseMemHandle", ptr))
+
+        def cudaFree(self, ptr):
+            events.append(("cudaFree", ptr))
+
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda group=None: 2)
+    monkeypatch.setattr("torch.distributed.get_rank", lambda group=None: 0)
+    monkeypatch.setattr(
+        "b12x.comm.pcie.pcie_oneshot._broadcast_gather_object",
+        lambda local_object, group: (
+            [local_object, ()]
+            if isinstance(local_object, tuple)
+            else [local_object, b"remote"]
+        ),
+    )
+
+    buf = PCIeOneshotAllReduce._allocate_shared_buffer(
+        object(), 4096, zero_fill=True, ipc=RecordingIPC()
+    )
+    assert buf.local_ptr == 0x10000
+    assert events[:4] == [
+        ("cudaMalloc", 4096),
+        ("cudaMemset", 0x10000, 0, 4096),
+        ("cudaStreamSynchronize", 0),
+        ("cudaIpcGetMemHandleBytes", 0x10000),
+    ]
+
+
+def test_from_exchange_group_resolves_unspecified_cuda_device_index(monkeypatch):
+    """Audit [LOW]: device='cuda' (index None) must use torch.cuda.current_device(), not 0."""
+    from b12x.comm.pcie import pcie_dcp_kv_reconstruct as recon_mod
+    from b12x.comm.pcie.pcie_oneshot import _OwnedSharedBuffer
+
+    set_devices: list[int] = []
+
+    class FakeIPC:
+        def cudaSetDevice(self, dev: int):
+            set_devices.append(dev)
+
+    monkeypatch.setattr("torch.cuda.current_device", lambda: 2)
+    monkeypatch.setattr("torch.distributed.get_rank", lambda group=None: 1)
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda group=None: 3)
+    monkeypatch.setattr(recon_mod, "get_visible_sm_count", lambda _dev: 188)
+    monkeypatch.setattr(
+        "torch.distributed.all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
+    )
+    monkeypatch.setattr(
+        recon_mod.PCIeOneshotAllReduce,
+        "_allocate_shared_buffer",
+        staticmethod(
+            lambda group, size, *, zero_fill, ipc: _OwnedSharedBuffer(
+                local_ptr=0x1000,
+                peer_ptrs=(0x1000, 0x2000, 0x3000),
+                remote_ptrs=(0x1000, 0x3000),
+                nbytes=size,
+            )
+        ),
+    )
+    # Bypass _normalize_device filling index so we test _cuda_device_index directly too.
+    monkeypatch.setattr(recon_mod, "_normalize_device", lambda _d: torch.device("cuda"))
+    ch = PCIeDCPKVReconstruct.from_exchange_group(
+        exchange_group=object(),
+        device="cuda",
+        ipc=FakeIPC(),
+    )
+    assert set_devices == [2]
+    assert ch.rank == 1
+    assert ch.world_size == 3

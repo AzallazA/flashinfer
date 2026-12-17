@@ -54,6 +54,7 @@ class CudaRTLibrary:
         _Function(
             "cudaMemset", cudaError_t, [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
         ),
+        _Function("cudaStreamSynchronize", cudaError_t, [cudaStream_t]),
         _Function(
             "cudaMemcpyAsync",
             cudaError_t,
@@ -124,6 +125,12 @@ class CudaRTLibrary:
     def cudaMemset(self, ptr: int | ctypes.c_void_p, value: int, count: int) -> None:
         self._check(
             self.funcs["cudaMemset"](self._void_p(ptr), value, count), "cudaMemset"
+        )
+
+    def cudaStreamSynchronize(self, stream: int | ctypes.c_void_p = 0) -> None:
+        self._check(
+            self.funcs["cudaStreamSynchronize"](self._void_p(stream)),
+            "cudaStreamSynchronize",
         )
 
     def cudaMemcpyAsync(self, dst: int, src: int, count: int, stream: int) -> None:
