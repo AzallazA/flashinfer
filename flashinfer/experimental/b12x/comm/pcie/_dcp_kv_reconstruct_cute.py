@@ -17,7 +17,9 @@ strictly over the active superpages ``[start_sp, end_sp)`` in chunks of
    ``st.release.sys`` / ``ld.acquire.sys`` + ``fence.acquire.sys``).
 4. Reads received remote peers' chunks from local L2-coherent staging
    (``ld.global.cg.v4.u32``) and uninterleaves them directly into caller ``dst``
-   matching ``_dcp_uninterleave_pages_kernel`` bit-for-bit.
+   matching ``_dcp_uninterleave_pages_kernel`` (AoS, ``planar_index=False``) or
+   ``_dcp_uninterleave_index_pages_kernel`` (MXFP4 planar SoA per page
+   ``[P * 64 B data | P * 4 B scales]``, ``planar_index=True``) bit-for-bit.
 
 Because every call on a channel launches the same fixed, rank-invariant CTA
 count ``grid_x`` and CTA ``bidx`` owns the exact same disjoint residue class of
@@ -66,6 +68,7 @@ class _DCPKVReconstructLaunch:
         rank: int,
         threads: int = 256,
         bounds_i64: bool = False,
+        planar_index: bool = False,
     ) -> None:
         if world_size < 2 or world_size > _MAX_PEERS:
             raise ValueError(
@@ -81,6 +84,7 @@ class _DCPKVReconstructLaunch:
         self._rank = int(rank)
         self._threads = int(threads)
         self._bounds_i64 = bool(bounds_i64)
+        self._planar_index = bool(planar_index)
 
     @cute.jit
     def __call__(
@@ -299,6 +303,22 @@ class _DCPKVReconstructLaunch:
         local_page_vec16 = local_page_bytes >> Int64(4)
         group_vec16 = group_bytes >> Int64(4)
 
+        # MXFP4 planar SoA per-page geometry: 68 B/rec = 64 B data + 4 B scale.
+        # Host launch guarantees local_page_bytes % 68 == 0,
+        # local_recs % cycles_per_superpage == 0, and 16 B alignment of both
+        # planes and per-cycle groups, so local_page_vec16 % 17 == 0 and both
+        # divisions below are exact.
+        data_page_vec16 = Int64(0)
+        data_group_vec16 = Int64(0)
+        scale_group_vec16 = Int64(0)
+        if cutlass.const_expr(self._planar_index):
+            scale_page_vec16 = local_page_vec16 // Int64(17)
+            data_page_vec16 = scale_page_vec16 * Int64(16)
+            data_group_vec16 = data_page_vec16 // cycles_per_superpage
+            scale_group_vec16 = (
+                local_page_vec16 - data_page_vec16
+            ) // cycles_per_superpage
+
         cache_base = Int64(cache.toint())
         page_table_base = Int64(page_table.toint())
         dst_base = Int64(dst.toint())
@@ -330,8 +350,6 @@ class _DCPKVReconstructLaunch:
             while vec_idx < chunk_vec16:
                 sp_off = vec_idx // local_page_vec16
                 in_page_vec16 = vec_idx - sp_off * local_page_vec16
-                cycle = in_page_vec16 // group_vec16
-                in_group_vec16 = in_page_vec16 - cycle * group_vec16
                 sp = sp_base + sp_off
 
                 phys = Int32(ld_global_nc_u32(page_table_base + (sp << Int64(2))))
@@ -361,10 +379,37 @@ class _DCPKVReconstructLaunch:
                     )
                     st_global_v4_u32(remote_base + stage_byte_off, v0, v1, v2, v3)
 
-                own_dst_vec16 = (
-                    ((sp * cycles_per_superpage + cycle) * Int64(self._world_size))
-                    + Int64(self._rank)
-                ) * group_vec16 + in_group_vec16
+                if cutlass.const_expr(self._planar_index):
+                    cycle = Int64(0)
+                    plane_in_grp = Int64(0)
+                    grp_stride = Int64(0)
+                    if in_page_vec16 < data_page_vec16:
+                        cycle = in_page_vec16 // data_group_vec16
+                        in_grp = in_page_vec16 - cycle * data_group_vec16
+                        plane_in_grp = in_grp
+                        grp_stride = data_group_vec16
+                    else:
+                        scale_vec16 = in_page_vec16 - data_page_vec16
+                        cycle = scale_vec16 // scale_group_vec16
+                        in_grp = scale_vec16 - cycle * scale_group_vec16
+                        plane_in_grp = data_page_vec16 + in_grp
+                        grp_stride = scale_group_vec16
+                    global_group = cycle * Int64(self._world_size) + Int64(self._rank)
+                    out_page_off = global_group // cycles_per_superpage
+                    out_grp = global_group - out_page_off * cycles_per_superpage
+                    out_page = sp * Int64(self._world_size) + out_page_off
+                    own_dst_vec16 = (
+                        out_page * local_page_vec16
+                        + out_grp * grp_stride
+                        + plane_in_grp
+                    )
+                else:
+                    cycle = in_page_vec16 // group_vec16
+                    in_group_vec16 = in_page_vec16 - cycle * group_vec16
+                    own_dst_vec16 = (
+                        ((sp * cycles_per_superpage + cycle) * Int64(self._world_size))
+                        + Int64(self._rank)
+                    ) * group_vec16 + in_group_vec16
                 st_global_v4_u32(
                     dst_base + (own_dst_vec16 << Int64(4)),
                     v0,
@@ -391,33 +436,79 @@ class _DCPKVReconstructLaunch:
             while vec_idx < chunk_vec16:
                 sp_off = vec_idx // local_page_vec16
                 in_page_vec16 = vec_idx - sp_off * local_page_vec16
-                cycle = in_page_vec16 // group_vec16
-                in_group_vec16 = in_page_vec16 - cycle * group_vec16
                 sp = sp_base + sp_off
                 stage_byte_off = vec_idx << Int64(4)
-                dst_cycle_base = (
-                    sp * cycles_per_superpage + cycle
-                ) * Int64(self._world_size)
 
-                for step in cutlass.range_constexpr(1, self._world_size):
-                    peer = (self._rank + step) % self._world_size
-                    local_slot = peer if peer < self._rank else (peer - 1)
-                    peer_stage_base = (
-                        my_stage_base + Int64(local_slot) * shard_capacity
-                    )
-                    v0, v1, v2, v3 = ld_global_cg_v4_u32(
-                        peer_stage_base + stage_byte_off
-                    )
-                    peer_dst_vec16 = (
-                        (dst_cycle_base + Int64(peer)) * group_vec16 + in_group_vec16
-                    )
-                    st_global_v4_u32(
-                        dst_base + (peer_dst_vec16 << Int64(4)),
-                        v0,
-                        v1,
-                        v2,
-                        v3,
-                    )
+                if cutlass.const_expr(self._planar_index):
+                    cycle = Int64(0)
+                    plane_in_grp = Int64(0)
+                    grp_stride = Int64(0)
+                    if in_page_vec16 < data_page_vec16:
+                        cycle = in_page_vec16 // data_group_vec16
+                        in_grp = in_page_vec16 - cycle * data_group_vec16
+                        plane_in_grp = in_grp
+                        grp_stride = data_group_vec16
+                    else:
+                        scale_vec16 = in_page_vec16 - data_page_vec16
+                        cycle = scale_vec16 // scale_group_vec16
+                        in_grp = scale_vec16 - cycle * scale_group_vec16
+                        plane_in_grp = data_page_vec16 + in_grp
+                        grp_stride = scale_group_vec16
+                    cycle_ws = cycle * Int64(self._world_size)
+                    sp_out_base = sp * Int64(self._world_size)
+
+                    for step in cutlass.range_constexpr(1, self._world_size):
+                        peer = (self._rank + step) % self._world_size
+                        local_slot = peer if peer < self._rank else (peer - 1)
+                        peer_stage_base = (
+                            my_stage_base + Int64(local_slot) * shard_capacity
+                        )
+                        v0, v1, v2, v3 = ld_global_cg_v4_u32(
+                            peer_stage_base + stage_byte_off
+                        )
+                        global_group = cycle_ws + Int64(peer)
+                        out_page_off = global_group // cycles_per_superpage
+                        out_grp = global_group - out_page_off * cycles_per_superpage
+                        out_page = sp_out_base + out_page_off
+                        peer_dst_vec16 = (
+                            out_page * local_page_vec16
+                            + out_grp * grp_stride
+                            + plane_in_grp
+                        )
+                        st_global_v4_u32(
+                            dst_base + (peer_dst_vec16 << Int64(4)),
+                            v0,
+                            v1,
+                            v2,
+                            v3,
+                        )
+                else:
+                    cycle = in_page_vec16 // group_vec16
+                    in_group_vec16 = in_page_vec16 - cycle * group_vec16
+                    dst_cycle_base = (
+                        sp * cycles_per_superpage + cycle
+                    ) * Int64(self._world_size)
+
+                    for step in cutlass.range_constexpr(1, self._world_size):
+                        peer = (self._rank + step) % self._world_size
+                        local_slot = peer if peer < self._rank else (peer - 1)
+                        peer_stage_base = (
+                            my_stage_base + Int64(local_slot) * shard_capacity
+                        )
+                        v0, v1, v2, v3 = ld_global_cg_v4_u32(
+                            peer_stage_base + stage_byte_off
+                        )
+                        peer_dst_vec16 = (
+                            (dst_cycle_base + Int64(peer)) * group_vec16
+                            + in_group_vec16
+                        )
+                        st_global_v4_u32(
+                            dst_base + (peer_dst_vec16 << Int64(4)),
+                            v0,
+                            v1,
+                            v2,
+                            v3,
+                        )
                 vec_idx += vec_stride
 
             base += cur_sp
@@ -437,6 +528,7 @@ def _get_compiled_dcp_kv_reconstruct(
     rank: int,
     threads: int = 256,
     bounds_i64: bool = False,
+    planar_index: bool = False,
 ) -> Callable:
     """Compile and retain one dynamic-``end_sp`` DCP KV reconstruct launcher."""
     launch = _DCPKVReconstructLaunch(
@@ -444,8 +536,15 @@ def _get_compiled_dcp_kv_reconstruct(
         rank=rank,
         threads=threads,
         bounds_i64=bounds_i64,
+        planar_index=planar_index,
     )
-    key = (int(world_size), int(rank), int(threads), bool(bounds_i64))
+    key = (
+        int(world_size),
+        int(rank),
+        int(threads),
+        bool(bounds_i64),
+        bool(planar_index),
+    )
     raise_if_kernel_resolution_frozen(
         "cute.compile",
         target=launch,
@@ -459,6 +558,8 @@ def _get_compiled_dcp_kv_reconstruct(
         bounds_dtype, 16, cute.AddressSpace.gmem, assumed_align=bounds_align
     )
     u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
+    sample_page_bytes = 8704 if planar_index else 18432
+    sample_group_bytes = 1088 if planar_index else 2304
     raw = b12x_compile(
         launch,
         u8_ptr,
@@ -470,8 +571,8 @@ def _get_compiled_dcp_kv_reconstruct(
         *(u32_ptr for _ in range(_MAX_PEERS)),
         1,
         1,
-        18432,
-        2304,
+        sample_page_bytes,
+        sample_group_bytes,
         8,
         1,
         8 << 20,
@@ -479,9 +580,9 @@ def _get_compiled_dcp_kv_reconstruct(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_kv_reconstruct",
-            1,
+            2,
             key,
-            labels=("world_size", "rank", "threads", "bounds_i64"),
+            labels=("world_size", "rank", "threads", "bounds_i64", "planar_index"),
         ),
     )
 

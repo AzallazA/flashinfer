@@ -14,6 +14,7 @@ from b12x.comm.pcie._dcp_cute_common import signal_bytes
 from b12x.comm.pcie._dcp_kv_reconstruct_cute import (
     _DCPKVReconstructLaunch,
     _MAX_BLOCKS,
+    _get_compiled_dcp_kv_reconstruct,
 )
 from b12x.comm.pcie.pcie_dcp_kv_reconstruct import (
     DEFAULT_BLOCK_LIMIT,
@@ -23,6 +24,7 @@ from b12x.comm.pcie.pcie_dcp_kv_reconstruct import (
     SCRATCH_ALIGN,
     SUPPORTED_WORLD_SIZES,
     _dcp_kv_reconstruct_layout,
+    _validate_planar_index_geometry,
     compute_chunk_superpages,
     dcp_kv_reconstruct_reference,
 )
@@ -53,6 +55,44 @@ def _cpu_channel(
     )
 
 
+def _planar_index_dst_vec16(
+    vec_idx: torch.Tensor,
+    *,
+    sp_base: int,
+    r_id: int,
+    world_size: int,
+    local_page_vec16: int,
+    cycles_per_superpage: int,
+) -> torch.Tensor:
+    """Exact Phase 1 / Phase 2 vec16 destination mapping from ``_DCPKVReconstructLaunch.kernel``."""
+    scale_page_vec16 = local_page_vec16 // 17
+    data_page_vec16 = scale_page_vec16 * 16
+    data_group_vec16 = data_page_vec16 // cycles_per_superpage
+    scale_group_vec16 = (local_page_vec16 - data_page_vec16) // cycles_per_superpage
+
+    sp_off = vec_idx // local_page_vec16
+    in_page_vec16 = vec_idx - sp_off * local_page_vec16
+    sp = sp_base + sp_off
+
+    is_data = in_page_vec16 < data_page_vec16
+    cycle_data = in_page_vec16 // data_group_vec16
+    in_grp_data = in_page_vec16 - cycle_data * data_group_vec16
+
+    scale_vec16 = in_page_vec16 - data_page_vec16
+    cycle_scale = scale_vec16 // scale_group_vec16
+    in_grp_scale = scale_vec16 - cycle_scale * scale_group_vec16
+
+    cycle = torch.where(is_data, cycle_data, cycle_scale)
+    plane_in_grp = torch.where(is_data, in_grp_data, data_page_vec16 + in_grp_scale)
+    grp_stride = torch.where(is_data, data_group_vec16, scale_group_vec16)
+
+    global_group = cycle * world_size + r_id
+    out_page_off = global_group // cycles_per_superpage
+    out_grp = global_group - out_page_off * cycles_per_superpage
+    out_page = sp * world_size + out_page_off
+    return out_page * local_page_vec16 + out_grp * grp_stride + plane_in_grp
+
+
 def _simulate_kernel_multi_rank(
     channels: list[PCIeDCPKVReconstruct],
     staging_slabs: list[torch.Tensor],
@@ -65,6 +105,7 @@ def _simulate_kernel_multi_rank(
     max_superpages: int,
     local_page_bytes: int,
     group_bytes: int,
+    planar_index: bool = False,
 ) -> dict[str, list[int]]:
     """Simulate the exact CuTe DSL chunk loop, barrier epochs, and vector math on CPU."""
     world_size = len(channels)
@@ -122,6 +163,7 @@ def _simulate_kernel_multi_rank(
             max_superpages=max_superpages,
             local_page_bytes=local_page_bytes,
             group_bytes=group_bytes,
+            planar_index=planar_index,
             launcher=_make_recorder(r),
         )
         assert ret is rank_dsts[r]
@@ -143,6 +185,8 @@ def _simulate_kernel_multi_rank(
     cycles = first["cycles_per_superpage"]
     chunk_sp = first["chunk_sp"]
     shard_capacity = first["shard_capacity"]
+    local_page_vec16 = local_page_bytes >> 4
+    total_dst_bytes = max_superpages * world_size * local_page_bytes
 
     # Track monotonic barrier epochs and chunk counts across every chunk iteration.
     epochs_per_rank = [0] * world_size
@@ -153,6 +197,8 @@ def _simulate_kernel_multi_rank(
         cur_sp = min(chunk_sp, active_sp - base)
         chunk_sizes.append(cur_sp)
         sp_base = s0 + base
+        chunk_vec16 = cur_sp * local_page_vec16
+        vec_idx = torch.arange(chunk_vec16, dtype=torch.int64)
 
         # Entry block_pair_barrier (slot = epoch % 2).
         for r in range(world_size):
@@ -168,9 +214,6 @@ def _simulate_kernel_multi_rank(
             pt = rank_page_tables[r]
             pt_row = pt[0] if pt.ndim == 2 else pt
             dst_u8 = rank_dsts[r].contiguous().view(torch.uint8).reshape(-1)
-            dst_view = dst_u8[: max_superpages * world_size * local_page_bytes].view(
-                max_superpages, cycles, world_size, group_bytes
-            )
 
             packed = torch.zeros((cur_sp, local_page_bytes), dtype=torch.uint8)
             for sp_off in range(cur_sp):
@@ -191,9 +234,24 @@ def _simulate_kernel_multi_rank(
                 off = remote_slot * shard_capacity
                 staging_slabs[peer][off : off + nbytes].copy_(flat_packed)
 
-            dst_view[sp_base : sp_base + cur_sp, :, r, :].copy_(
-                packed.view(cur_sp, cycles, group_bytes)
-            )
+            if planar_index:
+                dst_vec16_view = dst_u8[:total_dst_bytes].view(-1, 16)
+                own_dst_idx = _planar_index_dst_vec16(
+                    vec_idx,
+                    sp_base=sp_base,
+                    r_id=r,
+                    world_size=world_size,
+                    local_page_vec16=local_page_vec16,
+                    cycles_per_superpage=cycles,
+                )
+                dst_vec16_view[own_dst_idx] = flat_packed.view(chunk_vec16, 16)
+            else:
+                dst_view = dst_u8[:total_dst_bytes].view(
+                    max_superpages, cycles, world_size, group_bytes
+                )
+                dst_view[sp_base : sp_base + cur_sp, :, r, :].copy_(
+                    packed.view(cur_sp, cycles, group_bytes)
+                )
 
         # Mid block_pair_barrier (slot = epoch % 2).
         for r in range(world_size):
@@ -204,18 +262,33 @@ def _simulate_kernel_multi_rank(
         for rec in recorded:
             r = rec["rank"]
             dst_u8 = rank_dsts[r].contiguous().view(torch.uint8).reshape(-1)
-            dst_view = dst_u8[: max_superpages * world_size * local_page_bytes].view(
-                max_superpages, cycles, world_size, group_bytes
-            )
             nbytes = cur_sp * local_page_bytes
             for step in range(1, world_size):
                 peer = (r + step) % world_size
                 local_slot = peer if peer < r else (peer - 1)
                 off = local_slot * shard_capacity
-                received = staging_slabs[r][off : off + nbytes].view(
-                    cur_sp, cycles, group_bytes
-                )
-                dst_view[sp_base : sp_base + cur_sp, :, peer, :].copy_(received)
+                if planar_index:
+                    dst_vec16_view = dst_u8[:total_dst_bytes].view(-1, 16)
+                    peer_dst_idx = _planar_index_dst_vec16(
+                        vec_idx,
+                        sp_base=sp_base,
+                        r_id=peer,
+                        world_size=world_size,
+                        local_page_vec16=local_page_vec16,
+                        cycles_per_superpage=cycles,
+                    )
+                    received_vec16 = staging_slabs[r][off : off + nbytes].view(
+                        chunk_vec16, 16
+                    )
+                    dst_vec16_view[peer_dst_idx] = received_vec16
+                else:
+                    dst_view = dst_u8[:total_dst_bytes].view(
+                        max_superpages, cycles, world_size, group_bytes
+                    )
+                    received = staging_slabs[r][off : off + nbytes].view(
+                        cur_sp, cycles, group_bytes
+                    )
+                    dst_view[sp_base : sp_base + cur_sp, :, peer, :].copy_(received)
 
         base += cur_sp
 
@@ -524,6 +597,13 @@ def test_dcp_kv_reconstruct_constructor_validation_and_lifecycle():
     assert launch._rank == 2
     assert launch._threads == 256
     assert launch._bounds_i64 is False
+    assert launch._planar_index is False
+
+    planar_launch = _DCPKVReconstructLaunch(
+        world_size=3, rank=2, threads=256, bounds_i64=True, planar_index=True
+    )
+    assert planar_launch._bounds_i64 is True
+    assert planar_launch._planar_index is True
 
     with pytest.raises(ValueError, match="world_size"):
         _DCPKVReconstructLaunch(world_size=1, rank=0)
@@ -606,9 +686,9 @@ def test_dcp_kv_reconstruct_retains_prepared_launcher(monkeypatch):
     """Verify prepare_kernel retains compiled launchers in self._prepared_launchers across cache eviction."""
     compile_calls = []
 
-    def fake_compile(*, world_size, rank, threads, bounds_i64):
-        fn = lambda *a, **kw: None
-        compile_calls.append((world_size, rank, threads, bounds_i64, fn))
+    def fake_compile(*, world_size, rank, threads, bounds_i64, planar_index=False):
+        fn = lambda *a, **kw: (bounds_i64, planar_index)
+        compile_calls.append((world_size, rank, threads, bounds_i64, planar_index, fn))
         return fn
 
     monkeypatch.setattr(
@@ -624,11 +704,440 @@ def test_dcp_kv_reconstruct_retains_prepared_launcher(monkeypatch):
         lambda _dev: contextlib.nullcontext(),
     )
     ch.device = torch.device("cuda", 0)
-    ch.prepare_kernel(bounds_i64=False)
-    assert len(compile_calls) == 1
-    assert ch._prepared_launchers[False] is compile_calls[0][-1]
-    # Simulate program cache eviction: launcher remains retained on channel.
-    ch._prepared_launchers[False]()
+    ch.prepare_kernel(bounds_i64=False, planar_index=False)
+    ch.prepare_kernel(bounds_i64=False, planar_index=True)
+    ch.prepare_kernel(bounds_i64=True, planar_index=False)
+    ch.prepare_kernel(bounds_i64=True, planar_index=True)
+    assert len(compile_calls) == 4
+    expected_keys = [(False, False), (False, True), (True, False), (True, True)]
+    for idx, key in enumerate(expected_keys):
+        assert ch._prepared_launchers[key] is compile_calls[idx][-1]
+        # Simulate program cache eviction: launcher remains retained on channel.
+        assert ch._prepared_launchers[key]() == key
+    assert len({id(ch._prepared_launchers[k]) for k in expected_keys}) == 4
+
+
+def test_planar_index_cache_key_separation(monkeypatch):
+    """Verify _get_compiled_dcp_kv_reconstruct separates planar_index=False vs True in cache and compile_spec."""
+    from b12x.comm.pcie import _dcp_kv_reconstruct_cute as cute_mod
+
+    recorded_specs: list[tuple[bool, object]] = []
+
+    def fake_b12x_compile(launch, *args, compile_spec=None, **kwargs):
+        recorded_specs.append((launch._planar_index, compile_spec))
+
+        def raw(*_a, **_kw):
+            return launch._planar_index
+
+        return raw
+
+    monkeypatch.setattr(cute_mod, "b12x_compile", fake_b12x_compile)
+    monkeypatch.setattr(cute_mod, "current_cuda_stream", lambda: 0)
+    # Clear only our cached function's entries so monkeypatched compile executes cleanly.
+    _get_compiled_dcp_kv_reconstruct.cache_clear()
+    try:
+        fn_aos = _get_compiled_dcp_kv_reconstruct(
+            world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=False
+        )
+        fn_planar = _get_compiled_dcp_kv_reconstruct(
+            world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=True
+        )
+        # Repeated lookups hit @program_cache without recompiling.
+        assert (
+            _get_compiled_dcp_kv_reconstruct(
+                world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=False
+            )
+            is fn_aos
+        )
+        assert (
+            _get_compiled_dcp_kv_reconstruct(
+                world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=True
+            )
+            is fn_planar
+        )
+    finally:
+        _get_compiled_dcp_kv_reconstruct.cache_clear()
+
+    assert fn_aos is not fn_planar
+    assert len(recorded_specs) == 2
+    assert recorded_specs[0][0] is False
+    assert recorded_specs[1][0] is True
+    spec_aos = recorded_specs[0][1]
+    spec_planar = recorded_specs[1][1]
+    assert spec_aos.hash_key != spec_planar.hash_key
+    assert spec_aos.json_key != spec_planar.json_key
+    assert '"planar_index",false' in spec_aos.json_key
+    assert '"planar_index",true' in spec_planar.json_key
+
+
+@pytest.mark.parametrize("world_size", (2, 3, 4))
+@pytest.mark.parametrize("local_recs", (64, 128))
+def test_planar_index_vec16_mapping_is_bijection(world_size: int, local_recs: int):
+    """Verify Phase 1 + Phase 2 planar vec16 mapping covers all active dst vec16s 1-to-1."""
+    cycles = 8
+    local_page_vec16 = (local_recs * 68) // 16
+    sp_base = 3
+    cur_sp = 5
+    vec_idx = torch.arange(cur_sp * local_page_vec16, dtype=torch.int64)
+    all_dst = torch.cat(
+        [
+            _planar_index_dst_vec16(
+                vec_idx,
+                sp_base=sp_base,
+                r_id=r,
+                world_size=world_size,
+                local_page_vec16=local_page_vec16,
+                cycles_per_superpage=cycles,
+            )
+            for r in range(world_size)
+        ]
+    )
+    expected = torch.arange(
+        sp_base * world_size * local_page_vec16,
+        (sp_base + cur_sp) * world_size * local_page_vec16,
+        dtype=torch.int64,
+    )
+    assert torch.equal(torch.sort(all_dst).values, expected)
+
+
+def test_planar_index_geometry_validation():
+    """Validate host-side geometry checks for planar_index=True (64 B data + 4 B scale/rec)."""
+    # Valid MXFP4 geometries: r=1 (P=128), r=2 (P=64), and smaller aligned P=32.
+    assert _validate_planar_index_geometry(
+        local_page_bytes=128 * 68, group_bytes=16 * 68, cycles_per_superpage=8
+    ) == (128 * 64, 16 * 64, 16 * 4)
+    assert _validate_planar_index_geometry(
+        local_page_bytes=64 * 68, group_bytes=8 * 68, cycles_per_superpage=8
+    ) == (64 * 64, 8 * 64, 8 * 4)
+    assert _validate_planar_index_geometry(
+        local_page_bytes=32 * 68, group_bytes=4 * 68, cycles_per_superpage=8
+    ) == (32 * 64, 4 * 64, 4 * 4)
+
+    # Reject scale_group_bytes not divisible by 16 (group_recs=2 -> 8 B scales/cycle).
+    with pytest.raises(ValueError, match="scale_group_bytes"):
+        _validate_planar_index_geometry(
+            local_page_bytes=16 * 68, group_bytes=2 * 68, cycles_per_superpage=8
+        )
+
+    ch = _cpu_channel(rank=0, world_size=3, max_shard_bytes=128 * 1024)
+    pt = torch.arange(4, dtype=torch.int32).unsqueeze(0)
+    s0 = torch.tensor([0], dtype=torch.int32)
+    e0 = torch.tensor([2], dtype=torch.int32)
+
+    invalid_cases = [
+        # NVFP4 latent page (288 B/rec) accidentally passed with planar_index=True.
+        (64 * 288, 8 * 288, "multiple of 68"),
+        # Generic 4096 B page not a multiple of 68.
+        (4096, 512, "multiple of 68"),
+        # cycles=17 divides 4352 (64*68) with 16B-aligned group_bytes=256, but 64 % 17 != 0.
+        (64 * 68, 256, "local_recs"),
+        # cycles=17 divides 8704 (128*68) with 16B-aligned group_bytes=512, but 128 % 17 != 0.
+        (128 * 68, 512, "local_recs"),
+        # group_recs=2 -> group_bytes=136 not a multiple of 16.
+        (16 * 68, 2 * 68, "group_bytes"),
+    ]
+    for lp_bytes, g_bytes, err_match in invalid_cases:
+        cache = torch.zeros((4, lp_bytes), dtype=torch.uint8)
+        dst = torch.zeros((4 * 3 * lp_bytes,), dtype=torch.uint8)
+        with pytest.raises(ValueError, match=err_match):
+            ch.reconstruct(
+                cache,
+                pt,
+                dst,
+                s0,
+                e0,
+                max_superpages=4,
+                local_page_bytes=lp_bytes,
+                group_bytes=g_bytes,
+                planar_index=True,
+                launcher=lambda *a, **kw: None,
+            )
+        with pytest.raises(ValueError, match=err_match):
+            dcp_kv_reconstruct_reference(
+                [cache, cache, cache],
+                [pt, pt, pt],
+                start_sp=0,
+                end_sp=2,
+                max_superpages=4,
+                local_page_bytes=lp_bytes,
+                group_bytes=g_bytes,
+                planar_index=True,
+            )
+
+
+def _pr1_uninterleave_index_pages_i32_oracle(
+    rank_caches: list[torch.Tensor],
+    rank_page_tables: list[torch.Tensor],
+    *,
+    start_sp: int,
+    end_sp: int,
+    max_superpages: int,
+    local_recs: int,
+    cycles_per_superpage: int,
+    initial_dst: torch.Tensor,
+) -> torch.Tensor:
+    """Direct CPU translation of PR #1 ``_dcp_uninterleave_index_pages_kernel`` (int32 units)."""
+    world_size = len(rank_caches)
+    local_page_bytes = local_recs * 68
+    group_recs = local_recs // cycles_per_superpage
+    page_i32 = local_page_bytes // 4
+    page_data_i32 = (local_recs * 64) // 4
+    data_group_i32 = (group_recs * 64) // 4
+    scale_group_i32 = (group_recs * 4) // 4
+
+    dst_u8 = initial_dst.clone().contiguous().view(torch.uint8).reshape(-1)
+    dst_i32 = dst_u8.view(torch.int32)
+    s0 = max(0, min(max_superpages, start_sp))
+    e0 = max(0, min(max_superpages, end_sp))
+
+    for sp in range(s0, e0):
+        for r in range(world_size):
+            cache_u8 = rank_caches[r].contiguous().view(torch.uint8).reshape(-1)
+            num_pages = int(cache_u8.numel()) // local_page_bytes
+            cache_i32 = cache_u8[: num_pages * local_page_bytes].view(torch.int32)
+            pt = rank_page_tables[r]
+            pt_row = pt[0] if pt.ndim == 2 else pt
+            phys = int(pt_row[sp].item())
+            if 0 <= phys < num_pages:
+                src_page_i32 = cache_i32[phys * page_i32 : (phys + 1) * page_i32]
+            else:
+                src_page_i32 = torch.zeros((page_i32,), dtype=torch.int32)
+            for cycle in range(cycles_per_superpage):
+                global_group = cycle * world_size + r
+                out_page = sp * world_size + (global_group // cycles_per_superpage)
+                out_grp = global_group % cycles_per_superpage
+                dst_page_base = out_page * page_i32
+                src_data_off = cycle * data_group_i32
+                dst_data_off = dst_page_base + out_grp * data_group_i32
+                dst_i32[dst_data_off : dst_data_off + data_group_i32].copy_(
+                    src_page_i32[src_data_off : src_data_off + data_group_i32]
+                )
+                src_scale_off = page_data_i32 + cycle * scale_group_i32
+                dst_scale_off = dst_page_base + page_data_i32 + out_grp * scale_group_i32
+                dst_i32[dst_scale_off : dst_scale_off + scale_group_i32].copy_(
+                    src_page_i32[src_scale_off : src_scale_off + scale_group_i32]
+                )
+    return dst_u8
+
+
+@pytest.mark.parametrize("dcp_degree", (2, 3, 4))
+@pytest.mark.parametrize(
+    "ratio,local_recs,cycles_per_superpage",
+    [
+        (1, 128, 8),  # r=1 MXFP4 Index: 8704 B/page (512 data + 32 scale vec16)
+        (2, 64, 8),   # r=2 MXFP4 Index: 4352 B/page (256 data + 16 scale vec16)
+    ],
+)
+@pytest.mark.parametrize("bounds_dtype", (torch.int32, torch.int64))
+def test_planar_index_mxfp4_multi_rank_bit_exact_oracle(
+    dcp_degree: int,
+    ratio: int,
+    local_recs: int,
+    cycles_per_superpage: int,
+    bounds_dtype: torch.dtype,
+):
+    """Bit-exact Phase 1 + Phase 2 planar SoA oracle for MXFP4 index pages (r=1/r=2, world=2/3/4).
+
+    Builds a linear global token sequence ``[N, 64 B data]`` + ``[N, 4 B scale]``,
+    forward-shards tokens across DCP ranks into permuted physical planar pages,
+    runs the exact Phase 1 + Phase 2 vec16 kernel simulation, and checks bit-exact
+    parity against:
+      1. Ground-truth linear planar pages from the original token stream,
+      2. ``dcp_kv_reconstruct_reference(..., planar_index=True)``, and
+      3. PR #1's ``_dcp_uninterleave_index_pages_kernel`` int32 oracle.
+    """
+    torch.manual_seed(4200 + dcp_degree * 97 + ratio * 13)
+    local_page_bytes = local_recs * 68
+    group_recs = local_recs // cycles_per_superpage
+    group_bytes = group_recs * 68
+    data_page_bytes = local_recs * 64
+    scale_page_bytes = local_recs * 4
+    max_superpages = 17
+    num_pages = 24
+    total_global_pages = max_superpages * dcp_degree
+    total_tokens = total_global_pages * local_recs
+
+    # Ground-truth linear token stream with distinct E2M1 data and UE8M0 scale planes.
+    gt_data = torch.randint(0, 256, (total_tokens, 64), dtype=torch.uint8)
+    gt_scale = torch.randint(0, 256, (total_tokens, 4), dtype=torch.uint8)
+
+    # Permute physical pages per rank and inject one unallocated (-1) entry.
+    rank_page_tables = []
+    for r in range(dcp_degree):
+        perm = torch.randperm(num_pages, dtype=torch.int32)[:max_superpages]
+        perm[5] = -1
+        rank_page_tables.append(perm.unsqueeze(0).contiguous())
+
+    # Forward DCP cyclic sharding into rank-local planar physical pages.
+    rank_caches = [
+        torch.full((num_pages, local_page_bytes), 0xEE, dtype=torch.uint8)
+        for _ in range(dcp_degree)
+    ]
+    # Also construct expected linear planar pages with -1 physical pages masked to zero.
+    gt_linear_pages = torch.zeros(
+        (total_global_pages, local_page_bytes), dtype=torch.uint8
+    )
+    for out_page in range(total_global_pages):
+        sp = out_page // dcp_degree
+        out_page_off = out_page % dcp_degree
+        for out_grp in range(cycles_per_superpage):
+            global_group = out_page_off * cycles_per_superpage + out_grp
+            r = global_group % dcp_degree
+            cycle = global_group // dcp_degree
+            phys = int(rank_page_tables[r][0, sp].item())
+            tok_start = out_page * local_recs + out_grp * group_recs
+            tok_end = tok_start + group_recs
+            if 0 <= phys < num_pages:
+                local_data_off = cycle * group_recs * 64
+                local_scale_off = data_page_bytes + cycle * group_recs * 4
+                rank_caches[r][
+                    phys, local_data_off : local_data_off + group_recs * 64
+                ].copy_(gt_data[tok_start:tok_end].reshape(-1))
+                rank_caches[r][
+                    phys, local_scale_off : local_scale_off + group_recs * 4
+                ].copy_(gt_scale[tok_start:tok_end].reshape(-1))
+
+                dst_data_off = out_grp * group_recs * 64
+                dst_scale_off = data_page_bytes + out_grp * group_recs * 4
+                gt_linear_pages[
+                    out_page, dst_data_off : dst_data_off + group_recs * 64
+                ].copy_(gt_data[tok_start:tok_end].reshape(-1))
+                gt_linear_pages[
+                    out_page, dst_scale_off : dst_scale_off + group_recs * 4
+                ].copy_(gt_scale[tok_start:tok_end].reshape(-1))
+
+    # Deliberately choose shard_capacity holding 3 superpages to exercise multi-chunk looping.
+    max_shard_bytes = 3 * local_page_bytes
+    layout = _dcp_kv_reconstruct_layout(
+        max_shard_bytes=max_shard_bytes, world_size=dcp_degree
+    )
+    staging_slabs = [
+        torch.zeros(layout.staging_bytes, dtype=torch.uint8) for _ in range(dcp_degree)
+    ]
+    staging_ptrs = tuple(int(s.data_ptr()) for s in staging_slabs)
+    signal_ptrs = tuple(0x2100_0000 + r * 0x0010_0000 for r in range(dcp_degree))
+    channels = [
+        PCIeDCPKVReconstruct(
+            rank=r,
+            world_size=dcp_degree,
+            device="cpu",
+            max_shard_bytes=max_shard_bytes,
+            signal_ptrs=signal_ptrs,
+            staging_ptrs=staging_ptrs,
+            blocks=16,
+            threads=128,
+        )
+        for r in range(dcp_degree)
+    ]
+
+    for s_val, e_val in ((0, 0), (0, 1), (0, 3), (0, 11), (6, 15), (9, 4)):
+        sentinel = torch.full(
+            (total_global_pages * local_page_bytes,),
+            0xA5,
+            dtype=torch.uint8,
+        )
+        rank_dsts = [sentinel.clone() for _ in range(dcp_degree)]
+        start_sp = torch.tensor([s_val], dtype=bounds_dtype)
+        end_sp = torch.tensor([e_val], dtype=bounds_dtype)
+
+        stats = _simulate_kernel_multi_rank(
+            channels,
+            staging_slabs,
+            rank_caches,
+            rank_page_tables,
+            rank_dsts,
+            start_sp,
+            end_sp,
+            max_superpages=max_superpages,
+            local_page_bytes=local_page_bytes,
+            group_bytes=group_bytes,
+            planar_index=True,
+        )
+        expected_ref = dcp_kv_reconstruct_reference(
+            rank_caches,
+            rank_page_tables,
+            start_sp=start_sp,
+            end_sp=end_sp,
+            max_superpages=max_superpages,
+            local_page_bytes=local_page_bytes,
+            group_bytes=group_bytes,
+            initial_dst=sentinel,
+            planar_index=True,
+        )
+        assert expected_ref.shape == (total_global_pages, local_page_bytes)
+        expected_pr1 = _pr1_uninterleave_index_pages_i32_oracle(
+            rank_caches,
+            rank_page_tables,
+            start_sp=s_val,
+            end_sp=e_val,
+            max_superpages=max_superpages,
+            local_recs=local_recs,
+            cycles_per_superpage=cycles_per_superpage,
+            initial_dst=sentinel,
+        )
+
+        # Build ground-truth expected buffer (active global pages + untouched sentinel outside).
+        expected_gt_pages = sentinel.clone().view(total_global_pages, local_page_bytes)
+        s0 = max(0, min(max_superpages, s_val))
+        e0 = max(0, min(max_superpages, e_val))
+        if e0 > s0:
+            expected_gt_pages[s0 * dcp_degree : e0 * dcp_degree].copy_(
+                gt_linear_pages[s0 * dcp_degree : e0 * dcp_degree]
+            )
+        expected_gt = expected_gt_pages.reshape(-1)
+
+        assert torch.equal(expected_ref.reshape(-1), expected_gt)
+        assert torch.equal(expected_pr1, expected_gt)
+        for r in range(dcp_degree):
+            assert torch.equal(rank_dsts[r], expected_gt)
+            # Explicitly check data plane and scale plane slice boundaries on active pages.
+            if e0 > s0:
+                got_pages = rank_dsts[r].view(total_global_pages, local_page_bytes)
+                assert torch.equal(
+                    got_pages[s0 * dcp_degree : e0 * dcp_degree, :data_page_bytes],
+                    gt_linear_pages[s0 * dcp_degree : e0 * dcp_degree, :data_page_bytes],
+                )
+                assert torch.equal(
+                    got_pages[
+                        s0 * dcp_degree : e0 * dcp_degree,
+                        data_page_bytes : data_page_bytes + scale_page_bytes,
+                    ],
+                    gt_linear_pages[
+                        s0 * dcp_degree : e0 * dcp_degree,
+                        data_page_bytes : data_page_bytes + scale_page_bytes,
+                    ],
+                )
+
+        active = max(0, e0 - s0)
+        if active == 0:
+            assert stats["chunk_sizes"] == []
+            assert stats["epochs_per_rank"] == [0] * dcp_degree
+        else:
+            assert sum(stats["chunk_sizes"]) == active
+            assert stats["epochs_per_rank"] == [2 * len(stats["chunk_sizes"])] * dcp_degree
+
+    # Negative regression check: AoS (planar_index=False) scrambles planar MXFP4 index pages.
+    aos_out = dcp_kv_reconstruct_reference(
+        rank_caches,
+        rank_page_tables,
+        start_sp=0,
+        end_sp=3,
+        max_superpages=max_superpages,
+        local_page_bytes=local_page_bytes,
+        group_bytes=group_bytes,
+        planar_index=False,
+    ).reshape(-1)
+    planar_out = dcp_kv_reconstruct_reference(
+        rank_caches,
+        rank_page_tables,
+        start_sp=0,
+        end_sp=3,
+        max_superpages=max_superpages,
+        local_page_bytes=local_page_bytes,
+        group_bytes=group_bytes,
+        planar_index=True,
+    ).reshape(-1)
+    assert not torch.equal(aos_out, planar_out)
 
 
 def test_allocate_shared_buffer_syncs_stream0_after_zero_fill_before_ipc_export(

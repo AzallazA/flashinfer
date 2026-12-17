@@ -58,6 +58,57 @@ DEFAULT_THREADS = 256
 DEFAULT_BLOCK_LIMIT = 128
 SCRATCH_ALIGN = IPC_SLAB_ALIGNMENT
 _SIGNAL_BYTES = signal_bytes(_MAX_BLOCKS)
+_MXFP4_INDEX_DATA_BYTES_PER_REC = 64
+_MXFP4_INDEX_SCALE_BYTES_PER_REC = 4
+_MXFP4_INDEX_RECORD_BYTES = (
+    _MXFP4_INDEX_DATA_BYTES_PER_REC + _MXFP4_INDEX_SCALE_BYTES_PER_REC
+)
+
+
+def _validate_planar_index_geometry(
+    *,
+    local_page_bytes: int,
+    group_bytes: int,
+    cycles_per_superpage: int,
+) -> tuple[int, int, int]:
+    """Validate MXFP4 planar SoA index-page geometry (64 B data + 4 B scale/rec).
+
+    Returns ``(data_page_bytes, data_group_bytes, scale_group_bytes)``.
+    """
+    if local_page_bytes % _MXFP4_INDEX_RECORD_BYTES != 0:
+        raise ValueError(
+            f"planar_index requires local_page_bytes ({local_page_bytes}) to be a "
+            f"multiple of {_MXFP4_INDEX_RECORD_BYTES}"
+        )
+    local_recs = local_page_bytes // _MXFP4_INDEX_RECORD_BYTES
+    if local_recs <= 0 or local_recs % cycles_per_superpage != 0:
+        raise ValueError(
+            f"planar_index requires local_recs ({local_recs}) to be a positive "
+            f"multiple of cycles_per_superpage ({cycles_per_superpage})"
+        )
+    group_recs = local_recs // cycles_per_superpage
+    expected_group_bytes = group_recs * _MXFP4_INDEX_RECORD_BYTES
+    if group_bytes != expected_group_bytes:
+        raise ValueError(
+            f"planar_index requires group_bytes ({group_bytes}) == "
+            f"group_recs * {_MXFP4_INDEX_RECORD_BYTES} ({expected_group_bytes})"
+        )
+    data_page_bytes = local_recs * _MXFP4_INDEX_DATA_BYTES_PER_REC
+    data_group_bytes = group_recs * _MXFP4_INDEX_DATA_BYTES_PER_REC
+    scale_group_bytes = group_recs * _MXFP4_INDEX_SCALE_BYTES_PER_REC
+    if data_page_bytes % 16 != 0:
+        raise ValueError(
+            f"planar_index requires data_page_bytes ({data_page_bytes}) to be a multiple of 16"
+        )
+    if data_group_bytes % 16 != 0:
+        raise ValueError(
+            f"planar_index requires data_group_bytes ({data_group_bytes}) to be a multiple of 16"
+        )
+    if scale_group_bytes % 16 != 0:
+        raise ValueError(
+            f"planar_index requires scale_group_bytes ({scale_group_bytes}) to be a multiple of 16"
+        )
+    return data_page_bytes, data_group_bytes, scale_group_bytes
 
 
 def _validate_launch_config(
@@ -138,6 +189,7 @@ def dcp_kv_reconstruct_reference(
     local_page_bytes: int,
     group_bytes: int,
     initial_dst: torch.Tensor | None = None,
+    planar_index: bool = False,
 ) -> torch.Tensor:
     """Pure-PyTorch reference matching ``PCIeDCPKVReconstruct.reconstruct`` bit-for-bit."""
     world_size = len(rank_caches)
@@ -154,6 +206,15 @@ def dcp_kv_reconstruct_reference(
             f"group_bytes ({group_bytes}) must be a positive multiple of 16 dividing local_page_bytes ({local_page_bytes})"
         )
     cycles = local_page_bytes // group_bytes
+    is_planar_index = bool(planar_index)
+    if is_planar_index:
+        data_page_bytes, data_group_bytes, scale_group_bytes = (
+            _validate_planar_index_geometry(
+                local_page_bytes=local_page_bytes,
+                group_bytes=group_bytes,
+                cycles_per_superpage=cycles,
+            )
+        )
     total_dst_bytes = int(max_superpages) * world_size * local_page_bytes
     device = rank_caches[0].device
 
@@ -170,6 +231,56 @@ def dcp_kv_reconstruct_reference(
     e0 = int(end_sp.item()) if isinstance(end_sp, torch.Tensor) else int(end_sp)
     s0 = max(0, min(int(max_superpages), s0))
     e0 = max(0, min(int(max_superpages), e0))
+
+    if is_planar_index:
+        dst_pages = dst_u8[:total_dst_bytes].view(
+            int(max_superpages) * world_size, local_page_bytes
+        )
+        if e0 <= s0:
+            return dst_pages
+        for r in range(world_size):
+            cache_flat = rank_caches[r].contiguous().view(torch.uint8).reshape(-1)
+            num_pages = int(cache_flat.numel()) // local_page_bytes
+            cache_pages = cache_flat[: num_pages * local_page_bytes].view(
+                num_pages, local_page_bytes
+            )
+            pt = rank_page_tables[r]
+            if pt.ndim not in (1, 2) or (pt.ndim == 2 and pt.shape[0] != 1):
+                raise ValueError(
+                    f"rank {r} page_table must be 1D or 2D with shape (1, width), got {tuple(pt.shape)}"
+                )
+            pt_row = pt[0] if pt.ndim == 2 else pt
+            for sp in range(s0, e0):
+                phys = int(pt_row[sp].item())
+                valid = 0 <= phys < num_pages
+                if valid:
+                    src_page = cache_pages[phys]
+                    src_data = src_page[:data_page_bytes].view(cycles, data_group_bytes)
+                    src_scale = src_page[data_page_bytes:].view(
+                        cycles, scale_group_bytes
+                    )
+                for cycle in range(cycles):
+                    global_group = cycle * world_size + r
+                    out_page = sp * world_size + (global_group // cycles)
+                    out_grp = global_group % cycles
+                    dst_data_off = out_grp * data_group_bytes
+                    dst_scale_off = data_page_bytes + out_grp * scale_group_bytes
+                    if valid:
+                        dst_pages[
+                            out_page, dst_data_off : dst_data_off + data_group_bytes
+                        ].copy_(src_data[cycle])
+                        dst_pages[
+                            out_page, dst_scale_off : dst_scale_off + scale_group_bytes
+                        ].copy_(src_scale[cycle])
+                    else:
+                        dst_pages[
+                            out_page, dst_data_off : dst_data_off + data_group_bytes
+                        ].zero_()
+                        dst_pages[
+                            out_page, dst_scale_off : dst_scale_off + scale_group_bytes
+                        ].zero_()
+        return dst_pages
+
     if e0 <= s0:
         return dst_u8[:total_dst_bytes].view(
             int(max_superpages), cycles, world_size, group_bytes
@@ -272,7 +383,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         )
         self._blocks = resolved_blocks
         self._capture_context_depth = 0
-        self._prepared_launchers: dict[bool, Callable] = {}
+        self._prepared_launchers: dict[tuple[bool, bool], Callable] = {}
 
     @property
     def group(self) -> Optional[ProcessGroup]:
@@ -394,17 +505,23 @@ class PCIeDCPKVReconstruct(_IPCChannel):
             stream_affine=stream_affine,
         )
 
-    def prepare_kernel(self, *, bounds_i64: bool = False) -> None:
+    def prepare_kernel(
+        self,
+        *,
+        bounds_i64: bool = False,
+        planar_index: bool = False,
+    ) -> None:
         """Eagerly compile and retain the CuTe DSL kernel across program-cache eviction."""
         if self._closed or self.device.type != "cuda":
             return
-        flag = bool(bounds_i64)
+        key = (bool(bounds_i64), bool(planar_index))
         with _device_guard(self.device):
-            self._prepared_launchers[flag] = _get_compiled_dcp_kv_reconstruct(
+            self._prepared_launchers[key] = _get_compiled_dcp_kv_reconstruct(
                 world_size=self.world_size,
                 rank=self.rank,
                 threads=self._threads,
-                bounds_i64=flag,
+                bounds_i64=key[0],
+                planar_index=key[1],
             )
 
     @contextmanager
@@ -438,6 +555,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         max_superpages: int,
         local_page_bytes: int,
         group_bytes: int,
+        planar_index: bool = False,
         launcher: Callable | None = None,
     ) -> torch.Tensor:
         """Reconstruct active superpages ``[start_sp, end_sp)`` into linear ``dst``.
@@ -446,6 +564,11 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         the device scalars ``start_sp`` and ``end_sp``, runs ``0`` iterations
         when ``end_sp <= start_sp``, and loops in chunks of
         ``chunk_sp = min(max_superpages, shard_capacity // local_page_bytes)``.
+
+        When ``planar_index=False`` (default), pages are AoS
+        ``[cycles_per_superpage, group_bytes]`` (e.g. NVFP4 latent pages).
+        When ``planar_index=True``, pages are MXFP4 planar SoA
+        ``[P * 64 B E2M1 data | P * 4 B UE8M0 scales]`` per page.
         """
         if self._closed:
             raise RuntimeError("PCIeDCPKVReconstruct is closed")
@@ -504,6 +627,13 @@ class PCIeDCPKVReconstruct(_IPCChannel):
                 f"group_bytes ({g_bytes}) must be a positive multiple of 16 dividing local_page_bytes ({lp_bytes})"
             )
         cycles = lp_bytes // g_bytes
+        is_planar_index = bool(planar_index)
+        if is_planar_index:
+            _validate_planar_index_geometry(
+                local_page_bytes=lp_bytes,
+                group_bytes=g_bytes,
+                cycles_per_superpage=cycles,
+            )
         chunk_sp = compute_chunk_superpages(
             shard_capacity=self.shard_capacity,
             local_page_bytes=lp_bytes,
@@ -541,14 +671,18 @@ class PCIeDCPKVReconstruct(_IPCChannel):
 
         self._bind_stream()
 
+        launcher_key = (bounds_i64, is_planar_index)
         if launcher is None:
             if self.device.type != "cuda":
                 raise RuntimeError(
                     "PCIeDCPKVReconstruct launch requires a CUDA device"
                 )
-            if bounds_i64 not in self._prepared_launchers:
-                self.prepare_kernel(bounds_i64=bounds_i64)
-            launcher = self._prepared_launchers[bounds_i64]
+            if launcher_key not in self._prepared_launchers:
+                self.prepare_kernel(
+                    bounds_i64=bounds_i64,
+                    planar_index=is_planar_index,
+                )
+            launcher = self._prepared_launchers[launcher_key]
 
         with _device_guard(self.device):
             launcher(
