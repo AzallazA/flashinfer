@@ -3029,6 +3029,13 @@ class PCIeOneshotAllReduce:
             local_ptr = ipc.cudaMalloc(size_in_bytes)
             if zero_fill:
                 ipc.cudaMemset(local_ptr, 0, size_in_bytes)
+                sync_stream = getattr(ipc, "cudaStreamSynchronize", None)
+                if sync_stream is not None:
+                    sync_stream(0)
+                else:
+                    sync_dev = getattr(ipc, "cudaDeviceSynchronize", None)
+                    if sync_dev is not None:
+                        sync_dev()
             local_handle = ipc.cudaIpcGetMemHandleBytes(local_ptr)
         except Exception as exc:
             prepare_error = exc
