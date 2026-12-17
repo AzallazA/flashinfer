@@ -176,6 +176,19 @@ def test_dma_sm_copy_dispatches_aligned_and_falls_back_unaligned(
     assert sm_calls[0] == (0x1000, 0x2000, 4096, 16, 77)
     assert not ce_calls
 
+    # Large aligned payload (>= 512 KiB) clamps grid to DMA_COPY_MAX_GRID (128).
+    large_bytes = 1 << 20
+    kernels.dma_sm_copy(0x1000, 0x2000, large_bytes)
+    assert len(sm_calls) == 2
+    assert sm_calls[1] == (
+        0x1000,
+        0x2000,
+        large_bytes >> 4,
+        dma_kernels.DMA_COPY_MAX_GRID,
+        77,
+    )
+    assert not ce_calls
+
     # Unaligned size or pointer falls back transparently to cudaMemcpyAsync.
     kernels.dma_sm_copy(0x1000, 0x2000, 24)
     kernels.dma_sm_copy(0x1008, 0x2000, 64)
@@ -385,6 +398,154 @@ def test_dma_preparation_rejects_non_bool_add3_cs_cpu(
             dma_prep.compile_dma_surface(FrozenMapping(bad_payload), 0)
     finally:
         dma_prep.compile_dma_surface.cache_clear()
+
+    with pytest.raises(TypeError, match=flag_name):
+        dma_kernels.compile_launchers(
+            world_size=3,
+            wire_mode="",
+            **{flag_name: bad_value},
+        )
+
+
+def test_dma_execution_state_syncs_launchers_across_alternating_plans_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Alternating materialized DMA states with opposite add3_*_cs flags restore their own launchers."""
+    import contextlib
+    from types import SimpleNamespace
+    import torch
+
+    from b12x.comm.pcie import _dma_preparation as dma_prep
+    from b12x.preparation import FrozenMapping
+
+    observed: list[tuple[str, dma_kernels.DmaLaunchers | None]] = []
+
+    class FakeRuntime:
+        def __init__(self) -> None:
+            self.device = torch.device("cpu")
+            self.max_bytes = 4096
+            self._fp8 = ""
+            self._pieces_override = 0
+            self._a2a_chunks_override = 0
+            self.world_size = 3
+            self.rank = 0
+            self.shard_capacity = 2048
+            self._flag_slots = 272
+            self._scratch_slots = 4
+            self._fp8_stage = None
+            self._fp8_stage_stride = 0
+            self._kernels = dma_kernels.DmaKernels(ipc=None)
+
+        def _record(self, op: str) -> None:
+            observed.append((op, self._kernels._launchers))
+
+        def _run_prepared(self, inp, *, out=None, state=None):
+            self._record("all_reduce")
+            return out
+
+        def _run_prepared_reduce_scatter(
+            self, inp, *, out=None, state=None, piece_slice=None, p2p_done_event=None
+        ):
+            self._record("reduce_scatter")
+            return out
+
+        def _run_prepared_all_gather(self, inp, *, out=None, state=None, **kwargs):
+            self._record("all_gather")
+            return out
+
+        def _run_prepared_all_gather_to_scratch(self, inp, *, state=None, **kwargs):
+            self._record("all_gather_to_scratch")
+            return ()
+
+        def _release_prepared_all_gather_scratch(self, *, state=None):
+            self._record("release_all_gather_scratch")
+            return None
+
+        def _run_prepared_all_to_all(self, inp, *, out=None, state=None):
+            self._record("all_to_all")
+            return out
+
+    runtime = FakeRuntime()
+
+    def make_fake_launchers(tag: str) -> dma_kernels.DmaLaunchers:
+        return dma_kernels.DmaLaunchers(
+            set_flag=(tag, "set"),
+            wait_flag=(tag, "wait"),
+            add=((tag, "add"),),
+            wait_add=((tag, "wait_add"),),
+            add3=((tag, "add3"),),
+            sm_copy=(tag, "sm_copy"),
+        )
+
+    launchers_by_policy = {
+        (True, True): make_fake_launchers("cs_on"),
+        (False, False): make_fake_launchers("cs_off"),
+    }
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: contextlib.nullcontext())
+    monkeypatch.setattr(
+        dma_prep,
+        "compile_launchers",
+        lambda *, world_size, wire_mode, add3_load_cs, add3_store_cs: (
+            launchers_by_policy[(add3_load_cs, add3_store_cs)]
+        ),
+    )
+
+    q_cs_on = dma_prep.query_from_runtime(
+        runtime,
+        surface="DmaAllReduce.all_reduce",
+        call=FrozenMapping({}),
+    )
+    q_cs_off = dma_prep.query_from_runtime(
+        runtime,
+        surface="DmaAllReduce.all_reduce",
+        call=FrozenMapping({"add3_load_cs": False, "add3_store_cs": False}),
+    )
+    plan_cs_on = dma_prep.plan(q_cs_on, runtime=runtime)
+    plan_cs_off = dma_prep.plan(q_cs_off, runtime=runtime)
+
+    fake_dev = SimpleNamespace(ordinal=0)
+    dma_prep.compile_dma_surface.cache_clear()
+    try:
+        state_cs_on = plan_cs_on._materialize(None, fake_dev)
+        state_cs_off = plan_cs_off._materialize(None, fake_dev)
+    finally:
+        dma_prep.compile_dma_surface.cache_clear()
+
+    # Materializing the second plan overwrote runtime._kernels._launchers.
+    assert state_cs_on.launchers is launchers_by_policy[(True, True)]
+    assert state_cs_off.launchers is launchers_by_policy[(False, False)]
+    assert runtime._kernels._launchers is state_cs_off.launchers
+
+    # Alternating invocations across run paths must restore each state's own launchers.
+    state_cs_on.run("in", out="out")
+    state_cs_off.run_reduce_scatter("in", out="out")
+    state_cs_on.run_reduce_scatter("in", out="out")
+    state_cs_off.run("in", out="out")
+    state_cs_on.run_all_gather("in", out="out")
+    state_cs_off.run_all_to_all("in", out="out")
+    state_cs_on.run_all_gather_to_scratch("in")
+    state_cs_off.run_all_gather_segments_to_scratch(
+        ("seg",), shard_shape=(1,), dtype=torch.bfloat16
+    )
+    state_cs_on.release_all_gather_scratch()
+
+    assert observed == [
+        ("all_reduce", state_cs_on.launchers),
+        ("reduce_scatter", state_cs_off.launchers),
+        ("reduce_scatter", state_cs_on.launchers),
+        ("all_reduce", state_cs_off.launchers),
+        ("all_gather", state_cs_on.launchers),
+        ("all_to_all", state_cs_off.launchers),
+        ("all_gather_to_scratch", state_cs_on.launchers),
+        ("all_gather_to_scratch", state_cs_off.launchers),
+        ("release_all_gather_scratch", state_cs_on.launchers),
+    ]
+
+    # Unit-test stubs with launchers=None remain safe and leave installed launchers intact.
+    stub_state = dma_prep._DmaExecutionState(q_cs_on, runtime, None)  # type: ignore[arg-type]
+    stub_state.run("in", out="out")
+    assert runtime._kernels._launchers is state_cs_on.launchers
 
 
 def test_pcie_dma_direct_dst_targets_and_data_done_event_contract() -> None:

@@ -22,6 +22,7 @@ from ._dma_kernels import (
     DEFAULT_ADD3_LOAD_CS,
     DEFAULT_ADD3_STORE_CS,
     DmaLaunchers,
+    _require_bool_flag as _require_kernel_bool_flag,
     compile_launchers,
 )
 from ._tuning import PcieConfig, PcieQuery, TUNING
@@ -40,12 +41,9 @@ def _require(call: FrozenMapping, *names: str) -> dict[str, object]:
 def _require_bool_flag(
     values: Mapping[str, object], name: str, *, default: bool
 ) -> bool:
-    value = values.get(name, default)
-    if type(value) is not bool:
-        raise TypeError(
-            f"DMA preparation {name} must be a bool, got {type(value).__name__}"
-        )
-    return value
+    return _require_kernel_bool_flag(
+        f"DMA preparation {name}", values.get(name, default)
+    )
 
 
 def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
@@ -203,7 +201,17 @@ class _DmaExecutionState:
         ):
             raise ValueError("DMA runtime rank or world size differs from preparation")
 
+    def _sync_launchers(self) -> None:
+        if self.launchers is not None:
+            kernels = getattr(self.runtime, "_kernels", None)
+            if (
+                kernels is not None
+                and getattr(kernels, "_launchers", None) is not self.launchers
+            ):
+                kernels.install(self.launchers)
+
     def run(self, inp, *, out=None):
+        self._sync_launchers()
         return self.runtime._run_prepared(inp, out=out, state=self)
 
     def run_all_gather(
@@ -218,6 +226,7 @@ class _DmaExecutionState:
         dtype=None,
         data_done_event=None,
     ):
+        self._sync_launchers()
         return self.runtime._run_prepared_all_gather(
             inp,
             out=out,
@@ -233,6 +242,7 @@ class _DmaExecutionState:
     def run_all_gather_to_scratch(
         self, inp, *, shard_bytes_per_rank=None, segments=None
     ):
+        self._sync_launchers()
         return self.runtime._run_prepared_all_gather_to_scratch(
             inp,
             state=self,
@@ -249,6 +259,7 @@ class _DmaExecutionState:
         shard_bytes_per_rank=None,
         local_view=None,
     ):
+        self._sync_launchers()
         return self.runtime._run_prepared_all_gather_to_scratch(
             None,
             state=self,
@@ -260,11 +271,13 @@ class _DmaExecutionState:
         )
 
     def release_all_gather_scratch(self):
+        self._sync_launchers()
         return self.runtime._release_prepared_all_gather_scratch(state=self)
 
     def run_reduce_scatter(
         self, inp, *, out=None, piece_slice=None, p2p_done_event=None
     ):
+        self._sync_launchers()
         if p2p_done_event is None:
             return self.runtime._run_prepared_reduce_scatter(
                 inp, out=out, state=self, piece_slice=piece_slice
@@ -278,6 +291,7 @@ class _DmaExecutionState:
         )
 
     def run_all_to_all(self, inp, *, out=None):
+        self._sync_launchers()
         return self.runtime._run_prepared_all_to_all(inp, out=out, state=self)
 
     def prime(self, inp, *, out) -> None:

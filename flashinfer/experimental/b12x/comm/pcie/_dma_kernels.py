@@ -1694,6 +1694,12 @@ class DmaLaunchers:
         return program_keys(self.__b12x_dependencies__)
 
 
+def _require_bool_flag(name: str, value: object) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
+
+
 def compile_launchers(
     *,
     world_size: int,
@@ -1709,8 +1715,8 @@ def compile_launchers(
     codec = "i8" if mode.startswith("i8") else "mx" if mode.startswith("mx") else "e4m3"
     compressed = bool(mode)
     a2a = mode == "a2a" or mode.endswith("a2a")
-    use_load_cs = bool(add3_load_cs)
-    use_store_cs = bool(add3_store_cs)
+    use_load_cs = _require_bool_flag("add3_load_cs", add3_load_cs)
+    use_store_cs = _require_bool_flag("add3_store_cs", add3_store_cs)
     return DmaLaunchers(
         set_flag=_compiled_flag(False),
         wait_flag=_compiled_flag(True),
