@@ -1277,6 +1277,9 @@ def test_allocate_shared_buffer_cleans_up_on_failed_peer_open(monkeypatch):
         def cudaMemset(self, ptr, value, size):
             pass
 
+        def cudaStreamSynchronize(self, stream=0):
+            pass
+
         def cudaIpcGetMemHandleBytes(self, ptr):
             return b"local"
 
@@ -1365,6 +1368,9 @@ def test_failed_peer_setup_export_free_is_retained_and_retryable(monkeypatch):
         def cudaMemset(self, ptr, value, size):
             pass
 
+        def cudaStreamSynchronize(self, stream=0):
+            pass
+
         def cudaIpcGetMemHandleBytes(self, ptr):
             return b"local"
 
@@ -1436,6 +1442,9 @@ def test_peer_setup_and_unmap_failure_retains_export_and_closes_each_import_once
         def cudaMemset(self, ptr, value, size):
             pass
 
+        def cudaStreamSynchronize(self, stream=0):
+            pass
+
         def cudaIpcGetMemHandleBytes(self, ptr):
             return b"local"
 
@@ -1500,6 +1509,9 @@ def test_handle_exchange_failure_retains_export_until_collective_retry(monkeypat
         def cudaMemset(self, ptr, value, size):
             pass
 
+        def cudaStreamSynchronize(self, stream=0):
+            pass
+
         def cudaIpcGetMemHandleBytes(self, ptr):
             return b"local"
 
@@ -1550,6 +1562,9 @@ def test_import_status_exchange_failure_retains_imports_for_retry(monkeypatch):
             return 1000
 
         def cudaMemset(self, ptr, value, size):
+            pass
+
+        def cudaStreamSynchronize(self, stream=0):
             pass
 
         def cudaIpcGetMemHandleBytes(self, ptr):
@@ -1917,6 +1932,9 @@ def test_eager_channel_buffers_use_single_ipc_slab(monkeypatch):
         def cudaMemset(self, ptr, value, size):
             self.memsets.append((ptr, value, size))
 
+        def cudaStreamSynchronize(self, stream=0):
+            pass
+
         def cudaIpcGetMemHandleBytes(self, ptr):
             return b"local"
 
@@ -1984,6 +2002,9 @@ def test_shared_buffer_maps_only_selected_peers(monkeypatch):
             return 1000
 
         def cudaMemset(self, ptr, value, size):
+            pass
+
+        def cudaStreamSynchronize(self, stream=0):
             pass
 
         def cudaIpcGetMemHandleBytes(self, ptr):
@@ -3257,6 +3278,9 @@ def test_direct_mapping_verdict_requires_all_peer_errors_and_clean_rollback(
         def cudaMemset(self, *args):
             pass
 
+        def cudaStreamSynchronize(self, stream=0):
+            pass
+
         def cudaIpcGetMemHandleBytes(self, ptr):
             return b"local"
 
@@ -3333,6 +3357,9 @@ def test_remote_ipc_classification_coordinates_rollback(monkeypatch, verdict):
             return 1000
 
         def cudaMemset(self, *args):
+            pass
+
+        def cudaStreamSynchronize(self, stream=0):
             pass
 
         def cudaIpcGetMemHandleBytes(self, ptr):

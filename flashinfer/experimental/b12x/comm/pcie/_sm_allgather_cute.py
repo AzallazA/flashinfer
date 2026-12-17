@@ -29,7 +29,7 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.memory import (
     ld_global_cg_v4_u32,
-    ld_global_nc_v4_u32_pure,
+    ld_global_nc_v4_u32,
     st_global_v4_u32,
 )
 from b12x._lib.program_cache import program_cache
@@ -37,7 +37,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
-from ._dcp_cute_common import block_pair_barrier
+from ._dcp_cute_common import block_pair_barrier, pad_ptrs
 
 
 _MAX_BLOCKS = 192
@@ -259,13 +259,12 @@ class _SmP2PAllGatherLaunch:
         vec_idx = vec_start
         while vec_idx < num_vec16:
             byte_off = vec_idx << Int64(4)
-            v0, v1, v2, v3 = ld_global_nc_v4_u32_pure(src_base + byte_off)
+            v0, v1, v2, v3 = ld_global_nc_v4_u32(src_base + byte_off)
             for step in cutlass.range_constexpr(1, self._world_size):
                 peer = (self._rank + step) % self._world_size
                 remote_slot = self._rank if self._rank < peer else (self._rank - 1)
                 remote_base = (
-                    Int64(stagings[peer].toint())
-                    + Int64(remote_slot) * shard_capacity
+                    Int64(stagings[peer].toint()) + Int64(remote_slot) * shard_capacity
                 )
                 st_global_v4_u32(remote_base + byte_off, v0, v1, v2, v3)
             st_global_v4_u32(own_dst_base + byte_off, v0, v1, v2, v3)
@@ -297,14 +296,6 @@ class _SmP2PAllGatherLaunch:
                 vec_idx += vec_stride
 
 
-def _pad_ptrs(values: Sequence[int], world_size: int) -> tuple[int, ...]:
-    if len(values) != world_size:
-        raise ValueError("pointer bundle does not match world size")
-    padded = [int(value) for value in values]
-    padded.extend([padded[-1]] * (_MAX_PEERS - len(padded)))
-    return tuple(padded)
-
-
 @program_cache
 def _get_compiled_sm_p2p_all_gather(
     world_size: int,
@@ -313,12 +304,13 @@ def _get_compiled_sm_p2p_all_gather(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain one SM-P2P AllGather launcher specialization."""
+    del device_index  # keep device-local program handles distinct in @program_cache
     launch = _SmP2PAllGatherLaunch(
         world_size=world_size,
         rank=rank,
         threads=threads,
     )
-    key = (int(world_size), int(rank), int(threads), int(device_index))
+    key = (int(world_size), int(rank), int(threads))
     raise_if_kernel_resolution_frozen(
         "cute.compile",
         target=launch,
@@ -340,7 +332,7 @@ def _get_compiled_sm_p2p_all_gather(
             "comm.pcie.sm_p2p_all_gather",
             1,
             key,
-            labels=("world_size", "rank", "threads", "device_index"),
+            labels=("world_size", "rank", "threads"),
         ),
     )
 
@@ -354,8 +346,8 @@ def _get_compiled_sm_p2p_all_gather(
         shard_capacity: int,
         blocks: int,
     ) -> None:
-        stagings = _pad_ptrs(staging_ptrs, world_size)
-        signals = _pad_ptrs(signal_ptrs, world_size)
+        stagings = pad_ptrs(staging_ptrs, world_size, max_peers=_MAX_PEERS)
+        signals = pad_ptrs(signal_ptrs, world_size, max_peers=_MAX_PEERS)
         launch_stream = current_cuda_stream()
         require_min_compute_sms(
             int(blocks),

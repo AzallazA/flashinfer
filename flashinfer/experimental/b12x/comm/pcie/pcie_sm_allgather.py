@@ -39,6 +39,7 @@ from .pcie_oneshot import (
     _normalize_device,
     _OwnedSharedBuffer,
     _require_collective_contract,
+    _run_collective_preallocation_setup,
 )
 
 
@@ -49,9 +50,7 @@ SCRATCH_ALIGN = IPC_SLAB_ALIGNMENT
 _SIGNAL_BYTES = signal_bytes(_MAX_BLOCKS)
 
 
-def _validate_launch_config(
-    *, threads: int, blocks: int, world_size: int
-) -> None:
+def _validate_launch_config(*, threads: int, blocks: int, world_size: int) -> None:
     if threads < world_size or threads < 32 or threads > 512 or threads % 32 != 0:
         raise ValueError("threads must be a multiple of 32 in [32, 512]")
     if blocks <= 0 or blocks > _MAX_BLOCKS:
@@ -73,7 +72,12 @@ def _sm_allgather_layout(
     world_size: int,
     signal_bytes: int = _SIGNAL_BYTES,
 ) -> _SmAllGatherLayout:
-    """Compute aligned ``Memory::Peer`` slab layout for SM-P2P AllGather."""
+    """Compute aligned ``Memory::Peer`` slab layout for SM-P2P AllGather.
+
+    ``max_bytes`` is the total gathered payload across all ranks (matching
+    ``PCIeDmaAllReduce``), so ``shard_capacity`` is
+    ``align_up(ceil(max_bytes / world_size), SCRATCH_ALIGN)``.
+    """
     if signal_bytes <= 0:
         raise ValueError("signal_bytes must be positive")
     if world_size not in SUPPORTED_WORLD_SIZES:
@@ -132,6 +136,11 @@ class PCIeSmP2PAllGather(_IPCChannel):
     Uses zero ``dma_copy`` / ``cudaMemcpyAsync`` transfers and zero auxiliary
     streams, making it safe to run alongside asynchronous host-to-device memory
     transfers and under CUDA graph capture/replay.
+
+    Defaults to ``stream_affine=True`` to prevent concurrent multi-stream
+    launches from racing on the single staging slab and monotonic barrier flags.
+    Callers that pass ``stream_affine=False`` must strictly serialize
+    consecutive calls across streams via CUDA events or synchronization.
     """
 
     SM_P2P_ALL_GATHER = True
@@ -151,15 +160,21 @@ class PCIeSmP2PAllGather(_IPCChannel):
         owned_buffers: Optional[Sequence[_OwnedSharedBuffer]] = None,
         threads: int = DEFAULT_THREADS,
         blocks: int | None = None,
-        stream_affine: bool = False,
+        stream_affine: bool = True,
     ) -> None:
         """Initialize an SM-P2P all-gather channel over pre-exchanged peer pointers.
 
+        ``max_bytes`` is the total gathered payload across all ranks (matching
+        ``PCIeDmaAllReduce``), giving
+        ``shard_capacity = align_up(ceil(max_bytes / world_size), SCRATCH_ALIGN)``.
+
         Note:
-            When constructing directly on heterogeneous GPUs (differing SM counts),
-            callers must pass an explicit rank-agreed ``blocks`` value; ``blocks=None``
-            queries only the local device SM count. ``from_exchange_group`` negotiates
-            the minimum SM count across ranks automatically.
+            Both ``blocks`` and ``threads`` must match across all ranks on
+            direct construction (including on heterogeneous GPUs or asymmetric
+            CUDA Green Context partitions). On CUDA devices, ``blocks`` must be
+            passed explicitly; use :meth:`from_exchange_group` to validate the
+            collective contract and negotiate the minimum SM count across ranks
+            automatically.
         """
         if world_size not in SUPPORTED_WORLD_SIZES:
             raise ValueError(
@@ -191,12 +206,12 @@ class PCIeSmP2PAllGather(_IPCChannel):
         self._threads = int(threads)
         if blocks is None:
             if self.device.type == "cuda":
-                resolved_blocks = min(
-                    DEFAULT_BLOCK_LIMIT,
-                    max(1, int(get_visible_sm_count(self.device))),
+                raise ValueError(
+                    "PCIeSmP2PAllGather requires an explicit rank-agreed `blocks` "
+                    "on CUDA devices; use from_exchange_group() to negotiate the "
+                    "minimum SM count across ranks automatically"
                 )
-            else:
-                resolved_blocks = DEFAULT_BLOCK_LIMIT
+            resolved_blocks = DEFAULT_BLOCK_LIMIT
         else:
             resolved_blocks = int(blocks)
         _validate_launch_config(
@@ -244,7 +259,7 @@ class PCIeSmP2PAllGather(_IPCChannel):
         ipc=None,
         threads: int = DEFAULT_THREADS,
         block_limit: int | None = None,
-        stream_affine: bool = False,
+        stream_affine: bool = True,
     ) -> "PCIeSmP2PAllGather":
         """Allocate symmetric ``Memory::Peer`` staging via ``ipc`` recording allocator."""
         rank = dist.get_rank(group=exchange_group)
@@ -252,16 +267,27 @@ class PCIeSmP2PAllGather(_IPCChannel):
         device_obj = _normalize_device(device)
         if device_obj.type != "cuda":
             raise ValueError("SM-P2P AllGather requires a CUDA device")
-        ipc = CudaRTLibrary() if ipc is None else ipc
+        supplied_ipc = ipc
         cap = DEFAULT_BLOCK_LIMIT if block_limit is None else int(block_limit)
+
+        def _prepare():
+            prepared_ipc = CudaRTLibrary() if supplied_ipc is None else supplied_ipc
+            with _device_guard(device_obj):
+                prepared_ipc.cudaSetDevice(_cuda_device_index(device_obj))
+                local_sms = int(get_visible_sm_count(device_obj))
+            return prepared_ipc, local_sms
+
+        ipc, local_sms = _run_collective_preallocation_setup(
+            owner="PCIeSmP2PAllGather",
+            exchange_group=exchange_group,
+            setup=_prepare,
+        )
         with _device_guard(device_obj):
-            ipc.cudaSetDevice(_cuda_device_index(device_obj))
             _require_collective_contract(
                 owner="PCIeSmP2PAllGather",
                 exchange_group=exchange_group,
                 contract=(int(max_bytes), int(threads), cap),
             )
-            local_sms = int(get_visible_sm_count(device_obj))
             gathered_sms = [
                 int(v) for v in _broadcast_gather_object(local_sms, exchange_group)
             ]
@@ -315,7 +341,7 @@ class PCIeSmP2PAllGather(_IPCChannel):
         ipc=None,
         threads: int = DEFAULT_THREADS,
         block_limit: int | None = None,
-        stream_affine: bool = False,
+        stream_affine: bool = True,
     ) -> "PCIeSmP2PAllGather":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -341,6 +367,10 @@ class PCIeSmP2PAllGather(_IPCChannel):
                 device_index=_cuda_device_index(self.device),
             )
 
+    def _free_ipc_exports(self) -> None:
+        self._prepared_launcher = None
+        super()._free_ipc_exports()
+
     def close(self) -> None:
         """Release IPC resources; forbidden while inside an active ``capture()`` context."""
         if self._capture_context_depth:
@@ -349,6 +379,10 @@ class PCIeSmP2PAllGather(_IPCChannel):
             )
         self._prepared_launcher = None
         super().close()
+
+    def close_coordinated(self) -> None:
+        """Collectively close peer mappings before freeing exported storage."""
+        self.close()
 
     @contextmanager
     def capture(self, stream: object = None):
@@ -374,8 +408,13 @@ class PCIeSmP2PAllGather(_IPCChannel):
 
     def should_all_gather(self, inp: torch.Tensor) -> bool:
         """Return True if ``inp`` satisfies SM-P2P all-gather alignment and capacity bounds."""
+        if self._closed:
+            return False
         if inp.device != self.device or not inp.is_contiguous():
             return False
+        if self.device.type == "cuda" and not hasattr(inp, "fake_mode"):
+            if int(inp.data_ptr()) % 16 != 0:
+                return False
         shard_bytes = int(inp.numel()) * int(inp.element_size())
         return (
             shard_bytes > 0
@@ -396,6 +435,12 @@ class PCIeSmP2PAllGather(_IPCChannel):
         Produces identical byte-for-byte results to ``PCIeDmaAllReduce.all_gather_to_dst``
         (``out[r] == rank_r.inp`` for ``r in [0, world_size)``) with zero ``dma_copy``
         or ``cudaMemcpyAsync`` calls.
+
+        ``plan`` is accepted and ignored for call-site compatibility with
+        planned transports because ``PCIeSmP2PAllGather`` is fixed-geometry and
+        uses :meth:`prepare_kernel` instead of ``PreparationSession``. When
+        ``stream_affine=False``, callers must strictly serialize consecutive
+        calls across streams via CUDA events or synchronization.
         """
         del plan
         if self._closed:
@@ -416,76 +461,82 @@ class PCIeSmP2PAllGather(_IPCChannel):
                 f"input shard bytes ({shard_bytes}) exceeds channel shard_capacity ({self.shard_capacity})"
             )
 
-        capturing = _is_current_stream_capturing(self.device)
-        if capturing and not self._capture_context_depth:
-            raise RuntimeError(
-                "PCIeSmP2PAllGather CUDA graph capture requires channel.capture()"
-            )
-        if (
-            capturing
-            and self._capture_stream is not None
-            and self.device.type == "cuda"
-        ):
-            if _current_stream_key(self.device) != _current_stream_key(
-                self.device, self._capture_stream
-            ):
-                raise ValueError(
-                    "PCIeSmP2PAllGather capture stream must match the current CUDA stream"
-                )
-        in_capture = capturing or self._capture_context_depth > 0
-
-        expected_shape = (self.world_size, *inp.shape)
-        if out is None:
-            if in_capture:
-                raise ValueError(
-                    "PCIeSmP2PAllGather requires a pre-allocated out tensor during CUDA graph capture"
-                )
-            out = torch.empty(expected_shape, dtype=inp.dtype, device=inp.device)
-        else:
-            if out.device != self.device:
-                raise ValueError(
-                    f"output device {out.device} does not match channel device {self.device}"
-                )
-            if not out.is_contiguous():
-                raise ValueError("SM-P2P all_gather_to_dst requires contiguous output")
-            if out.dtype != inp.dtype:
-                raise ValueError(
-                    f"output dtype {out.dtype} does not match input dtype {inp.dtype}"
-                )
-            if tuple(out.shape) != expected_shape:
-                raise ValueError(
-                    f"output shape {tuple(out.shape)} does not match expected {expected_shape}"
-                )
-
-        if not hasattr(inp, "fake_mode") and not hasattr(out, "fake_mode"):
-            src_ptr = int(inp.data_ptr())
-            dst_ptr = int(out.data_ptr())
-            out_bytes = self.world_size * shard_bytes
-            if src_ptr < dst_ptr + out_bytes and dst_ptr < src_ptr + shard_bytes:
-                raise ValueError("SM-P2P all_gather_to_dst output overlaps input storage")
-            if self.device.type == "cuda":
-                if src_ptr % 16 != 0 or dst_ptr % 16 != 0:
-                    raise ValueError(
-                        "SM-P2P all_gather_to_dst requires 16-byte aligned src and dst pointers"
-                    )
-        else:
-            src_ptr = int(inp.data_ptr())
-            dst_ptr = int(out.data_ptr())
-
-        self._bind_stream()
-
-        if launcher is None:
-            if self.device.type != "cuda":
-                raise RuntimeError("SM-P2P all_gather_to_dst launch requires a CUDA device")
-            if self._prepared_launcher is None:
-                if in_capture:
-                    raise RuntimeError(
-                        "PCIeSmP2PAllGather requires prepare_kernel() before CUDA graph capture"
-                    )
-                self.prepare_kernel()
-            launcher = self._prepared_launcher
-
         with _device_guard(self.device):
+            capturing = _is_current_stream_capturing(self.device)
+            if capturing and not self._capture_context_depth:
+                raise RuntimeError(
+                    "PCIeSmP2PAllGather CUDA graph capture requires channel.capture()"
+                )
+            if (
+                capturing
+                and self._capture_stream is not None
+                and self.device.type == "cuda"
+            ):
+                if _current_stream_key(self.device) != _current_stream_key(
+                    self.device, self._capture_stream
+                ):
+                    raise ValueError(
+                        "PCIeSmP2PAllGather capture stream must match the current CUDA stream"
+                    )
+            in_capture = capturing or self._capture_context_depth > 0
+
+            expected_shape = (self.world_size, *inp.shape)
+            if out is None:
+                if in_capture:
+                    raise ValueError(
+                        "PCIeSmP2PAllGather requires a pre-allocated out tensor during CUDA graph capture"
+                    )
+                out = torch.empty(expected_shape, dtype=inp.dtype, device=inp.device)
+            else:
+                if out.device != self.device:
+                    raise ValueError(
+                        f"output device {out.device} does not match channel device {self.device}"
+                    )
+                if not out.is_contiguous():
+                    raise ValueError(
+                        "SM-P2P all_gather_to_dst requires contiguous output"
+                    )
+                if out.dtype != inp.dtype:
+                    raise ValueError(
+                        f"output dtype {out.dtype} does not match input dtype {inp.dtype}"
+                    )
+                if tuple(out.shape) != expected_shape:
+                    raise ValueError(
+                        f"output shape {tuple(out.shape)} does not match expected {expected_shape}"
+                    )
+
+            if not hasattr(inp, "fake_mode") and not hasattr(out, "fake_mode"):
+                src_ptr = int(inp.data_ptr())
+                dst_ptr = int(out.data_ptr())
+                out_bytes = self.world_size * shard_bytes
+                if src_ptr < dst_ptr + out_bytes and dst_ptr < src_ptr + shard_bytes:
+                    raise ValueError(
+                        "SM-P2P all_gather_to_dst output overlaps input storage"
+                    )
+                if self.device.type == "cuda":
+                    if src_ptr % 16 != 0 or dst_ptr % 16 != 0:
+                        raise ValueError(
+                            "SM-P2P all_gather_to_dst requires 16-byte aligned src and dst pointers"
+                        )
+            else:
+                src_ptr = int(inp.data_ptr())
+                dst_ptr = int(out.data_ptr())
+
+            self._bind_stream()
+
+            if launcher is None:
+                if self.device.type != "cuda":
+                    raise RuntimeError(
+                        "SM-P2P all_gather_to_dst launch requires a CUDA device"
+                    )
+                if self._prepared_launcher is None:
+                    if in_capture:
+                        raise RuntimeError(
+                            "PCIeSmP2PAllGather requires prepare_kernel() before CUDA graph capture"
+                        )
+                    self.prepare_kernel()
+                launcher = self._prepared_launcher
+
             launcher(
                 src_ptr,
                 dst_ptr,

@@ -35,6 +35,7 @@ kernel; DMA and hierarchical collectives do not provide this operation.
   per-token FP8-e4m3 transport.
 - ``DcpAllToAll``: DCP attention exchange with fused LSE reduce-scatter.
 - ``DcpTopKOwnerExchange``: exact DCP candidate owner staging.
+- ``SmP2PAllGather``: zero-DMA SM-P2P ``all_gather_to_dst`` over posted PCIe stores.
 - ``VocabParallelArgmax``: TP8/TP12/TP16 fused BF16 add and exact global
   greedy argmax.
 
