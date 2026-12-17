@@ -264,3 +264,63 @@ def test_fused_sigmoid_router_nan_mixed_and_all_nan_matches_route_topk(renormali
     torch.testing.assert_close(wts, ref_wts, rtol=1e-5, atol=1e-5)
     assert bool((wts[:, 3:] == 0.0).all())
     assert (flags == 0).all().item()
+
+
+def test_fused_sigmoid_router_pdl_release_scoped_to_last_cta_cpu() -> None:
+    """FusedTensorCoreSigmoidRouterKernel must only emit PDL release from the last-arriving CTA."""
+    import ast
+    import inspect
+    import textwrap
+
+    from b12x.moe import _fused_sigmoid_router as fsr
+
+    tree = ast.parse(
+        textwrap.dedent(
+            inspect.getsource(fsr.FusedTensorCoreSigmoidRouterKernel.kernel)
+        )
+    )
+    fn = tree.body[0]
+    assert isinstance(fn, ast.FunctionDef)
+
+    launch_calls = [
+        n
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "griddepcontrol_launch_dependents"
+    ]
+    assert len(launch_calls) == 1
+
+    # No top-level launch_dependents outside the elected top-k epilogue CTA guard.
+    for stmt in fn.body:
+        if isinstance(stmt, ast.If) and "self.use_pdl" in ast.unparse(stmt.test):
+            assert not any(n is launch_calls[0] for n in ast.walk(stmt)), (
+                "PDL release must sit inside the last-arriving CTA branch"
+            )
+
+    last_cta_ifs = [
+        stmt
+        for stmt in fn.body
+        if isinstance(stmt, ast.If) and "last_flag[Int32(1)]" in ast.unparse(stmt.test)
+    ]
+    assert len(last_cta_ifs) == 1
+    pdl_ifs = [
+        stmt
+        for stmt in last_cta_ifs[0].body
+        if isinstance(stmt, ast.If)
+        and "self.use_pdl" in ast.unparse(stmt.test)
+        and any(n is launch_calls[0] for n in ast.walk(stmt))
+    ]
+    assert len(pdl_ifs) == 1
+    assert any("sync_threads" in ast.unparse(s) for s in pdl_ifs[0].body)
+
+    reset_lines = [
+        n.lineno
+        for n in ast.walk(last_cta_ifs[0])
+        if isinstance(n, ast.Name) and n.id == "_st_global_release_u32"
+    ]
+    assert reset_lines and pdl_ifs[0].lineno > max(reset_lines)
+
+    # Compile spec version must be bumped to invalidate pre-fix cached cubins.
+    compile_src = inspect.getsource(fsr.compile_fused_sigmoid_router)
+    assert '"moe.fused_tc_sigmoid_router",\n        6,' in compile_src

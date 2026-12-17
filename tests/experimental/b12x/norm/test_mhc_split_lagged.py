@@ -1880,3 +1880,81 @@ def test_readonly_fn_done_flag_parity_and_cuda_graph_gpu(
             assert torch.equal(post_chk, exp_post)
             assert torch.equal(comb_chk, exp_comb)
         conc_graph.reset()
+
+def test_cluster_post_y_norm_pdl_launch_dependents_guard_cpu() -> None:
+    """ClusterMhcPostYNorm must never emit griddepcontrol_launch_dependents when use_pdl=False."""
+    import ast
+    import inspect
+    import textwrap
+    from types import SimpleNamespace
+
+    from b12x.norm.mhc import _split_lagged as sl
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(sl.ClusterMhcPostYNorm.kernel)))
+    fn = tree.body[0]
+    assert isinstance(fn, ast.FunctionDef)
+
+    # Locate every `if const_expr(...):` statement enclosing a launch_dependents call.
+    guarded_exprs: list[ast.expr] = []
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and any(
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr == "griddepcontrol_launch_dependents"
+            for child in ast.walk(node)
+        ):
+            # Only collect the innermost `if` whose direct body contains the launch call.
+            if any(
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and stmt.value.func.attr == "griddepcontrol_launch_dependents"
+                for stmt in node.body
+            ):
+                assert (
+                    isinstance(node.test, ast.Call)
+                    and isinstance(node.test.func, ast.Name)
+                    and node.test.func.id == "const_expr"
+                    and len(node.test.args) == 1
+                )
+                guarded_exprs.append(node.test.args[0])
+
+    total_launches = sum(
+        1
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "griddepcontrol_launch_dependents"
+    )
+    assert total_launches == 2
+    assert len(guarded_exprs) == 2
+
+    # Evaluate each compiled guard across all (use_pdl, early_pdl, emit_mxfp8_dense) combinations.
+    for use_pdl in (False, True):
+        for early_pdl in (False, True):
+            for emit_mxfp8_dense in (False, True):
+                env = {
+                    "self": SimpleNamespace(
+                        use_pdl=use_pdl,
+                        early_pdl=early_pdl,
+                        emit_mxfp8_dense=emit_mxfp8_dense,
+                    )
+                }
+                fired = [
+                    bool(eval(compile(ast.Expression(expr), "<ast>", "eval"), {}, env))
+                    for expr in guarded_exprs
+                ]
+                if not use_pdl:
+                    assert fired == [False, False], (
+                        f"use_pdl=False emitted launch_dependents for "
+                        f"early_pdl={early_pdl}, emit_mxfp8_dense={emit_mxfp8_dense}"
+                    )
+                else:
+                    assert sum(fired) == 1, (
+                        f"use_pdl=True must fire launch_dependents once for "
+                        f"early_pdl={early_pdl}, emit_mxfp8_dense={emit_mxfp8_dense}, got {fired}"
+                    )
+
+    # Compile spec version must be bumped to invalidate pre-fix cached cubins.
+    compile_src = inspect.getsource(sl._compile_cluster_post_y_norm)
+    assert '"norm.mhc.cluster_post_y_norm", 8,' in compile_src

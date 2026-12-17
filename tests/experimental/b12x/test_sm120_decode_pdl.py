@@ -694,6 +694,106 @@ def test_pdl_producer_launch_dependents_contract() -> None:
                 )
 
 
+def test_grouped_woa_tc_gemv_splitk_pdl_release_scoped_to_last_cta_cpu() -> None:
+    """GroupedWoaTCGemvKernel must scope split-K PDL release strictly to the last-arriving CTA."""
+    import textwrap
+
+    from b12x.gemm.wo_projection import _tc_gemv
+
+    tree = ast.parse(
+        textwrap.dedent(inspect.getsource(_tc_gemv.GroupedWoaTCGemvKernel.kernel))
+    )
+    fn = tree.body[0]
+    assert isinstance(fn, ast.FunctionDef)
+
+    def _find_launch_ifs(stmts: list[ast.stmt]) -> list[ast.If]:
+        hits: list[ast.If] = []
+        for stmt in stmts:
+            if isinstance(stmt, ast.If) and any(
+                isinstance(s, ast.Expr)
+                and isinstance(s.value, ast.Call)
+                and isinstance(s.value.func, ast.Attribute)
+                and s.value.func.attr == "griddepcontrol_launch_dependents"
+                for s in stmt.body
+            ):
+                hits.append(stmt)
+        return hits
+
+    # No trailing top-level launch_dependents after the split_k / use_dsmem / else epilogue.
+    assert not _find_launch_ifs(fn.body), (
+        "GroupedWoaTCGemvKernel must not emit launch_dependents unconditionally outside the epilogue branches"
+    )
+
+    split_dispatch = next(
+        (
+            stmt
+            for stmt in fn.body
+            if isinstance(stmt, ast.If)
+            and "self.split_k == 1" in ast.unparse(stmt.test)
+        ),
+        None,
+    )
+    assert split_dispatch is not None
+    assert len(split_dispatch.orelse) == 1 and isinstance(
+        split_dispatch.orelse[0], ast.If
+    )
+    dsmem_if = split_dispatch.orelse[0]
+    assert "self.use_dsmem" in ast.unparse(dsmem_if.test)
+    splitk_else = dsmem_if.orelse
+
+    # 1. split_k == 1 branch ends with use_pdl-guarded sync_threads + launch_dependents.
+    sk1_launches = _find_launch_ifs(split_dispatch.body)
+    assert len(sk1_launches) == 1
+    assert "self.use_pdl" in ast.unparse(sk1_launches[0].test)
+    assert any("sync_threads" in ast.unparse(s) for s in sk1_launches[0].body)
+
+    # 2. use_dsmem branch emits use_pdl-guarded launch_dependents strictly after cluster_wait().
+    dsmem_launches = _find_launch_ifs(dsmem_if.body)
+    assert len(dsmem_launches) == 1
+    assert "self.use_pdl" in ast.unparse(dsmem_launches[0].test)
+    cluster_wait_lines = [
+        n.lineno
+        for n in ast.walk(dsmem_if)
+        if isinstance(n, ast.Attribute) and n.attr == "cluster_wait"
+    ]
+    assert cluster_wait_lines and dsmem_launches[0].lineno > max(cluster_wait_lines)
+
+    # 3. Global-scratch split-K else branch emits launch_dependents strictly inside
+    #    the last-CTA branch after the flag release store.
+    assert not _find_launch_ifs(splitk_else)
+    last_cta_ifs = [
+        stmt
+        for stmt in splitk_else
+        if isinstance(stmt, ast.If)
+        and (
+            "last_flag" in ast.unparse(stmt.test)
+            or "partials[Int32(0)]" in ast.unparse(stmt.test)
+        )
+    ]
+    assert len(last_cta_ifs) == 1
+    last_launches = _find_launch_ifs(last_cta_ifs[0].body)
+    assert len(last_launches) == 1
+    assert "self.use_pdl" in ast.unparse(last_launches[0].test)
+    flag_reset_lines = [
+        n.lineno
+        for n in ast.walk(last_cta_ifs[0])
+        if isinstance(n, ast.Name) and n.id == "_st_global_release_u32"
+    ]
+    assert flag_reset_lines and last_launches[0].lineno > max(flag_reset_lines)
+
+    # Total launch_dependents sites in kernel() must be exactly 3.
+    total_launches = sum(
+        1
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Attribute) and n.attr == "griddepcontrol_launch_dependents"
+    )
+    assert total_launches == 3
+
+    # Compile spec version must be bumped to invalidate pre-fix cached cubins.
+    compile_src = inspect.getsource(_tc_gemv._compile_grouped_woa_tc_gemv_cached)
+    assert '"gemm.wo_projection.grouped_woa_tc_gemv", 16,' in compile_src
+
+
 @torch.inference_mode()
 def test_pdl_0ulp_parity_decode_gemm_kernels() -> None:
     """Every consumer-PDL decode GEMM kernel is 0-ULP bit-exact with use_pdl=True vs False."""
