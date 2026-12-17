@@ -1,16 +1,20 @@
-"""Sender-Push PCIe transport for Architecture B DCP selected-KV NVFP4 gather.
+"""Contiguous Per-Rank Packed Sender-Push PCIe transport for DCP selected-KV NVFP4 gather.
 
 Each rank keeps its paged ``KV_PAGES`` strictly rank-local in ``Memory::Device``
 (never peer-mapped). For each of the 8 index-source layers (L2, L8, L14, L20,
-L24, L28, L32, L36), every rank reads only its locally-owned NVFP4 records
-(288 B = 18 x uint4) and issues coalesced 16 B posted PCIe writes
-(``st.global.v4.u32``) into all ranks' active 13.5 MiB ping-pong ``Memory::Peer``
-scratch slot (``27 MiB`` total payload for ``max_rows=96, topk=512``), followed
-by ``block_pair_barrier`` and contiguous raw-slot ``scratch_indices``.
+L24, L28, L32, L36), every rank deterministically partitions each row's ``topk``
+selected indices into rank-contiguous slices ``[rank_base[p], rank_base[p] + n_p)``
+inside all ranks' active 13.5 MiB ping-pong ``Memory::Peer`` scratch slot
+(``27 MiB`` total payload for ``max_rows=96, topk=512``), stages its owned
+288 B NVFP4 records through shared memory, and blasts full-warp 32/32-lane
+128 B-coalesced posted PCIe stores (``st.global.v4.u32``) per peer, followed by
+``block_pair_barrier`` and packed ``scratch_indices[row, k] = row * topk +
+rank_base[owner(g)] + ord_in_p`` (or ``-1`` for invalid entries).
 
 The resulting ``[rows, 512, 288]`` uint8 buffer views zero-copy as
 ``[rows * 8, 64 * 288]`` for ``PreparedCompressedMLA(indexed_page_size=64,
-page_table=None)`` with zero inner MLA kernel changes.
+page_table=None)`` with bit-exact ``k = 0..511`` ordering and zero inner MLA
+kernel changes.
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ from .pcie_oneshot import (
     IPC_SLAB_ALIGNMENT,
     PCIeOneshotAllReduce,
     _align_up,
+    _cuda_device_index,
     _device_guard,
     _is_current_stream_capturing,
     _normalize_device,
@@ -65,16 +70,28 @@ def _validate_gather_launch_config(
 def compute_gather_blocks(
     *, rows: int, topk: int, threads: int, block_limit: int
 ) -> int:
-    """Compute a rank-invariant CUDA grid size for ``PCIeDCPKVGather``."""
+    """Compute a rank-invariant CUDA grid size for ``PCIeDCPKVGather``.
+
+    For ``rows >= block_limit``, launches ``block_limit`` CTAs (1+ whole rows per CTA).
+    For ``rows < block_limit``, picks an exact integer ``ctas_per_row`` in
+    ``[1, min(16, topk // 32)]`` so every row receives an identical CTA count
+    (zero uneven tail imbalance) while scaling small-batch (``C=1``, ``rows=1..8``)
+    launches across SM120's SMs.
+    """
     if rows <= 0:
         raise ValueError("rows must be positive")
     if topk <= 0 or topk % 32 != 0:
         raise ValueError("topk must be a positive multiple of 32")
-    warps_per_block = threads // 32
-    total_chunks = rows * (topk // 32)
-    return max(
-        1, min(int(block_limit), (total_chunks + warps_per_block - 1) // warps_per_block)
-    )
+    if threads < 32 or threads > 512 or threads % 32 != 0:
+        raise ValueError("threads must be a multiple of 32 in [32, 512]")
+    limit = int(block_limit)
+    if limit <= 0:
+        raise ValueError("block_limit must be positive")
+    if int(rows) >= limit:
+        return limit
+    max_cpr = min(16, max(1, int(topk) // 32))
+    cpr = min(max_cpr, limit // int(rows))
+    return int(rows) * max(1, cpr)
 
 
 def compute_gather_launch_config(
@@ -89,12 +106,12 @@ def compute_gather_launch_config(
     """Select rank-invariant ``(threads, blocks)`` maximizing SM120 occupancy without tail waves.
 
     When ``threads`` is omitted:
-    - Uses ``128`` threads (4 warps/CTA) whenever ``total_chunks <= 4 * resolved_block_limit``
-      (e.g., ``rows <= 47`` on 188-SM SM120), doubling active SMs at C=1/C=4 while keeping
-      exactly 1 chunk/warp.
-    - Switches to ``256`` threads (8 warps/CTA) above that threshold (e.g., ``rows=48..96``
-      at C=16), giving ``96``/``128``/``188`` CTAs with zero 2-wave load-imbalance tail at
-      ``rows=48`` and ``rows=64``.
+    - Uses ``128`` threads (4 warps/CTA, 16-record 4.6 KiB SMEM tiles) for
+      ``rows <= 32``, pairing with up to ``16`` CTAs/row at ``C=1`` (``rows=1..8``)
+      to scale ``C=1 P=4`` from ``16`` CTAs to ``64`` CTAs across SM120's 188 SMs.
+    - Uses ``256`` threads (8 warps/CTA, 32-record 9.2 KiB SMEM tiles) for
+      ``rows > 32`` (e.g., ``rows=48/64/96`` at ``C=16``), with exact integer
+      ``ctas_per_row`` (``3/2/1`` -> ``144/128/96`` CTAs) and zero tail imbalance.
     """
     if rows <= 0:
         raise ValueError("rows must be positive")
@@ -107,8 +124,7 @@ def compute_gather_launch_config(
         else int(block_limit)
     )
     if threads is None:
-        total_chunks = int(rows) * (int(topk) // 32)
-        resolved_threads = 128 if total_chunks <= 4 * resolved_block_limit else DEFAULT_THREADS
+        resolved_threads = 128 if int(rows) <= 32 else DEFAULT_THREADS
     else:
         resolved_threads = int(threads)
     _validate_gather_launch_config(
@@ -204,18 +220,21 @@ def kv_gather_reference(
     record_bytes: int = NVFP4_LATENT_RECORD_BYTES,
     request_ids: torch.Tensor | None = None,
     initial_buffer: torch.Tensor | None = None,
+    active_ranks: Sequence[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pure-PyTorch Sender-Push reference for multi-rank selected-KV NVFP4 gather.
+    """Pure-PyTorch Contiguous Per-Rank Packed Sender-Push reference for DCP KV gather.
 
-    Simulates every rank ``r in [0, world_size)`` reading strictly from its own
-    rank-local ``rank_latent_caches[r]`` and pushing its owned records into the
-    shared destination buffer ``[rows, topk, record_bytes]``.
+    Simulates every rank ``r in [0, world_size)`` (or ``active_ranks`` if given)
+    reading strictly from its own rank-local ``rank_latent_caches[r]`` and pushing
+    its owned records contiguously into ``gathered[row, rank_base[r] : rank_base[r] + n_r]``.
 
     Returns ``(gathered_kv, scratch_indices)`` where:
-    - ``gathered_kv`` is ``uint8 [rows, topk, record_bytes]``
-    - ``scratch_indices`` is ``int32 [rows, topk]`` with raw physical slot
-      ``row * topk + k`` for valid ``global_indices[row, k] >= 0`` and ``-1``
-      for invalid/padding slots.
+    - ``gathered_kv`` is ``uint8 [rows, topk, record_bytes]`` with each rank's
+      valid records packed contiguously in ascending ``k`` order inside each row
+      and trailing invalid slots ``[sum_p n_p, topk)`` left untouched.
+    - ``scratch_indices`` is ``int32 [rows, topk]`` mapping each original slot
+      ``(row, k)`` to its packed raw slot ``row * topk + rank_base[owner(g)] + ord_in_p``
+      for valid ``global_indices[row, k] >= 0`` and ``-1`` for invalid/padding slots.
     """
     world_size = len(rank_latent_caches)
     if world_size not in SUPPORTED_WORLD_SIZES:
@@ -253,28 +272,60 @@ def kv_gather_reference(
             (rows, topk, record_bytes), dtype=torch.uint8, device=device
         )
 
-    flat_slots = torch.arange(rows * topk, dtype=torch.int32, device=device).view(
-        rows, topk
+    ranks_to_run = (
+        tuple(range(world_size))
+        if active_ranks is None
+        else tuple(int(r) for r in active_ranks)
     )
-    scratch_indices = torch.where(
-        global_indices >= 0,
-        flat_slots,
-        torch.full_like(flat_slots, -1),
-    )
+    for r in ranks_to_run:
+        if not 0 <= r < world_size:
+            raise ValueError(f"invalid active rank {r} for world size {world_size}")
 
     g_i64 = global_indices.to(torch.int64)
     valid = g_i64 >= 0
     safe_g = torch.where(valid, g_i64, torch.zeros_like(g_i64))
     global_group = torch.div(safe_g, int(group_records), rounding_mode="trunc")
-    owners = global_group % world_size
+    owners = torch.where(
+        valid,
+        global_group % world_size,
+        torch.full_like(global_group, -1),
+    )
     cycle = torch.div(global_group, world_size, rounding_mode="trunc")
     rem = safe_g - global_group * int(group_records)
     local_rec_all = cycle * int(group_records) + rem
 
-    row_ids = torch.arange(rows, dtype=torch.int64, device=device).unsqueeze(1).expand(rows, topk)
-    k_ids = torch.arange(topk, dtype=torch.int64, device=device).unsqueeze(0).expand(rows, topk)
+    # Compute deterministic rank-contiguous destination slot within each row:
+    # rank_base[r, p] = sum_{q < p} count(owners[r, :] == q),
+    # ord_in_p[r, k] = count(j < k : owners[r, j] == owners[r, k]).
+    per_rank_masks = [owners == p for p in range(world_size)]
+    per_rank_counts = torch.stack(
+        [m.sum(dim=1, dtype=torch.int64) for m in per_rank_masks], dim=1
+    )  # [rows, world_size]
+    rank_bases = torch.cumsum(per_rank_counts, dim=1) - per_rank_counts
 
-    for rank in range(world_size):
+    scratch_indices = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
+    packed_col = torch.full((rows, topk), -1, dtype=torch.int64, device=device)
+    row_base_slots = (
+        torch.arange(rows, dtype=torch.int64, device=device).unsqueeze(1) * topk
+    )
+    for p in range(world_size):
+        mask_p = per_rank_masks[p]
+        ord_p = torch.cumsum(mask_p.to(torch.int64), dim=1) - 1
+        col_p = rank_bases[:, p : p + 1] + ord_p
+        packed_col = torch.where(mask_p, col_p, packed_col)
+        scratch_indices = torch.where(
+            mask_p,
+            (row_base_slots + col_p).to(torch.int32),
+            scratch_indices,
+        )
+
+    row_ids = (
+        torch.arange(rows, dtype=torch.int64, device=device)
+        .unsqueeze(1)
+        .expand(rows, topk)
+    )
+
+    for rank in ranks_to_run:
         cache = rank_latent_caches[rank]
         if cache.dtype != torch.uint8:
             raise ValueError(f"rank {rank} latent cache must be uint8")
@@ -307,12 +358,12 @@ def kv_gather_reference(
         page_width = int(pt.shape[1])
         pt_rows = int(pt.shape[0])
 
-        owned = valid & (owners == rank)
+        owned = per_rank_masks[rank]
         if not bool(owned.any()):
             continue
 
         r_sel = row_ids[owned]
-        k_sel = k_ids[owned]
+        dst_col = packed_col[owned]
         lrec_sel = local_rec_all[owned]
         if request_ids is not None:
             pt_r = request_ids.to(torch.int64)[r_sel]
@@ -323,12 +374,17 @@ def kv_gather_reference(
 
         lpage = torch.div(lrec_sel, int(local_page_records), rounding_mode="trunc")
         off_in_page = lrec_sel - lpage * int(local_page_records)
-        in_bounds = (pt_r >= 0) & (pt_r < pt_rows) & (lpage >= 0) & (lpage < page_width)
+        in_bounds = (
+            (pt_r >= 0) & (pt_r < pt_rows) & (lpage >= 0) & (lpage < page_width)
+        )
+        # Zero all owned destination slots first so any invalid page-table entry
+        # deterministically writes zeros (matching the SMEM-staged kernel).
+        gathered[r_sel, dst_col] = 0
         if not bool(in_bounds.any()):
             continue
 
         r_sel = r_sel[in_bounds]
-        k_sel = k_sel[in_bounds]
+        dst_col = dst_col[in_bounds]
         pt_r = pt_r[in_bounds]
         lpage = lpage[in_bounds]
         off_in_page = off_in_page[in_bounds]
@@ -338,7 +394,7 @@ def kv_gather_reference(
         if not bool(phys_ok.any()):
             continue
 
-        gathered[r_sel[phys_ok], k_sel[phys_ok]] = cache_pages[
+        gathered[r_sel[phys_ok], dst_col[phys_ok]] = cache_pages[
             phys[phys_ok], off_in_page[phys_ok]
         ]
 
@@ -482,7 +538,7 @@ class PCIeDCPKVGather(_IPCChannel):
         if device_obj.type != "cuda":
             raise ValueError("DCP KV gather requires a CUDA device")
         ipc = CudaRTLibrary() if ipc is None else ipc
-        ipc.cudaSetDevice(device_obj.index or 0)
+        ipc.cudaSetDevice(_cuda_device_index(device_obj))
         local_sms = int(get_visible_sm_count(device_obj))
         gathered_sms = [0] * world_size
         dist.all_gather_object(gathered_sms, local_sms, group=exchange_group)
@@ -635,6 +691,7 @@ class PCIeDCPKVGather(_IPCChannel):
         group_records: int,
         local_page_records: int,
         scratch_indices: torch.Tensor | None = None,
+        scratch_indices_out: torch.Tensor | None = None,
         request_ids: torch.Tensor | None = None,
         threads: int | None = None,
         block_limit: int | None = None,
@@ -642,7 +699,7 @@ class PCIeDCPKVGather(_IPCChannel):
         slot: int | None = None,
         launcher=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Push locally-owned NVFP4 records to all ranks' active ping-pong scratch slot.
+        """Push locally-owned NVFP4 records contiguously to all ranks' active scratch slot.
 
         Args:
             global_indices: ``int32 [rows, topk]`` global selected record IDs (``< 0`` for padding).
@@ -654,7 +711,8 @@ class PCIeDCPKVGather(_IPCChannel):
             local_page_records: Records per local page (128 for L20 ratio=1,
                 64 for L2/L8/L14 ratio=2).
             scratch_indices: Optional preallocated ``int32 [rows, topk]`` output for
-                raw-slot addresses (``row * topk + k`` or ``-1``).
+                packed raw-slot addresses (``row * topk + rank_base[owner] + ord_in_p`` or ``-1``).
+            scratch_indices_out: Alias for ``scratch_indices`` (for caller-owned reuse).
             request_ids: Optional ``int32 [rows]`` request row index into ``page_table``.
             threads: Threads per CTA (multiple of 32 in ``[32, 512]``; ``None``
                 auto-selects ``128`` or ``256`` to maximize SM occupancy without tail waves).
@@ -751,6 +809,13 @@ class PCIeDCPKVGather(_IPCChannel):
                 )
             page_row_stride = 0 if page_table.shape[0] == 1 else int(page_table.stride(0))
 
+        if scratch_indices is not None and scratch_indices_out is not None:
+            if scratch_indices is not scratch_indices_out:
+                raise ValueError(
+                    "pass either scratch_indices or scratch_indices_out, not both"
+                )
+        if scratch_indices is None:
+            scratch_indices = scratch_indices_out
         if scratch_indices is None:
             scratch_indices = torch.empty(
                 (rows, topk), dtype=torch.int32, device=self.device

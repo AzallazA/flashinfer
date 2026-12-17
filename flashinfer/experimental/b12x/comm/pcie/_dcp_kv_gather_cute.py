@@ -1,10 +1,19 @@
-"""CuTe DSL Sender-Push kernel for Architecture B DCP selected-KV NVFP4 gather.
+"""CuTe DSL Contiguous Per-Rank Packed Sender-Push kernel for DCP selected-KV NVFP4 gather.
 
 Each rank reads ONLY its locally-owned NVFP4 records (288 B = 18 x uint4) from
-rank-local ``Memory::Device`` KV pages (KV_PAGES are NEVER peer-mapped), pushes
-coalesced 16 B posted PCIe writes (``st.global.v4.u32``) into all ranks' active
-13.5 MiB ping-pong ``Memory::Peer`` scratch buffer, synchronizes with
-``block_pair_barrier``, and emits contiguous raw-slot ``scratch_indices``.
+rank-local ``Memory::Device`` KV pages (``KV_PAGES`` are NEVER peer-mapped),
+packs them into deterministic rank-contiguous slices inside every rank's active
+13.5 MiB ping-pong ``Memory::Peer`` scratch buffer, pushes full-warp 32/32-lane
+128 B-coalesced posted PCIe stores (``st.global.v4.u32``) staged through shared
+memory, synchronizes with ``block_pair_barrier``, and writes remapped
+``scratch_indices[row, k] = row * topk + rank_base[owner(g)] + ord_in_p`` (or
+``-1`` for invalid entries) so downstream MLA processes keys in the exact
+original ``k = 0..topk-1`` order (bit-exact, 0 ULP diff).
+
+For small batches (e.g. ``C=1``, ``rows <= 16``), multiple CTAs share each row
+with zero cross-CTA atomics: every CTA computes the identical per-row prefix
+sum in SMEM and owns a disjoint, 4-record (1,152 B = 9 x 128 B) aligned
+contiguous range of ``[0, n_self)``.
 """
 
 from __future__ import annotations
@@ -20,9 +29,12 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_u32,
-    ld_global_nc_v4_u32_pure,
+    ld_global_nc_v4_u32,
+    ld_shared_v4_u32,
+    shared_ptr_to_u32,
     st_global_u32,
     st_global_v4_u32,
+    st_shared_v4_u32,
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -37,62 +49,86 @@ _MAX_PEERS = 16
 
 
 @cute.jit
-def _store_record_all_peers(
+def _flush_tile_all_peers(
     dsts: Sequence[cute.Pointer],
-    dst_byte_off: Int64,
-    v0: Uint32,
-    v1: Uint32,
-    v2: Uint32,
-    v3: Uint32,
+    tile_dst_base: Int64,
+    s_tile_addr: Int32,
+    tile_vec16: Int32,
+    tidx: Int32,
     *,
+    threads: int,
     rank: int,
     world_size: int,
 ) -> None:
-    """Issue staggered remote-peer posted 128-bit writes first, then local rank."""
+    """Burst contiguous 32/32-lane 128-bit posted PCIe stores per peer, then local rank."""
     if cutlass.const_expr(world_size <= 4):
         for step in cutlass.range_constexpr(1, world_size):
             peer = (rank + step) % world_size
+            peer_dst_base = Int64(dsts[peer].toint()) + tile_dst_base
+            vec_idx = tidx
+            while vec_idx < tile_vec16:
+                v0, v1, v2, v3 = ld_shared_v4_u32(
+                    s_tile_addr + (vec_idx << Int32(4))
+                )
+                st_global_v4_u32(
+                    peer_dst_base + (Int64(vec_idx) << Int64(4)),
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                )
+                vec_idx += Int32(threads)
+        local_dst_base = Int64(dsts[rank].toint()) + tile_dst_base
+        vec_idx = tidx
+        while vec_idx < tile_vec16:
+            v0, v1, v2, v3 = ld_shared_v4_u32(s_tile_addr + (vec_idx << Int32(4)))
             st_global_v4_u32(
-                Int64(dsts[peer].toint()) + dst_byte_off,
+                local_dst_base + (Int64(vec_idx) << Int64(4)),
                 v0,
                 v1,
                 v2,
                 v3,
             )
-        st_global_v4_u32(
-            Int64(dsts[rank].toint()) + dst_byte_off,
-            v0,
-            v1,
-            v2,
-            v3,
-        )
+            vec_idx += Int32(threads)
     else:
         step_rt = Int32(1)
         while step_rt < Int32(world_size):
             peer_rt = (Int32(rank) + step_rt) % Int32(world_size)
-            peer_addr = Int64(dsts[0].toint())
+            peer_base = Int64(dsts[0].toint())
             for p in cutlass.range_constexpr(1, world_size):
                 if peer_rt == Int32(p):
-                    peer_addr = Int64(dsts[p].toint())
+                    peer_base = Int64(dsts[p].toint())
+            peer_dst_base = peer_base + tile_dst_base
+            vec_idx = tidx
+            while vec_idx < tile_vec16:
+                v0, v1, v2, v3 = ld_shared_v4_u32(
+                    s_tile_addr + (vec_idx << Int32(4))
+                )
+                st_global_v4_u32(
+                    peer_dst_base + (Int64(vec_idx) << Int64(4)),
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                )
+                vec_idx += Int32(threads)
+            step_rt += Int32(1)
+        local_dst_base = Int64(dsts[rank].toint()) + tile_dst_base
+        vec_idx = tidx
+        while vec_idx < tile_vec16:
+            v0, v1, v2, v3 = ld_shared_v4_u32(s_tile_addr + (vec_idx << Int32(4)))
             st_global_v4_u32(
-                peer_addr + dst_byte_off,
+                local_dst_base + (Int64(vec_idx) << Int64(4)),
                 v0,
                 v1,
                 v2,
                 v3,
             )
-            step_rt += Int32(1)
-        st_global_v4_u32(
-            Int64(dsts[rank].toint()) + dst_byte_off,
-            v0,
-            v1,
-            v2,
-            v3,
-        )
+            vec_idx += Int32(threads)
 
 
 class _DCPKVGatherLaunch:
-    """CuTe DSL Sender-Push NVFP4 selected-KV gather kernel specialization."""
+    """CuTe DSL Contiguous Per-Rank Packed Sender-Push NVFP4 KV gather kernel."""
 
     def __init__(
         self,
@@ -104,6 +140,12 @@ class _DCPKVGatherLaunch:
         has_request_ids: bool = False,
         write_scratch_indices: bool = True,
     ) -> None:
+        if world_size < 2 or world_size > _MAX_PEERS:
+            raise ValueError(
+                f"world_size must be in [2, {_MAX_PEERS}], got {world_size}"
+            )
+        if not 0 <= rank < world_size:
+            raise ValueError(f"invalid rank {rank} for world_size {world_size}")
         if topk <= 0 or topk % 32 != 0:
             raise ValueError(f"topk must be a positive multiple of 32, got {topk}")
         if record_bytes <= 0 or record_bytes % 16 != 0:
@@ -111,13 +153,26 @@ class _DCPKVGatherLaunch:
                 f"record_bytes must be a positive multiple of 16, got {record_bytes}"
             )
         if threads < 32 or threads > 512 or threads % 32 != 0:
-            raise ValueError(f"threads must be a multiple of 32 in [32, 512], got {threads}")
+            raise ValueError(
+                f"threads must be a multiple of 32 in [32, 512], got {threads}"
+            )
         self._world_size = int(world_size)
         self._rank = int(rank)
         self._topk = int(topk)
         self._record_bytes = int(record_bytes)
         self._vec16_per_record = self._record_bytes // 16
+        self._n_chunks = self._topk // 32
         self._threads = int(threads)
+        self._warps = self._threads // 32
+        # Stage 16 records (4,608 B = 288 uint4s = 9 full 32-lane warps = 36 x 128 B)
+        # for <=128-thread CTAs, or 32 records (9,216 B = 576 uint4s = 18 full warps =
+        # 72 x 128 B) for >=256-thread CTAs; always <= 32 so tile page-table lookup
+        # completes in a single warp.
+        target_tile_bytes = 9216 if self._threads >= 256 else 4608
+        max_tile_recs = 32 if self._threads >= 256 else 16
+        self._tile_recs = max(
+            1, min(max_tile_recs, target_tile_bytes // self._record_bytes)
+        )
         self._has_request_ids = bool(has_request_ids)
         self._write_scratch_indices = bool(write_scratch_indices)
 
@@ -311,15 +366,53 @@ class _DCPKVGatherLaunch:
             signal15,
         )
 
+        smem = cutlass.utils.SmemAllocator()
+        s_chunk_counts = smem.allocate_tensor(
+            element_type=Int32,
+            layout=cute.make_layout((self._world_size * self._n_chunks,)),
+            byte_alignment=16,
+        )
+        s_rank_base = smem.allocate_tensor(
+            element_type=Int32,
+            layout=cute.make_layout((self._world_size,)),
+            byte_alignment=16,
+        )
+        s_rank_count = smem.allocate_tensor(
+            element_type=Int32,
+            layout=cute.make_layout((self._world_size,)),
+            byte_alignment=16,
+        )
+        s_owned_g = smem.allocate_tensor(
+            element_type=Int32,
+            layout=cute.make_layout((self._topk,)),
+            byte_alignment=16,
+        )
+        s_tile_src = smem.allocate_tensor(
+            element_type=Int64,
+            layout=cute.make_layout((self._tile_recs,)),
+            byte_alignment=16,
+        )
+        s_tile_valid = smem.allocate_tensor(
+            element_type=Int32,
+            layout=cute.make_layout((self._tile_recs,)),
+            byte_alignment=16,
+        )
+        s_tile = smem.allocate_tensor(
+            element_type=Uint32,
+            layout=cute.make_layout((self._tile_recs * self._vec16_per_record * 4,)),
+            byte_alignment=16,
+        )
+        s_tile_addr = shared_ptr_to_u32(s_tile.iterator)
+
         tidx_u, _, _ = cute.arch.thread_idx()
         bidx_u, _, _ = cute.arch.block_idx()
         gdim_u, _, _ = cute.arch.grid_dim()
         tidx = Int32(tidx_u)
         bidx = Int64(bidx_u)
         gdim = Int64(gdim_u)
-        warp_id = Int64(tidx >> Int32(5))
+        warp_id = tidx >> Int32(5)
         lane = tidx & Int32(31)
-        warps_per_block = Int64(self._threads // 32)
+        lane_lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
 
         if wait_for_prior_consumer != Int32(0):
             block_pair_barrier(
@@ -330,188 +423,274 @@ class _DCPKVGatherLaunch:
                 max_blocks=_MAX_BLOCKS,
             )
 
-        chunks_per_row = Int64(self._topk // 32)
-        total_chunks = Int64(rows) * chunks_per_row
         cache_base = Int64(latent_cache.toint())
         global_indices_base = Int64(global_indices.toint())
         page_table_base = Int64(page_table.toint())
         request_ids_base = Int64(request_ids.toint())
         scratch_indices_base = Int64(scratch_indices.toint())
 
-        chunk = bidx * warps_per_block + warp_id
-        stride_chunks = gdim * warps_per_block
-        while chunk < total_chunks:
-            row = chunk // chunks_per_row
-            k_base = (chunk - row * chunks_per_row) * Int64(32)
-            flat_slot = row * Int64(self._topk) + k_base + Int64(lane)
-            g = Int32(ld_global_nc_u32(global_indices_base + flat_slot * Int64(4)))
+        # CTA-uniform row partition:
+        # - gdim <= rows: each CTA handles whole rows strided by gdim (cpr_for_row=1).
+        # - gdim > rows: exact disjoint multi-CTA split per row (zero idle CTAs).
+        rows_i64 = Int64(rows)
+        row_cur = Int64(0)
+        row_step = Int64(1)
+        row_end = Int64(0)
+        sub_cta = Int32(0)
+        cpr_for_row = Int32(1)
+        if rows_i64 > Int64(0):
+            if gdim <= rows_i64:
+                row_cur = bidx
+                row_step = gdim
+                row_end = rows_i64
+                sub_cta = Int32(0)
+                cpr_for_row = Int32(1)
+            else:
+                base_cpr = gdim // rows_i64
+                rem = gdim - base_cpr * rows_i64
+                big_ctas = rem * (base_cpr + Int64(1))
+                if bidx < big_ctas:
+                    cpr_i64 = base_cpr + Int64(1)
+                    row_cur = bidx // cpr_i64
+                    sub_cta = Int32(bidx - row_cur * cpr_i64)
+                    cpr_for_row = Int32(cpr_i64)
+                else:
+                    adj = bidx - big_ctas
+                    row_cur = rem + adj // base_cpr
+                    sub_cta = Int32(adj - (row_cur - rem) * base_cpr)
+                    cpr_for_row = Int32(base_cpr)
+                row_step = Int64(1)
+                row_end = row_cur + Int64(1)
 
-            if cutlass.const_expr(self._write_scratch_indices):
-                out_slot = Int32(flat_slot) if g >= Int32(0) else Int32(-1)
-                st_global_u32(
-                    scratch_indices_base + flat_slot * Int64(4),
-                    Uint32(out_slot),
-                )
+        do_write_si = cutlass.Boolean(False)
+        if cutlass.const_expr(self._write_scratch_indices):
+            do_write_si = sub_cta == Int32(0)
 
-            is_owned = cutlass.Boolean(False)
-            global_group = Int32(0)
-            if g >= Int32(0):
-                global_group = g // group_records
-                if (global_group % Int32(self._world_size)) == Int32(self._rank):
-                    is_owned = cutlass.Boolean(True)
+        while row_cur < row_end:
+            row_slot_base = row_cur * Int64(self._topk)
+            row_gi_base = global_indices_base + row_slot_base * Int64(4)
+            row_si_base = scratch_indices_base + row_slot_base * Int64(4)
 
-            owned_mask = Uint32(cute.arch.vote_ballot_sync(is_owned))
-            if owned_mask != Uint32(0):
-                pt_row = row
-                if cutlass.const_expr(self._has_request_ids):
-                    pt_row = Int64(
-                        Int32(ld_global_nc_u32(request_ids_base + row * Int64(4)))
+            # Phase 0a: count valid entries per (rank, 32-entry chunk) via warp ballot.
+            c = warp_id
+            while c < Int32(self._n_chunks):
+                k = c * Int32(32) + lane
+                g = Int32(ld_global_nc_u32(row_gi_base + Int64(k) * Int64(4)))
+                owner = Int32(-1)
+                if g >= Int32(0):
+                    owner = (g // group_records) % Int32(self._world_size)
+                if cutlass.const_expr(self._world_size <= 4):
+                    for p in cutlass.range_constexpr(self._world_size):
+                        mask_p = Uint32(cute.arch.vote_ballot_sync(owner == Int32(p)))
+                        if lane == Int32(0):
+                            s_chunk_counts[Int32(p * self._n_chunks) + c] = Int32(
+                                cute.arch.popc(mask_p)
+                            )
+                else:
+                    p_rt = Int32(0)
+                    while p_rt < Int32(self._world_size):
+                        mask_p = Uint32(cute.arch.vote_ballot_sync(owner == p_rt))
+                        if lane == Int32(0):
+                            s_chunk_counts[p_rt * Int32(self._n_chunks) + c] = Int32(
+                                cute.arch.popc(mask_p)
+                            )
+                        p_rt += Int32(1)
+                c += Int32(self._warps)
+            cute.arch.sync_threads()
+
+            # Phase 0b: per-rank exclusive chunk prefix sums + cross-rank base offsets.
+            if tidx < Int32(self._world_size):
+                p_base = tidx * Int32(self._n_chunks)
+                running = Int32(0)
+                c_idx = Int32(0)
+                while c_idx < Int32(self._n_chunks):
+                    cnt = s_chunk_counts[p_base + c_idx]
+                    s_chunk_counts[p_base + c_idx] = running
+                    running += cnt
+                    c_idx += Int32(1)
+                s_rank_count[tidx] = running
+            cute.arch.sync_threads()
+
+            if tidx == Int32(0):
+                r_base = Int32(0)
+                p_idx = Int32(0)
+                while p_idx < Int32(self._world_size):
+                    s_rank_base[p_idx] = r_base
+                    r_base += s_rank_count[p_idx]
+                    p_idx += Int32(1)
+            cute.arch.sync_threads()
+
+            # Phase 0c: compact self-owned global IDs into s_owned_g[0..n_self-1]
+            # and (on sub_cta == 0) emit packed scratch_indices[row, 0..topk-1].
+            c = warp_id
+            while c < Int32(self._n_chunks):
+                k = c * Int32(32) + lane
+                g = Int32(ld_global_nc_u32(row_gi_base + Int64(k) * Int64(4)))
+                owner = Int32(-1)
+                if g >= Int32(0):
+                    owner = (g // group_records) % Int32(self._world_size)
+
+                if do_write_si:
+                    out_slot = Int32(-1)
+                    if cutlass.const_expr(self._world_size <= 4):
+                        for p in cutlass.range_constexpr(self._world_size):
+                            mask_p = Uint32(
+                                cute.arch.vote_ballot_sync(owner == Int32(p))
+                            )
+                            if owner == Int32(p):
+                                in_c = Int32(cute.arch.popc(mask_p & lane_lt_mask))
+                                ord_p = (
+                                    s_chunk_counts[Int32(p * self._n_chunks) + c]
+                                    + in_c
+                                )
+                                out_slot = (
+                                    Int32(row_slot_base)
+                                    + s_rank_base[Int32(p)]
+                                    + ord_p
+                                )
+                                if cutlass.const_expr(p == self._rank):
+                                    s_owned_g[ord_p] = g
+                    else:
+                        p_rt = Int32(0)
+                        while p_rt < Int32(self._world_size):
+                            mask_p = Uint32(cute.arch.vote_ballot_sync(owner == p_rt))
+                            if owner == p_rt:
+                                in_c = Int32(cute.arch.popc(mask_p & lane_lt_mask))
+                                ord_p = (
+                                    s_chunk_counts[p_rt * Int32(self._n_chunks) + c]
+                                    + in_c
+                                )
+                                out_slot = (
+                                    Int32(row_slot_base) + s_rank_base[p_rt] + ord_p
+                                )
+                                if p_rt == Int32(self._rank):
+                                    s_owned_g[ord_p] = g
+                            p_rt += Int32(1)
+                    st_global_u32(
+                        row_si_base + Int64(k) * Int64(4), Uint32(out_slot)
                     )
-                if pt_row >= Int64(0):
-                    pt_row_base = page_table_base + pt_row * page_row_stride * Int64(4)
-                    # Resolve owned records' page-table entries in parallel across all
-                    # owned lanes in the warp (1 parallel batch instead of ~11 serial stalls).
-                    offset_in_page = Int32(0)
-                    phys_page_i32 = Int32(-1)
-                    lane_valid = cutlass.Boolean(False)
-                    if is_owned:
+                else:
+                    mask_self = Uint32(
+                        cute.arch.vote_ballot_sync(owner == Int32(self._rank))
+                    )
+                    if owner == Int32(self._rank):
+                        in_c = Int32(cute.arch.popc(mask_self & lane_lt_mask))
+                        ord_self = (
+                            s_chunk_counts[Int32(self._rank * self._n_chunks) + c]
+                            + in_c
+                        )
+                        s_owned_g[ord_self] = g
+                c += Int32(self._warps)
+            cute.arch.sync_threads()
+
+            # Phase 1: partition [0, n_self) into disjoint 4-record (1,152 B = 9 x 128 B)
+            # aligned contiguous ranges across sub_cta in [0, cpr_for_row).
+            n_self = s_rank_count[Int32(self._rank)]
+            self_base = s_rank_base[Int32(self._rank)]
+
+            ord_start = Int32(0)
+            ord_end = n_self
+            if cpr_for_row > Int32(1):
+                per_cta_raw = (n_self + cpr_for_row - Int32(1)) // cpr_for_row
+                per_cta = ((per_cta_raw + Int32(3)) // Int32(4)) * Int32(4)
+                ord_start = sub_cta * per_cta
+                ord_end = ord_start + per_cta
+                if ord_start > n_self:
+                    ord_start = n_self
+                if ord_end > n_self:
+                    ord_end = n_self
+
+            pt_row = row_cur
+            if cutlass.const_expr(self._has_request_ids):
+                pt_row = Int64(
+                    Int32(ld_global_nc_u32(request_ids_base + row_cur * Int64(4)))
+                )
+            pt_row_base = page_table_base + pt_row * page_row_stride * Int64(4)
+
+            tile_base = ord_start
+            while tile_base < ord_end:
+                rem_recs = ord_end - tile_base
+                tile_recs = (
+                    Int32(self._tile_recs)
+                    if rem_recs > Int32(self._tile_recs)
+                    else rem_recs
+                )
+                tile_vec16 = tile_recs * Int32(self._vec16_per_record)
+
+                # Resolve all tile_recs page-table entries in parallel in Warp 0.
+                if tidx < tile_recs:
+                    src_addr = Int64(0)
+                    is_valid = Int32(0)
+                    if pt_row >= Int64(0):
+                        g_rec = s_owned_g[tile_base + tidx]
+                        gg = g_rec // group_records
                         local_rec = (
-                            global_group // Int32(self._world_size)
-                        ) * group_records + (g - global_group * group_records)
+                            gg // Int32(self._world_size)
+                        ) * group_records + (g_rec - gg * group_records)
                         local_page = local_rec // local_page_records
-                        offset_in_page = local_rec - local_page * local_page_records
+                        off_in_page = local_rec - local_page * local_page_records
                         if (local_page >= Int32(0)) & (local_page < page_width):
-                            phys_page_i32 = Int32(
+                            phys_i32 = Int32(
                                 ld_global_nc_u32(
                                     pt_row_base + Int64(local_page) * Int64(4)
                                 )
                             )
-                            if (Int64(phys_page_i32) >= Int64(0)) & (
-                                Int64(phys_page_i32) < num_pages
-                            ):
-                                lane_valid = cutlass.Boolean(True)
-
-                    valid_mask = Uint32(cute.arch.vote_ballot_sync(lane_valid))
-                    if valid_mask != Uint32(0):
-                        row_dst_base = row * Int64(self._topk) + k_base
-                        if cutlass.const_expr(self._vec16_per_record <= 32):
-                            lane_active = lane < Int32(self._vec16_per_record)
-                            lane_off = Int64(lane) * Int64(16)
-
-                            # Prologue: pop first valid record and issue its 128-bit load.
-                            lowest = valid_mask & (Uint32(0) - valid_mask)
-                            src_lane = Int32(cute.arch.popc(lowest - Uint32(1)))
-                            valid_mask = valid_mask & (valid_mask - Uint32(1))
-                            phys_o = cute.arch.shuffle_sync(phys_page_i32, src_lane)
-                            off_o = cute.arch.shuffle_sync(offset_in_page, src_lane)
-                            cur_src = (
-                                cache_base
-                                + Int64(phys_o) * page_stride_bytes
-                                + Int64(off_o) * Int64(self._record_bytes)
-                            )
-                            cur_dst_off = (
-                                row_dst_base + Int64(src_lane)
-                            ) * Int64(self._record_bytes)
-                            v0 = Uint32(0)
-                            v1 = Uint32(0)
-                            v2 = Uint32(0)
-                            v3 = Uint32(0)
-                            if lane_active:
-                                v0, v1, v2, v3 = ld_global_nc_v4_u32_pure(
-                                    cur_src + lane_off
-                                )
-
-                            # Steady state: prefetch next record's KV load before storing
-                            # current record so HBM/L2 fetch overlaps posted PCIe writes.
-                            while valid_mask != Uint32(0):
-                                lowest = valid_mask & (Uint32(0) - valid_mask)
-                                next_lane = Int32(cute.arch.popc(lowest - Uint32(1)))
-                                valid_mask = valid_mask & (valid_mask - Uint32(1))
-                                n_phys = cute.arch.shuffle_sync(
-                                    phys_page_i32, next_lane
-                                )
-                                n_off = cute.arch.shuffle_sync(
-                                    offset_in_page, next_lane
-                                )
-                                next_src = (
+                            phys_i64 = Int64(phys_i32)
+                            if (phys_i64 >= Int64(0)) & (phys_i64 < num_pages):
+                                src_addr = (
                                     cache_base
-                                    + Int64(n_phys) * page_stride_bytes
-                                    + Int64(n_off) * Int64(self._record_bytes)
+                                    + phys_i64 * page_stride_bytes
+                                    + Int64(off_in_page)
+                                    * Int64(self._record_bytes)
                                 )
-                                next_dst_off = (
-                                    row_dst_base + Int64(next_lane)
-                                ) * Int64(self._record_bytes)
-                                nv0 = Uint32(0)
-                                nv1 = Uint32(0)
-                                nv2 = Uint32(0)
-                                nv3 = Uint32(0)
-                                if lane_active:
-                                    nv0, nv1, nv2, nv3 = ld_global_nc_v4_u32_pure(
-                                        next_src + lane_off
-                                    )
-                                    _store_record_all_peers(
-                                        dsts,
-                                        cur_dst_off + lane_off,
-                                        v0,
-                                        v1,
-                                        v2,
-                                        v3,
-                                        rank=self._rank,
-                                        world_size=self._world_size,
-                                    )
-                                v0, v1, v2, v3 = nv0, nv1, nv2, nv3
-                                cur_dst_off = next_dst_off
+                                is_valid = Int32(1)
+                    s_tile_src[tidx] = src_addr
+                    s_tile_valid[tidx] = is_valid
+                cute.arch.sync_threads()
 
-                            # Epilogue: store final record to all peers.
-                            if lane_active:
-                                _store_record_all_peers(
-                                    dsts,
-                                    cur_dst_off + lane_off,
-                                    v0,
-                                    v1,
-                                    v2,
-                                    v3,
-                                    rank=self._rank,
-                                    world_size=self._world_size,
-                                )
-                        else:
-                            while valid_mask != Uint32(0):
-                                lowest = valid_mask & (Uint32(0) - valid_mask)
-                                src_lane = Int32(cute.arch.popc(lowest - Uint32(1)))
-                                valid_mask = valid_mask & (valid_mask - Uint32(1))
-                                phys_o = cute.arch.shuffle_sync(
-                                    phys_page_i32, src_lane
-                                )
-                                off_o = cute.arch.shuffle_sync(
-                                    offset_in_page, src_lane
-                                )
-                                src_base = (
-                                    cache_base
-                                    + Int64(phys_o) * page_stride_bytes
-                                    + Int64(off_o) * Int64(self._record_bytes)
-                                )
-                                dst_byte_off = (
-                                    row_dst_base + Int64(src_lane)
-                                ) * Int64(self._record_bytes)
-                                v_idx = lane
-                                while v_idx < Int32(self._vec16_per_record):
-                                    lane_off = Int64(v_idx) * Int64(16)
-                                    v0, v1, v2, v3 = ld_global_nc_v4_u32_pure(
-                                        src_base + lane_off
-                                    )
-                                    _store_record_all_peers(
-                                        dsts,
-                                        dst_byte_off + lane_off,
-                                        v0,
-                                        v1,
-                                        v2,
-                                        v3,
-                                        rank=self._rank,
-                                        world_size=self._world_size,
-                                    )
-                                    v_idx += Int32(32)
+                # Stage A: full-warp 32/32 load from rank-local cache into SMEM tile.
+                vec_idx = tidx
+                while vec_idx < tile_vec16:
+                    rec_in_tile = vec_idx // Int32(self._vec16_per_record)
+                    v_in_rec = vec_idx - rec_in_tile * Int32(self._vec16_per_record)
+                    v0 = Uint32(0)
+                    v1 = Uint32(0)
+                    v2 = Uint32(0)
+                    v3 = Uint32(0)
+                    if s_tile_valid[rec_in_tile] != Int32(0):
+                        v0, v1, v2, v3 = ld_global_nc_v4_u32(
+                            s_tile_src[rec_in_tile]
+                            + (Int64(v_in_rec) << Int64(4))
+                        )
+                    st_shared_v4_u32(
+                        s_tile_addr + (vec_idx << Int32(4)),
+                        v0,
+                        v1,
+                        v2,
+                        v3,
+                    )
+                    vec_idx += Int32(self._threads)
+                cute.arch.sync_threads()
 
-            chunk += stride_chunks
+                # Stage B: full-warp 32/32 128 B-coalesced P2P burst per peer.
+                tile_dst_base = (
+                    row_slot_base + Int64(self_base + tile_base)
+                ) * Int64(self._record_bytes)
+                _flush_tile_all_peers(
+                    dsts,
+                    tile_dst_base,
+                    s_tile_addr,
+                    tile_vec16,
+                    tidx,
+                    threads=self._threads,
+                    rank=self._rank,
+                    world_size=self._world_size,
+                )
+                cute.arch.sync_threads()
+
+                tile_base += tile_recs
+
+            row_cur += row_step
 
         block_pair_barrier(
             signals,
@@ -540,7 +719,7 @@ def _get_compiled_kv_gather(
     has_request_ids: bool = False,
     write_scratch_indices: bool = True,
 ) -> Callable:
-    """Compile and retain one Sender-Push DCP NVFP4 KV gather launcher specialization."""
+    """Compile and retain one Contiguous Per-Rank Packed DCP NVFP4 KV gather launcher."""
     launch = _DCPKVGatherLaunch(
         world_size=world_size,
         rank=rank,
@@ -587,7 +766,7 @@ def _get_compiled_kv_gather(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_kv_gather.sender_push",
-            2,
+            3,
             key,
             labels=(
                 "world_size",
@@ -683,5 +862,6 @@ __all__ = [
     "_DCPKVGatherLaunch",
     "_MAX_BLOCKS",
     "_MAX_PEERS",
+    "_flush_tile_all_peers",
     "_get_compiled_kv_gather",
 ]
