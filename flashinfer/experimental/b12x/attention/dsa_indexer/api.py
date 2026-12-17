@@ -17,6 +17,11 @@ from ._impl import clear_indexer_caches as clear_caches
 from ._preparation import invocation_from_descriptors, invocation_from_tensors, plan
 from .paged import PAGED_INDEX_PAGE_SIZE
 from .mxfp4 import MXFP4_INDEX_PAGE_BYTES, index_mxfp4_page_bytes
+from ._dcp import (
+    filter_expand_dcp_blocks,
+    global_to_local_dcp_index,
+    local_to_global_dcp_index,
+)
 from ._mxfp4_preparation import MXFP4PreparedState
 from .msa import MSACaps, plan_msa, run_msa
 
@@ -377,6 +382,9 @@ __all__ = [
     "quantize_q_mxfp4",
     "quantize_write_index_k_mxfp4",
     "index_mxfp4_page_bytes",
+    "filter_expand_dcp_blocks",
+    "global_to_local_dcp_index",
+    "local_to_global_dcp_index",
     "MXFP4_INDEX_PAGE_BYTES",
     "INDEX_HEAD_DIM",
     "PAGED_INDEX_PAGE_SIZE",
