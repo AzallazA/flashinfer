@@ -2090,6 +2090,9 @@ def bind_mxfp4(
     candidate_lengths,
     candidate_output,
     candidate_output_lengths,
+    output_block_indices=None,
+    output_block_scores=None,
+    force_newest_rows=None,
     score_width=None,
     request_ids=None,
     query_start_loc=None,
@@ -2198,6 +2201,37 @@ def bind_mxfp4(
         )
     elif candidate_output is not None or candidate_output_lengths is not None:
         raise ValueError("candidate output requires candidate_topk_blocks in Caps")
+    emit_blocks = bool(getattr(caps, "emit_block_outputs", False))
+    if emit_blocks:
+        _check(
+            output_block_indices,
+            "output_block_indices",
+            (rows, caps.candidate_topk_blocks),
+            torch.int32,
+            caps.device,
+        )
+        _check(
+            output_block_scores,
+            "output_block_scores",
+            (rows, caps.candidate_topk_blocks),
+            torch.float32,
+            caps.device,
+        )
+    elif output_block_indices is not None or output_block_scores is not None:
+        raise ValueError(
+            "output_block_indices and output_block_scores require emit_block_outputs=True in Caps"
+        )
+    dyn_newest = bool(getattr(caps, "dynamic_force_newest", False))
+    if dyn_newest:
+        _check(
+            force_newest_rows,
+            "force_newest_rows",
+            (rows,),
+            torch.int32,
+            caps.device,
+        )
+    elif force_newest_rows is not None:
+        raise ValueError("force_newest_rows requires dynamic_force_newest=True in Caps")
     runtime = plan.inner.bind(
         scratch=scratch,
         score_width=score_width,

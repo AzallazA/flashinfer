@@ -30,7 +30,21 @@ INDEX_HEAD_DIM = 128
 
 @dataclass(frozen=True, kw_only=True)
 class Caps:
-    """Capacity semantics for one immutable prepared paged DSA plan."""
+    """Capacity semantics for one immutable prepared paged DSA plan.
+
+    Optional MXFP4 hierarchical DCP hooks (require ``cache_format="mxfp4"`` and
+    ``candidate_topk_blocks > 0``):
+    - ``emit_block_outputs``: export sorted ``[rows, 2048]`` block IDs and FP32
+      block scores into caller-supplied ``output_block_indices`` /
+      ``output_block_scores`` buffers.
+    - ``force_newest``: statically enable (default ``True``) or disable
+      ``+inf`` promotion of each row's newest visible 8-token block when it
+      intersects ``score_width``.
+    - ``dynamic_force_newest``: gate promotion of each row's newest visible
+      8-token block (when intersecting ``score_width``) using a caller-supplied
+      ``int32 [rows]`` ``force_newest_rows`` mask (requires
+      ``force_newest=True``).
+    """
 
     device: torch.device | str
     num_q_heads: int
@@ -51,6 +65,9 @@ class Caps:
     cache_format: Literal["fp8", "mxfp4"] = "fp8"
     max_candidates: int = 0
     candidate_topk_blocks: int = 0
+    emit_block_outputs: bool = False
+    force_newest: bool = True
+    dynamic_force_newest: bool = False
     reserve_sms: int = 0
     persistent_merge_state: bool = False
     max_kv_len: int = 0
@@ -94,6 +111,11 @@ class Caps:
         object.__setattr__(
             self, "candidate_topk_blocks", int(self.candidate_topk_blocks)
         )
+        object.__setattr__(self, "emit_block_outputs", bool(self.emit_block_outputs))
+        object.__setattr__(self, "force_newest", bool(self.force_newest))
+        object.__setattr__(
+            self, "dynamic_force_newest", bool(self.dynamic_force_newest)
+        )
         object.__setattr__(
             self, "persistent_merge_state", bool(self.persistent_merge_state)
         )
@@ -109,6 +131,14 @@ class Caps:
                 )
             if self.max_candidates or self.candidate_topk_blocks:
                 raise ValueError("FP8 indexer does not support MXFP4 candidate routes")
+            if (
+                self.emit_block_outputs
+                or not self.force_newest
+                or self.dynamic_force_newest
+            ):
+                raise ValueError(
+                    "FP8 indexer does not support MXFP4 hierarchical block export or newest gating"
+                )
             if self.persistent_merge_state:
                 raise ValueError("FP8 indexer does not support persistent_merge_state")
             return
@@ -125,6 +155,18 @@ class Caps:
             raise ValueError("MXFP4 candidate_topk_blocks must be zero or 2048")
         if self.max_candidates and self.candidate_topk_blocks:
             raise ValueError("MXFP4 source and reindex candidates are exclusive")
+        if not self.candidate_topk_blocks and (
+            self.emit_block_outputs
+            or not self.force_newest
+            or self.dynamic_force_newest
+        ):
+            raise ValueError(
+                "emit_block_outputs, force_newest=False, and dynamic_force_newest require candidate_topk_blocks > 0"
+            )
+        if not self.force_newest and self.dynamic_force_newest:
+            raise ValueError(
+                "dynamic_force_newest cannot be combined with force_newest=False"
+            )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -158,6 +200,9 @@ def bind(
     candidate_lengths: torch.Tensor | None = None,
     candidate_output: torch.Tensor | None = None,
     candidate_output_lengths: torch.Tensor | None = None,
+    output_block_indices: torch.Tensor | None = None,
+    output_block_scores: torch.Tensor | None = None,
+    force_newest_rows: torch.Tensor | None = None,
     score_width: int | None = None,
     request_ids: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
@@ -172,6 +217,14 @@ def bind(
     Only MXFP4 accepts request grouping metadata. Supply at most one of
     ``request_ids`` (a request row per query) and ``query_start_loc`` (query
     offsets delimiting each request).
+
+    When the plan was prepared with ``Caps(..., emit_block_outputs=True)``,
+    callers must pass contiguous ``int32`` ``output_block_indices`` and
+    ``float32`` ``output_block_scores`` tensors of shape
+    ``(rows, candidate_topk_blocks)``. When prepared with
+    ``dynamic_force_newest=True``, callers must pass a contiguous ``int32``
+    ``force_newest_rows`` mask of shape ``(rows,)`` (nonzero enables newest-block
+    ``+inf`` promotion for that row).
 
     When the plan was prepared with ``Caps(..., persistent_merge_state=True)``
     (or ``persistent_merge_state`` in invocation metadata) and
@@ -208,6 +261,9 @@ def bind(
             candidate_lengths=candidate_lengths,
             candidate_output=candidate_output,
             candidate_output_lengths=candidate_output_lengths,
+            output_block_indices=output_block_indices,
+            output_block_scores=output_block_scores,
+            force_newest_rows=force_newest_rows,
             score_width=score_width,
             request_ids=request_ids,
             query_start_loc=query_start_loc,
@@ -230,6 +286,14 @@ def bind(
         raise ValueError("request grouping metadata requires an MXFP4 prepared plan")
     if persistent_merge_state is not None:
         raise ValueError("persistent_merge_state requires an MXFP4 prepared plan")
+    if (
+        output_block_indices is not None
+        or output_block_scores is not None
+        or force_newest_rows is not None
+    ):
+        raise ValueError(
+            "output_block_indices, output_block_scores, and force_newest_rows require an MXFP4 prepared plan"
+        )
     if (active_width is None) != (plan.query.operands["active_width"] is None):
         raise ValueError("active_width presence must match the prepared declaration")
     caps = state.layout.caps

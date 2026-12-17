@@ -60,6 +60,9 @@ class DsaIndexerQuery:
     cache_format: str = "fp8"
     max_candidates: int = 0
     candidate_topk_blocks: int = 0
+    emit_block_outputs: bool = False
+    force_newest: bool = True
+    dynamic_force_newest: bool = False
     reserve_sms: int = 0
     active_sm_count: int = 0
     max_kv_len: int = 0
@@ -130,6 +133,12 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
         raise TypeError("DSA declarations require immutable operand metadata")
     if query.cache_format not in ("fp8", "mxfp4"):
         raise ValueError("unsupported DSA cache format")
+    if query.cache_format != "mxfp4" and (
+        query.emit_block_outputs or not query.force_newest or query.dynamic_force_newest
+    ):
+        raise ValueError(
+            "FP8 indexer does not support MXFP4 hierarchical block export or newest gating"
+        )
     if query.cache_format == "mxfp4":
         if query.route not in ("auto", "paged_fused"):
             raise ValueError("MXFP4 route must be auto or paged_fused")
@@ -150,6 +159,18 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
             raise ValueError("unsupported MXFP4 candidate capacity")
         if query.max_candidates and query.candidate_topk_blocks:
             raise ValueError("MXFP4 source and reindex candidates are exclusive")
+        if not query.candidate_topk_blocks and (
+            query.emit_block_outputs
+            or not query.force_newest
+            or query.dynamic_force_newest
+        ):
+            raise ValueError(
+                "emit_block_outputs, force_newest=False, and dynamic_force_newest require candidate_topk_blocks > 0"
+            )
+        if not query.force_newest and query.dynamic_force_newest:
+            raise ValueError(
+                "dynamic_force_newest cannot be combined with force_newest=False"
+            )
 
 
 def _requires_multiquery_dense(query: DsaIndexerQuery) -> bool:
