@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -17,7 +18,12 @@ from b12x.preparation import (
     PreparedCall,
 )
 
-from ._dma_kernels import DmaLaunchers, compile_launchers
+from ._dma_kernels import (
+    DEFAULT_ADD3_LOAD_CS,
+    DEFAULT_ADD3_STORE_CS,
+    DmaLaunchers,
+    compile_launchers,
+)
 from ._tuning import PcieConfig, PcieQuery, TUNING
 
 _SURFACE = "DmaAllReduce.all_reduce"
@@ -31,6 +37,17 @@ def _require(call: FrozenMapping, *names: str) -> dict[str, object]:
     return values
 
 
+def _require_bool_flag(
+    values: Mapping[str, object], name: str, *, default: bool
+) -> bool:
+    value = values.get(name, default)
+    if type(value) is not bool:
+        raise TypeError(
+            f"DMA preparation {name} must be a bool, got {type(value).__name__}"
+        )
+    return value
+
+
 def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
     """Snapshot immutable DMA channel metadata without serializing IPC owners."""
 
@@ -42,10 +59,14 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
             "wire_mode": str(runtime._fp8),
             "pieces_override": int(runtime._pieces_override),
             "a2a_chunks_override": int(runtime._a2a_chunks_override),
+            "add3_load_cs": DEFAULT_ADD3_LOAD_CS,
+            "add3_store_cs": DEFAULT_ADD3_STORE_CS,
             **dict(call),
         }
     )
     _require(values, "max_bytes", "wire_mode", "pieces_override", "a2a_chunks_override")
+    _require_bool_flag(values, "add3_load_cs", default=DEFAULT_ADD3_LOAD_CS)
+    _require_bool_flag(values, "add3_store_cs", default=DEFAULT_ADD3_STORE_CS)
     if int(values["max_bytes"]) != int(runtime.max_bytes):
         raise ValueError("DMA preparation max_bytes differs from its runtime channel")
     if str(values["wire_mode"]) != runtime._fp8:
@@ -158,8 +179,12 @@ def compile_dma_surface(query_payload, ordinal: int) -> DmaLaunchers:
         return compile_launchers(
             world_size=query.world_size,
             wire_mode=str(values["wire_mode"]),
-            add3_load_cs=bool(values.get("add3_load_cs", False)),
-            add3_store_cs=bool(values.get("add3_store_cs", False)),
+            add3_load_cs=_require_bool_flag(
+                values, "add3_load_cs", default=DEFAULT_ADD3_LOAD_CS
+            ),
+            add3_store_cs=_require_bool_flag(
+                values, "add3_store_cs", default=DEFAULT_ADD3_STORE_CS
+            ),
         )
 
 
