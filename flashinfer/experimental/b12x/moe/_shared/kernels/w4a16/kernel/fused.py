@@ -129,6 +129,7 @@ class W4A16FusedMoeKernel:
         csf_inline_scales: bool = False,
         split_projections: bool = False,
         split_fused_sum: bool = False,
+        use_pdl: bool = False,
     ):
         activation = normalize_moe_activation(activation)
         is_gated = validate_activation(activation)
@@ -207,6 +208,7 @@ class W4A16FusedMoeKernel:
             split_projections and weight_layout in {"nrv1", "nrv2"}
         )
         self.split_fused_sum = bool(split_fused_sum)
+        self.use_pdl = bool(use_pdl and self.split_noncoop_tiles)
         self.small_m_splitk = (not self.split_noncoop_tiles) and (
             (weight_layout in _COMPACT_BLOCK_LAYOUTS and moe_block_size == 8)
             or _w4a16_small_m_splitk_enabled()
@@ -457,6 +459,7 @@ class W4A16FusedMoeKernel:
             skip_empty_m_blocks=skip_empty_m_blocks,
             small_m_occupancy=small_m_occupancy,
             csf_inline_scales=csf_inline_scales,
+            pdl_producer=self.use_pdl,
         )
         if (
             _FP32_TOPK_WEIGHTS
@@ -523,6 +526,8 @@ class W4A16FusedMoeKernel:
             skip_empty_m_blocks=skip_empty_m_blocks,
             small_m_occupancy=small_m_occupancy,
             csf_inline_scales=csf_inline_scales,
+            pdl_producer=self.use_pdl and self.split_fused_sum,
+            pdl_consumer=self.use_pdl,
         )
         if self.split_fused_sum and not (
             self.split_noncoop_tiles
@@ -689,6 +694,7 @@ class W4A16FusedMoeKernel:
             self.blocks_per_sm,
             self.split_noncoop_tiles,
             self.split_fused_sum,
+            *((("use_pdl", self.use_pdl),) if self.use_pdl else ()),
         )
 
     @cute.jit
@@ -1124,6 +1130,7 @@ class W4A16FusedMoeKernel:
                             cooperative=False,
                             preferred_smem_carveout=self.smem_carveout,
                             stream=stream,
+                            use_pdl=phase_gemm.pdl_consumer,
                         )
                         vec8_total = active_m * Int32(self.hidden_size // 8)
                         red_blocks = (vec8_total + Int32(31)) // Int32(32)
@@ -1136,6 +1143,7 @@ class W4A16FusedMoeKernel:
                             grid=(red_blocks, 1, 1),
                             block=(32, 1, 1),
                             stream=stream,
+                            use_pdl=self.use_pdl,
                         )
                     elif cutlass.const_expr(fc2_use_splitk2 and self.split_fused_sum):
                         phase_grid = (
@@ -1245,6 +1253,7 @@ class W4A16FusedMoeKernel:
                                 cooperative=False,
                                 preferred_smem_carveout=self.smem_carveout,
                                 stream=stream,
+                                use_pdl=phase_gemm.pdl_consumer,
                             )
                     else:
                         phase_grid = (
@@ -1273,6 +1282,7 @@ class W4A16FusedMoeKernel:
                             cooperative=False,
                             preferred_smem_carveout=self.smem_carveout,
                             stream=stream,
+                            use_pdl=phase_gemm.pdl_consumer,
                         )
                 else:
                     self.projection_phase(
@@ -1422,6 +1432,8 @@ class W4A16FusedMoeKernel:
         vec8_idx = Int64(cta) * Int64(32) + Int64(tid)
         cols_v8 = Int64(self.hidden_size // 8)
         total_v8 = Int64(active_m) * cols_v8
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         if vec8_idx < total_v8:
             token = vec8_idx // cols_v8
             col8 = (vec8_idx - token * cols_v8) * Int64(8)

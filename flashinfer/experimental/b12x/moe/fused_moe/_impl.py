@@ -9965,27 +9965,19 @@ def _prepare_nrv_scale_vector(
     name: str,
     allocate=None,
 ) -> torch.Tensor:
-    alloc = torch.empty if allocate is None else allocate
-    with torch.inference_mode(False):
-        out = alloc((num_experts,), dtype=torch.float32, device=device)
-        if tensor is None:
-            return out.fill_(1.0)
-        if tensor.device != device:
-            raise ValueError(f"NRV2 {name} must share the weight device")
-        if tensor.dtype != torch.float32:
-            raise TypeError(f"NRV2 {name} must have dtype torch.float32")
-        flat = tensor.reshape(-1)
-        if flat.numel() not in (1, num_experts):
-            raise ValueError(
-                f"NRV2 {name} must have 1 or {num_experts} elements, got {flat.numel()}"
-            )
-        if not bool((torch.isfinite(flat) & (flat > 0)).all().item()):
-            raise ValueError(f"NRV2 {name} must be finite and strictly positive")
-        if flat.numel() == 1:
-            out.copy_(flat.expand(num_experts))
-        else:
-            out.copy_(flat)
-        return out
+    from b12x._lib.quant.global_scale import prepare_fp32_global_scale
+
+    out = prepare_fp32_global_scale(
+        tensor,
+        num_elements=num_experts,
+        device=device,
+        label=f"NRV2 {name}",
+        allow_none_as_ones=True,
+        allow_higher_ndim=True,
+        allocate=allocate,
+    )
+    assert out is not None
+    return out
 
 
 def prepare_b12x_nrv1_weights(
@@ -10005,6 +9997,8 @@ def prepare_b12x_nrv1_weights(
         activation=plan.activation,
         w13_layout=plan.w13_layout,
         group_size=group_size,
+        w13_global_scale=weights.w13_global_scale,
+        w2_global_scale=weights.w2_global_scale,
         allocate=allocate,
     )
     with torch.inference_mode(False):
@@ -10049,12 +10043,16 @@ def prepare_b12x_nrv2_weights(
         w13_layout=plan.w13_layout,
         group_size=group_size,
         activation_mode="a4" if use_a4 else "a16",
+        w13_global_scale=weights.w13_global_scale,
+        w2_global_scale=weights.w2_global_scale,
         allocate=allocate,
     )
     device = value.w13.device
     has_optional = any(
         getattr(weights, name) is not None
         for name in (
+            "w13_global_scale",
+            "w2_global_scale",
             "w13_prefill_global",
             "w2_prefill_global",
             "a1_gscale",
@@ -10068,32 +10066,46 @@ def prepare_b12x_nrv2_weights(
         a2_gscale = _prepare_nrv_scale_vector(
             weights.a2_gscale, plan.num_experts, device, "a2_gscale", allocate
         )
-        w1_pg = _prepare_nrv_scale_vector(
-            weights.w13_prefill_global,
-            plan.num_experts,
-            device,
-            "w13_prefill_global",
-            allocate,
-        )
-        w2_pg = _prepare_nrv_scale_vector(
-            weights.w2_prefill_global,
-            plan.num_experts,
-            device,
-            "w2_prefill_global",
-            allocate,
-        )
-        alloc = torch.empty if allocate is None else allocate
-        with torch.inference_mode(False):
-            w1_alphas = alloc((plan.num_experts,), dtype=torch.float32, device=device)
-            w2_alphas = alloc((plan.num_experts,), dtype=torch.float32, device=device)
-            torch.div(w1_pg, a1_gscale, out=w1_alphas)
-            torch.div(w2_pg, a2_gscale, out=w2_alphas)
         has_prefill_global = (
             weights.w13_prefill_global is not None
             or weights.w2_prefill_global is not None
         )
-        w1_prefill_global = w1_pg if has_prefill_global else None
-        w2_prefill_global = w2_pg if has_prefill_global else None
+        if has_prefill_global:
+            w1_pg = _prepare_nrv_scale_vector(
+                weights.w13_prefill_global,
+                plan.num_experts,
+                device,
+                "w13_prefill_global",
+                allocate,
+            )
+            w2_pg = _prepare_nrv_scale_vector(
+                weights.w2_prefill_global,
+                plan.num_experts,
+                device,
+                "w2_prefill_global",
+                allocate,
+            )
+        else:
+            w1_pg = None
+            w2_pg = None
+        alloc = torch.empty if allocate is None else allocate
+        with torch.inference_mode(False):
+            w1_alphas = alloc((plan.num_experts,), dtype=torch.float32, device=device)
+            w2_alphas = alloc((plan.num_experts,), dtype=torch.float32, device=device)
+            w1_num = (
+                value.w13_global_scale * w1_pg
+                if w1_pg is not None
+                else value.w13_global_scale
+            )
+            w2_num = (
+                value.w2_global_scale * w2_pg
+                if w2_pg is not None
+                else value.w2_global_scale
+            )
+            torch.div(w1_num, a1_gscale, out=w1_alphas)
+            torch.div(w2_num, a2_gscale, out=w2_alphas)
+        w1_prefill_global = w1_pg
+        w2_prefill_global = w2_pg
     else:
         with torch.inference_mode(False):
             unit = (torch.empty if allocate is None else allocate)(

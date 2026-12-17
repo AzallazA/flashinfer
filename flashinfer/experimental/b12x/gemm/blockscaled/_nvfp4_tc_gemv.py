@@ -43,6 +43,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
+import b12x._lib.utils.dsmem as _dsmem
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
     dsmem_partials_smem_bytes,
@@ -3256,9 +3257,12 @@ def compile_nvfp4_tc_gemv(
         and eff_n_per_cta == 64
         and 17 <= int(max_rows) <= 96
         and int(n) % 128 == 0
-        and (int(n) // 128) * int(split_k) >= 128
     ):
-        eff_n_per_cta = 128
+        n128_ctas = (int(n) // 128) * int(split_k)
+        if n128_ctas >= 128 or (
+            n128_ctas >= 72 and 0 < _dsmem.get_active_sm_count(ordinal) <= 64
+        ):
+            eff_n_per_cta = 128
     resolved_evict_ck128 = (
         (use_n128 and eff_n_per_cta in (64, 128) and int(max_rows) <= 96)
         if evict_ck128 is None
