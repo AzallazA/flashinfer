@@ -9,9 +9,11 @@ from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 from ._tuning import Query, Config, TUNING
 
+_DEFAULT_FUSED_GRID = True
+
 
 @program_cache(scope="preparation")
-def compile_norm(payload, pdl, ordinal, fused_grid: bool = False):
+def compile_norm(payload, pdl, ordinal, fused_grid: bool = _DEFAULT_FUSED_GRID):
     from ._kernels import compile_fused_mla_norm_mxfp8, mla_norm_mxfp8_kernel
 
     query = Query(**dict(payload))
@@ -89,7 +91,7 @@ class State:
     device: torch.device
     programmatic_serialization: bool
     program: object
-    fused_grid: bool = False
+    fused_grid: bool = _DEFAULT_FUSED_GRID
 
     def run(
         self,
@@ -288,6 +290,7 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
             TUNING.encode_query(query),
             selection.config.programmatic_serialization,
             device.ordinal,
+            _DEFAULT_FUSED_GRID,
         )
         load_programs(program)
         return attach_programs(
@@ -296,7 +299,7 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
                 torch.device("cuda", device.ordinal),
                 selection.config.programmatic_serialization,
                 program,
-                fused_grid=False,
+                fused_grid=_DEFAULT_FUSED_GRID,
             ),
             program,
         )
@@ -313,6 +316,7 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
                 TUNING.encode_query(query),
                 config.programmatic_serialization,
                 CompileJob.DEVICE_ORDINAL,
+                _DEFAULT_FUSED_GRID,
             ),
         ),
         _memory_requirements=lambda c, d: MemoryRequirements(),

@@ -210,6 +210,9 @@ def test_mla_norm_mxfp8_pf309_fused_kv_rope_and_swa_quant(
     if write_kv_bf16:
         max_kv_err = (kv_bf16_out.float() - kv_expected_bf16.float()).abs().max().item()
         assert max_kv_err <= 2e-2, f"kv_bf16 max err {max_kv_err}"
+        # Keep the CuTe BF16 -> SWA MXFP8 quantization seam strictly bit-exact
+        # before run_swa_quant reuses kv_bf16_out below.
+        assert torch.equal(kv_swa_out, _ref_pack_swa_mxfp8_rows(kv_bf16_out))
 
     swa_ref_packed = _ref_pack_swa_mxfp8_rows(kv_expected_bf16)
     dq_got = _dequant_swa_rows(kv_swa_out)
@@ -217,7 +220,8 @@ def test_mla_norm_mxfp8_pf309_fused_kv_rope_and_swa_quant(
     max_swa_err = (dq_got - dq_ref).abs().max().item()
     assert max_swa_err <= 5e-2, f"SWA dequant max err {max_swa_err}"
 
-    # 3. Also verify standalone run_swa_quant helper matches bit-for-bit!
+    # 3. Also verify standalone Triton run_swa_quant helper matches prepared SWA output
+    #    with separate scale and payload byte-match gates plus a dequant error bound.
     kv_swa_direct = torch.empty_like(kv_swa_out)
     mla_norm_mxfp8.run_swa_quant(
         projected,
@@ -231,7 +235,16 @@ def test_mla_norm_mxfp8_pf309_fused_kv_rope_and_swa_quant(
         out_swa_mxfp8=kv_swa_direct,
     )
     torch.cuda.synchronize(device)
-    assert torch.equal(kv_swa_direct, kv_swa_out)
+    scale_match = (kv_swa_direct[:, 512:] == kv_swa_out[:, 512:]).float().mean().item()
+    payload_match = (
+        (kv_swa_direct[:, :512] == kv_swa_out[:, :512]).float().mean().item()
+    )
+    assert scale_match >= 0.999, f"SWA scale byte-match rate {scale_match}"
+    assert payload_match >= 0.995, f"SWA payload byte-match rate {payload_match}"
+    max_direct_err = (_dequant_swa_rows(kv_swa_direct) - dq_got).abs().max().item()
+    assert max_direct_err <= 5e-2, (
+        f"SWA direct-vs-prepared dequant max err {max_direct_err}"
+    )
 
 
 @pytest.mark.parametrize("slices", [4, 5, 8])

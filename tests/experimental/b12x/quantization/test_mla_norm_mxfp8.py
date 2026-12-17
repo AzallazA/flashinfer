@@ -447,26 +447,33 @@ def test_fused_grid_pdl_wiring_and_no_env_vars_cpu(monkeypatch):
     assert wait_line is not None and launch_line is not None
     assert wait_line < launch_line
 
-    # Verify compile_norm keeps fused_grid=False by default and opt-in fused_grid=True
-    # forwards SWA/PDL/RoPE metadata to compile_fused_mla_norm_mxfp8.
+    # Verify compile_norm and State default to fused_grid=True and forward SWA/PDL/RoPE
+    # metadata to compile_fused_mla_norm_mxfp8 (while retaining explicit fused_grid=False).
     assert (
         inspect.signature(_preparation.compile_norm).parameters["fused_grid"].default
-        is False
+        is True
+    )
+    assert (
+        inspect.signature(_preparation.State).parameters["fused_grid"].default is True
     )
     compiled_calls: list[dict[str, object]] = []
+    triton_warmups: list[dict[str, object]] = []
     monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: contextlib.nullcontext())
     monkeypatch.setattr(
         _kernels,
         "compile_fused_mla_norm_mxfp8",
         lambda **kwargs: compiled_calls.append(kwargs) or "fused-program",
     )
+    monkeypatch.setattr(
+        _kernels.mla_norm_mxfp8_kernel,
+        "warmup",
+        lambda *args, **kwargs: triton_warmups.append(kwargs) or "triton-program",
+    )
     _preparation.compile_norm.cache_clear()
     try:
         q = query(rows=8, affine=True, release=True)
         q_swa = replace(q, quantize_swa_kv=True, write_kv_bf16=False, kv_rope_dim=64)
-        prog = _preparation.compile_norm(
-            TUNING.encode_query(q_swa), True, 0, fused_grid=True
-        )
+        prog = _preparation.compile_norm(TUNING.encode_query(q_swa), True, 0)
         assert prog == "fused-program"
         assert len(compiled_calls) == 1
         assert compiled_calls[0]["incoming_pdl"] is True
@@ -474,10 +481,17 @@ def test_fused_grid_pdl_wiring_and_no_env_vars_cpu(monkeypatch):
         assert compiled_calls[0]["quantize_swa_kv"] is True
         assert compiled_calls[0]["write_kv_bf16"] is False
         assert compiled_calls[0]["kv_rope_dim"] == 64
+
+        # Explicit fused_grid=False continues to select the Triton kernel fallback.
+        prog_triton = _preparation.compile_norm(
+            TUNING.encode_query(q_swa), True, 0, fused_grid=False
+        )
+        assert prog_triton == "triton-program"
+        assert len(triton_warmups) == 1
     finally:
         _preparation.compile_norm.cache_clear()
 
-    # Verify State.run dispatches to launch_fused_mla_norm_mxfp8 when fused_grid=True.
+    # Verify State.run dispatches to launch_fused_mla_norm_mxfp8 by default (fused_grid=True).
     launched: list[tuple[tuple[object, ...], dict[str, object]]] = []
     monkeypatch.setattr(
         _kernels,
@@ -486,7 +500,8 @@ def test_fused_grid_pdl_wiring_and_no_env_vars_cpu(monkeypatch):
     )
     cpu = torch.device("cpu")
     q_run = replace(query(rows=4), quantize_swa_kv=True)
-    state = _preparation.State(q_run, cpu, False, "fused-program", fused_grid=True)
+    state = _preparation.State(q_run, cpu, False, "fused-program")
+    assert state.fused_grid is True
     from b12x.quantization import mxfp8
 
     v_shape, r_shape, m_shape = mxfp8.dense_rows_storage_shapes(4, 1280)
@@ -511,6 +526,39 @@ def test_fused_grid_pdl_wiring_and_no_env_vars_cpu(monkeypatch):
     assert len(launched) == 1
     assert launched[0][0][0] == "fused-program"
     assert launched[0][1]["kv_swa_out"] is not None
+
+    # Verify plan() materializes State(..., fused_grid=True) and CompileJob carries
+    # _DEFAULT_FUSED_GRID for both Config(False) and Config(True) (incoming_pdl).
+    from types import SimpleNamespace
+
+    assert _preparation._DEFAULT_FUSED_GRID is True
+    monkeypatch.setattr(_preparation, "load_programs", lambda _prog: None)
+    monkeypatch.setattr(_preparation, "attach_programs", lambda obj, _prog: obj)
+    compiled_calls.clear()
+    _preparation.compile_norm.cache_clear()
+    try:
+        planned = _preparation.plan(q_run)
+        mat_state = planned._materialize(
+            SimpleNamespace(config=Config(False)), SimpleNamespace(ordinal=0)
+        )
+        assert mat_state.fused_grid is True
+        assert mat_state.program == "fused-program"
+        assert compiled_calls[-1]["incoming_pdl"] is False
+        jobs = planned._compile_jobs(Config(False), SimpleNamespace(ordinal=0))
+        assert jobs[0].args[-1] is True
+
+        q_pdl = replace(query(rows=4, affine=True), quantize_swa_kv=True)
+        planned_pdl = _preparation.plan(q_pdl)
+        mat_pdl = planned_pdl._materialize(
+            SimpleNamespace(config=Config(True)), SimpleNamespace(ordinal=0)
+        )
+        assert mat_pdl.fused_grid is True
+        assert mat_pdl.programmatic_serialization is True
+        assert compiled_calls[-1]["incoming_pdl"] is True
+        jobs_pdl = planned_pdl._compile_jobs(Config(True), SimpleNamespace(ordinal=0))
+        assert jobs_pdl[0].args[-1] is True
+    finally:
+        _preparation.compile_norm.cache_clear()
 
 
 @pytest.mark.parametrize(

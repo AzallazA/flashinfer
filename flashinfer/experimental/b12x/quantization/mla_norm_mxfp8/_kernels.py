@@ -340,7 +340,8 @@ class FusedMlaNormMxfp8Kernel:
     Fuses ``task=0`` (``q_features // 256`` warps, e.g. 6 warps for Q=1536 with
     zero padding) and ``task=1`` (``kv_features // 256`` warps, e.g. 2 warps for
     KV=512) into a single CTA (``grid=(rows, 1, 1)``, ``block=(256, 1, 1)`` for
-    1536+512) with one shared CTA barrier and bit-exact BF16/E4M3/UE8M0 parity.
+    1536+512) with one shared CTA barrier and bit-exact BF16-seam MXFP8
+    (E4M3/UE8M0) quantization given identical finite BF16 inputs.
     """
 
     def __init__(

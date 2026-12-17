@@ -44,8 +44,9 @@ META = OpMeta(
     test_path="tests/experimental/b12x/quantization/test_mla_norm_mxfp8.py",
     since="0.7.1",
     notes=(
-        "Triton split RMSNorm, BF16-seam MXFP8 query encoding, fused KV RoPE, "
-        "block-32 SWA MXFP8 quantization, and split-K 4/5/8 reduce-norm + SWA cache writer."
+        "Fused single-CTA CuTe DSL split RMSNorm + BF16-seam MXFP8 query encoding, "
+        "fused KV RoPE, and block-32 SWA MXFP8 quantization on prepared plan()/run(), "
+        "plus Triton standalone run_swa_quant and split-K 4/5/8 reduce-norm + SWA cache writer."
     ),
 )
 if TYPE_CHECKING:
