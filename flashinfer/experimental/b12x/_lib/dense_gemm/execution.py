@@ -64,6 +64,7 @@ from b12x._lib.dense_gemm.config import (
     logger,
 )
 from b12x._lib.dense_gemm.policy import (
+    _select_dense_swizzle_cap,
     _infer_explicit_tile_swap_ab,
     _select_default_dense_gemm_plan,
     _select_fp4_tile_k,
@@ -1023,21 +1024,22 @@ def dense_gemm(
             w_gscale_tensor_gpu=w_gscale,
             row_scale_tensor_gpu=row_scale,
         )
-    plan_m = expected_m if expected_m is not None else m
-    swizzle_cap = (
-        8
-        if (
-            is_mxfp8
-            and not block_fp8
-            and not plain_fp8
-            and not is_mxfp6
-            and tile_k == 64
-            and not swap_ab
-            and mma_tiler_mn in ((128, 128), (128, 256))
-            and 1024 <= plan_m < 4096
-            and (policy.preserve_raster or not policy.large_m_unroll)
-        )
-        else 16
+    swizzle_cap = _select_dense_swizzle_cap(
+        ab_dtype=ab_dtype,
+        sf_vec_size=sf_vec_size,
+        m=m,
+        n=n,
+        k=k,
+        expected_m=expected_m,
+        mma_tiler_mn=mma_tiler_mn,
+        tile_k=tile_k,
+        sm_count=sm_count,
+        policy=policy,
+        is_mxfp8=is_mxfp8,
+        block_fp8=block_fp8,
+        plain_fp8=plain_fp8,
+        is_mxfp6=is_mxfp6,
+        swap_ab=swap_ab,
     )
     if _quantized_c is not None:
         quant_c_values, quant_c_scale_rows, quant_c_scale_mma = _quantized_c

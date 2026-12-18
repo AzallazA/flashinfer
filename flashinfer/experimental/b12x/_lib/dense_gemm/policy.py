@@ -30,8 +30,10 @@
 
 from typing import Optional
 from typing import Tuple
+from b12x._lib.dense_gemm import config as _dense_gemm_config
 from b12x._lib.dense_gemm.config import (
     _DenseGemmPlan,
+    _DenseGemmPolicy,
     _FP6_DECODE_TILE,
     _FP6_PREFILL_TILE,
     _select_block_fp8_decode_slices,
@@ -693,3 +695,64 @@ def _select_default_dense_gemm_plan(
         (64, 32) if n < 64 or (n <= 256 and tile == (64, 64)) else (tile[1], tile[0])
     )
     return _DenseGemmPlan(swapped_tile, plan.load_path, True)
+
+
+_LOW_SM_NVFP4_L2_SPILL_BYTES = 16 * 1024 * 1024
+
+
+def _select_dense_swizzle_cap(
+    *,
+    ab_dtype: str,
+    sf_vec_size: int,
+    m: int,
+    n: int,
+    k: int,
+    expected_m: Optional[int],
+    mma_tiler_mn: Tuple[int, int],
+    tile_k: int,
+    sm_count: int,
+    policy: _DenseGemmPolicy,
+    is_mxfp8: bool,
+    block_fp8: bool,
+    plain_fp8: bool,
+    is_mxfp6: bool,
+    swap_ab: bool,
+) -> int:
+    """Select the N-raster swizzle cap for dense GEMM lowering and launch."""
+    tiler_mn = tuple(mma_tiler_mn)
+    plan_m = expected_m if expected_m is not None else m
+    if (
+        is_mxfp8
+        and not block_fp8
+        and not plain_fp8
+        and not is_mxfp6
+        and tile_k == 64
+        and not swap_ab
+        and tiler_mn in ((128, 128), (128, 256))
+        and 1024 <= plan_m < 4096
+        and (policy.preserve_raster or not policy.large_m_unroll)
+    ):
+        return 8
+    # On low-SM Blackwell (GB10, 48 SMs, 24 MiB L2), native W4A4 NVFP4 prefill
+    # inputs (A + SFA = M * K * 9/16 bytes) spill L2 once A + SFA exceeds
+    # 16 MiB. Non-1024-aligned N shapes otherwise drop to swizzle_size=1 and
+    # reload A on every N-tile. Enabling 8-way swizzling with OOB phantom-tile
+    # skip preserves exact outputs while keeping smaller L2-resident M*K
+    # regimes unswizzled and preserving frozen-resolution M-independence when
+    # expected_m is absent.
+    if (
+        ab_dtype == "float4_e2m1fn"
+        and sf_vec_size == 16
+        and not swap_ab
+        and policy.split_k_slices <= 1
+        and tiler_mn == (128, 128)
+        and tile_k in (128, 256)
+        and _use_low_sm_dense_tactics(sm_count)
+        and _dense_gemm_config._DENSE_GEMM_OOB_TILE_SKIP
+        and expected_m is not None
+        and expected_m * k * 9 > _LOW_SM_NVFP4_L2_SPILL_BYTES * 16
+        and n % 1024 != 0
+        and (n + 127) // 128 >= 8
+    ):
+        return 8
+    return 16

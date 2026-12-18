@@ -54,12 +54,12 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 import torch
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one, _empty_dense_gemm_output
+from b12x._lib.dense_gemm import config as _dense_gemm_config
 from b12x._lib.dense_gemm.config import (
     _PACKED_B_EXPAND_AHEAD,
     _B12X_DENSE_ATOM_24,
     _DENSE_FUSED_QUANT,
     _DENSE_GEMM_EXACT_SWIZZLE,
-    _DENSE_GEMM_OOB_TILE_SKIP,
     _DenseGemmPolicy,
     _PREFILL_128X256_QUANTIZE_C,
     _dense_gemm_policy_for,
@@ -179,7 +179,7 @@ class _DenseGemmLaunch:
         self._swizzle_cap = int(swizzle_cap)
         self._split_k_all_m = bool(split_k_all_m)
         self._exact_swizzle = _DENSE_GEMM_EXACT_SWIZZLE
-        self._oob_tile_skip = _DENSE_GEMM_OOB_TILE_SKIP
+        self._oob_tile_skip = _dense_gemm_config._DENSE_GEMM_OOB_TILE_SKIP
         self._storage_k = (
             k // 4
             if weight_codec == "nrv2"
@@ -415,10 +415,15 @@ class _DenseGemmLaunch:
             and not self._exact_swizzle
         ):
             key = key + (("exact_swizzle", False),)
-        if (
-            self._ab_dtype == cutlass.Float8E4M3FN
-            and self._tile_k == 64
-            and not self._oob_tile_skip
+        if not self._oob_tile_skip and (
+            (self._ab_dtype == cutlass.Float8E4M3FN and self._tile_k == 64)
+            or (
+                self._ab_dtype == cutlass.Float4E2M1FN
+                and self._sf_vec_size == 16
+                and self._tile_k in (128, 256)
+                and self._swizzle_cap == 8
+                and self._weight_codec != "nrv2"
+            )
         ):
             key = key + (("oob_tile_skip", False),)
         if self._use_prefill_128x256:

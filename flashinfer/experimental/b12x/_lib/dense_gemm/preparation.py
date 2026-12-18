@@ -66,6 +66,7 @@ from b12x._lib.dense_gemm.config import (
 )
 from b12x._lib.dense_gemm.execution import _dense_split_storage, _expand_packed_mxfp6_ab
 from b12x._lib.dense_gemm.policy import (
+    _select_dense_swizzle_cap,
     _infer_explicit_tile_swap_ab,
     _select_default_dense_gemm_plan,
     _select_fp4_tile_k,
@@ -881,20 +882,22 @@ def _lower_dense_gemm(
         programmatic_serialization=_programmatic_serialization,
         evict_first=_evict_first,
         strided_a=strided_a,
-        swizzle_cap=(
-            8
-            if (
-                is_mxfp8
-                and not block_fp8
-                and not plain_fp8
-                and not is_mxfp6
-                and tile_k == 64
-                and not swap_ab
-                and mma_tiler_mn in ((128, 128), (128, 256))
-                and 1024 <= (expected_m if expected_m is not None else m) < 4096
-                and (policy.preserve_raster or not policy.large_m_unroll)
-            )
-            else 16
+        swizzle_cap=_select_dense_swizzle_cap(
+            ab_dtype=ab_dtype,
+            sf_vec_size=sf_vec_size,
+            m=m,
+            n=n,
+            k=k,
+            expected_m=expected_m,
+            mma_tiler_mn=tuple(mma_tiler_mn),
+            tile_k=tile_k,
+            sm_count=sm_count,
+            policy=policy,
+            is_mxfp8=is_mxfp8,
+            block_fp8=block_fp8,
+            plain_fp8=plain_fp8,
+            is_mxfp6=is_mxfp6,
+            swap_ab=swap_ab,
         ),
         split_k_all_m=split_k_all_m,
         prefill_atom_241=_prefill_atom_241_override,
