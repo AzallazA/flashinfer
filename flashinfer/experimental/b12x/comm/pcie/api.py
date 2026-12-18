@@ -25,6 +25,10 @@ from .pcie_sm_allgather import (
     PCIeSmP2PAllGather as SmP2PAllGather,
     sm_all_gather_reference,
 )
+from .pcie_dcp_kv_reconstruct import (
+    PCIeDCPKVReconstruct as DcpKvReconstruct,
+    dcp_kv_reconstruct_reference,
+)
 from .pcie_dma import (
     PCIeDmaAllReduce as DmaAllReduce,
     SUPPORTS_DATA_DONE_EVENT,
@@ -136,6 +140,8 @@ __all__ = [
     "DcpTopKOwnerExchange",
     "SmP2PAllGather",
     "sm_all_gather_reference",
+    "DcpKvReconstruct",
+    "dcp_kv_reconstruct_reference",
     "VocabParallelArgmax",
     "kimi_topk16",
     "parse_oneshot_max_size",
