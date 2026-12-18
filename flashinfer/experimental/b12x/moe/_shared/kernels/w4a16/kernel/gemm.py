@@ -14,6 +14,7 @@ from b12x.moe._shared.trellis_codebooks import LUT_FP16
 from cutlass.cutlass_dsl import Uint32
 from b12x.moe._shared.kernels.trellis_ring import (
     trellis256_half_lane_geom_bits as _trellis_ring_half_lane_geom_bits,
+    trellis256_half_lane_geom_pair as _trellis_ring_half_lane_geom_pair,
     trellis256_lane_geom_bits as _trellis_ring_lane_geom_bits,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
@@ -5626,7 +5627,18 @@ class W4A16GemmKernel:
         )
         wa = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
         wb = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
-        if cutlass.const_expr(self.trellis_is_half_bit):
+        if cutlass.const_expr(
+            self.trellis_is_half_bit and self.trellis_half_bits in (3, 5)
+        ):
+            ia, ib, s2 = _trellis_ring_half_lane_geom_pair(lane, self.trellis_half_bits)
+            early_shift = s2 + Int32(2 * self.trellis_half_bits)
+            for jj in cutlass.range_constexpr(4):
+                tbase = base_u32 + Int32(jj * tile_u32)
+                a = ld_shared_u32(b_region + (tbase + ia) * Int32(4))
+                b = ld_shared_u32(b_region + (tbase + ib) * Int32(4))
+                wa[jj] = self._trellis_funnel256(a, b, s2)
+                wb[jj] = self._trellis_funnel256(a, b, early_shift)
+        elif cutlass.const_expr(self.trellis_is_half_bit):
             ib0, ib1, sb = _trellis_ring_half_lane_geom_bits(
                 lane, 0, self.trellis_half_bits
             )

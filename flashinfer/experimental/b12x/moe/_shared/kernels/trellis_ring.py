@@ -163,6 +163,38 @@ def trellis256_half_lane_geom_bits(
 
 
 @cute.jit
+def trellis256_half_lane_geom_pair(
+    lane: Int32,
+    half_bits: cutlass.Constexpr[int],
+):
+    """Two-word ring geometry covering all eight weights for 1.5 or 2.5 bpw.
+
+    At ``half_bits in {3, 5}`` (``1.5`` or ``2.5`` bpw), all eight 16-bit
+    decode windows owned by one lane span 27 or 34 bits and never cross more
+    than one 32-bit word boundary across all 32 lanes (including ring wrap).
+    Returning ``(prev, last, s_late)`` lets the caller load two uint32 words
+    instead of four and extract the late (``wo=4``) and early (``wo=0``)
+    streams via shifts ``s_late`` and ``s_late + 2 * half_bits`` (at most 38,
+    leaving at least ``gspan`` valid bits below bit 64).
+    """
+
+    hb = cutlass.const_expr(
+        _exact_trellis_int(half_bits, name="half-bit trellis half_bits")
+    )
+    if cutlass.const_expr(hb not in (3, 5)):
+        raise ValueError(
+            f"two-word half-bit trellis pair geometry requires half_bits in (3, 5); got {half_bits!r}"
+        )
+    ring_u32 = Int32(4 * hb)
+    e_late = (Int32(4) * lane + Int32(4 + 128)) * Int32(hb)
+    i_last = (e_late - Int32(1)) >> Int32(5)
+    last = i_last - ring_u32 * (i_last >= ring_u32).to(Int32)
+    prev = last - Int32(1) + ring_u32 * (last == Int32(0)).to(Int32)
+    s_late = (i_last + Int32(1)) * Int32(32) - e_late
+    return prev, last, s_late
+
+
+@cute.jit
 def trellis128_pair_lane_geom(
     lane: Int32,
     pair_offset: cutlass.Constexpr[int],

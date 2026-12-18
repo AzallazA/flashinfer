@@ -4164,3 +4164,150 @@ def test_half_bit_gpu_payload_boundaries_and_npk_k5_funnel_cuda() -> None:
             rotation_a_up=p33_p43_bufs.rotation_a_up,
             route_mode="packed",
         )
+
+
+def test_half_bit_two_word_ring_geom_matches_four_word_across_all_lanes() -> None:
+    """Two-word 1.5/2.5 bpw ring extraction matches the four-word path on all gspan bits across all 32 lanes."""
+    import random
+
+    rng = random.Random(20261215)
+    for half_bits in (3, 5):
+        ka = half_bits // 2
+        gspan = 18 + 3 * ka
+        mask = (1 << gspan) - 1
+        ring_u32 = 4 * half_bits
+        for _ in range(128):
+            words = [rng.getrandbits(32) for _ in range(ring_u32)]
+            for lane in range(32):
+                # Reference four-word geometry (wo=0 and wo=4)
+                e0 = (4 * lane + 2 + 128) * half_bits
+                i0_a = (e0 - gspan) >> 5
+                i0_b = (e0 - 1) >> 5
+                ia0 = i0_a - ring_u32 * int(i0_a >= ring_u32)
+                ib0 = i0_b - ring_u32 * int(i0_b >= ring_u32)
+                s0 = (i0_b + 1) * 32 - e0
+                ref_wb = (((words[ia0] << 32) | words[ib0]) >> s0) & 0xFFFFFFFF
+
+                e4 = (4 * lane + 4 + 128) * half_bits
+                i4_a = (e4 - gspan) >> 5
+                i4_b = (e4 - 1) >> 5
+                ia4 = i4_a - ring_u32 * int(i4_a >= ring_u32)
+                ib4 = i4_b - ring_u32 * int(i4_b >= ring_u32)
+                s4 = (i4_b + 1) * 32 - e4
+                ref_wa = (((words[ia4] << 32) | words[ib4]) >> s4) & 0xFFFFFFFF
+
+                # Two-word pair geometry
+                i_last = (e4 - 1) >> 5
+                last = i_last - ring_u32 * int(i_last >= ring_u32)
+                prev = last - 1 + ring_u32 * int(last == 0)
+                s_late = (i_last + 1) * 32 - e4
+                s_early = s_late + 2 * half_bits
+                assert s_early + gspan <= 64
+                merged = (words[prev] << 32) | words[last]
+                merged_i64 = merged - (1 << 64) if merged >= (1 << 63) else merged
+                got_wa = (merged_i64 >> s_late) & 0xFFFFFFFF
+                got_wb = (merged_i64 >> s_early) & 0xFFFFFFFF
+
+                assert (got_wa & mask) == (ref_wa & mask)
+                assert (got_wb & mask) == (ref_wb & mask)
+
+
+@requires_sm12x
+@pytest.mark.parametrize("bits", [1.5, 2.5])
+@pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
+def test_half_bit_two_word_pair_geom_and_intrinsic_bit_exact_all_lanes(
+    bits: float, out_dtype: torch.dtype
+) -> None:
+    """Bit-exact GPU check of trellis256_half_lane_geom_pair + MUL1 PTX across all 32 lanes."""
+    from fractions import Fraction
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64, Uint32
+    from cutlass.cute.runtime import from_dlpack
+
+    from b12x.moe._shared.kernels.trellis_ring import trellis256_half_lane_geom_pair
+
+    half_bits = trellis_half_bits(bits)
+    ring_u32 = 4 * half_bits
+    is_bf16 = out_dtype == torch.bfloat16
+
+    @cute.kernel
+    def _decode_tiles_pair(tile_u32, out_u32):
+        lane = Int32(cute.arch.thread_idx()[0])
+        tile_id = Int32(cute.arch.block_idx()[0])
+        base = tile_id * Int32(ring_u32)
+
+        iprev, ilast, s_late = trellis256_half_lane_geom_pair(lane, half_bits)
+        a = Uint32(tile_u32[base + iprev])
+        b = Uint32(tile_u32[base + ilast])
+        merged = (Int64(a) << Int64(32)) | Int64(b)
+        wa = Uint32(merged >> Int64(s_late))
+        wb = Uint32(merged >> Int64(s_late + Int32(2 * half_bits)))
+
+        if cutlass.const_expr(is_bf16):
+            o0, o1, o2, o3 = packed_dequant_mul1_to_bfloat2x4(wa, wb, bits)
+        else:
+            o0, o1, o2, o3 = packed_dequant_mul1_to_half2x4(wa, wb, bits)
+
+        out_base = (tile_id * Int32(32) + lane) * Int32(4)
+        out_u32[out_base + Int32(0)] = o0.to(Int32)
+        out_u32[out_base + Int32(1)] = o1.to(Int32)
+        out_u32[out_base + Int32(2)] = o2.to(Int32)
+        out_u32[out_base + Int32(3)] = o3.to(Int32)
+
+    @cute.jit
+    def _launch_pair(tile_u32, out_u32, num_tiles):
+        _decode_tiles_pair(tile_u32, out_u32).launch(
+            grid=(num_tiles, 1, 1), block=(32, 1, 1)
+        )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    rng = np.random.default_rng(8000 + int(bits * 10))
+    num_tiles = 64
+    tiles_u16 = rng.integers(0, 65536, size=(num_tiles, 8 * half_bits), dtype=np.uint16)
+    tiles_i16 = tiles_u16.view(np.int16)
+    tiles_i32_gpu = torch.from_numpy(tiles_u16.view(np.int32).reshape(-1).copy()).to(
+        device
+    )
+    out_i32_gpu = torch.empty((num_tiles * 32 * 4,), dtype=torch.int32, device=device)
+
+    compiled = cute.compile(
+        _launch_pair,
+        from_dlpack(tiles_i32_gpu),
+        from_dlpack(out_i32_gpu),
+        Int32(num_tiles),
+    )
+    compiled(from_dlpack(tiles_i32_gpu), from_dlpack(out_i32_gpu), Int32(num_tiles))
+    torch.cuda.synchronize(device)
+
+    actual_bits = out_i32_gpu.view(torch.uint16).reshape(num_tiles, 256).cpu().numpy()
+    ref_bits = np.empty((num_tiles, 256), dtype=np.uint16)
+    for t in range(num_tiles):
+        windows = _extract_half_bit_windows_bitstream(tiles_i16[t], bits)
+        decoded_f16 = _decode_mul1_fp16_numpy(windows.astype(np.uint32))
+        if is_bf16:
+            decoded_bf16 = torch.from_numpy(decoded_f16.copy()).to(torch.bfloat16)
+            ref_bits[t] = decoded_bf16.view(torch.uint16).numpy()
+        else:
+            ref_bits[t] = decoded_f16.view(np.uint16)
+    np.testing.assert_array_equal(actual_bits, ref_bits)
+
+    if bits == 1.5 and out_dtype == torch.float16:
+        out_one = torch.empty((1,), dtype=torch.uint32, device=device)
+        for bad_hb, pattern in (
+            (7, "half_bits in \(3, 5\)"),
+            (3.5, "exact integer"),
+            (Fraction(3, 1) + Fraction(1, 2**64), "exact integer"),
+        ):
+
+            @cute.kernel
+            def _bad_pair(out):
+                ip, _, _ = trellis256_half_lane_geom_pair(Int32(0), bad_hb)
+                out[0] = Uint32(ip)
+
+            @cute.jit
+            def _launch_bad_pair(out):
+                _bad_pair(out).launch(grid=(1, 1, 1), block=(1, 1, 1))
+
+            with pytest.raises((ValueError, RuntimeError), match=pattern):
+                _launch_bad_pair(from_dlpack(out_one))
