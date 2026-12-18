@@ -376,6 +376,7 @@ def plan_w4a16_buffers(
     weight_layout: str | None = None,
     collect_activation_amax: bool = False,
     prefill_fused_sum: bool | None = None,
+    external_input_boundary: bool = False,
 ) -> W4A16BufferPlan:
     routed_rows = int(m) * int(topk)
     route_num_experts = (
@@ -418,6 +419,10 @@ def plan_w4a16_buffers(
     if weight_layout == "modelopt" and int(m) <= 8 and not full_rotation:
         # Native micro decode stores 128-word chunks of paired BF16 values.
         cache2_width = ((intermediate_size + 255) // 256) * 256
+    external_input_boundary = bool(external_input_boundary)
+    if external_input_boundary and not full_rotation:
+        raise ValueError("external_input_boundary requires full_rotation")
+    alias_fc2_on_rotation_a = bool(full_rotation and not external_input_boundary)
     use_prefill_fused_sum = prefill_fused_sum_eligible(
         dtype=dtype if dtype is not None else "",
         m=m,
@@ -447,12 +452,14 @@ def plan_w4a16_buffers(
         ),
         intermediate_cache13_elements=(
             routed_rows * fc1_cols
-            if use_prefill_fused_sum
+            if (use_prefill_fused_sum or alias_fc2_on_rotation_a)
             else routed_rows * max(fc1_cols, hidden_size)
         ),
         intermediate_cache2_elements=routed_rows * cache2_width,
         block_size_m=block_size_m,
-        rotation_a_elements=(routed_rows * hidden_size if full_rotation else 0),
+        rotation_a_elements=(
+            routed_rows * hidden_size if alias_fc2_on_rotation_a else 0
+        ),
         prefill_sum_accum_elements=(
             int(m) * hidden_size if use_prefill_fused_sum else 0
         ),
@@ -469,6 +476,7 @@ def make_w4a16_packed_buffers(
     route_num_experts: int | None = None,
     full_rotation: bool = False,
     block_size_m: int | None = None,
+    external_input_boundary: bool = False,
 ) -> W4A16PackedBuffers:
     route_num_experts = (
         int(prepared.num_experts)
@@ -485,6 +493,7 @@ def make_w4a16_packed_buffers(
         dtype=dtype,
         full_rotation=full_rotation,
         block_size_m=block_size_m,
+        external_input_boundary=external_input_boundary,
     )
     fc1_c_tmp = torch.empty(
         (plan.fc1_c_tmp_elements,),
@@ -496,24 +505,25 @@ def make_w4a16_packed_buffers(
         dtype=torch.float32,
         device=device,
     )
+    need_rotation_a = bool(full_rotation and not external_input_boundary)
     rotation_a_gate = (
         torch.empty(
             (plan.routed_rows, int(prepared.hidden_size)),
             dtype=torch.float16,
             device=device,
         )
-        if full_rotation
+        if need_rotation_a
         else None
     )
     rotation_a_up = (
         rotation_a_gate
-        if full_rotation and bool(getattr(prepared, "intermediate_hadamard", False))
+        if need_rotation_a and bool(getattr(prepared, "intermediate_hadamard", False))
         else torch.empty(
             (plan.routed_rows, int(prepared.hidden_size)),
             dtype=torch.float16,
             device=device,
         )
-        if full_rotation
+        if need_rotation_a
         else None
     )
     return W4A16PackedBuffers(

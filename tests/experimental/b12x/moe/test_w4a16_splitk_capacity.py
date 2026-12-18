@@ -244,3 +244,139 @@ def test_w4a16_scratch_plan_bind_preserves_precomputed_cta_counts(
     assert isinstance(state_binding, _impl.TPMoEFP4Binding)
     assert state_binding.implementation == "w4a16"
     assert state_binding.precomputed_cta_counts is precomputed_cta_counts
+
+
+def test_full_rotation_fc2_aliases_rotation_a_gate_and_shrinks_cache13(monkeypatch):
+    from types import SimpleNamespace
+
+    from b12x.moe._shared.kernels.trellismx_smallm import smallm_scratch_layout
+    from b12x.moe._shared.kernels.w4a16.host import plan_w4a16_buffers
+    from b12x.moe.fused_moe.api import (
+        ActivationMode,
+        ActivationSpec,
+        MoEGeometry,
+        TrellisSource,
+    )
+    from b12x.moe.fused_moe.trellis import TrellisConfig
+
+    monkeypatch.setattr(_impl, "get_num_sm", lambda device: 48)
+    hidden, intermediate, experts, topk, tokens = 6144, 1152, 384, 6, 4096
+    routed_rows = tokens * topk
+    fc1_cols = 2 * intermediate
+    stub = SimpleNamespace(
+        num_experts=experts,
+        intermediate_size=intermediate,
+        hidden_size=hidden,
+        is_gated=True,
+        weight_layout="trellis_t256",
+    )
+
+    aliased = plan_w4a16_buffers(
+        stub,
+        m=tokens,
+        topk=topk,
+        route_num_experts=experts,
+        sms=48,
+        dtype=torch.float16,
+        full_rotation=True,
+    )
+    assert aliased.intermediate_cache13_elements == routed_rows * fc1_cols
+    assert aliased.rotation_a_elements == routed_rows * hidden
+
+    ext = plan_w4a16_buffers(
+        stub,
+        m=tokens,
+        topk=topk,
+        route_num_experts=experts,
+        sms=48,
+        dtype=torch.float16,
+        full_rotation=True,
+        external_input_boundary=True,
+    )
+    assert ext.intermediate_cache13_elements == routed_rows * hidden
+    assert ext.rotation_a_elements == 0
+
+    with pytest.raises(
+        ValueError, match="external_input_boundary requires full_rotation"
+    ):
+        plan_w4a16_buffers(
+            stub,
+            m=tokens,
+            topk=topk,
+            route_num_experts=experts,
+            sms=48,
+            dtype=torch.float16,
+            full_rotation=False,
+            external_input_boundary=True,
+        )
+
+    # trellismx_smallm uses external_input_boundary=True and must keep cache13 >= routed * H.
+    smallm = smallm_scratch_layout(
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        num_experts=experts,
+        top_k=topk,
+        max_tokens=8,
+        sms=48,
+    )
+    smallm_c13 = next(
+        spec for spec in smallm.specs if spec.name == "intermediate_cache13"
+    )
+    assert smallm_c13.shape == (8 * topk * hidden,)
+
+    # Full TP MoE scratch planner shrinks intermediate_cache13 to FC1 width for both
+    # standard full_rotation (mul1) and intermediate_hadamard (lut_e4m3).
+    for codebook, inter_had in (("mul1", False), ("lut_e4m3", True)):
+        cfg = TrellisConfig.from_dict(
+            {
+                "version": 2,
+                "codebook": codebook,
+                "rate": {"granularity": "uniform"},
+                "scale": {
+                    "input_scales": {
+                        "vectors": "per_layer" if inter_had else "per_expert",
+                        "gains": "none",
+                    },
+                    "intermediate_scales": {"vectors": "per_expert", "gains": "none"},
+                    "output_scales": {"vectors": "per_expert", "gains": "none"},
+                },
+                "transform": {
+                    "projection": {"kind": "scaled_hadamard", "block_size": 128},
+                    "expert": (
+                        {
+                            "kind": "intermediate_hadamard",
+                            "pre_block_size": 512,
+                            "post_block_size": 128,
+                            "sign_pattern_granularity": "per_expert",
+                        }
+                        if inter_had
+                        else {"kind": "none"}
+                    ),
+                },
+            }
+        )
+        w_plan = moe.plan_weights(
+            source=TrellisSource(config=cfg, uniform_bits=3),
+            activation=ActivationSpec(
+                mode=ActivationMode.A16, nonlinearity="silu", io_dtype=torch.bfloat16
+            ),
+            geometry=MoEGeometry(
+                num_experts=experts, hidden_size=hidden, intermediate_size=intermediate
+            ),
+        )
+        caps = _impl.TPMoEScratchCaps(
+            device="cpu",
+            weight_plan=w_plan._impl,
+            quant_mode="w4a16",
+            decode_config=moe.MoeDecodeConfig(
+                "w4a16", "internal", None, w4a16_route_mode="packed"
+            ),
+            max_tokens=tokens,
+            core_token_counts=(tokens,),
+            num_topk=topk,
+            route_num_experts=0,
+        )
+        plan = _impl.plan_tp_moe_scratch(caps, prewarm_launches=False)
+        buffers = {s.name: s for s in plan._core_workspace_plan.tensor_specs}
+        assert buffers["intermediate_cache13"].shape == (routed_rows * fc1_cols,)
+        assert buffers["rotation_a_gate"].shape == (routed_rows, hidden)

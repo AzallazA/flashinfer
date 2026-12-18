@@ -2130,3 +2130,206 @@ def test_preparation_session_mixed_layer_bitrate_mul1_cuda() -> None:
             assert plan.prepared is not None, f"K={bits} plan not materialized"
             assert plan.query.trellis_bits == bits
             assert plan.query.trellis_codebook == MUL1
+
+
+@requires_sm12x
+def test_w4a16_full_rotation_fc2_aliases_rotation_a_gate_and_validates_capacity() -> (
+    None
+):
+    """Verify FC2 aliases rotation_a_gate when H > 2*I, stays graph-replay exact,
+    and rejects an undersized rotation_a_gate for a larger preplanned launch."""
+    from dataclasses import replace
+
+    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
+    from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import (
+        compile_w4a16_fused_moe,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    hidden, intermediate, num_experts, top_k, bits = 1024, 256, 8, 2, 3
+    m = 16
+    cfg = _mul1_trellis_config()
+    wp = fused_moe.plan_weights(
+        source=TrellisSource(config=cfg, uniform_bits=bits),
+        activation=ActivationSpec(
+            mode=ActivationMode.A16, nonlinearity="silu", io_dtype=torch.bfloat16
+        ),
+        geometry=MoEGeometry(
+            num_experts=num_experts,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+        ),
+    )
+    gen = torch.Generator(device="cpu").manual_seed(20261216)
+    slots = intermediate // 32
+    section = (hidden // 16) * 64 * bits
+    codes = torch.randint(
+        0, 256, (slots, num_experts * 3 * section), generator=gen, dtype=torch.uint8
+    )
+    scales_h = (0.75 + 0.5 * torch.rand((num_experts, 2, hidden), generator=gen)).to(
+        device=device, dtype=torch.float16
+    )
+    scales_i = (
+        0.75 + 0.5 * torch.rand((num_experts, 3, intermediate), generator=gen)
+    ).to(device=device, dtype=torch.float16)
+    scales_o = (0.75 + 0.5 * torch.rand((num_experts, hidden), generator=gen)).to(
+        device=device, dtype=torch.float16
+    )
+    tw = fused_moe.TrellisWeights(
+        codes=codes,
+        rate=torch.tensor([0x33], dtype=torch.uint8),
+        input_scales=fused_moe.ScaleFactors(vectors=scales_h),
+        intermediate_scales=fused_moe.ScaleFactors(vectors=scales_i),
+        output_scales=fused_moe.ScaleFactors(vectors=scales_o),
+    )
+    pe = fused_moe.prepare_weights(plan=wp, weights=tw, device=device)
+    sms = get_active_sm_count(device)
+    prepared = replace(
+        pe.representation.value,
+        workspace=torch.zeros((sms * 4 + 2,), dtype=torch.int32, device=device),
+    )
+
+    buffers = make_w4a16_packed_buffers(
+        prepared,
+        m=m,
+        topk=top_k,
+        dtype=torch.float16,
+        device=device,
+        full_rotation=True,
+    )
+    assert buffers.intermediate_cache13.numel() == m * top_k * (2 * intermediate)
+    assert buffers.intermediate_cache13.numel() < m * top_k * hidden
+    assert buffers.rotation_a_gate is not None
+    assert buffers.rotation_a_up is not None
+
+    x = (torch.randn((m, hidden), generator=gen, dtype=torch.float32) * 0.05).to(
+        device=device, dtype=torch.bfloat16
+    )
+    logits = torch.randn((m, num_experts), generator=gen, dtype=torch.float32)
+    tv, ti = torch.topk(logits, k=top_k, dim=-1)
+    topk_weights = torch.softmax(tv, dim=-1).to(device=device, dtype=torch.float32)
+    topk_ids = ti.to(device=device, dtype=torch.int32)
+
+    def _invoke(
+        *,
+        bufs=buffers,
+        x_in=x,
+        tw_in=topk_weights,
+        ti_in=topk_ids,
+        fused_launch=None,
+        rot_gate=None,
+        rot_up=None,
+    ) -> torch.Tensor:
+        return w4a16_execution.run_w4a16_moe(
+            x_in,
+            prepared,
+            tw_in,
+            ti_in,
+            activation="silu",
+            fast_math=True,
+            intermediate_cache13=bufs.intermediate_cache13,
+            intermediate_cache2=bufs.intermediate_cache2,
+            output=bufs.output,
+            fc1_c_tmp=bufs.fc1_c_tmp,
+            fc2_c_tmp=bufs.fc2_c_tmp,
+            packed_route_indices=bufs.packed_route_indices,
+            block_expert_ids=bufs.block_expert_ids,
+            packed_route_count=bufs.packed_route_count,
+            expert_offsets=bufs.expert_offsets,
+            expert_counts=bufs.expert_counts,
+            intermediate_rotation_scales=prepared.intermediate_rotations,
+            full_rotation=True,
+            suh_gate_table=prepared.gate_suh,
+            suh_up_table=prepared.up_suh,
+            svh_table=prepared.down_svh,
+            rotation_a_gate=bufs.rotation_a_gate if rot_gate is None else rot_gate,
+            rotation_a_up=bufs.rotation_a_up if rot_up is None else rot_up,
+            fused_launch=fused_launch,
+            route_mode="packed",
+        )
+
+    buffers.output.fill_(float("nan"))
+    eager_out = _invoke().clone()
+    torch.cuda.synchronize()
+    assert torch.isfinite(eager_out).all()
+
+    # CUDA graph capture and live-input replay must stay bit-exact with eager.
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        _invoke()
+    torch.cuda.current_stream(device).wait_stream(stream)
+    with torch.cuda.graph(graph, stream=stream):
+        _invoke()
+
+    x.copy_(
+        (torch.randn((m, hidden), generator=gen, dtype=torch.float32) * 0.05).to(
+            device=device, dtype=torch.bfloat16
+        )
+    )
+    topk_ids.copy_((topk_ids + 3) % num_experts)
+    buffers.output.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    graph_out = buffers.output.clone()
+    buffers.output.fill_(float("nan"))
+    eager_mutated = _invoke().clone()
+    torch.cuda.synchronize()
+    assert torch.equal(graph_out, eager_mutated)
+
+    # Preplanned launch with capacity_m > m must reject an undersized rotation_a_gate.
+    cap_m = 32
+    cap_bufs = make_w4a16_packed_buffers(
+        prepared,
+        m=cap_m,
+        topk=top_k,
+        dtype=torch.float16,
+        device=device,
+        full_rotation=True,
+    )
+    props = torch.cuda.get_device_properties(device)
+    fused_cap = compile_w4a16_fused_moe(
+        size_m=cap_m,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        num_experts=num_experts,
+        top_k=top_k,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        moe_block_size=select_route_block_size_m(cap_m, top_k, num_experts),
+        max_m_blocks=int(cap_bufs.block_expert_ids.numel()),
+        element_dtype="fp16",
+        fast_math=True,
+        sms=sms,
+        max_shared_mem=int(getattr(props, "shared_memory_per_block_optin", 101376)),
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="trellis_t256_proj",
+        trellis_bits=bits,
+        trellis_codebook=MUL1,
+        force_tile_config=wp._impl.trellis_tile_config,
+        intermediate_rotation=True,
+        full_rotation=True,
+        external_input_boundary=False,
+        rotation_input_dtype="bf16",
+    )
+    small_rot_gate = torch.empty(
+        (m, top_k * hidden), dtype=torch.float16, device=device
+    )
+    cap_bufs_for_m = replace(
+        cap_bufs,
+        output=torch.empty((m, hidden), dtype=torch.float32, device=device),
+    )
+    with pytest.raises(
+        ValueError,
+        match="rotation_a_gate is smaller than the selected W4A16 launch capacity",
+    ):
+        _invoke(
+            bufs=cap_bufs_for_m,
+            fused_launch=fused_cap,
+            rot_gate=small_rot_gate,
+            rot_up=cap_bufs.rotation_a_up,
+        )

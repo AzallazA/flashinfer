@@ -6201,6 +6201,8 @@ def _plan_core_workspace(
                 token_capacity * int(k),
             )
             if use_prefill_fused_sum
+            else routed_capacity * fc1_cols
+            if full_rotation
             else routed_capacity * max(fc1_cols, int(k))
         )
         if (

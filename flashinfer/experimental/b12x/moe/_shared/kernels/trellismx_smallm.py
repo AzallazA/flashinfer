@@ -366,6 +366,7 @@ def smallm_scratch_layout(
         dtype=torch.float16,
         full_rotation=True,
         block_size_m=block_size_m,
+        external_input_boundary=True,
     )
     shapes = (
         # The fused boundary's quantized input payload and its UE8M0 K/32 plane.

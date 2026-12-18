@@ -1301,6 +1301,7 @@ def run_w4a16_moe(
         weight_layout=weight_layout,
         collect_activation_amax=collect_activation_amax,
         prefill_fused_sum=use_prefill_fused_sum,
+        external_input_boundary=external_input_boundary,
     )
     intermediate_size = int(prepared.intermediate_size)
     fc1_cols = buffer_plan.fc1_cols
@@ -1495,9 +1496,16 @@ def run_w4a16_moe(
         )
     capacity_m = int(fused.size_m)
     capacity_routed_rows = capacity_m * topk
+    alias_fc2_on_rotation_a = (
+        full_rotation
+        and not external_input_boundary
+        and not use_prefill_fused_sum
+        and not use_tc_decode
+        and not use_split_fused_sum
+    )
     required_cache13_elements = (
         capacity_routed_rows * fc1_cols
-        if use_prefill_fused_sum
+        if (use_prefill_fused_sum or alias_fc2_on_rotation_a)
         else capacity_routed_rows * max(fc1_cols, hidden_size)
     )
     if intermediate_cache13_flat.numel() < required_cache13_elements:
@@ -1517,6 +1525,18 @@ def run_w4a16_moe(
             "intermediate_cache2 is smaller than the selected W4A16 launch capacity: "
             f"capacity_rows={capacity_m}, topk={topk}"
         )
+    rotation_a_gate_flat = None
+    required_fc2_elements = capacity_routed_rows * hidden_size
+    if alias_fc2_on_rotation_a:
+        assert rotation_a_gate is not None
+        rotation_a_gate_flat = rotation_a_gate.view(-1)
+        if rotation_a_gate_flat.numel() < required_fc2_elements:
+            raise ValueError(
+                "rotation_a_gate is smaller than the selected W4A16 launch capacity: "
+                f"capacity_rows={capacity_m}, topk={topk}, "
+                f"available_elements={rotation_a_gate_flat.numel()}, "
+                f"required_elements={required_fc2_elements}"
+            )
     fc1_store_cols = (
         max(fc1_cols, hidden_size)
         if use_tc_decode and weight_layout in _COMPACT_BLOCK_LAYOUTS
@@ -1530,8 +1550,13 @@ def run_w4a16_moe(
     elif use_tc_decode or use_split_fused_sum:
         # The fused kernel owns per-token reduction and output initialization.
         fc2_out = output.view(-1)
+    elif alias_fc2_on_rotation_a:
+        # Phase 1 (FC1) finishes before the post-FC1 grid barrier, so
+        # rotation_a_gate is dead before Phase 3 (FC2) writes fp16 route outputs.
+        assert rotation_a_gate_flat is not None
+        fc2_out = rotation_a_gate_flat[:required_fc2_elements]
     else:
-        fc2_out = intermediate_cache13_flat[: capacity_routed_rows * hidden_size]
+        fc2_out = intermediate_cache13_flat[:required_fc2_elements]
     fc1_scratch = _get_c_tmp(
         packed_gemm_scratch_elements(
             size_n=fc1_cols,
