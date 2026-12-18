@@ -147,6 +147,7 @@ def _make_non_p8_layer_weights(
     oa: int,
     device: torch.device,
     seed: int = 12345,
+    sh_dn_k_alignment: int = 64,
 ) -> dict[str, torch.Tensor]:
     """Attention + mHC + Router + Shared Expert weights (MXFP8)."""
     attn = _make_attn_weights(oa, device, seed=seed + 777)
@@ -176,7 +177,9 @@ def _make_non_p8_layer_weights(
     sh_dn_s = torch.randint(
         124, 128, (H, intermediate // 32), dtype=torch.uint8, device=device, generator=g
     )
-    sh_dn_w = pack_weight(sh_dn_q, sh_dn_s, recipe="mxfp8", k_alignment=64)
+    sh_dn_w = pack_weight(
+        sh_dn_q, sh_dn_s, recipe="mxfp8", k_alignment=sh_dn_k_alignment
+    )
 
     w_router = (
         torch.randn((num_experts, H), dtype=torch.bfloat16, device=device, generator=g)
@@ -847,6 +850,116 @@ def test_trellismx_3stage_single_gpu_geometries(
             assert _cos_sim(deq_next, nn_ref) > 0.995
 
 
+@pytest.mark.parametrize(
+    "m_tokens,max_rows",
+    [
+        (5, 8),  # M <= 16: tg_size=8, two_tile=0, max_tgs=1
+        (6, 16),  # M <= 16: tg_size=16, two_tile=0, max_tgs=1
+        (16, 16),  # M <= 16: tg_size=16, two_tile=1, max_tgs=1
+        (40, 96),  # M > 16: tg_size=16, mixed two_tile=1/0, max_tgs=6
+    ],
+)
+@pytest.mark.parametrize(
+    "sh_dn_k_align,expected_k_stride",
+    [
+        (64, 576),
+        (128, 640),
+    ],
+)
+def test_trellismx_pre_ffn_inter576_n64_repack_shared_expert(
+    m_tokens: int,
+    max_rows: int,
+    sh_dn_k_align: int,
+    expected_k_stride: int,
+) -> None:
+    """Verify the intermediate=576 (oa=2048, n64_repack) SH2 path across M and K-strides."""
+    _require_sm120_188sm()
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(dev)
+    num_experts, top_k, inter, oa = 384, 6, 576, 2048
+    assert default_trellismx_oa_for_intermediate(inter) == oa
+
+    w = _make_non_p8_layer_weights(
+        num_experts=num_experts,
+        intermediate=inter,
+        oa=oa,
+        device=dev,
+        seed=9100 + m_tokens * 31 + max_rows * 7 + sh_dn_k_align,
+        sh_dn_k_alignment=sh_dn_k_align,
+    )
+    assert int(w["sh_dn_vals"].stride(0)) == expected_k_stride
+
+    torch.manual_seed(9500 + m_tokens * 19 + max_rows * 3 + sh_dn_k_align)
+    y_norm = (
+        torch.randn((m_tokens, H), dtype=torch.bfloat16, device=dev) * 0.5
+    ).contiguous()
+    gate_up_suh = torch.ones((H,), dtype=torch.float16, device=dev)
+
+    ws = torch.zeros(
+        trellismx_persistent_layer_workspace_nbytes(
+            intermediate=inter, max_rows=max_rows, oa=oa, full_tail=False
+        ),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    p8_packed_a = torch.empty((m_tokens, H), dtype=torch.uint8, device=dev)
+    p8_scale_flat = torch.empty((m_tokens, H // 32), dtype=torch.uint8, device=dev)
+    topk_ids = torch.full((m_tokens, top_k), -2, dtype=torch.int32, device=dev)
+    topk_w = torch.full((m_tokens, top_k), -1.0, dtype=torch.float32, device=dev)
+    shared_out = torch.full((m_tokens, H), -7.0, dtype=torch.bfloat16, device=dev)
+
+    launch_trellismx_pre_ffn(
+        mode="ffn_only",
+        y_norm=y_norm,
+        w_router=w["w_router"],
+        correction_bias=w["cb"],
+        sh_gu_vals=w["sh_gu_vals"],
+        sh_gu_scale_mma=w["sh_gu_scale_mma"],
+        sh_dn_vals=w["sh_dn_vals"],
+        sh_dn_scale_mma=w["sh_dn_scale_mma"],
+        gate_up_suh=gate_up_suh,
+        p8_packed_a=p8_packed_a,
+        p8_scale_flat=p8_scale_flat,
+        topk_ids_out=topk_ids,
+        topk_weights_out=topk_w,
+        shared_out=shared_out,
+        ws=ws,
+        num_experts=num_experts,
+        top_k=top_k,
+        intermediate=inter,
+        oa=oa,
+        max_rows=max_rows,
+        world_size=1,
+        p8_input_mode="1plane",
+        routed_scaling_factor=ROUTED_SCALE,
+        swiglu_limit=SWIGLU_LIMIT,
+    )
+    torch.cuda.synchronize()
+
+    ref_sh = _ref_shared_expert(
+        y_norm,
+        w["sh_gu_q"],
+        w["sh_gu_s"],
+        w["sh_dn_q"],
+        w["sh_dn_s"],
+        intermediate=inter,
+    )
+    assert torch.isfinite(shared_out).all(), (
+        f"M={m_tokens} max_rows={max_rows} stride={expected_k_stride}: "
+        "non-finite shared_out"
+    )
+    cos = _cos_sim(shared_out, ref_sh)
+    assert cos > 0.999, (
+        f"M={m_tokens} max_rows={max_rows} stride={expected_k_stride}: "
+        f"shared_out vs _ref_shared_expert cos_sim={cos:.6f}"
+    )
+    row_cos = F.cosine_similarity(shared_out.float(), ref_sh.float(), dim=-1)
+    assert float(row_cos.min().item()) > 0.995, (
+        f"M={m_tokens} max_rows={max_rows} stride={expected_k_stride}: "
+        f"min row cos_sim={float(row_cos.min().item()):.6f}"
+    )
+
+
 # =============================================================================
 # 4. Real 2-GPU TP=2 test (Push-v2 Attn AR + P8 FC1/FC2 + Push-v2 MLP AR + CUDA Graph)
 # =============================================================================
@@ -1417,9 +1530,9 @@ def _ref_post_mhc_and_norm(
 def test_trellismx_guarded_cursor_reclaim_multi_epoch() -> None:
     """Exercise PreFFN SH2 reclaim and PostFFN J_PN reclaim across consecutive epochs.
 
-    With ``sm_count=84`` (``grid_ctas=168``) and ``max_rows=96`` (``max_total=240``):
-      - Epoch 0 (M=96): ``total_sh_dn=240 > 168`` and ``total_pn=240 > 168`` (reclaim)
-      - Epoch 1 (M=50): ``total_sh_dn=160 <= 168`` and ``total_pn=160 <= 168`` (runtime fast path)
+    With ``sm_count=84`` (``grid_ctas=168``) and ``max_rows=96`` (``max_sh_dn=960``, ``max_pn=240``):
+      - Epoch 0 (M=96): ``total_sh_dn=960 > 168`` and ``total_pn=240 > 168`` (reclaim)
+      - Epoch 1 (M=50): ``total_sh_dn=640 > 168`` (reclaim) and ``total_pn=160 <= 168`` (runtime fast path)
       - Epoch 2 (M=96): reclaim again after cursor/epoch self-reset.
     """
     _require_sm120_188sm()
