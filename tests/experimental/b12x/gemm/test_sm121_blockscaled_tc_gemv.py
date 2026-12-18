@@ -385,6 +385,7 @@ def test_sm121_mxfp8_tc_gemv_small_n_split_k1_defaults() -> None:
     # Negative boundaries on SM121 retain split_k=2 / split_k=4.
     _check(_q(8, 2560, 2048), sm121, 2, 4)
     _check(_q(8, 3072, 2048), sm121, 2, 4)
+    _check(_q(8, 4096, 2048), sm121, 2, 4)
     _check(_q(8, 4096, 2560), sm121, 2, 4)
     _check(_q(24, 4096, 2560), sm121, 2, 4)
     _check(_q(32, 4096, 2560), sm121, 2, 4)
@@ -392,6 +393,8 @@ def test_sm121_mxfp8_tc_gemv_small_n_split_k1_defaults() -> None:
     _check(_q(8, 1024, 3072), sm121, 2, 4)
     _check(_q(8, 1024, 4096), sm121, 4, 8)
     _check(_q(8, 1024, 5120), sm121, 2, 4)
+    _check(_q(8, 2048, 4096), sm121, 4, 8)
+    _check(_q(8, 2048, 5120), sm121, 2, 4)
 
     # SM120 and device=None remain unchanged.
     _check(_q(8, 1024, 2048), sm120, 1, 8)
@@ -586,3 +589,547 @@ def test_sm121_mxfp8_tc_gemv_swiglu_provided_workspace_cuda_graph_parity() -> No
                     assert_close(out, ref)
             finally:
                 graph.reset()
+
+
+def test_sm121_mxfp8_tc_gemv_warps2_candidates_and_evict_v4_tail_loads() -> None:
+    """SM121 tile_n=16 retains warps=8 candidates, exposes warps=2 when chunks_per_split%8==4, and uses evict-first v4 loads."""
+    import inspect
+
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc_gemv
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+    def _tc_choices(q: BlockscaledQuery, dev: DeviceIdentity) -> set[tuple[int, int]]:
+        return {
+            (cfg.split_k, cfg.mma_warps)
+            for _, cfg in TUNING.choices(q, dev)
+            if cfg.mode == "a16" and cfg.a16_backend == "tc_gemv" and cfg.tile_n == 16
+        }
+
+    # K=5120 (80 chunks): SM121 retains sk=2 warps=8 and warps=4, sk=1 warps=8,
+    # exposes sk=4 warps=2 (chunks_per_split=20, % 4 == 0 and % 8 != 0), and
+    # exposes sub-wave tile_n=32 sk=1 warps=8 as a candidate for 1024 <= N < 1536.
+    for n in (1152, 1792):
+        q_5120 = BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=8,
+            in_features=5120,
+            padded_in_features=5120,
+            out_features=n,
+            source_contiguous=True,
+        )
+        choices_121 = _tc_choices(q_5120, sm121)
+        assert (2, 8) in choices_121
+        assert (2, 4) in choices_121
+        assert (1, 8) in choices_121
+        assert (4, 2) in choices_121
+        assert (2, 8) in _tc_choices(q_5120, sm120)
+        n32_choices_121 = {
+            (cfg.split_k, cfg.mma_warps)
+            for _, cfg in TUNING.choices(q_5120, sm121)
+            if cfg.mode == "a16" and cfg.a16_backend == "tc_gemv" and cfg.tile_n == 32
+        }
+        if n == 1152:
+            assert (1, 8) in n32_choices_121
+        else:
+            assert not n32_choices_121
+        assert not any(
+            cfg.mode == "a16" and cfg.a16_backend == "tc_gemv" and cfg.tile_n == 32
+            for _, cfg in TUNING.choices(q_5120, sm120)
+        )
+
+    # K=1280 (20 chunks): sk=1 gives chunks_per_split=20 (% 4 == 0, % 8 != 0),
+    # so SM121 includes warps=2, warps=4, and warps=8 (eff_w8=5 -> cpw=4 even).
+    q_1280 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        in_features=1280,
+        padded_in_features=1280,
+        out_features=8192,
+        source_contiguous=True,
+    )
+    choices_1280 = _tc_choices(q_1280, sm121)
+    assert (1, 2) in choices_1280
+    assert (1, 4) in choices_1280
+    assert (1, 8) in choices_1280
+    assert (1, 2) not in _tc_choices(q_1280, sm120)
+    assert (1, 8) not in _tc_choices(q_1280, sm120)
+
+    # K=1536 (24 chunks): SM121 retains warps=8 alongside warps=4.
+    q_1536 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        in_features=1536,
+        padded_in_features=1536,
+        out_features=25600,
+        source_contiguous=True,
+    )
+    assert (1, 8) in _tc_choices(q_1536, sm121)
+    assert (1, 4) in _tc_choices(q_1536, sm121)
+
+    # Tail and tile_n=32 loads use non-side-effecting evict-first v4 intrinsics.
+    v4_ro_src = inspect.getsource(_mxfp8_tc_gemv._ld_global_nc_evict_v4_u32_ro)
+    assert "ld.global.nc.L1::evict_first.v4.u32" in v4_ro_src
+    assert "has_side_effects=False" in v4_ro_src
+    assert "ld_global_cs_v4_u32" not in inspect.getsource(_mxfp8_tc_gemv)
+    assert "ld_global_cs_v4_u32" not in inspect.getsource(wo_tc_gemv)
+
+
+def test_mxfp8_tc_gemv_alignment_validation_and_decode_parity() -> None:
+    """Validate weight/output alignment guards and pipelined/vectorized epilogue parity."""
+    from b12x.gemm.blockscaled._a16 import scale_storage
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
+        compile_mxfp8_tc_gemv,
+        compile_mxfp8_tc_gemv_rope,
+        mxfp8_tc_gemv_flags_bytes,
+        mxfp8_tc_gemv_partials_bytes,
+    )
+
+    device = require_b12x()
+    ordinal = int(device.index or 0)
+
+    # Alignment validation at the launch boundary for paired 256-bit weights and 128-bit outputs.
+    n_al, k_al = 64, 512
+    fn_al = compile_mxfp8_tc_gemv(
+        ordinal, n_al, k_al, k_al, 8, 1, 2, 16, use_pdl=False, use_dsmem=False
+    )
+    weight_al, decoded_al, _ = make_weight("mxfp8", n_al, k_al)
+    scales_al = scale_storage(weight_al.weight.scale_mma, n_al, k_al, 32)
+    x_al = torch.randn(4, k_al, device=device, dtype=torch.bfloat16) * 0.25
+    out_al = torch.empty((4, n_al), device=device, dtype=torch.bfloat16)
+
+    w_backing = torch.empty(n_al * k_al + 16, device=device, dtype=torch.uint8)
+    w_misaligned = w_backing[16:].view(n_al, k_al).view(torch.float8_e4m3fn)
+    assert w_misaligned.data_ptr() % 32 == 16
+    with pytest.raises(ValueError, match="32-byte-aligned weight storage"):
+        fn_al(x_al, w_misaligned, scales_al, out_al, None, None, None)
+
+    o_backing = torch.empty(4 * n_al + 1, device=device, dtype=torch.bfloat16)
+    o_misaligned = o_backing[1:].view(4, n_al)
+    assert o_misaligned.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="16-byte-aligned output storage"):
+        fn_al(x_al, weight_al.weight.values, scales_al, o_misaligned, None, None, None)
+
+    # Scalar output fallback when n % 8 != 0 handles non-16B-aligned row strides.
+    n_odd = 20
+    fn_odd = compile_mxfp8_tc_gemv(
+        ordinal, n_odd, k_al, k_al, 8, 1, 2, 16, use_pdl=False, use_dsmem=False
+    )
+    weight_odd, decoded_odd, _ = make_weight("mxfp8", n_odd, k_al)
+    scales_odd = scale_storage(weight_odd.weight.scale_mma, n_odd, k_al, 32)
+    o_odd = torch.empty((4, n_odd), device=device, dtype=torch.bfloat16)
+    fn_odd(x_al, weight_odd.weight.values, scales_odd, o_odd, None, None, None)
+    torch.cuda.synchronize()
+    assert_close(o_odd, x_al.float() @ decoded_odd.T)
+
+    # Parity across representative decode shapes covering pipelined psteps, half-SMEM reduction,
+    # vectorized STG.128, tail loops (K=576/640), DSMEM and non-DSMEM split-K, and M=1,4,7,8,16.
+    cases = [
+        (1792, 5120, 5120, 2, 4, False),
+        (1792, 5120, 5120, 1, 8, False),
+        (8192, 1280, 1280, 1, 2, False),
+        (8192, 1280, 1280, 1, 4, False),
+        (5120, 2048, 2048, 1, 8, False),
+        (5120, 2048, 2048, 2, 8, True),
+        (1152, 5120, 5120, 2, 4, True),
+        (5120, 576, 640, 1, 4, False),
+    ]
+    for idx, (n, in_f, pad_k, sk, warps, use_dsmem) in enumerate(cases):
+        torch.manual_seed(9100 + idx * 31)
+        weight, decoded, _ = make_weight("mxfp8", n, pad_k)
+        scales = scale_storage(weight.weight.scale_mma, n, pad_k, 32)
+        for m in (1, 4, 7, 8, 16):
+            if m == 16 and (use_dsmem or n > 5120):
+                continue
+            fn = compile_mxfp8_tc_gemv(
+                ordinal,
+                n,
+                in_f,
+                pad_k,
+                m,
+                sk,
+                warps,
+                16,
+                use_pdl=False,
+                use_dsmem=use_dsmem,
+            )
+            src = torch.randn(m, in_f, device=device, dtype=torch.bfloat16) * 0.25
+            out = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+            sc = fl = None
+            if sk > 1 and not use_dsmem:
+                sc = torch.empty(
+                    mxfp8_tc_gemv_partials_bytes(m, n, sk, 16) // 4,
+                    device=device,
+                    dtype=torch.float32,
+                )
+                fl = torch.zeros(
+                    mxfp8_tc_gemv_flags_bytes(n, sk, 16) // 4,
+                    device=device,
+                    dtype=torch.uint32,
+                )
+            fn(src, weight.weight.values, scales, out, sc, fl, None)
+            torch.cuda.synchronize()
+            assert torch.isfinite(out).all()
+            ref = src.float() @ decoded[:, :in_f].T
+            assert_close(out, ref)
+
+    # Fused Q-RoPE epilogue parity with vectorized STG.128 output store.
+    n_rope, k_rope = 1024, 1280
+    torch.manual_seed(9300)
+    w_rope, d_rope, _ = make_weight("mxfp8", n_rope, k_rope)
+    s_rope = scale_storage(w_rope.weight.scale_mma, n_rope, k_rope, 32)
+    for m in (1, 7, 8):
+        src = torch.randn(m, k_rope, device=device, dtype=torch.bfloat16) * 0.25
+        angles = torch.randn(m, 32, device=device, dtype=torch.float32) * 0.5
+        cs = torch.cat([torch.cos(angles), torch.sin(angles)], dim=-1).contiguous()
+        out = torch.empty((m, n_rope), device=device, dtype=torch.bfloat16)
+        fn_rope = compile_mxfp8_tc_gemv_rope(
+            ordinal,
+            n_rope,
+            k_rope,
+            k_rope,
+            m,
+            1,
+            2,
+            16,
+            head_dim=128,
+            rope_dim=64,
+            use_pdl=False,
+            use_dsmem=False,
+        )
+        fn_rope(src, w_rope.weight.values, s_rope, out, cs, None, None, None)
+        torch.cuda.synchronize()
+        raw_ref = (src.float() @ d_rope.T).view(m, n_rope // 128, 128)
+        nope = raw_ref[..., :64]
+        r_ev = raw_ref[..., 64::2]
+        r_od = raw_ref[..., 65::2]
+        c_v = cs[:, None, :32]
+        s_v = cs[:, None, 32:]
+        rot = torch.empty_like(raw_ref[..., 64:])
+        rot[..., 0::2] = r_ev * c_v - r_od * s_v
+        rot[..., 1::2] = r_od * c_v + r_ev * s_v
+        ref_rope = torch.cat([nope, rot], dim=-1).view(m, n_rope)
+        assert_close(out, ref_rope)
+
+
+def test_sm121_mxfp8_tc_gemv_exposes_non_dsmem_and_dsmem_splitk_candidates() -> None:
+    """SM121 MXFP8 TC-GEMV exposes both non-DSMEM and DSMEM split-K candidates."""
+    from dataclasses import replace
+
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        BlockscaledQuery,
+        TUNING,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+    for n in (1152, 1792):
+        q = BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=8,
+            in_features=5120,
+            padded_in_features=5120,
+            out_features=n,
+            source_contiguous=True,
+        )
+        default_cfg = TUNING.default_config(q, sm121)
+        def_set = {c for _, c in TUNING.choices(q, sm121)}
+        aud_set = {
+            c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), sm121)
+        }
+        assert default_cfg in def_set
+        assert def_set <= aud_set
+        for sk in (2, 4):
+            assert any(
+                c.a16_backend == "tc_gemv"
+                and c.tile_n == 16
+                and c.split_k == sk
+                and c.tc_gemv_dsmem is False
+                for c in def_set
+            )
+            assert any(
+                c.a16_backend == "tc_gemv"
+                and c.tile_n == 16
+                and c.split_k == sk
+                and c.tc_gemv_dsmem is None
+                for c in def_set
+            )
+            assert any(
+                c.a16_backend == "tc_gemv"
+                and c.tile_n == 16
+                and c.split_k == sk
+                and c.tc_gemv_dsmem is True
+                for c in aud_set
+            )
+        assert all(
+            c.tc_gemv_dsmem is None
+            for c in def_set
+            if c.a16_backend == "tc_gemv" and c.split_k == 1
+        )
+        # SM120 does not expand tc_gemv_dsmem candidates.
+        sm120_set = {c for _, c in TUNING.choices(q, sm120)}
+        assert all(c.tc_gemv_dsmem is None for c in sm120_set)
+
+        # Reject invalid tc_gemv_dsmem combinations.
+        for bad in (
+            BlockscaledConfig(
+                mode="a16",
+                tile_m=16,
+                tile_n=16,
+                tile_k=64,
+                split_k=1,
+                mma_warps=8,
+                a16_backend="tc_gemv",
+                tc_gemv_dsmem=False,
+            ),
+            BlockscaledConfig(mode="quantized", tc_gemv_dsmem=False),
+        ):
+            with pytest.raises(ValueError):
+                TUNING.validate_config(q, bad, sm121)
+
+
+def test_sm121_mxfp8_tc_gemv_non_dsmem_splitk_override_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Materializing tc_gemv_dsmem=False compiles and runs non-DSMEM split-K on GPU."""
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import mxfp8_tc_gemv_workspace_bytes
+    from b12x.gemm.blockscaled._tuning import BlockscaledConfig
+
+    device = require_b12x()
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "1")
+    torch.manual_seed(9600)
+    m, n, k = 8, 1152, 5120
+    weight, decoded, _ = make_weight("mxfp8", n, k)
+    src = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.25
+    out = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    ws = torch.empty(
+        mxfp8_tc_gemv_workspace_bytes(m, n, 2, 16), device=device, dtype=torch.uint8
+    )
+    override = BlockscaledConfig(
+        mode="a16",
+        tile_m=16,
+        tile_n=16,
+        tile_k=64,
+        split_k=2,
+        mma_warps=4,
+        a16_backend="tc_gemv",
+        tc_gemv_dsmem=False,
+    )
+    with prepared_execution(
+        src, weight, activation_mode="a16", out=out, workspace=ws, config=override
+    ) as (_, plan):
+        state = plan.prepared.state
+        assert getattr(state.programs["gemm"], "use_dsmem", True) is False
+        blockscaled.mm(src, weight, out=out, workspace=ws, plan=plan)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        assert_close(out, src.float() @ decoded.T)
+
+
+def test_mxfp8_tc_gemv_dynamic_smem_helper_matches_kernels() -> None:
+    """Shared dynamic SMEM helper matches MXFP8 and WO-A kernel allocations."""
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
+        MXFP8MultiRowTCGemvKernel,
+        mxfp8_tc_gemv_dynamic_smem_bytes,
+    )
+    from b12x.gemm.wo_projection._tc_gemv import GroupedWoaTCGemvKernel
+
+    assert mxfp8_tc_gemv_dynamic_smem_bytes(8, 8, 1) == 2048
+    assert mxfp8_tc_gemv_dynamic_smem_bytes(8, 16, 1) == 8192
+    assert mxfp8_tc_gemv_dynamic_smem_bytes(4, 8, 1) == 1024
+    assert mxfp8_tc_gemv_dynamic_smem_bytes(4, 8, 2) == 4096
+
+    for warps in (2, 4, 8):
+        for max_rows in (1, 8, 16):
+            max_m_tiles = (max_rows + 7) // 8
+            for n_per_cta in (16, 32):
+                n_tiles = n_per_cta // 16
+                kern = MXFP8MultiRowTCGemvKernel(
+                    n=256,
+                    in_features=1024,
+                    padded_k=1024,
+                    max_m_tiles=max_m_tiles,
+                    split_k=1,
+                    warps=warps,
+                    n_per_cta=n_per_cta,
+                )
+                assert kern.dynamic_smem_bytes == mxfp8_tc_gemv_dynamic_smem_bytes(
+                    warps, max_rows, n_tiles
+                )
+            woa = GroupedWoaTCGemvKernel(
+                groups=2,
+                rank=64,
+                group_width=1024,
+                max_m_tiles=max_m_tiles,
+                split_k=1,
+                warps=warps,
+            )
+            assert woa.dynamic_smem_bytes == mxfp8_tc_gemv_dynamic_smem_bytes(
+                warps, max_rows, 1
+            )
+
+
+def test_mxfp8_tc_gemv_single_wave_dsmem_validation_uses_actual_smem_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-wave DSMEM validation queries actual kernel dynamic SMEM for M<=8 and M=16."""
+    from b12x._lib.utils import dsmem as dsmem_mod
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv as bs_tc
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc
+
+    device = require_b12x()
+    ordinal = int(device.index or 0)
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "1")
+    active_sms = dsmem_mod.get_active_sm_count(ordinal)
+    n_blocks = active_sms // 2 + 1
+    n_cols = n_blocks * 16
+
+    observed: list[tuple[str, int, int, bool]] = []
+    real_validate = dsmem_mod.validate_launcher_dsmem_cluster
+
+    def _spy_validate(launcher, **kwargs):
+        ok = real_validate(launcher, **kwargs)
+        observed.append(
+            (
+                kwargs["dynamic_smem_bytes"],
+                getattr(launcher, "dynamic_smem_bytes", -1),
+                kwargs["grid_x"],
+                ok,
+            )
+        )
+        return ok
+
+    monkeypatch.setattr(bs_tc, "validate_launcher_dsmem_cluster", _spy_validate)
+    monkeypatch.setattr(wo_tc, "validate_launcher_dsmem_cluster", _spy_validate)
+
+    for max_rows, expected_smem in ((8, 2048), (16, 8192)):
+        observed.clear()
+        fn = bs_tc.compile_mxfp8_tc_gemv(
+            ordinal, n_cols, 2048, 2048, max_rows, 2, 8, 16, use_pdl=False
+        )
+        assert fn.use_dsmem is True
+        assert fn.dynamic_smem_bytes == expected_smem
+        assert observed == [(expected_smem, expected_smem, n_blocks, True)]
+
+        observed.clear()
+        fn_rope = bs_tc.compile_mxfp8_tc_gemv_rope(
+            ordinal,
+            max(128, ((n_cols + 127) // 128) * 128),
+            2048,
+            2048,
+            max_rows,
+            2,
+            8,
+            16,
+            head_dim=128,
+            rope_dim=64,
+            use_pdl=False,
+        )
+        assert fn_rope.dynamic_smem_bytes == expected_smem
+        if fn_rope.use_dsmem:
+            assert observed and observed[-1][0] == expected_smem
+            assert observed[-1][1] == expected_smem
+
+        observed.clear()
+        fn_woa = wo_tc.compile_grouped_woa_tc_gemv(
+            ordinal,
+            1,
+            n_cols,
+            4096,
+            max_rows,
+            2,
+            8,
+            fuse_inv_rope=True,
+            use_pdl=False,
+        )
+        assert fn_woa.use_dsmem is True
+        assert fn_woa.dynamic_smem_bytes == expected_smem
+        assert observed == [(expected_smem, expected_smem, n_blocks, True)]
+
+
+def test_sm121_audit_dsmem_true_sm_count_gating_and_candidate_ineligible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit DSMEM True candidates respect sm_count >= split_k and occupancy failures raise CandidateResourceIneligibleError."""
+    from types import SimpleNamespace
+
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv as bs_tc
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc
+    from b12x.preparation import DeviceIdentity
+    from b12x.preparation.types import CandidateResourceIneligibleError
+
+    q = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=1152,
+        source_contiguous=True,
+        autotune_effort="audit",
+    )
+    sm121_2sm = DeviceIdentity("nvidia", (12, 1), 2, "Synthetic SM121 2SM")
+    choices_2sm = {c for _, c in TUNING.choices(q, sm121_2sm)}
+    assert any(
+        c.a16_backend == "tc_gemv" and c.split_k == 2 and c.tc_gemv_dsmem is True
+        for c in choices_2sm
+    )
+    assert not any(
+        c.a16_backend == "tc_gemv" and c.split_k == 4 and c.tc_gemv_dsmem is True
+        for c in choices_2sm
+    )
+    sm121_1sm = DeviceIdentity("nvidia", (12, 1), 1, "Synthetic SM121 1SM")
+    choices_1sm = {c for _, c in TUNING.choices(q, sm121_1sm)}
+    assert not any(
+        c.a16_backend == "tc_gemv" and c.tc_gemv_dsmem is True for c in choices_1sm
+    )
+
+    dummy = SimpleNamespace(use_dsmem=True, dynamic_smem_bytes=2048)
+    monkeypatch.setattr(bs_tc, "sm120_dsmem_cluster_feasible", lambda *_a, **_kw: True)
+    monkeypatch.setattr(wo_tc, "sm120_dsmem_cluster_feasible", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        bs_tc, "_compile_mxfp8_tc_gemv_cached", lambda *_a, **_kw: dummy
+    )
+    monkeypatch.setattr(
+        bs_tc, "_compile_mxfp8_tc_gemv_rope_cached", lambda *_a, **_kw: dummy
+    )
+    monkeypatch.setattr(
+        wo_tc, "_compile_grouped_woa_tc_gemv_cached", lambda *_a, **_kw: dummy
+    )
+    monkeypatch.setattr(
+        bs_tc, "validate_launcher_dsmem_cluster", lambda *_a, **_kw: False
+    )
+    monkeypatch.setattr(
+        wo_tc, "validate_launcher_dsmem_cluster", lambda *_a, **_kw: False
+    )
+
+    with pytest.raises(CandidateResourceIneligibleError, match="cannot launch"):
+        bs_tc.compile_mxfp8_tc_gemv(
+            0, 1152, 5120, 5120, 8, 4, 4, 16, use_pdl=False, use_dsmem=True
+        )
+    with pytest.raises(CandidateResourceIneligibleError, match="cannot launch"):
+        bs_tc.compile_mxfp8_tc_gemv_rope(
+            0,
+            1024,
+            5120,
+            5120,
+            8,
+            4,
+            4,
+            16,
+            head_dim=128,
+            rope_dim=64,
+            use_pdl=False,
+            use_dsmem=True,
+        )
+    with pytest.raises(CandidateResourceIneligibleError, match="cannot launch"):
+        wo_tc.compile_grouped_woa_tc_gemv(
+            0, 2, 1024, 4096, 8, 4, 4, use_pdl=False, use_dsmem=True
+        )

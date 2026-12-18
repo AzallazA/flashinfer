@@ -30,7 +30,7 @@ from b12x._lib.dense_gemm._prefill_128x256 import prefill_128x256_pdl_enabled
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import current_cuda_stream, cuda_stream_to_int
-from b12x._lib.utils.dsmem import sm120_dsmem_context_key
+from b12x._lib.utils.dsmem import get_active_sm_count, sm120_dsmem_context_key
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
@@ -162,17 +162,23 @@ def _packed_pdl_key(
 ):
     del (
         query_payload,
-        config_payload,
         dense_payload,
         short_dense_payload,
         sm_count,
         capability,
     )
+    dsmem_key = sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+    if (
+        isinstance(config_payload, Mapping)
+        and config_payload.get("tc_gemv_dsmem") is True
+        and not dsmem_key[0]
+    ):
+        dsmem_key = (True, get_active_sm_count(ordinal))
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL"),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL"),
         prefill_128x256_pdl_enabled(ordinal),
-        sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
+        dsmem_key,
     )
 
 
@@ -288,6 +294,7 @@ def compile_packed(
                         config.split_k,
                         config.mma_warps or 8,
                         config.tile_n or 16,
+                        use_dsmem=config.tc_gemv_dsmem,
                     )
                 return {
                     "gemm": gemm,
@@ -1063,6 +1070,8 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                 warps=config.mma_warps or 4,
                 padded_k=query.padded_in_features,
             )
+        if query.recipe == "mxfp8" and config.tc_gemv_dsmem is not None:
+            return bool(config.tc_gemv_dsmem)
         from ._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
 
         return _mxfp8_tc_gemv_auto_dsmem(

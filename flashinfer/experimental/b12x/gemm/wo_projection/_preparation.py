@@ -10,7 +10,11 @@ import torch
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.dsmem import _is_no_compile_phase, sm120_dsmem_context_key
+from b12x._lib.utils.dsmem import (
+    _is_no_compile_phase,
+    get_active_sm_count,
+    sm120_dsmem_context_key,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 
@@ -21,8 +25,10 @@ from .._shared.wo_mxfp8 import (
 from ._tuning import TUNING, WoProjectionQuery
 
 
-def _wo_a16_context_key(ordinal, *, pdl_env_var):
+def _wo_a16_context_key(ordinal, *, pdl_env_var, explicit_dsmem: bool = False):
     dsmem_key = sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+    if explicit_dsmem and not dsmem_key[0]:
+        dsmem_key = (True, get_active_sm_count(ordinal))
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var=pdl_env_var),
         dsmem_key,
@@ -30,28 +36,86 @@ def _wo_a16_context_key(ordinal, *, pdl_env_var):
     )
 
 
-def _wo_a16_woa_context_key(ordinal, *args):
-    del args
-    return _wo_a16_context_key(ordinal, pdl_env_var="B12X_WO_TC_GEMV_PDL")
+def _wo_a16_woa_context_key(ordinal, *args, **kwargs):
+    use_dsmem = kwargs.get("use_dsmem", args[11] if len(args) > 11 else None)
+    return _wo_a16_context_key(
+        ordinal,
+        pdl_env_var="B12X_WO_TC_GEMV_PDL",
+        explicit_dsmem=use_dsmem is True,
+    )
 
 
 @program_cache(scope="preparation", context_key=_wo_a16_woa_context_key)
-def compile_a16_wo_a(ordinal, *args):
+def compile_a16_wo_a(
+    ordinal,
+    groups,
+    rank,
+    group_width,
+    max_tokens,
+    split_k,
+    warps,
+    fuse_inv_rope,
+    head_dim,
+    nope_dim,
+    rope_dim,
+    positions_dtype,
+    use_dsmem=None,
+):
     from ._tc_gemv import compile_grouped_woa_tc_gemv
 
-    return compile_grouped_woa_tc_gemv(ordinal, *args)
+    kwargs = {"use_dsmem": use_dsmem} if use_dsmem is not None else {}
+    return compile_grouped_woa_tc_gemv(
+        ordinal,
+        groups,
+        rank,
+        group_width,
+        max_tokens,
+        split_k,
+        warps,
+        fuse_inv_rope,
+        head_dim,
+        nope_dim,
+        rope_dim,
+        positions_dtype,
+        **kwargs,
+    )
 
 
-def _wo_a16_wob_context_key(ordinal, *args):
-    del args
-    return _wo_a16_context_key(ordinal, pdl_env_var="B12X_MXFP8_TC_GEMV_PDL")
+def _wo_a16_wob_context_key(ordinal, *args, **kwargs):
+    use_dsmem = kwargs.get("use_dsmem", args[7] if len(args) > 7 else None)
+    return _wo_a16_context_key(
+        ordinal,
+        pdl_env_var="B12X_MXFP8_TC_GEMV_PDL",
+        explicit_dsmem=use_dsmem is True,
+    )
 
 
 @program_cache(scope="preparation", context_key=_wo_a16_wob_context_key)
-def compile_a16_wo_b(ordinal, *args):
+def compile_a16_wo_b(
+    ordinal,
+    hidden,
+    in_features,
+    padded_k,
+    max_tokens,
+    split_k,
+    warps,
+    tile_n,
+    use_dsmem=None,
+):
     from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
 
-    return compile_mxfp8_tc_gemv(ordinal, *args)
+    kwargs = {"use_dsmem": use_dsmem} if use_dsmem is not None else {}
+    return compile_mxfp8_tc_gemv(
+        ordinal,
+        hidden,
+        in_features,
+        padded_k,
+        max_tokens,
+        split_k,
+        warps,
+        tile_n,
+        **kwargs,
+    )
 
 
 def _fused_tile_override():
@@ -245,6 +309,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         return fused[key]
 
     ordinary = {}
+    planned_a16_bytes = {}
 
     def ordinary_states(config, device):
         key = (
@@ -405,17 +470,15 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             ordinary[key] = (a_lowering, b_lowering)
         return ordinary[key]
 
-    def memory(config, device):
-        if config.backend == "a16_tc_gemv":
-            from b12x._lib.scratch import scratch_buffer_spec
-            from ._tc_gemv import (
-                grouped_woa_auto_dsmem,
-                wo_a16_tc_gemv_scratch_bytes,
-                wo_a16_tc_gemv_tmp_bytes,
-            )
+    def _a16_planned_dsmem(config, ordinal):
+        from b12x.gemm.blockscaled._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
+        from ._tc_gemv import grouped_woa_auto_dsmem
 
-            woa_uses_dsmem = config.wo_a_split_k > 1 and grouped_woa_auto_dsmem(
-                device.ordinal,
+        woa_uses_dsmem = config.wo_a_split_k > 1 and (
+            bool(config.wo_a_dsmem)
+            if config.wo_a_dsmem is not None
+            else grouped_woa_auto_dsmem(
+                ordinal,
                 caps.groups,
                 caps.rank,
                 caps.group_width,
@@ -423,17 +486,40 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 config.wo_a_split_k,
                 config.wo_a_warps,
             )
-            nbytes = (
-                wo_a16_tc_gemv_tmp_bytes(caps.max_tokens, caps.groups, caps.rank)
-                if woa_uses_dsmem
-                else wo_a16_tc_gemv_scratch_bytes(
-                    caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
-                )
+        )
+        k_b = caps.groups * caps.rank
+        wob_uses_dsmem = config.wo_b_split_k > 1 and (
+            bool(config.wo_b_dsmem)
+            if config.wo_b_dsmem is not None
+            else _mxfp8_tc_gemv_auto_dsmem(
+                ordinal,
+                caps.hidden,
+                config.wo_b_split_k,
+                config.decode_tile_n,
+                max_rows=caps.max_tokens,
+                warps=config.wo_b_warps,
+                in_features=k_b,
+                padded_k=k_b,
             )
+        )
+        return woa_uses_dsmem, wob_uses_dsmem
+
+    def memory(config, device):
+        if config.backend == "a16_tc_gemv":
+            from b12x._lib.scratch import scratch_buffer_spec
+
+            woa_uses_dsmem, wob_uses_dsmem = _a16_planned_dsmem(config, device.ordinal)
+            layout = _a16_wo_scratch_layout(
+                caps,
+                config,
+                woa_use_dsmem=woa_uses_dsmem,
+                wob_use_dsmem=wob_uses_dsmem,
+            )
+            planned_a16_bytes[(config, device.ordinal)] = layout.total_bytes
             scratch = (
                 scratch_buffer_spec(
                     "wo_projection.a16_scratch",
-                    nbytes=nbytes,
+                    nbytes=layout.total_bytes,
                     device=torch.device("cuda", device.ordinal),
                 ),
             )
@@ -480,40 +566,20 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             query.nope_dim if inv_rope else 448,
             query.rope_dim if inv_rope else 64,
             query.positions_dtype,
+            config.wo_a_dsmem,
         )
 
-    def _a16_wob_args(config, device=None):
-        from b12x._lib.utils.dsmem import sm120_dsmem_auto_enabled
-
+    def _a16_wob_args(config):
         k_b = caps.groups * caps.rank
-        sk_b = 1
-        if (
-            device is not None
-            and device.identity.compute_capability == (12, 1)
-            and config.decode_tile_n == 16
-            and k_b >= 2048
-            and (k_b // 64) % 2 == 0
-            and sm120_dsmem_auto_enabled(
-                device.ordinal,
-                n_blocks=(caps.hidden + 15) // 16,
-                split_k=2,
-                warps=config.wo_b_warps,
-                max_rows=caps.max_tokens,
-                n_tiles=1,
-                estimated_regs_per_thread=64,
-                max_rows_for_split4=None,
-                env_var="B12X_TC_GEMV_DSMEM_SPLIT",
-            )
-        ):
-            sk_b = 2
         return (
             caps.hidden,
             k_b,
             k_b,
             caps.max_tokens,
-            sk_b,
+            config.wo_b_split_k,
             config.wo_b_warps,
             config.decode_tile_n,
+            config.wo_b_dsmem,
         )
 
     def compile_jobs(config, device):
@@ -527,7 +593,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 CompileJob.create(
                     "b12x.gemm.wo_projection._preparation:compile_a16_wo_b",
                     CompileJob.DEVICE_ORDINAL,
-                    *_a16_wob_args(config, device),
+                    *_a16_wob_args(config),
                 ),
             )
         a_lowering, b_lowering = ordinary_states(config, device)
@@ -573,14 +639,51 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         config = selection.config
         if config.backend == "a16_tc_gemv":
             a_fn = compile_a16_wo_a(device.ordinal, *_a16_woa_args(config))
-            b_fn = compile_a16_wo_b(device.ordinal, *_a16_wob_args(config, device))
+            b_fn = compile_a16_wo_b(device.ordinal, *_a16_wob_args(config))
             load_programs(a_fn)
             load_programs(b_fn)
             woa_uses_dsmem = bool(
                 config.wo_a_split_k > 1 and getattr(a_fn, "use_dsmem", False)
             )
+            wob_uses_dsmem = bool(
+                config.wo_b_split_k > 1 and getattr(b_fn, "use_dsmem", False)
+            )
+            actual_layout = _a16_wo_scratch_layout(
+                caps,
+                config,
+                woa_use_dsmem=woa_uses_dsmem,
+                wob_use_dsmem=wob_uses_dsmem,
+            )
+            planned_budget = planned_a16_bytes.get((config, device.ordinal))
+            if planned_budget is None and (
+                config.wo_a_split_k > 1 or config.wo_b_split_k > 1
+            ):
+                planned_woa_dsmem, planned_wob_dsmem = _a16_planned_dsmem(
+                    config, device.ordinal
+                )
+                planned_budget = _a16_wo_scratch_layout(
+                    caps,
+                    config,
+                    woa_use_dsmem=planned_woa_dsmem,
+                    wob_use_dsmem=planned_wob_dsmem,
+                ).total_bytes
+            if (
+                planned_budget is not None
+                and actual_layout.total_bytes > planned_budget
+            ):
+                raise RuntimeError(
+                    "WO A16 TC-GEMV DSMEM cluster launch failed live occupancy "
+                    f"validation and requires {actual_layout.total_bytes} scratch bytes "
+                    f"after planning {planned_budget}; retry with "
+                    "B12X_TC_GEMV_DSMEM_SPLIT=0"
+                )
             return _PreparedWO(
-                _A16WOScratchState(caps, config, use_dsmem=woa_uses_dsmem),
+                _A16WOScratchState(
+                    caps,
+                    config,
+                    use_dsmem=woa_uses_dsmem,
+                    wob_use_dsmem=wob_uses_dsmem,
+                ),
                 query,
                 None,
                 None,
@@ -813,28 +916,109 @@ def _validate_inv_rope_aux_tensors(
         )
 
 
+@dataclass(frozen=True)
+class _A16WOScratchLayout:
+    tmp_bytes: int
+    woa_splitk_bytes: int
+    woa_flags_bytes: int
+    wob_partials_bytes: int
+    wob_flags_bytes: int
+    total_bytes: int
+
+
+def _a16_wo_scratch_layout(
+    caps: WOProjectionScratchCaps,
+    config,
+    *,
+    woa_use_dsmem: bool,
+    wob_use_dsmem: bool,
+) -> _A16WOScratchLayout:
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
+        mxfp8_tc_gemv_flags_bytes,
+        mxfp8_tc_gemv_partials_bytes,
+        mxfp8_tc_gemv_workspace_bytes,
+    )
+    from ._tc_gemv import (
+        wo_a16_tc_gemv_flags_bytes,
+        wo_a16_tc_gemv_scratch_bytes,
+        wo_a16_tc_gemv_splitk_bytes,
+        wo_a16_tc_gemv_tmp_bytes,
+    )
+
+    tmp_bytes = wo_a16_tc_gemv_tmp_bytes(caps.max_tokens, caps.groups, caps.rank)
+    if config.wo_a_split_k > 1 and not woa_use_dsmem:
+        woa_splitk_bytes = wo_a16_tc_gemv_splitk_bytes(
+            caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
+        )
+        woa_flags_bytes = wo_a16_tc_gemv_flags_bytes(
+            caps.groups, caps.rank, config.wo_a_split_k
+        )
+        woa_tail = (
+            wo_a16_tc_gemv_scratch_bytes(
+                caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
+            )
+            - tmp_bytes
+        )
+    else:
+        woa_splitk_bytes = 0
+        woa_flags_bytes = 0
+        woa_tail = 0
+
+    wo_b_split_k = getattr(config, "wo_b_split_k", 1)
+    decode_tile_n = getattr(config, "decode_tile_n", 16)
+    if wo_b_split_k > 1 and not wob_use_dsmem:
+        wob_partials_bytes = mxfp8_tc_gemv_partials_bytes(
+            caps.max_tokens, caps.hidden, wo_b_split_k, decode_tile_n
+        )
+        wob_flags_bytes = mxfp8_tc_gemv_flags_bytes(
+            caps.hidden, wo_b_split_k, decode_tile_n
+        )
+        wob_tail = mxfp8_tc_gemv_workspace_bytes(
+            caps.max_tokens, caps.hidden, wo_b_split_k, decode_tile_n
+        )
+    else:
+        wob_partials_bytes = 0
+        wob_flags_bytes = 0
+        wob_tail = 0
+
+    return _A16WOScratchLayout(
+        tmp_bytes=tmp_bytes,
+        woa_splitk_bytes=woa_splitk_bytes,
+        woa_flags_bytes=woa_flags_bytes,
+        wob_partials_bytes=wob_partials_bytes,
+        wob_flags_bytes=wob_flags_bytes,
+        total_bytes=tmp_bytes + max(woa_tail, wob_tail),
+    )
+
+
 class _A16WOScratchState:
     """Minimal scratch state for the A16 TC-GEMV WO backend."""
 
     def __init__(
-        self, caps: WOProjectionScratchCaps, config, *, use_dsmem: bool = False
+        self,
+        caps: WOProjectionScratchCaps,
+        config,
+        *,
+        use_dsmem: bool = False,
+        wob_use_dsmem: bool = False,
     ):
         from b12x._lib.scratch import scratch_buffer_spec
-        from ._tc_gemv import wo_a16_tc_gemv_scratch_bytes, wo_a16_tc_gemv_tmp_bytes
 
         self.caps = caps
         self.config = config
         self.use_dsmem = bool(use_dsmem)
-        nbytes = (
-            wo_a16_tc_gemv_tmp_bytes(caps.max_tokens, caps.groups, caps.rank)
-            if self.use_dsmem
-            else wo_a16_tc_gemv_scratch_bytes(
-                caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
-            )
+        self.wob_use_dsmem = bool(wob_use_dsmem)
+        self._layout = _a16_wo_scratch_layout(
+            caps,
+            config,
+            woa_use_dsmem=self.use_dsmem,
+            wob_use_dsmem=self.wob_use_dsmem,
         )
         self._specs = (
             scratch_buffer_spec(
-                "wo_projection.a16_scratch", nbytes=nbytes, device=caps.device
+                "wo_projection.a16_scratch",
+                nbytes=self._layout.total_bytes,
+                device=caps.device,
             ),
         )
 
@@ -854,45 +1038,38 @@ class _A16WOScratchState:
                 f"expected {(self.caps.groups, self.caps.group_width, self.caps.rank, self.caps.hidden)}"
             )
 
-    def _slice_scratch(self, scratch, tokens, out, *, allocate_output: bool = True):
+    def _slice_a16_views(self, scratch, tokens, out, *, allocate_output: bool = True):
         from b12x._lib.scratch import scratch_tensor
-        from ._tc_gemv import (
-            wo_a16_tc_gemv_flags_bytes,
-            wo_a16_tc_gemv_splitk_bytes,
-            wo_a16_tc_gemv_tmp_bytes,
-        )
 
         storage = scratch_tensor(scratch, self._specs, owner="WO A16 projection")
-        tmp_bytes = wo_a16_tc_gemv_tmp_bytes(
-            self.caps.max_tokens, self.caps.groups, self.caps.rank
-        )
+        layout = self._layout
         tmp = (
             storage[: tokens * self.caps.groups * self.caps.rank * 2]
             .view(torch.bfloat16)
             .view(tokens, self.caps.groups * self.caps.rank)
         )
-        if self.config.wo_a_split_k > 1 and not self.use_dsmem:
-            splitk_bytes = wo_a16_tc_gemv_splitk_bytes(
-                self.caps.max_tokens,
-                self.caps.groups,
-                self.caps.rank,
-                self.config.wo_a_split_k,
-            )
-            flags_bytes = wo_a16_tc_gemv_flags_bytes(
-                self.caps.groups,
-                self.caps.rank,
-                self.config.wo_a_split_k,
-            )
-            splitk_scratch = storage[tmp_bytes : tmp_bytes + splitk_bytes].view(
-                torch.float32
-            )
-            flags_offset = tmp_bytes + splitk_bytes
-            splitk_flags = storage[flags_offset : flags_offset + flags_bytes].view(
-                torch.uint32
-            )
+        if layout.woa_splitk_bytes > 0:
+            splitk_scratch = storage[
+                layout.tmp_bytes : layout.tmp_bytes + layout.woa_splitk_bytes
+            ].view(torch.float32)
+            flags_offset = layout.tmp_bytes + layout.woa_splitk_bytes
+            splitk_flags = storage[
+                flags_offset : flags_offset + layout.woa_flags_bytes
+            ].view(torch.uint32)
         else:
             splitk_scratch = None
             splitk_flags = None
+        if layout.wob_partials_bytes > 0:
+            wob_scratch = storage[
+                layout.tmp_bytes : layout.tmp_bytes + layout.wob_partials_bytes
+            ].view(torch.float32)
+            wob_flags_offset = layout.tmp_bytes + layout.wob_partials_bytes
+            wob_flags = storage[
+                wob_flags_offset : wob_flags_offset + layout.wob_flags_bytes
+            ].view(torch.uint32)
+        else:
+            wob_scratch = None
+            wob_flags = None
         if out is None and not allocate_output:
             output = None
         else:
@@ -917,6 +1094,12 @@ class _A16WOScratchState:
                 (tokens, self.caps.hidden, 1),
                 (self.caps.hidden, 1, tokens * self.caps.hidden),
             )
+        return tmp, splitk_scratch, splitk_flags, wob_scratch, wob_flags, output
+
+    def _slice_scratch(self, scratch, tokens, out, *, allocate_output: bool = True):
+        tmp, splitk_scratch, splitk_flags, _, _, output = self._slice_a16_views(
+            scratch, tokens, out, allocate_output=allocate_output
+        )
         return tmp, splitk_scratch, splitk_flags, output
 
     def bind(
@@ -944,8 +1127,8 @@ class _A16WOScratchState:
             group_width=weights.group_width,
             fuse_inv_rope=False,
         )
-        tmp, splitk_scratch, splitk_flags, output = self._slice_scratch(
-            scratch, tokens, out
+        tmp, splitk_scratch, splitk_flags, wob_scratch, wob_flags, output = (
+            self._slice_a16_views(scratch, tokens, out)
         )
         return WOProjectionBinding(
             source_tgd=source_tgd,
@@ -954,6 +1137,8 @@ class _A16WOScratchState:
             tmp=tmp,
             tmp_q=splitk_flags,
             output=output,
+            wob_scratch=wob_scratch,
+            wob_flags=wob_flags,
             return_3d=return_3d,
             expected_m=expected_m,
         )
@@ -1004,8 +1189,8 @@ class _A16WOScratchState:
             rope_dim=rope_dim,
             require_a16_alignment=True,
         )
-        tmp, splitk_scratch, splitk_flags, output = self._slice_scratch(
-            scratch, tokens, out
+        tmp, splitk_scratch, splitk_flags, wob_scratch, wob_flags, output = (
+            self._slice_a16_views(scratch, tokens, out)
         )
         return WOProjectionInvRopeBinding(
             o=o,
@@ -1017,6 +1202,8 @@ class _A16WOScratchState:
             tmp_q=splitk_flags,
             output=output,
             heads_per_group=heads_per_group,
+            wob_scratch=wob_scratch,
+            wob_flags=wob_flags,
             nope_dim=nope_dim,
             rope_dim=rope_dim,
             return_3d=return_3d,
@@ -1222,13 +1409,16 @@ class _PreparedWO:
                 flags,
                 stream_int,
             )
+            wob_fl = getattr(binding, "wob_flags", None)
+            if wob_fl is not None:
+                zero_u32_async(wob_fl, stream_int)
             self.a16_wo_b(
                 binding.tmp,
                 binding.weights.wo_b.values,
                 binding.weights.wo_b.scale_mma,
                 binding.output[:, :, 0],
-                None,
-                None,
+                getattr(binding, "wob_scratch", None),
+                wob_fl,
                 stream_int,
             )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
@@ -1280,13 +1470,16 @@ class _PreparedWO:
                 flags,
                 stream_int,
             )
+            wob_fl = getattr(binding, "wob_flags", None)
+            if wob_fl is not None:
+                zero_u32_async(wob_fl, stream_int)
             self.a16_wo_b(
                 binding.tmp,
                 binding.weights.wo_b.values,
                 binding.weights.wo_b.scale_mma,
                 binding.output[:, :, 0],
-                None,
-                None,
+                getattr(binding, "wob_scratch", None),
+                wob_fl,
                 stream_int,
             )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
@@ -1696,17 +1889,21 @@ class _PreparedWO:
         self._check_tokens(tokens)
         self._check_wo_b(wo_b)
         if self.a16_wo_b is not None:
-            from b12x._lib.utils.device import cuda_stream_to_int
+            from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
 
-            tmp, _, _, output = self._scratch_state._slice_scratch(scratch, tokens, out)
+            tmp, _, _, wob_sc, wob_fl, output = self._scratch_state._slice_a16_views(
+                scratch, tokens, out
+            )
             stream_int = cuda_stream_to_int(stream)
+            if wob_fl is not None:
+                zero_u32_async(wob_fl, stream_int)
             self.a16_wo_b(
                 tmp,
                 wo_b.values,
                 wo_b.scale_mma,
                 output[:, :, 0],
-                None,
-                None,
+                wob_sc,
+                wob_fl,
                 stream_int,
             )
             return output if return_3d else output[:, :, 0]

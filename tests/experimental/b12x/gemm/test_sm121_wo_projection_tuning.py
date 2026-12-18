@@ -60,7 +60,7 @@ def _query(
 
 
 def test_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 17
+    assert TUNING.candidate_contract_version == 18
 
 
 @pytest.mark.parametrize(
@@ -97,10 +97,12 @@ def test_sm121_plain_decode_admits_a16_tc_gemv_default_and_keeps_mxfp8_reachable
         max_tokens=max_tokens,
         operation="plain",
     )
+    k_b = groups * rank
     expected = WoProjectionConfig(
         backend="a16_tc_gemv",
         decode_tile_n=16,
         wo_a_split_k=1,
+        wo_b_split_k=2 if (k_b >= 2048 and (k_b // 64) % 2 == 0) else 1,
         wo_a_warps=expected_wa,
         wo_b_warps=expected_wb,
     )
@@ -1034,3 +1036,642 @@ def test_sm121_wob_unaligned_hidden_5121_prepares_and_runs():
             out.float().flatten(), ref.flatten(), dim=0
         ).item()
         assert cos > 0.995
+
+
+def test_grouped_woa_pstep_rope_info_compile_time_gating():
+    """Compile-time pstep RoPE gating skips non-RoPE K pairs for aligned head_dim."""
+    from b12x.gemm.wo_projection._tc_gemv import GroupedWoaTCGemvKernel
+
+    # K=4096, sk=1, warps=8 -> 4 pair_steps of 128 elements within head_dim=512.
+    # Only pstep=3 (head offsets 384..511) overlaps nope_dim=448..511.
+    k_sk1 = GroupedWoaTCGemvKernel(
+        groups=2,
+        rank=1024,
+        group_width=4096,
+        max_m_tiles=1,
+        split_k=1,
+        warps=8,
+        fuse_inv_rope=True,
+        head_dim=512,
+        nope_dim=448,
+        rope_dim=64,
+    )
+    assert k_sk1.pair_steps == 4
+    assert [k_sk1._pstep_rope_info(p) for p in range(4)] == [
+        (False, 0),
+        (False, 128),
+        (False, 256),
+        (True, 384),
+    ]
+
+    # sk=2, warps=8 -> 2 pair_steps per warp, stride_gcd=256: pstep=0 is always nope,
+    # pstep=1 hits rope on half the warps (single_head_base=None -> runtime bitmask).
+    k_sk2 = GroupedWoaTCGemvKernel(
+        groups=2,
+        rank=1024,
+        group_width=4096,
+        max_m_tiles=1,
+        split_k=2,
+        warps=8,
+        fuse_inv_rope=True,
+        head_dim=512,
+        nope_dim=448,
+        rope_dim=64,
+    )
+    assert k_sk2.pair_steps == 2
+    assert [k_sk2._pstep_rope_info(p) for p in range(2)] == [
+        (False, None),
+        (True, None),
+    ]
+
+    # Plain mode never emits inverse-RoPE work.
+    k_plain = GroupedWoaTCGemvKernel(
+        groups=2,
+        rank=1024,
+        group_width=4096,
+        max_m_tiles=1,
+        split_k=1,
+        warps=8,
+        fuse_inv_rope=False,
+    )
+    assert all(k_plain._pstep_rope_info(p) == (False, None) for p in range(4))
+
+
+def test_grouped_woa_alignment_validation_and_inv_rope_parity():
+    """Validate WO-A alignment guards and pipelined/lifted inverse-RoPE GPU parity."""
+    import torch
+
+    from b12x.gemm._shared.wo_mxfp8 import (
+        materialize_mxfp8_scale_rows,
+        quantize_wo_projection_weights_mxfp8_torch,
+    )
+    from b12x.gemm.wo_projection._tc_gemv import (
+        compile_grouped_woa_tc_gemv,
+        wo_a16_tc_gemv_flags_bytes,
+        wo_a16_tc_gemv_splitk_bytes,
+    )
+    from tests.experimental.b12x.conftest import require_b12x
+
+    device = require_b12x()
+    ordinal = int(device.index or 0)
+
+    # Alignment guards for paired 256-bit weight loads and vectorized 128-bit tmp stores.
+    groups_al, rank_al, k_al = 2, 64, 512
+    fn_al = compile_grouped_woa_tc_gemv(
+        ordinal, groups_al, rank_al, k_al, 8, 1, 2, use_pdl=False, use_dsmem=False
+    )
+    w_a_raw = (torch.randn((groups_al, rank_al, k_al), device=device) * 0.05).bfloat16()
+    w_b_raw = (torch.randn((64, groups_al * rank_al), device=device) * 0.05).bfloat16()
+    weights_al = quantize_wo_projection_weights_mxfp8_torch(w_a_raw, w_b_raw)
+    src_al = (
+        torch.randn((4, groups_al, k_al), device=device, dtype=torch.bfloat16) * 0.2
+    )
+    tmp_al = torch.empty((4, groups_al * rank_al), device=device, dtype=torch.bfloat16)
+
+    w_backing = torch.empty(
+        groups_al * rank_al * k_al + 16, device=device, dtype=torch.uint8
+    )
+    w_mis = w_backing[16:].view(groups_al, rank_al, k_al).view(torch.float8_e4m3fn)
+    assert w_mis.data_ptr() % 32 == 16
+    with pytest.raises(ValueError, match="32-byte-aligned weight storage"):
+        fn_al(
+            src_al,
+            None,
+            None,
+            w_mis,
+            weights_al.wo_a.scale_mma,
+            tmp_al,
+            None,
+            None,
+            None,
+        )
+
+    o_backing = torch.empty(
+        4 * groups_al * rank_al + 1, device=device, dtype=torch.bfloat16
+    )
+    o_mis = o_backing[1:].view(4, groups_al * rank_al)
+    assert o_mis.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="16-byte-aligned output storage"):
+        fn_al(
+            src_al,
+            None,
+            None,
+            weights_al.wo_a.values,
+            weights_al.wo_a.scale_mma,
+            o_mis,
+            None,
+            None,
+            None,
+        )
+
+    # Grouped WO-A 2g x (1024, 4096) parity for plain and lifted inv_rope across M and split-K.
+    torch.manual_seed(9400)
+    groups, rank, width = 2, 1024, 4096
+    w_a = (torch.randn((groups, rank, width), device=device) * 0.03).bfloat16()
+    w_b = (torch.randn((64, groups * rank), device=device) * 0.03).bfloat16()
+    weights = quantize_wo_projection_weights_mxfp8_torch(w_a, w_b)
+    scale_rows = materialize_mxfp8_scale_rows(weights.wo_a)
+    w_a_deq = weights.wo_a.values.permute(2, 0, 1).float() * torch.exp2(
+        scale_rows.view(torch.uint8).float() - 127.0
+    ).repeat_interleave(32, dim=-1)
+    max_pos = 32
+    ang = torch.randn((max_pos, 32), device=device, dtype=torch.float32) * 0.5
+    cs = torch.cat([torch.cos(ang), torch.sin(ang)], dim=-1).contiguous()
+
+    for fuse_inv_rope in (False, True):
+        for sk, warps, use_dsmem in ((1, 8, False), (2, 8, False), (2, 8, True)):
+            for m in (1, 4, 7, 8, 16):
+                if m == 16 and use_dsmem:
+                    continue
+                fn = compile_grouped_woa_tc_gemv(
+                    ordinal,
+                    groups,
+                    rank,
+                    width,
+                    m,
+                    sk,
+                    warps,
+                    fuse_inv_rope=fuse_inv_rope,
+                    head_dim=512,
+                    nope_dim=448,
+                    rope_dim=64,
+                    use_pdl=False,
+                    use_dsmem=use_dsmem,
+                )
+                tmp = torch.full(
+                    (m, groups * rank),
+                    float("nan"),
+                    device=device,
+                    dtype=torch.bfloat16,
+                )
+                sc = fl = None
+                if sk > 1 and not use_dsmem:
+                    sc = torch.empty(
+                        wo_a16_tc_gemv_splitk_bytes(m, groups, rank, sk) // 4,
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                    fl = torch.zeros(
+                        wo_a16_tc_gemv_flags_bytes(groups, rank, sk) // 4,
+                        device=device,
+                        dtype=torch.uint32,
+                    )
+                if fuse_inv_rope:
+                    o = (
+                        torch.randn(
+                            (m, groups * 8, 512), device=device, dtype=torch.bfloat16
+                        )
+                        * 0.2
+                    )
+                    pos = torch.arange(m, device=device, dtype=torch.int64)
+                    fn(
+                        o,
+                        pos,
+                        cs,
+                        weights.wo_a.values,
+                        weights.wo_a.scale_mma,
+                        tmp,
+                        sc,
+                        fl,
+                        None,
+                    )
+                    torch.cuda.synchronize()
+                    x_ref = o.float().clone()
+                    c = cs[pos, :32][:, None, :]
+                    s = cs[pos, 32:][:, None, :]
+                    ev = x_ref[..., 448::2].clone()
+                    od = x_ref[..., 449::2].clone()
+                    x_ref[..., 448::2] = (ev * c + od * s).to(torch.bfloat16).float()
+                    x_ref[..., 449::2] = (od * c - ev * s).to(torch.bfloat16).float()
+                    x_ref = x_ref.view(m, groups, width)
+                else:
+                    src = (
+                        torch.randn(
+                            (m, groups, width), device=device, dtype=torch.bfloat16
+                        )
+                        * 0.2
+                    )
+                    fn(
+                        src,
+                        None,
+                        None,
+                        weights.wo_a.values,
+                        weights.wo_a.scale_mma,
+                        tmp,
+                        sc,
+                        fl,
+                        None,
+                    )
+                    torch.cuda.synchronize()
+                    x_ref = src.float()
+                ref = torch.einsum("tgd,grd->tgr", x_ref, w_a_deq).reshape(
+                    m, groups * rank
+                )
+                assert torch.isfinite(tmp).all()
+                torch.testing.assert_close(tmp.float(), ref, rtol=2e-2, atol=2e-2)
+
+
+def test_sm121_wo_projection_keeps_sk2_wob_default_and_exposes_sk1_and_non_dsmem_candidates():
+    """SM121 WO tuning keeps WO-B split_k=2 default for K_b>=2048 and races sk=1 and non-DSMEM split-K."""
+    from b12x.gemm import wo_projection as wo
+
+    q = _query(
+        groups=2,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+        max_tokens=8,
+        operation="inv_rope",
+    )
+    default_cfg = TUNING.default_config(q, GB10)
+    assert default_cfg.wo_b_split_k == 2
+    assert default_cfg.wo_a_dsmem is None
+    assert default_cfg.wo_b_dsmem is None
+
+    # Smaller K_b (< 2048) retains wo_b_split_k=1 as default.
+    q_small_kb = _query(
+        groups=1,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+        max_tokens=8,
+        operation="inv_rope",
+    )
+    assert TUNING.default_config(q_small_kb, GB10).wo_b_split_k == 1
+
+    # Verify _compile_jobs passes wo_b_split_k=2 for the default SM121 config and
+    # supports explicit wo_b_split_k=1 / wo_b_dsmem=False selections.
+    caps = wo.Caps(
+        device="cuda:0",
+        max_tokens=8,
+        groups=2,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+    )
+    decl = wo.plan(
+        caps,
+        invocation={
+            "operation": "inv_rope",
+            "heads_per_group": 8,
+            "nope_dim": 448,
+            "rope_dim": 64,
+            "cos_sin_dtype": "float32",
+        },
+    )
+    dev_gb10 = SimpleNamespace(identity=GB10, ordinal=0)
+    jobs_def = decl._compile_jobs(default_cfg, dev_gb10)
+    woa_job_def = next(j for j in jobs_def if j.factory.endswith(":compile_a16_wo_a"))
+    wob_job_def = next(j for j in jobs_def if j.factory.endswith(":compile_a16_wo_b"))
+    # Uniform compile-job arity: explicit use_dsmem at the final position.
+    assert len(woa_job_def.args) == 13
+    assert woa_job_def.args[12] is None
+    assert len(wob_job_def.args) == 9
+    assert wob_job_def.args[5] == 2
+    assert wob_job_def.args[8] is None
+
+    cfg_sk1 = replace(default_cfg, wo_b_split_k=1, wo_b_dsmem=None)
+    TUNING.validate_config(q, cfg_sk1, GB10)
+    jobs_sk1 = decl._compile_jobs(cfg_sk1, dev_gb10)
+    wob_job_sk1 = next(j for j in jobs_sk1 if j.factory.endswith(":compile_a16_wo_b"))
+    assert len(wob_job_sk1.args) == 9
+    assert wob_job_sk1.args[5] == 1
+    assert wob_job_sk1.args[8] is None
+
+    cfg_sk2_nodsmem = replace(default_cfg, wo_b_split_k=2, wo_b_dsmem=False)
+    TUNING.validate_config(q, cfg_sk2_nodsmem, GB10)
+    jobs_sk2 = decl._compile_jobs(cfg_sk2_nodsmem, dev_gb10)
+    wob_job_sk2 = next(j for j in jobs_sk2 if j.factory.endswith(":compile_a16_wo_b"))
+    assert len(wob_job_sk2.args) == 9
+    assert wob_job_sk2.args[5] == 2
+    assert wob_job_sk2.args[8] is False
+
+    # Default search races WO-B sk=1 warps=8 alongside sk=2 auto-DSMEM, and
+    # races WO-A sk=2..4 auto-DSMEM alongside explicit high-occupancy non-DSMEM.
+    def_set = {c for _, c in TUNING.choices(q, GB10)}
+    aud_set = {c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), GB10)}
+    assert default_cfg in def_set
+    assert def_set <= aud_set
+    assert any(
+        c.backend == "a16_tc_gemv" and c.wo_b_split_k == 1 and c.wo_b_warps == 8
+        for c in def_set
+    )
+    assert any(
+        c.backend == "a16_tc_gemv"
+        and c.wo_b_split_k == 2
+        and c.wo_b_warps == 8
+        and c.wo_b_dsmem is None
+        for c in def_set
+    )
+    for sk_a in (2, 4):
+        assert any(
+            c.backend == "a16_tc_gemv"
+            and c.wo_a_split_k == sk_a
+            and c.wo_a_dsmem is False
+            for c in def_set
+        )
+        assert any(
+            c.backend == "a16_tc_gemv"
+            and c.wo_a_split_k == sk_a
+            and c.wo_a_dsmem is None
+            for c in def_set
+        )
+        assert any(
+            c.backend == "a16_tc_gemv"
+            and c.wo_a_split_k == sk_a
+            and c.wo_a_dsmem is True
+            for c in aud_set
+        )
+    assert any(
+        c.backend == "a16_tc_gemv" and c.wo_b_split_k == 2 and c.wo_b_dsmem is False
+        for c in aud_set
+    )
+
+    # Non-SM121 devices keep wo_b_split_k=1 without DSMEM split-K overrides.
+    sm120_set = {c for _, c in TUNING.choices(q, SM120_PRO)}
+    assert all(
+        c.wo_b_split_k == 1 and c.wo_a_dsmem is None and c.wo_b_dsmem is None
+        for c in sm120_set
+    )
+
+    # Validation rejects mismatched DSMEM or split-K settings.
+    for bad in (
+        WoProjectionConfig(
+            backend="a16_tc_gemv", decode_tile_n=16, wo_a_split_k=1, wo_a_dsmem=False
+        ),
+        WoProjectionConfig(
+            backend="a16_tc_gemv", decode_tile_n=16, wo_b_split_k=1, wo_b_dsmem=True
+        ),
+        WoProjectionConfig(backend="mxfp8", wo_b_split_k=2),
+        WoProjectionConfig(backend="mxfp8", wo_a_dsmem=False),
+    ):
+        with pytest.raises(ValueError):
+            TUNING.validate_config(q, bad, GB10)
+
+
+def test_wo_projection_a16_non_dsmem_splitk_woa_and_wob_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Prepared WO projection runs non-DSMEM split-K via shared layout for run() and run_wo_b()."""
+    import torch
+
+    from b12x.gemm import wo_projection as wo
+    from b12x.gemm._shared.wo_mxfp8 import (
+        materialize_mxfp8_scale_rows,
+        quantize_wo_projection_weights_mxfp8_torch,
+    )
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv as bs_tc
+    from b12x.gemm.wo_projection import _preparation as wo_prep
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc
+    from b12x.preparation import PreparationSession, PreparedCall
+    from tests.experimental.b12x.conftest import require_b12x
+
+    device = require_b12x()
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+    wo_prep.compile_a16_wo_a.cache_clear()
+    wo_prep.compile_a16_wo_b.cache_clear()
+    wo_tc.compile_grouped_woa_tc_gemv.cache_clear()
+    bs_tc.compile_mxfp8_tc_gemv.cache_clear()
+
+    torch.manual_seed(9500)
+    groups, rank, width, hidden, m = 2, 1024, 4096, 5120, 4
+    w_a = (torch.randn((groups, rank, width), device=device) * 0.03).bfloat16()
+    w_b = (torch.randn((hidden, groups * rank), device=device) * 0.03).bfloat16()
+    weights = quantize_wo_projection_weights_mxfp8_torch(w_a, w_b)
+
+    sr_a = materialize_mxfp8_scale_rows(weights.wo_a)
+    w_a_deq = weights.wo_a.values.permute(2, 0, 1).float() * torch.exp2(
+        sr_a.view(torch.uint8).float() - 127.0
+    ).repeat_interleave(32, dim=-1)
+    sr_b = materialize_mxfp8_scale_rows(weights.wo_b)
+    w_b_deq = weights.wo_b.values.float() * torch.exp2(
+        sr_b.view(torch.uint8).squeeze(0).float() - 127.0
+    ).repeat_interleave(32, dim=-1)
+
+    caps = wo.Caps(
+        device=device,
+        max_tokens=m,
+        groups=groups,
+        group_width=width,
+        rank=rank,
+        hidden=hidden,
+    )
+    cfg = WoProjectionConfig(
+        backend="a16_tc_gemv",
+        decode_tile_n=16,
+        wo_a_split_k=2,
+        wo_b_split_k=2,
+        wo_a_warps=8,
+        wo_b_warps=8,
+        wo_a_dsmem=False,
+        wo_b_dsmem=False,
+    )
+    plan = wo.plan(caps, override=cfg)
+    src = (torch.randn((m, groups, width), device=device) * 0.2).bfloat16()
+    out = torch.full((m, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    with PreparationSession(device=device, autotune=True, compile_workers=1) as sess:
+        sess.prepare(
+            (
+                plan.request(
+                    name="wo-sk2-nodsmem",
+                    prepare_call=lambda _st: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        st = plan.prepared.state
+        assert getattr(st.a16_wo_a, "use_dsmem", True) is False
+        assert getattr(st.a16_wo_b, "use_dsmem", True) is False
+        sc = tuple(
+            torch.empty(sp.shape, dtype=sp.dtype, device=device)
+            for sp in st.scratch_specs()
+        )
+        b = st.bind(scratch=sc, source_tgd=src, weights=weights, out=out)
+        assert b.wob_scratch is not None
+        assert b.wob_flags is not None
+        st.run(b)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        mid = torch.einsum("tgd,grd->tgr", src.float(), w_a_deq).reshape(
+            m, groups * rank
+        )
+        ref = mid.to(torch.bfloat16).float() @ w_b_deq.T
+        torch.testing.assert_close(out.float(), ref, rtol=3e-2, atol=3e-2)
+
+        out_b = torch.full(
+            (m, hidden), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        st.run_wo_b(wo_b=weights.wo_b, out=out_b, scratch=sc)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_b.float(), out.float(), rtol=0, atol=0)
+
+
+def test_sm121_wo_audit_dsmem_sm_count_gating_and_planned_fallback_guard(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """WO audit DSMEM True candidates respect sm_count >= split_k and materialize guards insufficient scratch."""
+    from b12x.gemm import wo_projection as wo
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv as bs_tc
+    from b12x.gemm.wo_projection import _preparation as wo_prep
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc
+
+    q = _query(
+        groups=2,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+        max_tokens=8,
+        operation="inv_rope",
+        autotune_effort="audit",
+    )
+    sm121_2sm = DeviceIdentity("nvidia", (12, 1), 2, "Synthetic SM121 2SM")
+    choices_2sm = {c for _, c in TUNING.choices(q, sm121_2sm)}
+    assert any(
+        c.backend == "a16_tc_gemv" and c.wo_a_split_k == 2 and c.wo_a_dsmem is True
+        for c in choices_2sm
+    )
+    assert any(
+        c.backend == "a16_tc_gemv" and c.wo_b_split_k == 2 and c.wo_b_dsmem is True
+        for c in choices_2sm
+    )
+    assert not any(
+        c.backend == "a16_tc_gemv" and c.wo_a_split_k == 4 and c.wo_a_dsmem is True
+        for c in choices_2sm
+    )
+    sm121_1sm = DeviceIdentity("nvidia", (12, 1), 1, "Synthetic SM121 1SM")
+    choices_1sm = {c for _, c in TUNING.choices(q, sm121_1sm)}
+    assert not any(
+        c.backend == "a16_tc_gemv" and (c.wo_a_dsmem is True or c.wo_b_dsmem is True)
+        for c in choices_1sm
+    )
+
+    # Guard fires when memory() plans DSMEM (no split-K scratch) and live compile falls back to non-DSMEM.
+    caps = wo.Caps(
+        device="cuda:0",
+        max_tokens=8,
+        groups=2,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+    )
+    cfg = TUNING.default_config(q, GB10)
+    assert cfg.wo_b_split_k == 2
+    plan = wo.plan(
+        caps,
+        invocation={
+            "operation": "inv_rope",
+            "heads_per_group": 8,
+            "nope_dim": 448,
+            "rope_dim": 64,
+            "cos_sin_dtype": "float32",
+        },
+        override=cfg,
+    )
+    dev = SimpleNamespace(identity=GB10, ordinal=0)
+    monkeypatch.setattr(bs_tc, "_mxfp8_tc_gemv_auto_dsmem", lambda *_a, **_kw: True)
+    monkeypatch.setattr(wo_tc, "grouped_woa_auto_dsmem", lambda *_a, **_kw: False)
+    plan._memory_requirements(cfg, dev)
+    fake_woa = SimpleNamespace(use_dsmem=False)
+    fake_wob = SimpleNamespace(use_dsmem=False)
+    monkeypatch.setattr(wo_prep, "compile_a16_wo_a", lambda *_a, **_kw: fake_woa)
+    monkeypatch.setattr(wo_prep, "compile_a16_wo_b", lambda *_a, **_kw: fake_wob)
+    monkeypatch.setattr(wo_prep, "load_programs", lambda *_a, **_kw: None)
+    with pytest.raises(RuntimeError, match="B12X_TC_GEMV_DSMEM_SPLIT=0"):
+        plan._materialize(SimpleNamespace(config=cfg), dev)
+
+
+def test_wo_projection_sm121_default_runs_cleanly_under_dsmem_disabled_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """SM121 default wo_b_split_k=2 resolves cleanly through aliased non-DSMEM scratch when DSMEM is disabled."""
+    import torch
+
+    from b12x.gemm import wo_projection as wo
+    from b12x.gemm._shared.wo_mxfp8 import (
+        materialize_mxfp8_scale_rows,
+        quantize_wo_projection_weights_mxfp8_torch,
+    )
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv as bs_tc
+    from b12x.gemm.wo_projection import _preparation as wo_prep
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc
+    from b12x.preparation import PreparationSession, PreparedCall
+    from tests.experimental.b12x.conftest import require_b12x
+
+    device = require_b12x()
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+    wo_prep.compile_a16_wo_a.cache_clear()
+    wo_prep.compile_a16_wo_b.cache_clear()
+    wo_tc.compile_grouped_woa_tc_gemv.cache_clear()
+    bs_tc.compile_mxfp8_tc_gemv.cache_clear()
+
+    torch.manual_seed(9550)
+    groups, rank, width, hidden, m = 2, 1024, 4096, 5120, 4
+    w_a = (torch.randn((groups, rank, width), device=device) * 0.03).bfloat16()
+    w_b = (torch.randn((hidden, groups * rank), device=device) * 0.03).bfloat16()
+    weights = quantize_wo_projection_weights_mxfp8_torch(w_a, w_b)
+
+    sr_a = materialize_mxfp8_scale_rows(weights.wo_a)
+    w_a_deq = weights.wo_a.values.permute(2, 0, 1).float() * torch.exp2(
+        sr_a.view(torch.uint8).float() - 127.0
+    ).repeat_interleave(32, dim=-1)
+    sr_b = materialize_mxfp8_scale_rows(weights.wo_b)
+    w_b_deq = weights.wo_b.values.float() * torch.exp2(
+        sr_b.view(torch.uint8).squeeze(0).float() - 127.0
+    ).repeat_interleave(32, dim=-1)
+
+    q = _query(
+        groups=groups,
+        group_width=width,
+        rank=rank,
+        hidden=hidden,
+        max_tokens=m,
+        operation="plain",
+    )
+    default_cfg = TUNING.default_config(q, GB10)
+    assert default_cfg.backend == "a16_tc_gemv"
+    assert default_cfg.wo_b_split_k == 2
+    assert default_cfg.wo_b_dsmem is None
+
+    caps = wo.Caps(
+        device=device,
+        max_tokens=m,
+        groups=groups,
+        group_width=width,
+        rank=rank,
+        hidden=hidden,
+    )
+    plan = wo.plan(caps, override=default_cfg)
+    src = (torch.randn((m, groups, width), device=device) * 0.2).bfloat16()
+    out = torch.full((m, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    with PreparationSession(device=device, autotune=False) as sess:
+        sess.prepare(
+            (
+                plan.request(
+                    name="wo-sm121-default-nodsmem",
+                    prepare_call=lambda _st: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        st = plan.prepared.state
+        assert getattr(st.a16_wo_b, "use_dsmem", True) is False
+        sc = tuple(
+            torch.empty(sp.shape, dtype=sp.dtype, device=device)
+            for sp in st.scratch_specs()
+        )
+        b = st.bind(scratch=sc, source_tgd=src, weights=weights, out=out)
+        assert b.wob_scratch is not None
+        assert b.wob_flags is not None
+        st.run(b)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        mid = torch.einsum("tgd,grd->tgr", src.float(), w_a_deq).reshape(
+            m, groups * rank
+        )
+        ref = mid.to(torch.bfloat16).float() @ w_b_deq.T
+        torch.testing.assert_close(out.float(), ref, rtol=3e-2, atol=3e-2)
+
+        out_b = torch.full(
+            (m, hidden), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        st.run_wo_b(wo_b=weights.wo_b, out=out_b, scratch=sc)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_b.float(), out.float(), rtol=0, atol=0)
