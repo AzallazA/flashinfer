@@ -71,22 +71,26 @@ from .mxfp4 import (
 )
 
 
-def hierarchical_scratch_shapes(rows: int, ctas: int) -> dict:
+def hierarchical_scratch_shapes(
+    rows: int, ctas: int, *, include_block_outputs: bool = True
+) -> dict:
     """Return dtype/shape pairs for bounded, caller-owned producer scratch."""
     if rows < 1 or ctas < 1:
         raise ValueError("hierarchical rows and CTA count must be positive")
     if rows * ctas > 2**31 - 1:
         raise ValueError("hierarchical rows times CTA count exceeds CUDA grid x limit")
     partial = (rows, ctas, 2560) if ctas > 1 else (1,)
-    return {
+    shapes = {
         "partial_indices": (torch.int32, partial),
         "partial_values": (torch.float32, partial),
         "partial_counts": (torch.int32, (rows, ctas, 2) if ctas > 1 else (1,)),
-        "block_indices": (torch.int32, (rows, 2048)),
-        "block_values": (torch.float32, (rows, 2048)),
         "selected_values": (torch.float32, (rows, 512)),
         "state": (torch.int32, (2,)),
     }
+    if include_block_outputs:
+        shapes["block_indices"] = (torch.int32, (rows, 2048))
+        shapes["block_values"] = (torch.float32, (rows, 2048))
+    return shapes
 
 
 @cute.jit
@@ -159,7 +163,17 @@ class HierarchicalFusedMXFP4:
     logical indexing. Compilation and scratch ownership belong to the caller.
     """
 
-    def __init__(self, heads: int, page_size: int, ctas: int = 1, scorer=None):
+    def __init__(
+        self,
+        heads: int,
+        page_size: int,
+        ctas: int = 1,
+        scorer=None,
+        *,
+        force_newest: bool = True,
+        has_force_newest_rows: bool = False,
+        emit_block_outputs: bool = False,
+    ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
         if page_size < 8 or page_size % 8 or not 1 <= ctas < 2**31:
@@ -167,6 +181,9 @@ class HierarchicalFusedMXFP4:
         self.ctas = int(ctas)
         self.heads = int(heads)
         self.page_size = int(page_size)
+        self.force_newest = bool(force_newest)
+        self.has_force_newest_rows = bool(has_force_newest_rows)
+        self.emit_block_outputs = bool(emit_block_outputs)
         self._use_fast_scorer = scorer is None
         self.scorer = (
             scorer
@@ -216,6 +233,64 @@ class HierarchicalFusedMXFP4:
             _flat(partial_values),
             _flat(partial_counts),
             _flat(state),
+            None,
+            rows,
+            width,
+            page_width,
+            page_row_stride,
+            pool_stride,
+            pool_pages,
+            False,
+        ).launch(
+            grid=(Int64(rows) * Int64(self.ctas), 1, 1),
+            block=(1024, 1, 1),
+            stream=stream,
+        )
+
+    @cute.jit
+    def local_with_newest_mask(
+        self,
+        q: cute.Pointer,
+        qs: cute.Pointer,
+        weights: cute.Pointer,
+        pool: cute.Pointer,
+        pages: cute.Pointer,
+        lengths: cute.Pointer,
+        active: cute.Pointer,
+        out_indices: cute.Pointer,
+        out_values: cute.Pointer,
+        block_indices: cute.Pointer,
+        block_values: cute.Pointer,
+        partial_indices: cute.Pointer,
+        partial_values: cute.Pointer,
+        partial_counts: cute.Pointer,
+        state: cute.Pointer,
+        force_newest_rows: cute.Pointer,
+        rows: Int32,
+        width: Int32,
+        page_width: Int32,
+        page_row_stride: Int64,
+        pool_stride: Int64,
+        pool_pages: Int64,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            _flat(q),
+            _flat(qs),
+            _flat(weights),
+            _flat(pool),
+            _flat(pages),
+            _flat(lengths),
+            _flat(active),
+            _row_output(out_indices),
+            _row_output(out_values),
+            _flat(block_indices),
+            _flat(block_values),
+            _flat(partial_indices),
+            _flat(partial_values),
+            _flat(partial_counts),
+            _flat(state),
+            _flat(force_newest_rows),
             rows,
             width,
             page_width,
@@ -260,6 +335,49 @@ class HierarchicalFusedMXFP4:
             _flat(partial_values),
             _flat(partial_counts),
             None,
+            None,
+            rows,
+            Int32(0),
+            Int32(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            True,
+        ).launch(grid=(rows, 1, 1), block=(1024, 1, 1), stream=stream)
+
+    @cute.jit
+    def merge_with_newest_mask(
+        self,
+        lengths: cute.Pointer,
+        active: cute.Pointer,
+        out_indices: cute.Pointer,
+        out_values: cute.Pointer,
+        block_indices: cute.Pointer,
+        block_values: cute.Pointer,
+        partial_indices: cute.Pointer,
+        partial_values: cute.Pointer,
+        partial_counts: cute.Pointer,
+        force_newest_rows: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            None,
+            None,
+            None,
+            None,
+            None,
+            _flat(lengths),
+            _flat(active),
+            _row_output(out_indices),
+            _row_output(out_values),
+            _flat(block_indices),
+            _flat(block_values),
+            _flat(partial_indices),
+            _flat(partial_values),
+            _flat(partial_counts),
+            None,
+            _flat(force_newest_rows),
             rows,
             Int32(0),
             Int32(0),
@@ -287,6 +405,7 @@ class HierarchicalFusedMXFP4:
         partial_values,
         partial_counts,
         state,
+        force_newest_rows,
         rows: Int32,
         width: Int32,
         page_width: Int32,
@@ -329,7 +448,16 @@ class HierarchicalFusedMXFP4:
             cutlass.max(Int32(lengths[row]), Int32(0)),
             cutlass.max(Int32(active[0]), Int32(0)),
         )
-        newest = (visible - Int32(1)) // Int32(8) if visible > Int32(0) else Int32(-1)
+        force_row = cutlass.Boolean(True)
+        if cutlass.const_expr(not self.force_newest):
+            force_row = cutlass.Boolean(False)
+        elif cutlass.const_expr(self.has_force_newest_rows):
+            force_row = Int32(force_newest_rows[row]) != Int32(0)
+        newest = (
+            (visible - Int32(1)) // Int32(8)
+            if ((visible > Int32(0)) & force_row)
+            else Int32(-1)
+        )
         if cutlass.const_expr(not merge):
             if (row == Int32(0)) & (partition == Int32(0)) & (tx < Int32(2)):
                 state[tx] = Int32(0)
@@ -729,9 +857,7 @@ class HierarchicalFusedMXFP4:
                             if index < n:
                                 value = fmax_f32(value, Float32(ov[on + index]))
                         block = tile // Int32(8) + tx
-                        if (visible > Int32(0)) & (
-                            block == (visible - Int32(1)) // Int32(8)
-                        ):
+                        if (newest >= Int32(0)) & (block == newest):
                             value = Float32(float("inf"))
                         bv[bn + tx] = value
                         bi[bn + tx] = block
@@ -796,15 +922,98 @@ class HierarchicalFusedMXFP4:
                 partial_counts[count_base] = on
                 partial_counts[count_base + Int64(1)] = bn
         else:
-            for slot in cutlass.range_constexpr(2):
-                i = tx + Int32(slot * 1024)
-                valid = i < bn
-                value, index = Float32(-float("inf")), Int32(-1)
-                if valid:
-                    value, index = Float32(bv[i]), Int32(bi[i])
-                base = Int64(row) * Int64(2048) + Int64(i)
-                block_values[base] = value
-                block_indices[base] = index
+            if cutlass.const_expr(self.emit_block_outputs):
+                # Normalize invalid / -inf blocks to sentinel and bitonic-sort ascending
+                # by block ID so fallback block outputs match MultiQueryHierarchicalMXFP4.
+                i0 = tx * Int32(2)
+                i1 = i0 + Int32(1)
+                p0 = Int32(2147483647)
+                v0 = Float32(-float("inf"))
+                if i0 < bn:
+                    raw0 = Int32(bi[i0])
+                    val0 = Float32(bv[i0])
+                    if (newest >= Int32(0)) & (raw0 == newest):
+                        val0 = Float32(float("inf"))
+                    if (raw0 >= Int32(0)) & (val0 > Float32(-float("inf"))):
+                        p0 = raw0
+                        v0 = val0
+                p1 = Int32(2147483647)
+                v1 = Float32(-float("inf"))
+                if i1 < bn:
+                    raw1 = Int32(bi[i1])
+                    val1 = Float32(bv[i1])
+                    if (newest >= Int32(0)) & (raw1 == newest):
+                        val1 = Float32(float("inf"))
+                    if (raw1 >= Int32(0)) & (val1 > Float32(-float("inf"))):
+                        p1 = raw1
+                        v1 = val1
+                cute.arch.sync_threads()
+
+                for level in cutlass.range_constexpr(1, 12):
+                    for stage in cutlass.range_constexpr(level):
+                        stride = 1 << (level - 1 - stage)
+                        o0 = Int32(2147483647)
+                        o1 = Int32(2147483647)
+                        ov0 = Float32(-float("inf"))
+                        ov1 = Float32(-float("inf"))
+                        if cutlass.const_expr(stride == 1):
+                            o0 = p1
+                            ov0 = v1
+                            o1 = p0
+                            ov1 = v0
+                        elif cutlass.const_expr(stride < 64):
+                            o0 = cute.arch.shuffle_sync_bfly(p0, offset=stride // 2)
+                            ov0 = cute.arch.shuffle_sync_bfly(v0, offset=stride // 2)
+                            o1 = cute.arch.shuffle_sync_bfly(p1, offset=stride // 2)
+                            ov1 = cute.arch.shuffle_sync_bfly(v1, offset=stride // 2)
+                        else:
+                            bi[i0] = p0
+                            bv[i0] = v0
+                            bi[i1] = p1
+                            bv[i1] = v1
+                            cute.arch.sync_threads()
+                            partner = tx ^ Int32(stride // 2)
+                            o0 = Int32(bi[partner * Int32(2)])
+                            ov0 = Float32(bv[partner * Int32(2)])
+                            o1 = Int32(bi[partner * Int32(2) + Int32(1)])
+                            ov1 = Float32(bv[partner * Int32(2) + Int32(1)])
+                            cute.arch.sync_threads()
+                        asc0 = (i0 & Int32(1 << level)) == Int32(0)
+                        low0 = (i0 & Int32(stride)) == Int32(0)
+                        tmin0 = asc0 == low0
+                        if ((p0 > o0) & tmin0) | ((p0 < o0) & (not tmin0)):
+                            p0 = o0
+                            v0 = ov0
+                        asc1 = (i1 & Int32(1 << level)) == Int32(0)
+                        low1 = (i1 & Int32(stride)) == Int32(0)
+                        tmin1 = asc1 == low1
+                        if ((p1 > o1) & tmin1) | ((p1 < o1) & (not tmin1)):
+                            p1 = o1
+                            v1 = ov1
+
+                bi[i0] = p0
+                bv[i0] = v0
+                bi[i1] = p1
+                bv[i1] = v1
+                cute.arch.sync_threads()
+                for slot in cutlass.range_constexpr(2):
+                    i = tx + Int32(slot * 1024)
+                    p = Int32(bi[i])
+                    v = Float32(bv[i])
+                    valid = p != Int32(2147483647)
+                    base = Int64(row) * Int64(2048) + Int64(i)
+                    block_indices[base] = p if valid else Int32(-1)
+                    block_values[base] = v if valid else Float32(-float("inf"))
+            else:
+                for slot in cutlass.range_constexpr(2):
+                    i = tx + Int32(slot * 1024)
+                    valid = i < bn
+                    value, index = Float32(-float("inf")), Int32(-1)
+                    if valid:
+                        value, index = Float32(bv[i]), Int32(bi[i])
+                    base = Int64(row) * Int64(2048) + Int64(i)
+                    block_values[base] = value
+                    block_indices[base] = index
             _mxfp4_order_small_output(out_indices, out_values, row, oi, ov, tx, on)
 
 
@@ -1139,6 +1348,36 @@ def _radix_select_u16_sorted_slots(
 
 
 @cute.jit
+def _emit_block_outputs(
+    out_blocks,
+    score_src,
+    score_base: Int64,
+    newest: Int32,
+    row: Int32,
+    output_block_indices,
+    output_block_scores,
+    tx: Int32,
+):
+    """Emit coalesced [rows, 2048] block IDs and FP32 scores from finalized out_blocks."""
+    blk_row_base = Int64(row) * Int64(2048)
+    for k in cutlass.range_constexpr(2):
+        s = tx + Int32(k * 1024)
+        blk = Int32(out_blocks[s])
+        if blk != Int32(2147483647):
+            output_block_indices[blk_row_base + Int64(s)] = blk
+            u16 = Uint32(score_src[score_base + Int64(blk)])
+            val = (
+                Float32(float("inf"))
+                if (newest >= Int32(0)) & (blk == newest)
+                else u32_as_f32(u16 << Uint32(16))
+            )
+            output_block_scores[blk_row_base + Int64(s)] = val
+        else:
+            output_block_indices[blk_row_base + Int64(s)] = Int32(-1)
+            output_block_scores[blk_row_base + Int64(s)] = Float32(-float("inf"))
+
+
+@cute.jit
 def _expand_sorted_2048(
     out_blocks,
     sel_count: Int32,
@@ -1329,6 +1568,9 @@ class MultiQueryHierarchicalMXFP4:
         hoist_qs_scales: bool | None = None,
         hier_port_w309: bool | None = None,
         cut_f32: bool | None = None,
+        force_newest: bool = True,
+        has_force_newest_rows: bool = False,
+        emit_block_outputs: bool = False,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -1430,6 +1672,9 @@ class MultiQueryHierarchicalMXFP4:
         self.count_stride = self.ctas + (
             self.p1_splits_active + 1 if self.p1_splits_active > 1 else 0
         )
+        self.force_newest = bool(force_newest)
+        self.has_force_newest_rows = bool(has_force_newest_rows)
+        self.emit_block_outputs = bool(emit_block_outputs)
 
     @cute.jit
     def _load_k_token_words(
@@ -1536,6 +1781,97 @@ class MultiQueryHierarchicalMXFP4:
             _flat(partial_counts),
             _flat(block_values_u16),
             _flat(state),
+            None,
+            rows,
+            width,
+            page_width,
+            page_row_stride,
+            pool_stride,
+            pool_pages,
+            block_row_stride,
+            request_mode,
+            num_requests,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(self.threads, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.jit
+    def local_with_newest_mask(
+        self,
+        q: cute.Pointer,
+        qs: cute.Pointer,
+        weights: cute.Pointer,
+        pool: cute.Pointer,
+        pages: cute.Pointer,
+        request_meta: cute.Pointer,
+        lengths: cute.Pointer,
+        active: cute.Pointer,
+        out_indices: cute.Pointer,
+        out_values: cute.Pointer,
+        partial_indices: cute.Pointer,
+        partial_values: cute.Pointer,
+        partial_counts: cute.Pointer,
+        block_values_u16: cute.Pointer,
+        state: cute.Pointer,
+        force_newest_rows: cute.Pointer,
+        rows: Int32,
+        width: Int32,
+        page_width: Int32,
+        page_row_stride: Int64,
+        pool_stride: Int64,
+        pool_pages: Int64,
+        block_row_stride: Int64,
+        request_mode: Int32,
+        num_requests: Int32,
+        stream: cuda.CUstream,
+    ):
+        grid_x = (
+            (Int64(rows) + Int64(self.q_tile - 1))
+            // Int64(self.q_tile)
+            * Int64(self.ctas)
+        )
+        if cutlass.const_expr(self.q_tile <= 6):
+            use_req_aligned = (
+                (request_mode == Int32(2))
+                & (num_requests > Int32(0))
+                & (rows > num_requests)
+                & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
+            )
+            num_groups = (
+                Int64(num_requests)
+                if use_req_aligned
+                else (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile)
+            )
+            grid_x = num_groups * Int64(self.ctas)
+            if cutlass.const_expr(self.weighted_split):
+                use_weighted = (
+                    use_req_aligned
+                    & (num_requests >= Int32(2))
+                    & (num_requests <= Int32(_MAX_WEIGHTED_REQS))
+                    & (Int32(self.launch_ctas) >= num_requests)
+                )
+                if use_weighted:
+                    grid_x = Int64(self.launch_ctas)
+        self.local_kernel(
+            _flat(q),
+            _flat(qs),
+            _flat(weights),
+            _flat(pool),
+            _flat(pages),
+            _flat(request_meta),
+            _flat(lengths),
+            _flat(active),
+            _flat(out_indices),
+            _flat(out_values),
+            _flat(partial_indices),
+            _flat(partial_values),
+            _flat(partial_counts),
+            _flat(block_values_u16),
+            _flat(state),
+            _flat(force_newest_rows),
             rows,
             width,
             page_width,
@@ -1581,6 +1917,64 @@ class MultiQueryHierarchicalMXFP4:
             _flat(block_values_u16),
             _flat(candidate_output),
             _flat(candidate_output_lengths),
+            None,
+            None,
+            None,
+            rows,
+            width,
+            block_row_stride,
+        ).launch(
+            grid=(
+                Int64(rows),
+                (self.p1_splits_active + 1) if self.split2_active else 1,
+                1,
+            ),
+            block=(1024, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.jit
+    def merge_expand_with_blocks(
+        self,
+        lengths: cute.Pointer,
+        active: cute.Pointer,
+        out_indices: cute.Pointer,
+        out_values: cute.Pointer,
+        partial_indices: cute.Pointer,
+        partial_values: cute.Pointer,
+        partial_counts: cute.Pointer,
+        block_values_u16: cute.Pointer,
+        candidate_output: cute.Pointer,
+        candidate_output_lengths: cute.Pointer,
+        output_block_indices: cute.Pointer,
+        output_block_scores: cute.Pointer,
+        force_newest_rows: cute.Pointer,
+        rows: Int32,
+        width: Int32,
+        block_row_stride: Int64,
+        stream: cuda.CUstream,
+    ):
+        self.merge_expand_kernel(
+            _flat(lengths),
+            _flat(active),
+            _flat(out_indices),
+            _flat(out_values),
+            _flat(partial_indices),
+            _flat(partial_values),
+            _flat(partial_counts),
+            _flat(block_values_u16),
+            _flat(candidate_output),
+            _flat(candidate_output_lengths),
+            _flat(output_block_indices)
+            if cutlass.const_expr(self.emit_block_outputs)
+            else None,
+            _flat(output_block_scores)
+            if cutlass.const_expr(self.emit_block_outputs)
+            else None,
+            _flat(force_newest_rows)
+            if cutlass.const_expr(self.has_force_newest_rows)
+            else None,
             rows,
             width,
             block_row_stride,
@@ -1613,6 +2007,7 @@ class MultiQueryHierarchicalMXFP4:
         partial_counts,
         block_values_u16,
         state,
+        force_newest_rows,
         rows: Int32,
         width: Int32,
         page_width: Int32,
@@ -1885,7 +2280,16 @@ class MultiQueryHierarchicalMXFP4:
                 r = row_base + tx
                 vis = cutlass.min(cutlass.max(Int32(lengths[r]), Int32(0)), active_val)
                 ext = cutlass.min(vis, width)
-                newest = (vis - Int32(1)) // Int32(8) if vis > Int32(0) else Int32(-1)
+                force_row = cutlass.Boolean(True)
+                if cutlass.const_expr(not self.force_newest):
+                    force_row = cutlass.Boolean(False)
+                elif cutlass.const_expr(self.has_force_newest_rows):
+                    force_row = Int32(force_newest_rows[r]) != Int32(0)
+                newest = (
+                    (vis - Int32(1)) // Int32(8)
+                    if ((vis > Int32(0)) & force_row)
+                    else Int32(-1)
+                )
                 if cutlass.const_expr(self.q_tile <= 6):
                     prow = (
                         group
@@ -3466,6 +3870,9 @@ class MultiQueryHierarchicalMXFP4:
         block_values_u16,
         candidate_output,
         candidate_output_lengths,
+        output_block_indices,
+        output_block_scores,
+        force_newest_rows,
         bvals_smem,
         hist,
         out_slots,
@@ -3479,11 +3886,28 @@ class MultiQueryHierarchicalMXFP4:
         lt_mask: Uint32,
     ):
         num_blocks = (extent + Int32(7)) // Int32(8)
-        newest = (visible - Int32(1)) // Int32(8) if visible > Int32(0) else Int32(-1)
+        force_row = cutlass.Boolean(True)
+        if cutlass.const_expr(not self.force_newest):
+            force_row = cutlass.Boolean(False)
+        elif cutlass.const_expr(self.has_force_newest_rows):
+            force_row = Int32(force_newest_rows[row]) != Int32(0)
+        newest = (
+            (visible - Int32(1)) // Int32(8)
+            if ((visible > Int32(0)) & force_row)
+            else Int32(-1)
+        )
         if num_blocks <= Int32(0):
             row_base = Int64(row) * Int64(16384)
             for slot in cutlass.range_constexpr(16):
                 candidate_output[row_base + Int64(tx + Int32(slot * 1024))] = Int32(-1)
+            if cutlass.const_expr(self.emit_block_outputs):
+                blk_row_base = Int64(row) * Int64(2048)
+                for slot in cutlass.range_constexpr(2):
+                    s = tx + Int32(slot * 1024)
+                    output_block_indices[blk_row_base + Int64(s)] = Int32(-1)
+                    output_block_scores[blk_row_base + Int64(s)] = Float32(
+                        -float("inf")
+                    )
             if tx == Int32(0):
                 candidate_output_lengths[row] = Int32(0)
         elif num_blocks <= Int32(2048):
@@ -3543,6 +3967,17 @@ class MultiQueryHierarchicalMXFP4:
             if ok1:
                 out_slots[dst] = b1
             cute.arch.sync_threads()
+            if cutlass.const_expr(self.emit_block_outputs):
+                _emit_block_outputs(
+                    out_slots,
+                    block_values_u16,
+                    brow,
+                    newest,
+                    row,
+                    output_block_indices,
+                    output_block_scores,
+                    tx,
+                )
             row_base = Int64(row) * Int64(16384)
             for k in cutlass.range_constexpr(16):
                 s = tx + Int32(k * 1024)
@@ -3622,6 +4057,17 @@ class MultiQueryHierarchicalMXFP4:
                     hist,
                     tx,
                 )
+            if cutlass.const_expr(self.emit_block_outputs):
+                _emit_block_outputs(
+                    out_slots,
+                    bvals_smem,
+                    Int64(0),
+                    newest,
+                    row,
+                    output_block_indices,
+                    output_block_scores,
+                    tx,
+                )
         else:
             if cutlass.const_expr(self.ballot_emit):
                 sel_count, _ = _radix_select_u16_sorted_slots(
@@ -3669,6 +4115,17 @@ class MultiQueryHierarchicalMXFP4:
                     hist,
                     tx,
                 )
+            if cutlass.const_expr(self.emit_block_outputs):
+                _emit_block_outputs(
+                    out_slots,
+                    block_values_u16,
+                    Int64(row) * block_row_stride,
+                    newest,
+                    row,
+                    output_block_indices,
+                    output_block_scores,
+                    tx,
+                )
 
     @cute.kernel
     def merge_expand_kernel(
@@ -3683,6 +4140,9 @@ class MultiQueryHierarchicalMXFP4:
         block_values_u16,
         candidate_output,
         candidate_output_lengths,
+        output_block_indices,
+        output_block_scores,
+        force_newest_rows,
         rows: Int32,
         width: Int32,
         block_row_stride: Int64,
@@ -3751,6 +4211,9 @@ class MultiQueryHierarchicalMXFP4:
                         block_values_u16,
                         candidate_output,
                         candidate_output_lengths,
+                        output_block_indices,
+                        output_block_scores,
+                        force_newest_rows,
                         bvals_smem,
                         hist,
                         out_slots,
@@ -3787,6 +4250,9 @@ class MultiQueryHierarchicalMXFP4:
                     block_values_u16,
                     candidate_output,
                     candidate_output_lengths,
+                    output_block_indices,
+                    output_block_scores,
+                    force_newest_rows,
                     bvals_smem,
                     hist,
                     out_slots,
@@ -3824,6 +4290,9 @@ class MultiQueryHierarchicalMXFP4:
                 block_values_u16,
                 candidate_output,
                 candidate_output_lengths,
+                output_block_indices,
+                output_block_scores,
+                force_newest_rows,
                 bvals_smem,
                 hist,
                 out_slots,

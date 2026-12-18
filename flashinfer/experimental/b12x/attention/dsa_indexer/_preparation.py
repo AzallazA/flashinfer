@@ -104,6 +104,9 @@ _MXFP4_OPTIONAL_OPERANDS = (
     "request_ids",
     "query_start_loc",
     "persistent_merge_state",
+    "output_block_indices",
+    "output_block_scores",
+    "force_newest_rows",
 )
 
 
@@ -396,6 +399,20 @@ def _query(caps, invocation):
     operands = invocation.get("operands", FrozenMapping())
     if not isinstance(operands, FrozenMapping):
         raise ValueError("DSA invocation operands must be immutable metadata")
+    if caps.cache_format == "mxfp4":
+        if (
+            operands.get("output_block_indices") is not None
+            or operands.get("output_block_scores") is not None
+        ) and not getattr(caps, "emit_block_outputs", False):
+            raise ValueError(
+                "output_block_indices and output_block_scores in invocation metadata require emit_block_outputs=True in Caps"
+            )
+        if operands.get("force_newest_rows") is not None and not getattr(
+            caps, "dynamic_force_newest", False
+        ):
+            raise ValueError(
+                "force_newest_rows in invocation metadata requires dynamic_force_newest=True in Caps"
+            )
     if (
         caps.cache_format == "mxfp4"
         and getattr(caps, "persistent_merge_state", False)
@@ -470,6 +487,9 @@ def _query(caps, invocation):
         cache_format=caps.cache_format,
         max_candidates=caps.max_candidates,
         candidate_topk_blocks=caps.candidate_topk_blocks,
+        emit_block_outputs=bool(getattr(caps, "emit_block_outputs", False)),
+        force_newest=bool(getattr(caps, "force_newest", True)),
+        dynamic_force_newest=bool(getattr(caps, "dynamic_force_newest", False)),
         reserve_sms=caps.reserve_sms,
         active_sm_count=active_sm_count,
         max_kv_len=int(getattr(caps, "max_kv_len", 0) or 0),
