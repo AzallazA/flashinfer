@@ -4491,16 +4491,12 @@ def _w4a8_mx_micro_supported(
                 weight_E=weight_E,
             )
         )
-    if source_format == "fp4_e8m0_k32" and n % 128 == 64:
+    if source_format == "fp4_e8m0_k32" and n % 128 == 64 and activation == "silu":
         # The compact micro kernel grid-strides any token count; the SM120/SM121
         # token caps in _w4a8_mx_micro_preferred are heuristic choices, not
         # capability limits.
         return bool(
-            1 <= num_tokens
-            and k % 256 == 0
-            and activation == "silu"
-            and 0 < num_topk <= 32
-            and weight_E > 0
+            1 <= num_tokens and k % 256 == 0 and 0 < num_topk <= 32 and weight_E > 0
         )
     return (
         not deterministic_output
@@ -4516,6 +4512,7 @@ def _w4a8_mx_micro_supported(
             n=n,
             activation=activation,
             relu2_clamp_scale=relu2_clamp_scale,
+            num_experts=weight_E,
         )
     )
 
@@ -4557,7 +4554,11 @@ def _w4a8_mx_micro_preferred(
         if capability == (12, 1)
         else _COMPACT_W4A8_MAX_TOKENS
     )
-    if query.source_format == "fp4_e8m0_k32" and query.intermediate_size % 128 == 64:
+    if (
+        query.source_format == "fp4_e8m0_k32"
+        and query.intermediate_size % 128 == 64
+        and query.activation == "silu"
+    ):
         from b12x.moe._shared.kernels.w4a8_compact_micro import _COALESCED_MAX_PAIRS
 
         if (
@@ -4780,6 +4781,7 @@ def _heuristic_moe_decode_config(
             query.prequantized_input
             and query.source_format == "fp4_e8m0_k32"
             and query.intermediate_size % 128 == 64
+            and query.activation == "silu"
             and _w4a8_mx_micro_preferred(query, device)
         )
         backend = (
@@ -5006,6 +5008,7 @@ def _heuristic_moe_decode_config(
             w4a8_n64_repacked=bool(
                 query.source_format == "fp4_e8m0_k32"
                 and query.intermediate_size % 128 == 64
+                and is_gated_moe_activation(query.activation)
             ),
             prequantized_input=True,
             work_source=query.controls.get("dynamic_work_source"),
@@ -5035,6 +5038,7 @@ def _heuristic_moe_decode_config(
         and query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 64
+        and query.activation == "silu"
     ):
         max_active_clusters = (
             12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
@@ -6372,6 +6376,7 @@ def _plan_core_workspace(
             quant_mode == "w4a8_mx"
             and source_format == "fp4_e8m0_k32"
             and n % 128 == 64
+            and activation == "silu"
         )
         nvfp4_tc_micro = bool(nvfp4_decode_tc and quant_mode == "nvfp4")
         if compact_micro or nvfp4_tc_micro:
@@ -6427,7 +6432,11 @@ def _plan_core_workspace(
                     direct_micro_tokens * num_topk * (n // 2)
                     + direct_micro_tokens * num_topk * (n // 128) * 257,
                 )
-            if source_format == "fp4_e8m0_k32" and n % 128 == 64:
+            if (
+                source_format == "fp4_e8m0_k32"
+                and n % 128 == 64
+                and activation == "silu"
+            ):
                 from b12x.moe._shared.kernels.w4a8_compact_micro import (
                     micro_scratch_nbytes,
                 )
@@ -11173,6 +11182,7 @@ def plan_tp_moe_execution(
         and quant_mode == "w4a8_mx"
         and source_format == "fp4_e8m0_k32"
         and n % 128 == 64
+        and activation == "silu"
     )
     if compact_w4a8_micro:
         if apply_router_weight_on_input:
@@ -11273,6 +11283,7 @@ def _validate_workspace(
         plan.implementation == "micro"
         and plan.quant_mode == "w4a8_mx"
         and plan.n % 128 == 64
+        and plan.activation == "silu"
     ):
         from b12x.moe._shared.kernels.w4a8_compact_micro import (
             micro_scratch_nbytes,
@@ -18607,11 +18618,15 @@ def _tiny_decode_supports(
     n: int,
     activation: str,
     relu2_clamp_scale: object = None,
+    num_experts: int | None = None,
 ) -> bool:
+    from b12x.moe._shared.kernels.tiny_decode import tiny_decode_max_tokens
+
     # The rp storage is ceil-tiled with zero-filled tails, and the tiny FC2
     # bounds its intermediate loads by the logical n, so any 32-aligned shard
     # works (e.g. 352 from GLM 2048/TP6, 192 from DS4-Pro 3072/TP16).
-    if not (1 <= num_tokens <= 4 and k % 256 == 0 and n % 32 == 0):
+    max_tokens = tiny_decode_max_tokens(activation, num_experts)
+    if not (1 <= num_tokens <= max_tokens and k % 256 == 0 and n % 32 == 0):
         return False
     if activation == "silu":
         return (k // 128) % 4 == 0
@@ -18660,6 +18675,7 @@ def _get_tiny_decode_kernel(
     swiglu_limit: float | None = None,
     relu2_clamp_scale: float | None = None,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    use_pdl: bool | None = None,
 ):
     from b12x.moe._shared.kernels.tiny_decode import (
         MoETinyDecodeKernelBackendPhase1,
@@ -18667,6 +18683,11 @@ def _get_tiny_decode_kernel(
     )
 
     resolved_pack = normalize_w4a8_weight_pack(weight_pack)
+    resolved_pdl = (
+        sm120_consumer_pdl_enabled(device, default=True)
+        if use_pdl is None
+        else bool(use_pdl)
+    )
     if topk_ids_dtype not in (torch.int32, torch.int64):
         raise TypeError("tiny decode expert IDs must be int32 or int64")
     ids_type = cutlass.Int32 if topk_ids_dtype == torch.int32 else cutlass.Int64
@@ -18674,13 +18695,16 @@ def _get_tiny_decode_kernel(
     # Only FC2 applies the activation, so only phase 2 specializes the clamp.
     for kernel in (
         MoETinyDecodeKernelBackendPhase1(
-            activation=activation, weight_pack=resolved_pack
+            activation=activation,
+            weight_pack=resolved_pack,
+            use_pdl=resolved_pdl,
         ),
         MoETinyDecodeKernelBackendPhase2(
             activation=activation,
             swiglu_limit=swiglu_limit,
             relu2_clamp_scale=relu2_clamp_scale,
             weight_pack=resolved_pack,
+            use_pdl=resolved_pdl,
         ),
     ):
         kernel.configure(m, k, n, num_topk, weight_E, device=device)
@@ -18710,7 +18734,7 @@ def _get_tiny_decode_kernel(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "integration.tp_moe.tiny_decode",
-                3,
+                4,
                 cache_key,
             ),
         )
