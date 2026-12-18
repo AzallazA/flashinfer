@@ -48,7 +48,8 @@ to pin the W4A16 small-M resident CTA occupancy per SM without environment
 controls. When neither `invocation["w4a16_small_m_occupancy"]` nor
 `B12X_W4A16_SMALL_M_OCCUPANCY` is set, `MoeDecodeConfig.w4a16_small_m_occupancy`
 is a compile-bound tuning knob searched over `(1, 2)` for eligible packed NVFP4
-`m8` W4A16 plans; setting either pins occupancy in both default selection and
+and uniform `trellis_t256` `m8` W4A16 plans; setting either pins occupancy in
+both default selection and
 autotuning (on SM121, pinning `1` also disables the inline-CSF default within the
 small-M `M <= 32` decode band).
 The declared choice participates in the tuning query
@@ -112,7 +113,16 @@ occupancy, SM121 also defaults to packed 256-thread `(128, 128, 64, 256)` tiles
 `w4a16_small_m_occupancy=2`) for half-tile shards
 (`intermediate_size % 128 == 64`, `320 <= intermediate_size <= 704`,
 `4 <= num_tokens <= 32`) and for `intermediate_size == 256` at
-`16 <= num_tokens <= 32`. Across the remaining eligible CSF paths on SM121, untuned
+`16 <= num_tokens <= 32`. For uniform `trellis_t256` W4A16 MoE without `intermediate_hadamard` or pair
+extents, autotuning exposes `w4a16_tile_config`, `w4a16_block_size_m`,
+`w4a16_pipeline_stages`, and `w4a16_small_m_occupancy`, and on SM121 the
+untuned `m8` decode default promotes 256-thread tiles with
+`w4a16_block_size_m=8`, `w4a16_pipeline_stages=3`, and
+`w4a16_small_m_occupancy=2` when `intermediate_size % 256 != 0` and occupancy is
+unpinned. On SM121, untuned `M >= 64` uniform `trellis_t256` prefill (`w4a16_block_size_m=64`)
+also promotes `(64, 128, 64, 128)` with `w4a16_pipeline_stages=3` when
+`intermediate_size % 256 != 0` or `hidden_size % 256 != 0` so two CTAs stay
+resident per SM while leaving SM120 and SM103 4-stage defaults unchanged. Across the remaining eligible CSF paths on SM121, untuned
 defaults select `csf_inline_scales=True` for: W4A16 A4 prefill (retaining
 `w4a16_small_m_occupancy=1`) through `128 * num_experts` routed rows from
 `num_tokens >= 16` on explicit A4-prefill plans (`a4_prefill=True`) or

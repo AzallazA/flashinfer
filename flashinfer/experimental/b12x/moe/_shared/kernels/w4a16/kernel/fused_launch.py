@@ -64,7 +64,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _w4a16_stream_int_is_capturing,
     _trellis256_payload_byte_bounds,
     _validate_trellis256_payload_u32,
-    _w4a16_small_m_occupancy,
+    _resolve_trellis_small_m_occupancy,
     _w4a16_small_m_splitk_enabled,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.direct_launch import (
@@ -134,14 +134,21 @@ def compile_w4a16_fused_moe(
     use_pdl: bool = False,
 ) -> W4A16FusedMoeCompileResult:
     effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
-    if small_m_occupancy is None:
-        small_m_occupancy = _w4a16_small_m_occupancy()
     scale_format = _normalize_scale_format(scale_format)
     fc1_trellis_pair_kind = (
         None if fc1_trellis_pair_kind is None else str(fc1_trellis_pair_kind).upper()
     )
     fc2_trellis_pair_kind = (
         None if fc2_trellis_pair_kind is None else str(fc2_trellis_pair_kind).upper()
+    )
+    small_m_occupancy = _resolve_trellis_small_m_occupancy(
+        weight_layout=weight_layout,
+        small_m_occupancy=small_m_occupancy,
+        intermediate_hadamard=intermediate_hadamard,
+        fc1_trellis_pair_kind=fc1_trellis_pair_kind,
+        fc2_trellis_pair_kind=fc2_trellis_pair_kind,
+        trellis_decode_table=trellis_decode_table,
+        default_from_env=True,
     )
     trellis_weight_scale_row_rotation = _normalize_row_rotation(
         trellis_weight_scale_row_rotation

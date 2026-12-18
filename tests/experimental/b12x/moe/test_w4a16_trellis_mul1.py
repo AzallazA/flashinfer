@@ -2070,7 +2070,9 @@ def test_preparation_session_mixed_layer_bitrate_mul1_cuda() -> None:
             output=out,
             scratch=sc,
         )
-        return PreparedCall(run=lambda: state.run(b), output=out, owners=(sc, b))
+        return PreparedCall(
+            run=lambda: state.run(b), produce=lambda: None, output=out, owners=(sc, b)
+        )
 
     plans_by_bits = {}
     requests = []
@@ -2108,7 +2110,13 @@ def test_preparation_session_mixed_layer_bitrate_mul1_cuda() -> None:
             routing=routing,
         )
         plans_by_bits[bits] = (plan, experts)
-        requests.append(plan.request(name=f"layer_k{bits}", prepare_call=make_prep))
+        requests.append(
+            plan.request(
+                name=f"layer_k{bits}",
+                prepare_call=make_prep,
+                benchmark_call=make_prep,
+            )
+        )
 
     # K=3, K=2, and K=4 must form 3 distinct coalesced obligation groups.
     groups = _coalesce_requests(requests)

@@ -42,11 +42,44 @@ _STAGES = 4
 
 
 def _w4a16_small_m_occupancy() -> int:
-    """Resolve the packed NVFP4 small-M schedule: one CTA/four stages or two/three."""
+    """Resolve the W4A16 small-M schedule: one CTA/four stages or two/three."""
     value = os.environ.get("B12X_W4A16_SMALL_M_OCCUPANCY", "1")
     if value not in ("1", "2"):
         raise ValueError("B12X_W4A16_SMALL_M_OCCUPANCY must be 1 or 2")
     return int(value)
+
+
+def _resolve_trellis_small_m_occupancy(
+    *,
+    weight_layout: str,
+    small_m_occupancy: int | None,
+    intermediate_hadamard: bool,
+    fc1_trellis_pair_kind: str | None,
+    fc2_trellis_pair_kind: str | None,
+    trellis_decode_table: str,
+    default_from_env: bool = False,
+) -> int | None:
+    """Validate and resolve ``small_m_occupancy`` for ``trellis_t256`` MoE launches."""
+    if weight_layout != "trellis_t256":
+        if small_m_occupancy is None and default_from_env:
+            return _w4a16_small_m_occupancy()
+        return small_m_occupancy
+    trellis_double_occ_allowed = (
+        not bool(intermediate_hadamard)
+        and fc1_trellis_pair_kind is None
+        and fc2_trellis_pair_kind is None
+        and trellis_decode_table != "full"
+    )
+    if small_m_occupancy is None:
+        if not trellis_double_occ_allowed:
+            return 1
+        return _w4a16_small_m_occupancy() if default_from_env else None
+    if int(small_m_occupancy) == 2 and not trellis_double_occ_allowed:
+        raise ValueError(
+            "small_m_occupancy=2 is only supported for uniform trellis_t256 "
+            "without intermediate_hadamard, pair extents, or full decode tables"
+        )
+    return small_m_occupancy
 
 
 def _w4a16_small_m_double_occupancy(
@@ -55,14 +88,18 @@ def _w4a16_small_m_double_occupancy(
     scale_format: str,
     uses_m_block_8: bool,
     small_m_occupancy: int | None = None,
+    dense_route_fast_path: bool = False,
 ) -> bool:
     """Whether a small-M plan runs two CTAs per SM with three stages: opted in,
-    and packed NVFP4 weights with E4M3 scales, the measured
-    geometry."""
+    not dense-routed, and packed NVFP4 (E4M3 K16) or native Trellis (E4M3 K32) weights."""
+    if dense_route_fast_path:
+        return False
+    supported_layout = (weight_layout == "packed" and scale_format == "e4m3_k16") or (
+        weight_layout == "trellis_t256" and scale_format == "e4m3_k32"
+    )
     return (
         uses_m_block_8
-        and weight_layout == "packed"
-        and scale_format == "e4m3_k16"
+        and supported_layout
         and (
             _w4a16_small_m_occupancy()
             if small_m_occupancy is None
@@ -623,6 +660,7 @@ def _w4a16_pipeline_stages(
     pipeline_stages: int | None = None,
     scale_format: str = "e4m3_k16",
     small_m_occupancy: int | None = None,
+    dense_route_fast_path: bool = False,
 ) -> int:
     if pipeline_stages is not None:
         if type(pipeline_stages) is not int or pipeline_stages not in (2, 3, 4, 5):
@@ -644,6 +682,7 @@ def _w4a16_pipeline_stages(
         scale_format=scale_format,
         uses_m_block_8=uses_m_block_8,
         small_m_occupancy=small_m_occupancy,
+        dense_route_fast_path=dense_route_fast_path,
     ):
         # Three stages leave room for two resident CTAs per SM.
         return 3
@@ -678,6 +717,7 @@ def _shared_memory_footprint(
     pipeline_stages: int | None = None,
     small_m_occupancy: int | None = None,
     problem_k: int = 0,
+    dense_route_fast_path: bool = False,
 ) -> int:
     cta_m = int(cta_m_blocks) * 16
     cta_n = int(tile_n)
@@ -690,6 +730,7 @@ def _shared_memory_footprint(
         pipeline_stages=pipeline_stages,
         scale_format=scale_format,
         small_m_occupancy=small_m_occupancy,
+        dense_route_fast_path=dense_route_fast_path,
     )
     activation_rows = (
         8
@@ -750,6 +791,7 @@ def _determine_blocks_per_sm(
     pipeline_stages: int | None = None,
     small_m_occupancy: int | None = None,
     problem_k: int = 0,
+    dense_route_fast_path: bool = False,
 ) -> int:
     num_regs = _w4a16_num_regs(
         cta_threads=cta_threads,
@@ -773,6 +815,7 @@ def _determine_blocks_per_sm(
         pipeline_stages=pipeline_stages,
         small_m_occupancy=small_m_occupancy,
         problem_k=problem_k,
+        dense_route_fast_path=dense_route_fast_path,
     )
     blocks_per_sm_limit = min(
         _DEVICE_MAX_REG_BYTES // register_bytes,
@@ -798,6 +841,7 @@ def _determine_blocks_per_sm(
                 scale_format=scale_format,
                 uses_m_block_8=uses_m_block_8,
                 small_m_occupancy=small_m_occupancy,
+                dense_route_fast_path=dense_route_fast_path,
             )
             else 1
         )
@@ -869,6 +913,7 @@ def _candidate_tile_fits(
     uses_m_block_8: bool = False,
     pipeline_stages: int | None = None,
     small_m_occupancy: int | None = None,
+    dense_route_fast_path: bool = False,
 ) -> bool:
     if int(tile_k) == -1 or int(tile_n) == -1 or int(cta_threads) == -1:
         return False
@@ -934,6 +979,7 @@ def _candidate_tile_fits(
         pipeline_stages=pipeline_stages,
         small_m_occupancy=small_m_occupancy,
         problem_k=problem_k,
+        dense_route_fast_path=dense_route_fast_path,
     )
     return smem_bytes <= int(max_shared_mem)
 
@@ -953,6 +999,7 @@ def _select_tile_config(
     weight_bits: int = 4,
     allow_logical_tail: bool = False,
     small_m_occupancy: int | None = None,
+    dense_route_fast_path: bool = False,
 ) -> tuple[int, int, int, int]:
     cta_m_blocks = _covering_count(moe_block_size, 16)
     uses_m_block_8 = moe_block_size == 8
@@ -987,6 +1034,7 @@ def _select_tile_config(
             allow_logical_tail=allow_logical_tail,
             small_m_occupancy=small_m_occupancy,
             allow_k32_tile=k32_fallback,
+            dense_route_fast_path=dense_route_fast_path,
         ):
             continue
         occupancy_problem_n = (
@@ -1010,6 +1058,7 @@ def _select_tile_config(
             weight_bits=weight_bits,
             small_m_occupancy=small_m_occupancy,
             problem_k=problem_k,
+            dense_route_fast_path=dense_route_fast_path,
         )
         occupancy = blocks_per_sm_limit * (
             cta_threads if weight_layout in _COMPACT_BLOCK_LAYOUTS else 1

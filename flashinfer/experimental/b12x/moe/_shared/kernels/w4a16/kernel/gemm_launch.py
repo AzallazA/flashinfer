@@ -99,6 +99,7 @@ def compile_w4a16_gemm(
         trellis_rate_axis=trellis_rate_axis,
         dense_route_fast_path=bool(dense_route_fast_path),
         schedule_whole_tiles=weight_layout == "trellis_t256",
+        small_m_occupancy=1 if weight_layout == "trellis_t256" else None,
     )
     compile_key = ("w4a16_gemm", kernel.__cache_key__)
     cache_key = (device, compile_key)
@@ -284,6 +285,8 @@ def _compile_w4a16_gemm_launch(
             scale_format=scale_format,
             weight_layout=weight_layout,
             weight_bits=planner_weight_bits,
+            small_m_occupancy=1 if weight_layout == "trellis_t256" else None,
+            dense_route_fast_path=bool(dense_route_fast_path),
         )
     else:
         tile_k, tile_n = (int(v) for v in force_tile_config)
@@ -299,6 +302,8 @@ def _compile_w4a16_gemm_launch(
             scale_format=scale_format,
             weight_layout=weight_layout,
             weight_bits=planner_weight_bits,
+            small_m_occupancy=1 if weight_layout == "trellis_t256" else None,
+            dense_route_fast_path=bool(dense_route_fast_path),
         ):
             raise ValueError(
                 "forced standalone W4A16 tile does not fit: "

@@ -15,6 +15,7 @@ from b12x.moe._shared.trellis_codebooks import (
     TRELLIS256_BITS,
     is_canonical_trellis_bits,
     is_half_bit_trellis,
+    trellis_planner_weight_bits,
 )
 
 from dataclasses import dataclass, replace
@@ -404,6 +405,28 @@ def _split_packed_projections_supported(query):
     )
 
 
+def _uniform_trellis_w4a16_tunable(query: MoeDecodeQuery) -> bool:
+    """Whether a Trellis query uses uniform 16x16 full-rotation W4A16 storage.
+
+    Uniform ``trellis_t256`` weights store independent 16x16 tiles without
+    pair-mode or intermediate-Hadamard tile coupling, so FC1/FC2 CTA tile
+    shapes, route block sizes, and pipeline depths can be selected per regime
+    without repacking weights.
+    """
+    return bool(
+        query.source_format in ("b12x_trellis", "exl3")
+        and (query.quant_mode == "w4a16" or "w4a16" in query.quant_modes)
+        and is_gated_moe_activation(query.activation)
+        and query.w4a16_weight_layout in (None, "trellis_t256")
+        and query.w4a16_scale_format in (None, "e4m3_k32")
+        and query.trellis_rate_granularity in (None, "uniform")
+        and not query.trellis_pair_kinds
+        and not query.intermediate_hadamard
+        and query.hidden_size % 128 == 0
+        and query.intermediate_size % 128 == 0
+    )
+
+
 def _validate_w4a16_launch(query, config):
     knobs = (
         config.w4a16_tile_config,
@@ -416,10 +439,15 @@ def _validate_w4a16_launch(query, config):
     ):
         return
     is_block_codec = query.source_format in (*BLOCK_CODECS, "nrv1", "nrv2")
+    is_uniform_trellis = _uniform_trellis_w4a16_tunable(query)
     if config.backend != "w4a16" or not (
-        is_block_codec or query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32")
+        is_block_codec
+        or is_uniform_trellis
+        or query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32")
     ):
-        raise ValueError("W4A16 tile tuning requires packed FP4 or block-codec weights")
+        raise ValueError(
+            "W4A16 tile tuning requires packed FP4, block-codec, or uniform Trellis weights"
+        )
     if not is_block_codec and config.w4a16_route_mode != "packed":
         raise ValueError("explicit FP4 W4A16 launch geometry requires packed routing")
     if any(value is None for value in knobs):
@@ -428,6 +456,10 @@ def _validate_w4a16_launch(query, config):
         )
     tiles, block, stages = knobs
     fc1_stages = config.w4a16_fc1_pipeline_stages
+    if is_uniform_trellis and fc1_stages is not None:
+        raise ValueError(
+            "w4a16_fc1_pipeline_stages is not supported for uniform Trellis W4A16 launches"
+        )
     if fc1_stages is not None and (
         type(fc1_stages) is not int or fc1_stages not in (2, 3, 4, 5)
     ):
@@ -455,7 +487,28 @@ def _validate_w4a16_launch(query, config):
         _DEFAULT_MAX_SHARED_MEM,
     )
 
-    fc1_n = moe_activation_w1_rows(query.activation, query.intermediate_size)
+    # Projection-major full-rotation Trellis requires fc1_tile_n to divide
+    # each gate/up projection width (intermediate_size), not just 2*I.
+    fc1_n = (
+        query.intermediate_size
+        if is_uniform_trellis
+        else moe_activation_w1_rows(query.activation, query.intermediate_size)
+    )
+    weight_layout = (
+        query.source_format
+        if is_block_codec
+        else "trellis_t256"
+        if is_uniform_trellis
+        else (query.w4a16_weight_layout or "packed")
+    )
+    scale_format = (
+        "e4m3_k32" if is_uniform_trellis else (query.w4a16_scale_format or "e4m3_k16")
+    )
+    weight_bits = (
+        trellis_planner_weight_bits(query.trellis_bits or 3)
+        if is_uniform_trellis
+        else 4
+    )
     for n, k, tile_k, tile_n, phase_stages in (
         (fc1_n, query.hidden_size, *tiles[:2], fc1_stages or stages),
         (query.hidden_size, query.intermediate_size, *tiles[2:], stages),
@@ -468,10 +521,9 @@ def _validate_w4a16_launch(query, config):
             tile_k=tile_k,
             cta_threads=tile_n * tile_k // 64,
             max_shared_mem=_DEFAULT_MAX_SHARED_MEM - 512,
-            weight_layout=query.source_format
-            if is_block_codec
-            else (query.w4a16_weight_layout or "packed"),
-            scale_format=query.w4a16_scale_format or "e4m3_k16",
+            weight_layout=weight_layout,
+            scale_format=scale_format,
+            weight_bits=weight_bits,
             uses_m_block_8=block == 8,
             pipeline_stages=phase_stages,
             small_m_occupancy=config.w4a16_small_m_occupancy,
@@ -704,11 +756,25 @@ def _w4a16_small_m_occupancy_eligible(
     query: MoeDecodeQuery,
     config: MoeDecodeConfig | None = None,
 ) -> bool:
-    """Whether packed NVFP4 W4A16 small-M (m8) two-CTA occupancy applies."""
+    """Whether packed NVFP4 or uniform Trellis W4A16 small-M (m8) two-CTA occupancy applies."""
     if config is not None and config.backend != "w4a16":
         return False
     if query.quant_mode != "w4a16" and "w4a16" not in query.quant_modes:
         return False
+    if _uniform_trellis_w4a16_tunable(query):
+        block = (
+            config.w4a16_block_size_m
+            if config is not None and config.w4a16_block_size_m is not None
+            else query.w4a16_block_size_m
+        )
+        if block is not None:
+            return block == 8
+        from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
+
+        route_experts = query.route_num_experts or query.num_experts
+        return (
+            select_route_block_size_m(query.num_tokens, query.top_k, route_experts) == 8
+        )
     if query.source_format != "modelopt_nvfp4":
         return False
     # Exclude only plans fixed to A4 prefill; hybrid plans (a4_prefill=None)
@@ -741,6 +807,116 @@ def _w4a16_small_m_occupancy_eligible(
     route_experts = query.route_num_experts or query.num_experts
     bucketed_tokens = route_pack_token_capacity(query.num_tokens, query.top_k)
     return select_route_block_size_m(bucketed_tokens, query.top_k, route_experts) == 8
+
+
+def _sm121_trellis_t256_m8_tile(
+    query: MoeDecodeQuery,
+    config: MoeDecodeConfig,
+) -> tuple[int, int, int, int] | None:
+    """SM121 uniform Trellis m8 decode tile when I is not divisible by 256.
+
+    When intermediate_size is divisible by 128 but not 256, weight planning
+    falls back from 256-thread (64, 256) tiles to 128-thread (64, 128) tiles
+    at 1 CTA/SM (4 warps/SM). Promoting small-M (bsm=8) launches on SM121 to
+    256-thread tiles with 3 stages and 2 CTAs/SM raises occupancy to 16
+    warps/SM without changing weight storage.
+    """
+    if not (
+        config.backend == "w4a16"
+        and _uniform_trellis_w4a16_tunable(query)
+        and _w4a16_small_m_occupancy_eligible(query, config)
+        and query.w4a16_block_size_m in (None, 8)
+        and query.intermediate_size % 256 != 0
+    ):
+        return None
+    tile = (128, 128, 64, 256) if query.hidden_size % 256 == 0 else (128, 128, 128, 128)
+    from b12x.moe._shared.kernels.w4a16.kernel.config import (
+        _candidate_tile_fits,
+        _DEFAULT_MAX_SHARED_MEM,
+    )
+
+    weight_bits = trellis_planner_weight_bits(query.trellis_bits or 3)
+    if all(
+        _candidate_tile_fits(
+            problem_n=n,
+            problem_k=k,
+            cta_m_blocks=1,
+            tile_n=tn,
+            tile_k=tk,
+            cta_threads=tn * tk // 64,
+            max_shared_mem=_DEFAULT_MAX_SHARED_MEM - 512,
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            weight_bits=weight_bits,
+            uses_m_block_8=True,
+            pipeline_stages=3,
+            small_m_occupancy=2,
+        )
+        for (n, k), (tk, tn) in (
+            ((query.intermediate_size, query.hidden_size), tile[:2]),
+            ((query.hidden_size, query.intermediate_size), tile[2:]),
+        )
+    ):
+        return tile
+    return None
+
+
+def _sm121_trellis_t256_m64_prefill_tile(
+    query: MoeDecodeQuery,
+    config: MoeDecodeConfig,
+) -> tuple[int, int, int, int] | None:
+    """SM121 M>=64 uniform trellis_t256 prefill tile where 3 stages restore 2 CTAs/SM."""
+    if not _uniform_trellis_w4a16_tunable(query):
+        return None
+    if config.backend != "w4a16" or config.w4a16_route_mode != "packed":
+        return None
+    if config.w4a16_tile_config is not None or config.w4a16_pipeline_stages is not None:
+        return None
+    from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
+
+    bsm = (
+        query.w4a16_block_size_m
+        if query.w4a16_block_size_m is not None
+        else select_route_block_size_m(
+            query.num_tokens,
+            query.top_k,
+            query.route_num_experts or query.num_experts,
+        )
+    )
+    if bsm != 64:
+        return None
+    if query.intermediate_size % 256 == 0 and query.hidden_size % 256 == 0:
+        return None
+    tile = (64, 128, 64, 128)
+    from b12x.moe._shared.kernels.w4a16.kernel.config import (
+        _candidate_tile_fits,
+        _DEFAULT_MAX_SHARED_MEM,
+    )
+
+    weight_bits = trellis_planner_weight_bits(query.trellis_bits or 3)
+    if all(
+        _candidate_tile_fits(
+            problem_n=n,
+            problem_k=k,
+            cta_m_blocks=4,
+            tile_n=tn,
+            tile_k=tk,
+            cta_threads=tn * tk // 64,
+            max_shared_mem=_DEFAULT_MAX_SHARED_MEM - 512,
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            weight_bits=weight_bits,
+            uses_m_block_8=False,
+            pipeline_stages=3,
+            small_m_occupancy=1,
+        )
+        for (n, k), (tk, tn) in (
+            ((query.intermediate_size, query.hidden_size), tile[:2]),
+            ((query.hidden_size, query.intermediate_size), tile[2:]),
+        )
+    ):
+        return tile
+    return None
 
 
 def _sm121_csf_small_m_band(query: MoeDecodeQuery, config: MoeDecodeConfig) -> bool:
@@ -1302,7 +1478,7 @@ def validate_moe_decode_config(
     if config.w4a16_small_m_occupancy == 2:
         if not _w4a16_small_m_occupancy_eligible(query, config):
             raise ValueError(
-                "w4a16_small_m_occupancy=2 requires packed NVFP4 W4A16 m8 execution"
+                "w4a16_small_m_occupancy=2 requires packed NVFP4 W4A16 m8 or uniform Trellis W4A16 m8 execution"
             )
         if (
             config.w4a16_pipeline_stages is not None
@@ -2151,13 +2327,39 @@ def _default_config(
                     w4a16_pipeline_stages=3,
                     w4a16_small_m_occupancy=2,
                 )
+            elif (
+                trellis_tile := _sm121_trellis_t256_m8_tile(query, config)
+            ) is not None:
+                config = replace(
+                    config,
+                    w4a16_route_mode="packed",
+                    w4a16_tile_config=trellis_tile,
+                    w4a16_block_size_m=8,
+                    w4a16_pipeline_stages=3,
+                    w4a16_small_m_occupancy=2,
+                )
             else:
                 sm121_csf_occ2 = _sm121_csf_small_m_band(query, config)
                 sm121_narrow_occ2 = (
-                    query.intermediate_size <= 512 and query.num_tokens <= 2
+                    query.source_format == "modelopt_nvfp4"
+                    and query.intermediate_size <= 512
+                    and query.num_tokens <= 2
                 )
                 if sm121_csf_occ2 or sm121_narrow_occ2:
                     config = replace(config, w4a16_small_m_occupancy=2)
+        if (
+            device is not None
+            and device.compute_capability == (12, 1)
+            and (m64_tile := _sm121_trellis_t256_m64_prefill_tile(query, config))
+            is not None
+        ):
+            config = replace(
+                config,
+                w4a16_route_mode="packed",
+                w4a16_tile_config=m64_tile,
+                w4a16_block_size_m=64,
+                w4a16_pipeline_stages=3,
+            )
     config = replace(
         config,
         nvfp4_share_input=bool(
@@ -2454,6 +2656,7 @@ def _tuning_parameters(query, device):
     if not isinstance(space, ParameterSpace):
         space = ParameterSpace.create(TUNING.knobs, values=space)
     w4a16_values = {}
+    is_uniform_trellis = _uniform_trellis_w4a16_tunable(query)
     if (
         query.source_format == "nrv2"
         and query.quant_mode == "multi"
@@ -2488,8 +2691,9 @@ def _tuning_parameters(query, device):
             "w4a16_block_size_m": (None, *blocks),
             "w4a16_pipeline_stages": (None, 2, 3, 4, 5),
         }
-    elif query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32") and (
-        query.quant_mode == "w4a16" or "w4a16" in query.quant_modes
+    elif is_uniform_trellis or (
+        query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32")
+        and (query.quant_mode == "w4a16" or "w4a16" in query.quant_modes)
     ):
         from itertools import product
 
@@ -2518,11 +2722,22 @@ def _tuning_parameters(query, device):
         w4a16_values["w4a16_fc1_pipeline_stages"] = (None, 2, 3, 4, 5)
     if _split_packed_projections_supported(query):
         w4a16_values["w4a16_packed_schedule"] = ("fused", "split")
-    if _w4a16_small_m_occupancy_eligible(query):
+    heuristic_occ_eligible = _w4a16_small_m_occupancy_eligible(query)
+    pinned_occ = None
+    if heuristic_occ_eligible or (
+        is_uniform_trellis and query.w4a16_block_size_m in (None, 8)
+    ):
         pinned_occ = _w4a16_small_m_occupancy_pinned(query)
-        w4a16_values["w4a16_small_m_occupancy"] = (
-            (pinned_occ,) if pinned_occ is not None else (1, 2)
-        )
+        if heuristic_occ_eligible:
+            w4a16_values["w4a16_small_m_occupancy"] = (
+                (pinned_occ,) if pinned_occ is not None else (1, 2)
+            )
+        else:
+            # Heuristic route block is M>=16 so default_config uses occ=1,
+            # while explicit M8 audit candidates may still explore occ=2.
+            w4a16_values["w4a16_small_m_occupancy"] = (
+                (1,) if pinned_occ == 1 else (1, 2)
+            )
     # Compact W4A8 backend, tile, and inline-scale choices are measured, not
     # pruned. The per-row micro kernel, the M16 dynamic kernel, and inline
     # scales each win in a band that depends on the device and routing density;
@@ -2761,6 +2976,64 @@ def _tuning_parameters(query, device):
                     return False
         return True
 
+    uniform_trellis_default = (
+        _default_config(query, device) if is_uniform_trellis else None
+    )
+    if is_uniform_trellis:
+        from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
+
+        _trellis_default_bsm = (
+            query.w4a16_block_size_m
+            if query.w4a16_block_size_m is not None
+            else select_route_block_size_m(
+                query.num_tokens,
+                query.top_k,
+                query.route_num_experts or query.num_experts,
+            )
+        )
+        if query.w4a16_block_size_m is not None:
+            _trellis_eff_blocks = {query.w4a16_block_size_m}
+        elif _trellis_default_bsm == 8:
+            _trellis_eff_blocks = {8, 16}
+        elif _trellis_default_bsm == 16:
+            _trellis_eff_blocks = {16, 32}
+        elif _trellis_default_bsm == 32:
+            _trellis_eff_blocks = {32, 48}
+        else:
+            _trellis_eff_blocks = {48, 64}
+    else:
+        _trellis_eff_blocks = set()
+
+    def uniform_trellis_search(p):
+        if not is_uniform_trellis or p["backend"] != "w4a16":
+            return True
+        if uniform_trellis_default is not None and (
+            p["w4a16_tile_config"] == uniform_trellis_default.w4a16_tile_config
+            and p["w4a16_block_size_m"] == uniform_trellis_default.w4a16_block_size_m
+            and p["w4a16_pipeline_stages"]
+            == uniform_trellis_default.w4a16_pipeline_stages
+            and p["w4a16_small_m_occupancy"]
+            == uniform_trellis_default.w4a16_small_m_occupancy
+        ):
+            return True
+        tile = p["w4a16_tile_config"]
+        block = p["w4a16_block_size_m"]
+        stages = p["w4a16_pipeline_stages"]
+        if tile is None and block is None and stages is None:
+            return True
+        if tile is None or block is None or stages is None:
+            return False
+        if block not in _trellis_eff_blocks:
+            return False
+        if stages not in (3, 4):
+            return False
+        return tile in (
+            (64, 128, 64, 128),
+            (128, 128, 128, 128),
+            (128, 128, 64, 256),
+            (64, 256, 64, 256),
+        )
+
     return ParameterSpace.create(
         space.knobs,
         values=extra_values,
@@ -2771,10 +3044,23 @@ def _tuning_parameters(query, device):
                 or (nvfp4_tc_supported if p["nvfp4_decode_tc"] else micro_supported)
             ),
             lambda p: (
-                p["w4a16_small_m_occupancy"] != 2
-                or (
-                    p["w4a16_block_size_m"] in (None, 8)
-                    and p["w4a16_pipeline_stages"] in (None, 2, 3)
+                (
+                    p["w4a16_small_m_occupancy"] != 2
+                    or (
+                        (
+                            p["w4a16_block_size_m"] == 8
+                            or (
+                                p["w4a16_block_size_m"] is None
+                                and heuristic_occ_eligible
+                            )
+                        )
+                        and p["w4a16_pipeline_stages"] in (None, 2, 3)
+                    )
+                )
+                and (
+                    pinned_occ != 2
+                    or p["w4a16_block_size_m"] != 8
+                    or p["w4a16_small_m_occupancy"] == 2
                 )
             ),
             micro_grid_fits,
@@ -2782,6 +3068,7 @@ def _tuning_parameters(query, device):
         efficiency_predicates=(
             compact_packed_search,
             compact_w4a8_search,
+            uniform_trellis_search,
             # Caps below a quarter of the ladder's top rung never win a race.
             lambda p: (
                 p["max_active_clusters"] is None

@@ -178,6 +178,7 @@ def _compile_arguments(
             direct_topk_routes=direct,
             use_expert_map=direct,
             force_tile_config=prepared.trellis_tile_config,
+            small_m_occupancy=1 if weight_layout == "trellis_t256" else None,
             reserve_sms=query.reserve_sms,
         )
         sum_route_ids_dtype = (

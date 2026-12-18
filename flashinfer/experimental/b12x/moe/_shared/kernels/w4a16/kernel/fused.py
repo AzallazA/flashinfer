@@ -69,6 +69,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _normalize_scale_format,
     _pack_f32x2_to_bf16x2_rn,
     _resident_cta_shared_bytes,
+    _resolve_trellis_small_m_occupancy,
     _w4a16_small_m_splitk_enabled,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.gemm import W4A16GemmKernel
@@ -148,6 +149,14 @@ class W4A16FusedMoeKernel:
         elif weight_layout == "trellis_t256":
             if w13_layout not in _TRELLIS256_W13_LAYOUTS:
                 raise ValueError(f"unsupported trellis_t256 w13_layout {w13_layout!r}")
+            small_m_occupancy = _resolve_trellis_small_m_occupancy(
+                weight_layout=weight_layout,
+                small_m_occupancy=small_m_occupancy,
+                intermediate_hadamard=intermediate_hadamard,
+                fc1_trellis_pair_kind=fc1_trellis_pair_kind,
+                fc2_trellis_pair_kind=fc2_trellis_pair_kind,
+                trellis_decode_table=trellis_decode_table,
+            )
         else:
             w13_layout = "packed"
         self.tc_decode_fused_sum = bool(tc_decode_fused_sum)

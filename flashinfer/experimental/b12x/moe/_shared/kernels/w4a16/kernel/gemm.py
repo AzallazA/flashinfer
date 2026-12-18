@@ -662,22 +662,6 @@ class W4A16GemmKernel:
             raise ValueError("fused_sum_fp32 requires fused_topk_sum")
         self.cta_m_blocks = int(_covering_count(moe_block_size, 16))
         self.uses_m_block_8 = moe_block_size == 8
-        self.stages = _w4a16_pipeline_stages(
-            weight_layout=weight_layout,
-            tile_n=self.tile_n,
-            tile_k=self.tile_k,
-            uses_m_block_8=self.uses_m_block_8,
-            pipeline_stages=pipeline_stages,
-            scale_format=scale_format,
-            small_m_occupancy=small_m_occupancy,
-        )
-        self.preload_all_tiles = bool(preload_all_tiles and self.k_tiles <= self.stages)
-        if self.preload_all_tiles:
-            if self.k_tiles > 4 or self.csf_block_inline or self.weight_layout_block:
-                raise ValueError(
-                    "whole-K preload requires at most four native weight tiles"
-                )
-        self.max_m_blocks = int(max_m_blocks)
         if torch.cuda.is_available():
             props = torch.cuda.get_device_properties(torch.cuda.current_device())
             self.sms = get_active_sm_count(torch.cuda.current_device())
@@ -688,6 +672,36 @@ class W4A16GemmKernel:
             self.sms = 120
             max_shared_mem = _DEFAULT_MAX_SHARED_MEM
         self.max_shared_mem = max_shared_mem
+        effective_small_m_occupancy = small_m_occupancy
+        if self.weight_layout_trellis256 and (
+            self.dense_route_fast_path or self.trellis_pair_kind is not None
+        ):
+            if (
+                small_m_occupancy is not None
+                and int(small_m_occupancy) == 2
+                and self.trellis_pair_kind is not None
+            ):
+                raise ValueError(
+                    "small_m_occupancy=2 is not supported for paired trellis_t256"
+                )
+            effective_small_m_occupancy = 1
+        self.stages = _w4a16_pipeline_stages(
+            weight_layout=weight_layout,
+            tile_n=self.tile_n,
+            tile_k=self.tile_k,
+            uses_m_block_8=self.uses_m_block_8,
+            pipeline_stages=pipeline_stages,
+            scale_format=scale_format,
+            small_m_occupancy=effective_small_m_occupancy,
+            dense_route_fast_path=self.dense_route_fast_path,
+        )
+        self.preload_all_tiles = bool(preload_all_tiles and self.k_tiles <= self.stages)
+        if self.preload_all_tiles:
+            if self.k_tiles > 4 or self.csf_block_inline or self.weight_layout_block:
+                raise ValueError(
+                    "whole-K preload requires at most four native weight tiles"
+                )
+        self.max_m_blocks = int(max_m_blocks)
         self.blocks_per_sm = _determine_blocks_per_sm(
             problem_m=self.size_m,
             problem_n=self.covered_size_n,
@@ -707,8 +721,9 @@ class W4A16GemmKernel:
                 else 4
             ),
             pipeline_stages=self.stages,
-            small_m_occupancy=small_m_occupancy,
+            small_m_occupancy=effective_small_m_occupancy,
             problem_k=self.size_k,
+            dense_route_fast_path=self.dense_route_fast_path,
         )
 
         # W4A16 shared-memory geometry, in int4 units unless noted.

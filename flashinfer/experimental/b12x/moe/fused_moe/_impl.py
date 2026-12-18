@@ -346,6 +346,8 @@ class TPW4A16Workspace:
     planned_swiglu_beta: float = 0.0
     planned_scale_format: str = "e4m3_k16"
     planned_collect_activation_amax: bool = False
+    planned_pipeline_stages: int | None = None
+    planned_small_m_occupancy: int | None = None
     planned_prefill_fused_sum_fp32: bool = False
     planned_fused_moe_launches: dict[object, object] = field(default_factory=dict)
     planned_topk_sum_launches: dict[object, object] = field(default_factory=dict)
@@ -11202,7 +11204,12 @@ def plan_tp_moe_execution(
         trellis_codebook=_derive_trellis_codebook(
             weight_plan.source_format, weight_plan.trellis_codebook
         ),
-        trellis_tile_config=weight_plan.trellis_tile_config,
+        trellis_tile_config=(
+            decode_config.w4a16_tile_config
+            if _is_uniform_trellis_weight_plan(weight_plan, quant_mode)
+            and decode_config.w4a16_tile_config is not None
+            else weight_plan.trellis_tile_config
+        ),
     )
 
 
@@ -11544,6 +11551,36 @@ def _validate_frozen_w4a16_launch(
             "frozen W4A16 MoE workspace scale_format mismatch: "
             f"requested={scale_format!r}, planned={planned_scale_format!r}"
         )
+    if (
+        weight_layout == "trellis_t256"
+        and not workspace.intermediate_hadamard
+        and not workspace.trellis_pair_kinds
+    ):
+        cfg = plan.decode_config
+        if (
+            cfg.w4a16_block_size_m is not None
+            and workspace.route_block_size_m is not None
+            and int(cfg.w4a16_block_size_m) != int(workspace.route_block_size_m)
+        ):
+            raise RuntimeError(
+                "frozen W4A16 MoE workspace route_block_size_m mismatch: "
+                f"requested={int(cfg.w4a16_block_size_m)}, "
+                f"planned={workspace.route_block_size_m}"
+            )
+        if cfg.w4a16_pipeline_stages != workspace.planned_pipeline_stages:
+            raise RuntimeError(
+                "frozen W4A16 MoE workspace pipeline_stages mismatch: "
+                f"requested={cfg.w4a16_pipeline_stages}, "
+                f"planned={workspace.planned_pipeline_stages}"
+            )
+        if workspace.planned_small_m_occupancy is not None and int(
+            cfg.w4a16_small_m_occupancy
+        ) != int(workspace.planned_small_m_occupancy):
+            raise RuntimeError(
+                "frozen W4A16 MoE workspace small_m_occupancy mismatch: "
+                f"requested={int(cfg.w4a16_small_m_occupancy)}, "
+                f"planned={workspace.planned_small_m_occupancy}"
+            )
     fused = workspace.planned_fused_moe_launches.get(
         (weight_layout, scale_format, planned_capacity, bool(collect_activation_amax))
     )
@@ -12110,10 +12147,18 @@ def plan_tp_moe_arena_layout(
             w4a16_weight_layout=w4a16_weight_layout,
             w4a16_scale_format=w4a16_scale_format,
             route_num_experts=route_num_experts,
-            w4a16_block_size_m=w4a16_block_size_m,
+            w4a16_block_size_m=(
+                w4a16_block_size_m
+                if w4a16_block_size_m is not None
+                else (
+                    decode_config.w4a16_block_size_m
+                    if _is_uniform_trellis_weight_plan(weight_plan, quant_mode)
+                    else None
+                )
+            ),
             w4a16_prefill_fused_sum=w4a16_prefill_fused_sum,
             trellis_bits=weight_plan.trellis_bits or 3,
-            trellis_tile_config=weight_plan.trellis_tile_config,
+            trellis_tile_config=plan.trellis_tile_config,
             trellis_pair_kinds=weight_plan.trellis_pair_kinds,
             trellis_codebook=_derive_trellis_codebook(
                 weight_plan.source_format, weight_plan.trellis_codebook
@@ -12214,6 +12259,10 @@ def _plan_full_rotation_w4a16_launches(
     caps: TPMoEScratchCaps,
     core_plan: _TPCoreWorkspacePlan,
     capacity_tokens: int,
+    overrides: tuple[
+        bool, tuple[int, int, int, int] | None, int | None, int | None, int
+    ]
+    | None = None,
 ) -> tuple[
     tuple[tuple[int, object], ...],
     tuple[tuple[torch.dtype, bool, object], ...],
@@ -12299,6 +12348,23 @@ def _plan_full_rotation_w4a16_launches(
             else (capacity_tokens,)
         )
 
+        (
+            _uniform_trellis,
+            resolved_tile,
+            _explicit_block,
+            pipeline_stages,
+            small_m_occupancy,
+        ) = (
+            _resolve_uniform_trellis_launch_overrides(caps)
+            if overrides is None
+            else overrides
+        )
+        uniform_trellis_tile = (
+            resolved_tile
+            if resolved_tile is not None
+            else core_plan.trellis_tile_config
+        )
+
         def compile_fused(token_count: int, broadcast_suh: bool) -> object:
             return compile_w4a16_fused_moe(
                 size_m=token_count,
@@ -12328,8 +12394,9 @@ def _plan_full_rotation_w4a16_launches(
                 trellis_codebook=core_plan.trellis_codebook or LUT_E4M3,
                 trellis_decode_table=caps.trellis_decode_table,
                 skip_empty_m_blocks=caps.w4a16_skip_empty_m_blocks,
-                small_m_occupancy=caps.w4a16_small_m_occupancy,
-                force_tile_config=core_plan.trellis_tile_config,
+                small_m_occupancy=small_m_occupancy,
+                force_tile_config=uniform_trellis_tile,
+                pipeline_stages=pipeline_stages,
                 intermediate_rotation=True,
                 full_rotation=True,
                 intermediate_hadamard=core_plan.intermediate_hadamard,
@@ -12928,10 +12995,115 @@ def _bind_exl3_roofline_from_views(
     )
 
 
-def _resolve_trellis_route_block_size(caps: TPMoEScratchCaps) -> int | None:
+def _is_uniform_trellis_weight_plan(
+    weight_plan: MoEWeightPreparationPlan,
+    quant_mode: str,
+) -> bool:
+    return (
+        weight_plan.source_format in _TRELLIS_SOURCE_FORMATS
+        and _normalize_quant_mode(quant_mode) == "w4a16"
+        and not weight_plan.trellis_pair_kinds
+        and not weight_plan.intermediate_hadamard
+        and not _uses_projection_mixed_trellis(weight_plan)
+    )
+
+
+def _resolve_uniform_trellis_launch_overrides(
+    caps: TPMoEScratchCaps,
+) -> tuple[
+    bool,
+    tuple[int, int, int, int] | None,
+    int | None,
+    int | None,
+    int,
+]:
+    """Resolve one effective launch configuration from caps and decode_config.
+
+    Returns ``(is_uniform_trellis, tile_config, explicit_block_size_m,
+    pipeline_stages, small_m_occupancy)``. Rejects conflicting duplicate
+    ``w4a16_block_size_m`` declarations between ``caps`` and ``decode_config``,
+    rejects conflicting ``caps.w4a16_small_m_occupancy == 2`` when
+    ``decode_config.w4a16_small_m_occupancy == 1`` for uniform Trellis (keeping
+    ``decode_config`` authoritative for frozen-pool validation), and rejects
+    incompatible ``(pipeline_stages > 3, small_m_occupancy == 2)``.
+    """
+    uniform_trellis = _is_uniform_trellis_weight_plan(
+        caps.weight_plan,
+        caps.quant_mode,
+    )
+    cfg_block = caps.decode_config.w4a16_block_size_m
+    if (
+        caps.w4a16_block_size_m is not None
+        and cfg_block is not None
+        and int(caps.w4a16_block_size_m) != int(cfg_block)
+    ):
+        raise ValueError(
+            "TPMoEScratchCaps.w4a16_block_size_m conflicts with "
+            f"decode_config.w4a16_block_size_m ({caps.w4a16_block_size_m} vs {cfg_block})"
+        )
+    explicit_block = (
+        int(caps.w4a16_block_size_m)
+        if caps.w4a16_block_size_m is not None
+        else (int(cfg_block) if uniform_trellis and cfg_block is not None else None)
+    )
+    tile = (
+        caps.decode_config.w4a16_tile_config
+        if uniform_trellis and caps.decode_config.w4a16_tile_config is not None
+        else caps.weight_plan.trellis_tile_config
+    )
+    pipeline_stages = (
+        caps.decode_config.w4a16_pipeline_stages if uniform_trellis else None
+    )
+    if (
+        uniform_trellis
+        and int(caps.w4a16_small_m_occupancy) == 2
+        and int(caps.decode_config.w4a16_small_m_occupancy) != 2
+    ):
+        raise ValueError(
+            "TPMoEScratchCaps.w4a16_small_m_occupancy conflicts with "
+            f"decode_config.w4a16_small_m_occupancy ({caps.w4a16_small_m_occupancy} vs "
+            f"{caps.decode_config.w4a16_small_m_occupancy})"
+        )
+    small_m_occupancy = (
+        int(caps.decode_config.w4a16_small_m_occupancy)
+        if uniform_trellis
+        else int(caps.w4a16_small_m_occupancy)
+    )
+    if (
+        uniform_trellis
+        and pipeline_stages is not None
+        and int(pipeline_stages) > 3
+        and int(small_m_occupancy) == 2
+    ):
+        raise ValueError(
+            "uniform trellis_t256 small_m_occupancy=2 requires "
+            f"w4a16_pipeline_stages <= 3, got {pipeline_stages}"
+        )
+    return uniform_trellis, tile, explicit_block, pipeline_stages, small_m_occupancy
+
+
+def _resolve_trellis_route_block_size(
+    caps: TPMoEScratchCaps,
+    *,
+    overrides: tuple[
+        bool, tuple[int, int, int, int] | None, int | None, int | None, int
+    ]
+    | None = None,
+) -> int | None:
     """Resolve the one route geometry shared by trellis sizing and binding."""
-    if caps.w4a16_block_size_m is not None:
-        return int(caps.w4a16_block_size_m)
+    (
+        _uniform_trellis,
+        tile,
+        explicit_block,
+        pipeline_stages,
+        small_m_occupancy,
+    ) = (
+        _resolve_uniform_trellis_launch_overrides(caps)
+        if overrides is None
+        else overrides
+    )
+    if explicit_block is not None:
+        return explicit_block
     if caps.source_format not in _TRELLIS_SOURCE_FORMATS:
         return None
     if _normalize_quant_mode(caps.quant_mode) != "w4a16":
@@ -12953,7 +13125,6 @@ def _resolve_trellis_route_block_size(caps: TPMoEScratchCaps) -> int | None:
         caps.num_topk,
         route_experts,
     )
-    tile = caps.weight_plan.trellis_tile_config
     if tile is None or torch.device(caps.device).type != "cuda":
         return preferred
     # Native Trellis packing fixes both projection tiles. The route block
@@ -12990,6 +13161,9 @@ def _resolve_trellis_route_block_size(caps: TPMoEScratchCaps) -> int | None:
                 weight_bits=trellis_planner_weight_bits(
                     caps.weight_plan.trellis_bits or 3
                 ),
+                uses_m_block_8=block_rows == 8,
+                pipeline_stages=pipeline_stages,
+                small_m_occupancy=small_m_occupancy,
             )
             for (n, k), (tk, tn) in zip(dimensions, (tile[:2], tile[2:]))
         ):
@@ -13071,7 +13245,11 @@ def plan_tp_moe_scratch(
         reserve_sms=caps.reserve_sms,
         skip_zero_scatter=caps.skip_zero_scatter,
     )
-    resolved_block_size_m = _resolve_trellis_route_block_size(caps)
+    launch_overrides = _resolve_uniform_trellis_launch_overrides(caps)
+    resolved_trellis_tile = launch_overrides[1]
+    resolved_block_size_m = _resolve_trellis_route_block_size(
+        caps, overrides=launch_overrides
+    )
     core_workspace_plan = _plan_core_workspace(
         launch_plan.implementation,
         launch_plan.quant_mode,
@@ -13104,7 +13282,7 @@ def plan_tp_moe_scratch(
         w4a16_block_size_m=resolved_block_size_m,
         w4a16_prefill_fused_sum=caps.w4a16_prefill_fused_sum,
         trellis_bits=caps.weight_plan.trellis_bits or 3,
-        trellis_tile_config=caps.weight_plan.trellis_tile_config,
+        trellis_tile_config=resolved_trellis_tile,
         trellis_pair_kinds=caps.weight_plan.trellis_pair_kinds,
         trellis_codebook=_derive_trellis_codebook(
             caps.weight_plan.source_format, caps.weight_plan.trellis_codebook
@@ -13132,6 +13310,7 @@ def plan_tp_moe_scratch(
             caps=caps,
             core_plan=core_workspace_plan,
             capacity_tokens=capacity_tokens,
+            overrides=launch_overrides,
         )
         mixed_trellis_launches = _plan_projection_mixed_trellis_launches(
             caps=caps,
@@ -13215,6 +13394,8 @@ def _prewarm_w4a16_planned_launches(
     w13_layout: str = "w13",
     collect_activation_amax: bool = False,
     prefill_fused_sum: bool = False,
+    pipeline_stages: int | None = None,
+    small_m_occupancy: int | None = None,
     reserve_sms: int = 0,
 ) -> None:
     """Resolve every W4A16 kernel shape owned by a frozen arena.
@@ -13352,6 +13533,8 @@ def _prewarm_w4a16_planned_launches(
                     fc1_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                     fc2_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                     force_tile_config=workspace.trellis_tile_config,
+                    pipeline_stages=pipeline_stages,
+                    small_m_occupancy=small_m_occupancy,
                     intermediate_rotation=full_rotation,
                     full_rotation=full_rotation,
                     intermediate_hadamard=workspace.intermediate_hadamard,
@@ -13557,6 +13740,8 @@ def _prewarm_w4a16_planned_launches(
                         fc1_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                         fc2_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                         force_tile_config=workspace.trellis_tile_config,
+                        pipeline_stages=pipeline_stages,
+                        small_m_occupancy=small_m_occupancy,
                         direct_topk_routes=True,
                         use_expert_map=True,
                         tc_decode_fused_sum=mapped_tc_decode,
@@ -13621,6 +13806,7 @@ def _prewarm_w4a16_planned_launches(
                     weight_layout=weight_layout,
                     scale_format=scale_format,
                     w13_layout=w13_layout,
+                    small_m_occupancy=small_m_occupancy,
                     direct_topk_routes=True,
                     tc_decode_fused_sum=True,
                     reserve_sms=reserve_sms,
@@ -13659,6 +13845,7 @@ def _prewarm_w4a16_planned_launches(
                     weight_layout=weight_layout,
                     scale_format=scale_format,
                     w13_layout=w13_layout,
+                    small_m_occupancy=small_m_occupancy,
                     direct_topk_routes=True,
                     reserve_sms=reserve_sms,
                 )
@@ -13740,7 +13927,11 @@ def materialize_tp_moe_arena_workspaces(
         quant_mode=quant_mode,
         bucket_w4a16_tokens=source_format not in _TRELLIS_SOURCE_FORMATS,
     )
-    resolved_block_size_m = _resolve_trellis_route_block_size(caps)
+    launch_overrides = _resolve_uniform_trellis_launch_overrides(caps)
+    _, resolved_trellis_tile, _, resolved_stages, resolved_occ = launch_overrides
+    resolved_block_size_m = _resolve_trellis_route_block_size(
+        caps, overrides=launch_overrides
+    )
     t_counts = time.perf_counter() if _B12X_TIMING else 0.0
     selected: dict[tuple, tuple[TPMoEPlan, _TPCoreWorkspacePlan, int]] = {}
     for token_count in core_token_counts:
@@ -13792,7 +13983,7 @@ def materialize_tp_moe_arena_workspaces(
             w4a16_block_size_m=resolved_block_size_m,
             w4a16_prefill_fused_sum=caps.w4a16_prefill_fused_sum,
             trellis_bits=weight_plan.trellis_bits or 3,
-            trellis_tile_config=weight_plan.trellis_tile_config,
+            trellis_tile_config=resolved_trellis_tile,
             trellis_pair_kinds=weight_plan.trellis_pair_kinds,
             trellis_codebook=_derive_trellis_codebook(
                 weight_plan.source_format, weight_plan.trellis_codebook
@@ -13831,7 +14022,7 @@ def materialize_tp_moe_arena_workspaces(
             source_format=plan.spec.source_format,
             trellis_bits=plan.trellis_bits,
             trellis_codebook=plan.trellis_codebook,
-            trellis_tile_config=plan.trellis_tile_config,
+            trellis_tile_config=core_plan.trellis_tile_config,
             fp32_atomic_output=_m1_fp32_atomic_eligible(
                 plan.implementation,
                 plan.quant_mode,
@@ -13883,6 +14074,9 @@ def materialize_tp_moe_arena_workspaces(
                         )
                     )
                     != core_plan.prefill_fused_sum_fp32
+                    or existing.route_block_size_m != core_plan.route_block_size_m
+                    or existing.planned_pipeline_stages != resolved_stages
+                    or existing.planned_small_m_occupancy != resolved_occ
                 ):
                     pass
                 else:
@@ -13942,6 +14136,8 @@ def materialize_tp_moe_arena_workspaces(
             materialized.planned_prefill_fused_sum_fp32 = (
                 core_plan.prefill_fused_sum_fp32
             )
+            materialized.planned_pipeline_stages = resolved_stages
+            materialized.planned_small_m_occupancy = resolved_occ
             t_prewarm0 = time.perf_counter() if _B12X_TIMING else 0.0
             _prewarm_w4a16_planned_launches(
                 materialized,
@@ -13956,6 +14152,8 @@ def materialize_tp_moe_arena_workspaces(
                 w13_layout=w13_layout,
                 collect_activation_amax=collect_activation_amax,
                 prefill_fused_sum=core_plan.prefill_fused_sum_fp32,
+                pipeline_stages=resolved_stages,
+                small_m_occupancy=resolved_occ,
                 reserve_sms=caps.reserve_sms,
             )
             if _B12X_TIMING:
@@ -19796,10 +19994,14 @@ def b12x_moe_fp4(
         expert_offsets = _require_binding_field(binding, "expert_offsets")
         if full_rotation:
             # Persistent weights retain only a zero-copy placeholder. The live
-            # barrier/counter storage is part of the caller-owned scratch plan.
+            # barrier/counter storage is part of the caller-owned scratch plan
+            # and may be overwritten by sibling candidates or layers sharing an
+            # arena between bind() and replay, so zero it on each execution.
+            kernel_workspace = _require_binding_field(binding, "kernel_workspace")
+            kernel_workspace.zero_()
             prepared = replace(
                 prepared,
-                workspace=_require_binding_field(binding, "kernel_workspace"),
+                workspace=kernel_workspace,
             )
         fused_launch = binding.fused_launch
         topk_sum_launch = binding.topk_sum_launch

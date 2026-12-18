@@ -1835,6 +1835,7 @@ def compile_mixed_trellis(
             rotation_input_dtype=rotation_input_dtype,
             broadcast_suh=broadcast_suh,
             schedule_whole_tiles=True,
+            small_m_occupancy=1,
         )
 
     tier0_bits = int(
@@ -2117,6 +2118,7 @@ def compile_mixed_trellis3(
             rotation_input_dtype=rotation_input_dtype,
             broadcast_suh=broadcast_suh,
             schedule_whole_tiles=True,
+            small_m_occupancy=1,
         )
 
     kernel = W4A16MixedTrellis3Kernel(
