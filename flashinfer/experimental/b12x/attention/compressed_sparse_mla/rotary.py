@@ -8,13 +8,24 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
-from b12x._lib.program_cache import program_cache
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute, run_compiled
+from b12x._lib.intrinsics.conversion import pack_f32x2_to_bf16x2
+from b12x._lib.intrinsics.memory import (
+    ld_global_nc_v4_u32,
+    ld_global_u32,
+    ld_global_v4_u32,
+    st_global_u32,
+    st_global_v4_u32,
+)
+from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_small_grid_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import (
     FrozenMapping,
@@ -65,10 +76,56 @@ TUNING = make_fixed_contract(
 )
 
 
+@dsl_user_op
+def _ld_global_nc_u32(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Ordered 32-bit non-coherent global load (cannot hoist past PDL/alignment guards)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.u32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _bf16x2_to_f32x2(bf2: Uint32, *, loc=None, ip=None):
+    """Exact bit-shift promotion of packed bfloat16x2 to (lo_f32, hi_f32)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(bf2).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 lo, hi;
+            shl.b32 lo, $2, 16;
+            and.b32 hi, $2, 0xFFFF0000;
+            mov.b32 $0, lo;
+            mov.b32 $1, hi;
+        }
+        """,
+        "=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    f0 = llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)
+    f1 = llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)
+    return Float32(f0), Float32(f1)
+
+
 class _Rotate:
-    def __init__(self, heads, dim, rope_dim, inverse, ratio):
+    def __init__(self, heads, dim, rope_dim, inverse, ratio, *, use_pdl: bool = False):
         self.heads, self.dim, self.rope_dim = heads, dim, rope_dim
         self.inverse, self.ratio = inverse, ratio
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def __call__(
@@ -84,7 +141,10 @@ class _Rotate:
         stream: cuda.CUstream,
     ):
         self.kernel(x, pos, cs, out, rows, sx, sh, sc).launch(
-            grid=(rows, self.heads, 1), block=(128, 1, 1), stream=stream
+            grid=(rows, self.heads, 1),
+            block=(128, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -101,39 +161,198 @@ class _Rotate:
     ):
         row, head, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         position = Int64(pos[row])
         if cutlass.const_expr(self.ratio > 1):
             position = (position // Int64(self.ratio)) * Int64(self.ratio)
-        for item in cutlass.range_constexpr((self.dim + 127) // 128):
-            col = tid + item * 128
-            if col < self.dim:
-                offset = Int64(row) * sx + Int64(head) * sh + Int64(col)
-                value = Float32(0.0)
-                if position >= 0:
-                    value = Float32(x[offset])
-                    if col >= self.dim - self.rope_dim:
-                        local = col - (self.dim - self.rope_dim)
-                        partner = Float32(x[offset + Int64(1 - 2 * (local % 2))])
-                        cosine = Float32(cs[position * sc + Int64(local // 2)])
-                        sine = Float32(
-                            cs[position * sc + Int64(self.rope_dim // 2 + local // 2)]
-                        )
-                        sign = Float32(-1.0)
-                        if local % 2 == 1:
-                            sign = Float32(1.0)
+        nope_dim = self.dim - self.rope_dim
+        rope_pairs = self.rope_dim // 2
+        x_row_elem = Int64(row) * sx + Int64(head) * sh
+        out_row_elem = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(self.dim)
+        x_row_addr = Int64(x.toint()) + x_row_elem * Int64(2)
+        out_row_addr = Int64(out.toint()) + out_row_elem * Int64(2)
+
+        if position < Int64(0):
+            if cutlass.const_expr(self.dim % 8 == 0):
+                if (out_row_addr & Int64(15)) == Int64(0):
+                    total_vecs = self.dim // 8
+                    for item in cutlass.range_constexpr((total_vecs + 127) // 128):
+                        vec_idx = tid + item * 128
+                        if vec_idx < total_vecs:
+                            st_global_v4_u32(
+                                out_row_addr + Int64(vec_idx) * Int64(16),
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                            )
+                else:
+                    for item in cutlass.range_constexpr((self.dim + 127) // 128):
+                        col = tid + item * 128
+                        if col < self.dim:
+                            out[out_row_elem + Int64(col)] = BFloat16(0.0)
+            else:
+                for item in cutlass.range_constexpr((self.dim + 127) // 128):
+                    col = tid + item * 128
+                    if col < self.dim:
+                        out[out_row_elem + Int64(col)] = BFloat16(0.0)
+        else:
+            split_warps = (
+                (nope_dim > 0)
+                and (nope_dim % 8 == 0)
+                and (nope_dim // 8 <= 64)
+                and (rope_pairs <= 64)
+            )
+            cs_row = position * sc
+            if cutlass.const_expr(split_warps):
+                # Hot path (e.g. dim=512, rope_dim=64 -> 56 NoPE v4 vecs + 32 RoPE pairs):
+                # warps 0..1 stream 128-bit NoPE copies while warp 2 rotates all pairs in parallel.
+                vec_ok = ((x_row_addr | out_row_addr) & Int64(15)) == Int64(0)
+                if vec_ok:
+                    nope_vecs = nope_dim // 8
+                    if tid < nope_vecs:
+                        off_b = Int64(tid) * Int64(16)
+                        if cutlass.const_expr(self.use_pdl):
+                            w0, w1, w2, w3 = ld_global_v4_u32(x_row_addr + off_b)
+                        else:
+                            w0, w1, w2, w3 = ld_global_nc_v4_u32(x_row_addr + off_b)
+                        st_global_v4_u32(out_row_addr + off_b, w0, w1, w2, w3)
+                    elif tid >= 64 and tid < 64 + rope_pairs:
+                        p = tid - 64
+                        pair_off_b = Int64(nope_dim * 2) + Int64(p) * Int64(4)
+                        if cutlass.const_expr(self.use_pdl):
+                            pair_bits = ld_global_u32(x_row_addr + pair_off_b)
+                        else:
+                            pair_bits = _ld_global_nc_u32(x_row_addr + pair_off_b)
+                        v_even, v_odd = _bf16x2_to_f32x2(pair_bits)
+                        cosine = Float32(cs[cs_row + Int64(p)])
+                        sine = Float32(cs[cs_row + Int64(rope_pairs + p)])
                         if cutlass.const_expr(self.inverse):
-                            sign = -sign
-                        value = value * cosine + sign * partner * sine
-                out[
-                    (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(self.dim)
-                    + Int64(col)
-                ] = BFloat16(value)
+                            o_even = v_even * cosine + v_odd * sine
+                            o_odd = v_odd * cosine - v_even * sine
+                        else:
+                            o_even = v_even * cosine - v_odd * sine
+                            o_odd = v_odd * cosine + v_even * sine
+                        st_global_u32(
+                            out_row_addr + pair_off_b,
+                            pack_f32x2_to_bf16x2(o_even, o_odd),
+                        )
+                else:
+                    for item in cutlass.range_constexpr((nope_dim + 127) // 128):
+                        col = tid + item * 128
+                        if col < nope_dim:
+                            out[out_row_elem + Int64(col)] = x[x_row_elem + Int64(col)]
+                    if tid < rope_pairs:
+                        p = tid
+                        x_pair = x_row_elem + Int64(nope_dim + 2 * p)
+                        out_pair = out_row_elem + Int64(nope_dim + 2 * p)
+                        v_even = Float32(x[x_pair])
+                        v_odd = Float32(x[x_pair + Int64(1)])
+                        cosine = Float32(cs[cs_row + Int64(p)])
+                        sine = Float32(cs[cs_row + Int64(rope_pairs + p)])
+                        if cutlass.const_expr(self.inverse):
+                            o_even = v_even * cosine + v_odd * sine
+                            o_odd = v_odd * cosine - v_even * sine
+                        else:
+                            o_even = v_even * cosine - v_odd * sine
+                            o_odd = v_odd * cosine + v_even * sine
+                        out[out_pair] = BFloat16(o_even)
+                        out[out_pair + Int64(1)] = BFloat16(o_odd)
+            else:
+                if cutlass.const_expr(nope_dim > 0):
+                    if cutlass.const_expr(nope_dim % 8 == 0):
+                        if ((x_row_addr | out_row_addr) & Int64(15)) == Int64(0):
+                            nope_vecs = nope_dim // 8
+                            for item in cutlass.range_constexpr(
+                                (nope_vecs + 127) // 128
+                            ):
+                                vec_idx = tid + item * 128
+                                if vec_idx < nope_vecs:
+                                    off_b = Int64(vec_idx) * Int64(16)
+                                    if cutlass.const_expr(self.use_pdl):
+                                        w0, w1, w2, w3 = ld_global_v4_u32(
+                                            x_row_addr + off_b
+                                        )
+                                    else:
+                                        w0, w1, w2, w3 = ld_global_nc_v4_u32(
+                                            x_row_addr + off_b
+                                        )
+                                    st_global_v4_u32(
+                                        out_row_addr + off_b, w0, w1, w2, w3
+                                    )
+                        else:
+                            for item in cutlass.range_constexpr(
+                                (nope_dim + 127) // 128
+                            ):
+                                col = tid + item * 128
+                                if col < nope_dim:
+                                    out[out_row_elem + Int64(col)] = x[
+                                        x_row_elem + Int64(col)
+                                    ]
+                    else:
+                        for item in cutlass.range_constexpr((nope_dim + 127) // 128):
+                            col = tid + item * 128
+                            if col < nope_dim:
+                                out[out_row_elem + Int64(col)] = x[
+                                    x_row_elem + Int64(col)
+                                ]
+                x_rope_addr = x_row_addr + Int64(nope_dim * 2)
+                out_rope_addr = out_row_addr + Int64(nope_dim * 2)
+                pair_aligned = ((x_rope_addr | out_rope_addr) & Int64(3)) == Int64(0)
+                for item in cutlass.range_constexpr((rope_pairs + 127) // 128):
+                    p = tid + item * 128
+                    if p < rope_pairs:
+                        cosine = Float32(cs[cs_row + Int64(p)])
+                        sine = Float32(cs[cs_row + Int64(rope_pairs + p)])
+                        if pair_aligned:
+                            if cutlass.const_expr(self.use_pdl):
+                                pair_bits = ld_global_u32(
+                                    x_rope_addr + Int64(p) * Int64(4)
+                                )
+                            else:
+                                pair_bits = _ld_global_nc_u32(
+                                    x_rope_addr + Int64(p) * Int64(4)
+                                )
+                            v_even, v_odd = _bf16x2_to_f32x2(pair_bits)
+                            if cutlass.const_expr(self.inverse):
+                                o_even = v_even * cosine + v_odd * sine
+                                o_odd = v_odd * cosine - v_even * sine
+                            else:
+                                o_even = v_even * cosine - v_odd * sine
+                                o_odd = v_odd * cosine + v_even * sine
+                            st_global_u32(
+                                out_rope_addr + Int64(p) * Int64(4),
+                                pack_f32x2_to_bf16x2(o_even, o_odd),
+                            )
+                        else:
+                            x_pair = x_row_elem + Int64(nope_dim + 2 * p)
+                            out_pair = out_row_elem + Int64(nope_dim + 2 * p)
+                            v_even = Float32(x[x_pair])
+                            v_odd = Float32(x[x_pair + Int64(1)])
+                            if cutlass.const_expr(self.inverse):
+                                o_even = v_even * cosine + v_odd * sine
+                                o_odd = v_odd * cosine - v_even * sine
+                            else:
+                                o_even = v_even * cosine - v_odd * sine
+                                o_odd = v_odd * cosine + v_even * sine
+                            out[out_pair] = BFloat16(o_even)
+                            out[out_pair + Int64(1)] = BFloat16(o_odd)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
-@program_cache(scope="preparation")
+def _rotation_pdl_key(payload, ordinal):
+    query = Query(**dict(payload))
+    return (sm120_small_grid_pdl_enabled(ordinal, num_tokens=query.max_rows),)
+
+
+@program_cache(scope="preparation", context_key=_rotation_pdl_key)
 def compile_rotation(payload, ordinal):
     query = Query(**dict(payload))
     cs_dtype = getattr(torch, query.cos_sin_dtype)
+    use_pdl = sm120_small_grid_pdl_enabled(ordinal, num_tokens=query.max_rows)
     key = (
         query.heads,
         query.dim,
@@ -141,8 +360,16 @@ def compile_rotation(payload, ordinal):
         query.inverse,
         query.ratio,
         cs_dtype,
+        int(use_pdl),
     )
-    entry = _Rotate(query.heads, query.dim, query.rope_dim, query.inverse, query.ratio)
+    entry = _Rotate(
+        query.heads,
+        query.dim,
+        query.rope_dim,
+        query.inverse,
+        query.ratio,
+        use_pdl=use_pdl,
+    )
     types = (
         BFloat16,
         Int64,
@@ -163,7 +390,7 @@ def compile_rotation(payload, ordinal):
             Int64(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.compressed_sparse_mla.rotate", 1, key
+                "attention.compressed_sparse_mla.rotate", 2, key
             ),
         )
 

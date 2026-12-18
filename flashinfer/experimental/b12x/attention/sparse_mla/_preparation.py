@@ -142,8 +142,6 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True, sm_count=None):
 def _glm_next_writer_pdl_key(payload, ordinal):
     from b12x.attention._shared.mla.kv_cache import _cache_writer_pdl_enabled
 
-    if bool(payload.get("nvfp4", False)):
-        return (False,)
     slots_shape = payload.get("slots_shape")
     max_tokens = int(slots_shape[0]) if slots_shape else None
     return (_cache_writer_pdl_enabled(ordinal, num_tokens=max_tokens),)
@@ -173,7 +171,13 @@ def compile_cache_writer(payload, ordinal):
         if bool(payload["nvfp4"]):
             return {
                 "writer": writer._compile_nvfp4_mla_writer(
-                    kv_c, kv_c, cache, slots, True, False
+                    kv_c,
+                    kv_c,
+                    cache,
+                    slots,
+                    True,
+                    False,
+                    max_tokens=int(slots.shape[0]),
                 )
             }
         return {
@@ -486,9 +490,7 @@ class _WriterState:
         if slot_mapping.dtype != self.slot_mapping.dtype:
             raise ValueError("cache-writer slot dtype differs from preparation")
         if self.nvfp4:
-            _, args, _ = writer._nvfp4_mla_writer_launch(
-                kv_c, kv_c, kv_cache, slot_mapping, True, False
-            )
+            args = writer._nvfp4_mla_writer_args(kv_c, kv_c, kv_cache, slot_mapping)
         else:
             args = writer._glm_next_cache_writer_args(kv_c, kv_cache, slot_mapping)
         writer.run_compiled(self.compiled, args)
@@ -551,7 +553,13 @@ def plan_cache_writer(
     def materialize(selection, device):
         if record_bytes == 304:
             compiled = writer._compile_nvfp4_mla_writer(
-                kv_c, kv_c, kv_cache, slot_mapping, True, False
+                kv_c,
+                kv_c,
+                kv_cache,
+                slot_mapping,
+                True,
+                False,
+                max_tokens=int(slot_mapping.shape[0]),
             )
         else:
             compiled = writer._compile_glm_next_mla_cache_writer(

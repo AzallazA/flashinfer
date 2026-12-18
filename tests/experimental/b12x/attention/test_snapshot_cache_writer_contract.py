@@ -175,7 +175,7 @@ def test_cache_writer_pdl_gating_and_compile_spec_keys(monkeypatch):
     assert k_comp_on.use_pdl is True
     assert k_glm_on.use_pdl is True
     assert spec_glm_on.version == 2
-    assert spec_comp_on.version == 3
+    assert spec_comp_on.version == 4
 
     # 1b. Large prefill grids (> 256 tokens) disable consumer PDL even on SM120.
     kv_prefill = torch.empty((257, 512), dtype=torch.bfloat16)
@@ -858,10 +858,15 @@ def test_prepared_unified_decode_validates_h24_q_rope_and_split_swa_metadata() -
     empty_mg_src = inspect.getsource(prefill_mg.s7_empty_row_zero_store_mg)
     assert "output_stride_row % 8 == 0" in empty_mg_src
     assert kv_cache.cache_writer_uses_pdl(cache_format="deepseek_v41", cache_kind="swa")
-    assert not kv_cache.cache_writer_uses_pdl(
+    assert kv_cache.cache_writer_uses_pdl(
         cache_format="deepseek_v41", cache_kind="indexed"
     )
-    assert _cache_writer_pdl_key({"cache_kind": "indexed"}, 0) == (False,)
+    assert not kv_cache.cache_writer_uses_pdl(
+        cache_format="deepseek_v4", cache_kind="indexed"
+    )
+    assert _cache_writer_pdl_key(
+        {"cache_format": "deepseek_v4", "cache_kind": "indexed"}, 0
+    ) == (False,)
 
 
 def test_h24_normalize_mxfp8_outputs_strided_2d_and_validation() -> None:
@@ -1002,3 +1007,161 @@ def test_pcie_dma_copy_max_grid_and_mla_cache_writer_pdl_decode_gate() -> None:
     assert "B12X_MLA_CACHE_WRITER_PDL" not in inspect.getsource(
         kv_cache._cache_writer_pdl_enabled
     )
+
+
+def test_nvfp4_and_mla_compress_pdl_contracts(monkeypatch) -> None:
+    """Verify Blocker 2/3 & mla_compress PDL keys, capture-constant flat NVFP4, and coherent-load gating."""
+    import inspect
+
+    from b12x._lib.utils import pdl as pdl_mod
+    from b12x.attention.compressed_sparse_mla import rotary
+    from b12x.attention.mla_compress import (
+        _cute as mc_cute,
+        _preparation as mc_prep,
+    )
+    from b12x.attention.sparse_mla import _preparation as sparse_prep
+
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev: 120)
+
+    # (a) sparse_mla._preparation nvfp4=True PDL context key across env=0/1 and <=256 vs >256.
+    nvfp4_small = {"nvfp4": True, "slots_shape": (16,)}
+    nvfp4_edge = {"nvfp4": True, "slots_shape": (256,)}
+    nvfp4_large = {"nvfp4": True, "slots_shape": (257,)}
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    assert sparse_prep._glm_next_writer_pdl_key(nvfp4_small, 0) == (True,)
+    assert sparse_prep._glm_next_writer_pdl_key(nvfp4_edge, 0) == (True,)
+    assert sparse_prep._glm_next_writer_pdl_key(nvfp4_large, 0) == (False,)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    assert sparse_prep._glm_next_writer_pdl_key(nvfp4_small, 0) == (False,)
+    assert sparse_prep._glm_next_writer_pdl_key(nvfp4_edge, 0) == (False,)
+
+    # Verify compile_cache_writer & plan_cache_writer forward max_tokens and _WriterState.run avoids _launch.
+    compile_src = inspect.getsource(sparse_prep.compile_cache_writer)
+    plan_src = inspect.getsource(sparse_prep.plan_cache_writer)
+    run_src = inspect.getsource(sparse_prep._WriterState.run)
+    assert "max_tokens=int(slots.shape[0])" in compile_src
+    assert "max_tokens=int(slot_mapping.shape[0])" in plan_src
+    assert "_nvfp4_mla_writer_args" in run_src
+    assert "_nvfp4_mla_writer_launch" not in run_src
+
+    # (b) Flat NVFP4 writer signature & launch stay capture-constant across <=256 vs >256 tokens.
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    real_cw_pdl = writer._cache_writer_pdl_enabled
+    monkeypatch.setattr(
+        writer,
+        "_cache_writer_pdl_enabled",
+        lambda _dev, *, num_tokens=None: real_cw_pdl("cuda:0", num_tokens=num_tokens),
+    )
+    kv_small = torch.empty((4, 512), dtype=torch.bfloat16)
+    kpe_small = torch.empty((4, 64), dtype=torch.bfloat16)
+    slots_small = torch.arange(4, dtype=torch.int64)
+    kv_large = torch.empty((257, 512), dtype=torch.bfloat16)
+    kpe_large = torch.empty((257, 64), dtype=torch.bfloat16)
+    slots_large = torch.arange(257, dtype=torch.int64)
+    kv_cache_368 = torch.empty((8, 64, 368), dtype=torch.uint8)
+    kv_cache_304 = torch.empty((8, 64, 304), dtype=torch.uint8)
+
+    for cache, per_tok, has_rope in (
+        (kv_cache_368, False, True),
+        (kv_cache_368, True, True),
+        (kv_cache_304, True, False),
+    ):
+        sig_flat_dec = writer._nvfp4_mla_writer_signature(
+            kv_small, cache, slots_small, per_tok, has_rope, max_tokens=None
+        )
+        sig_flat_pre = writer._nvfp4_mla_writer_signature(
+            kv_large, cache, slots_large, per_tok, has_rope, max_tokens=None
+        )
+        assert sig_flat_dec == sig_flat_pre
+        assert sig_flat_dec[6] is True
+        sig_prep_dec = writer._nvfp4_mla_writer_signature(
+            kv_small, cache, slots_small, per_tok, has_rope, max_tokens=4
+        )
+        sig_prep_pre = writer._nvfp4_mla_writer_signature(
+            kv_large, cache, slots_large, per_tok, has_rope, max_tokens=257
+        )
+        assert sig_prep_dec[6] is True
+        assert sig_prep_pre[6] is False
+
+    # Warm flat launcher on 4 tokens, then replay during CUDA-graph capture on 257 tokens (no miss).
+    capturing = [False]
+    compiled_sentinel = object()
+    compile_calls: list[int | None] = []
+    launched: list[tuple[object, object]] = []
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    monkeypatch.setattr(writer, "_nvfp4_mla_writer_args", lambda *a: ("args", len(a)))
+    monkeypatch.setattr(
+        writer, "run_compiled", lambda prog, args: launched.append((prog, args))
+    )
+
+    def _boom_launch(*_a, **_k):
+        raise AssertionError(
+            "flat launcher must use _nvfp4_mla_writer_args, not _launch"
+        )
+
+    monkeypatch.setattr(writer, "_nvfp4_mla_writer_launch", _boom_launch)
+
+    def _fake_compile(*_a, max_tokens=None):
+        compile_calls.append(max_tokens)
+        sig = writer._nvfp4_mla_writer_signature(
+            kv_small, kv_cache_368, slots_small, False, True, max_tokens=max_tokens
+        )
+        with writer._GLM_NEXT_WRITER_LOCK:
+            writer._NVFP4_WRITER_COMPILED[sig] = compiled_sentinel
+        return compiled_sentinel
+
+    monkeypatch.setattr(writer, "_compile_nvfp4_mla_writer", _fake_compile)
+    saved_cache = dict(writer._NVFP4_WRITER_COMPILED)
+    writer._NVFP4_WRITER_COMPILED.clear()
+    try:
+        writer._concat_and_cache_nvfp4_mla_fp8_rope_flat_launch(
+            kv_small, kpe_small, kv_cache_368, slots_small, False, True
+        )
+        assert compile_calls == [None]
+        capturing[0] = True
+        writer._concat_and_cache_nvfp4_mla_fp8_rope_flat_launch(
+            kv_large, kpe_large, kv_cache_368, slots_large, False, True
+        )
+        assert compile_calls == [None]
+        assert len(launched) == 2
+        assert all(prog is compiled_sentinel for prog, _ in launched)
+    finally:
+        with writer._GLM_NEXT_WRITER_LOCK:
+            writer._NVFP4_WRITER_COMPILED.clear()
+            writer._NVFP4_WRITER_COMPILED.update(saved_cache)
+
+    # (c) _mla_compress_pdl_key / _compress_pdl_key across <=256 vs >256 and env=0/1.
+    def _mc_payload(max_tokens: int) -> dict[str, int]:
+        return {
+            "ratio": 2,
+            "max_tokens": max_tokens,
+            "max_requests": 4,
+            "max_states": 8,
+            "head_dim": 512,
+        }
+
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    assert mc_prep._mla_compress_pdl_key(_mc_payload(16), 0) == (True,)
+    assert mc_prep._mla_compress_pdl_key(_mc_payload(256), 0) == (True,)
+    assert mc_prep._mla_compress_pdl_key(_mc_payload(257), 0) == (False,)
+    assert mc_cute._compress_pdl_key(2, 16, 4, 8, 0) == (True,)
+    assert mc_cute._compress_pdl_key(2, 256, 4, 8, 0) == (True,)
+    assert mc_cute._compress_pdl_key(2, 257, 4, 8, 0) == (False,)
+
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    assert mc_prep._mla_compress_pdl_key(_mc_payload(16), 0) == (False,)
+    assert mc_prep._mla_compress_pdl_key(_mc_payload(256), 0) == (False,)
+    assert mc_cute._compress_pdl_key(2, 16, 4, 8, 0) == (False,)
+    assert mc_cute._compress_pdl_key(2, 256, 4, 8, 0) == (False,)
+
+    # Structural check: no local has_side_effects=False _ld_global_u32 in kv_cache, and
+    # coherent loads are gated on self.use_pdl in all three kernels.
+    assert not hasattr(writer, "_ld_global_u32")
+    kv_src = inspect.getsource(writer.ConcatAndCacheNvfp4MlaFp8RopeKernel.kernel)
+    assert "_ld_global_v8_u32" in kv_src and "ld_global_v4_u32" in kv_src
+    rot_src = inspect.getsource(rotary._Rotate.kernel)
+    assert "ld_global_v4_u32" in rot_src and "ld_global_u32" in rot_src
+    mc_k_src = inspect.getsource(mc_cute._Compress.kernel)
+    mc_c_src = inspect.getsource(mc_cute._Compress.commit)
+    assert "ld_global_v4_u32" in mc_k_src and "ld_global_v4_u32" in mc_c_src

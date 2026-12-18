@@ -95,4 +95,29 @@ def sm120_consumer_pdl_enabled(
     return bool(default)
 
 
-__all__ = ["parse_pdl_env", "sm120_consumer_pdl_enabled"]
+_SM120_SMALL_GRID_PDL_MAX_TOKENS = 256
+
+
+def sm120_small_grid_pdl_enabled(
+    device: int | torch.device | str | None = None,
+    *,
+    num_tokens: int | None = None,
+    max_tokens: int = _SM120_SMALL_GRID_PDL_MAX_TOKENS,
+    env_var: str | None = None,
+    default: bool = True,
+) -> bool:
+    """Return whether SM120 consumer PDL should be enabled for a small-grid launch.
+
+    Disables consumer PDL when ``num_tokens`` is known and exceeds ``max_tokens``
+    (default 256) so large prefill grids avoid PDL synchronization overhead.
+    """
+    if num_tokens is not None and int(num_tokens) > int(max_tokens):
+        return False
+    return bool(sm120_consumer_pdl_enabled(device, env_var=env_var, default=default))
+
+
+__all__ = [
+    "parse_pdl_env",
+    "sm120_consumer_pdl_enabled",
+    "sm120_small_grid_pdl_enabled",
+]

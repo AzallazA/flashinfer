@@ -19,9 +19,10 @@ from cutlass import BFloat16, Boolean, Float32, Int32, Int64, Uint32, Uint64
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute
 from b12x._lib.compiler import run_compiled
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_bf16x2
-from b12x._lib.intrinsics.math import fmax_f32
+from b12x._lib.intrinsics.math import fabs_f32, rcp_approx_ftz
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32,
+    ld_global_v4_u32,
     st_global_u64,
     st_global_v4_u32,
     u32_as_f32,
@@ -30,6 +31,7 @@ from b12x._lib.intrinsics.reduction import block_reduce, warp_reduce
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_small_grid_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
 
@@ -38,11 +40,20 @@ def _add(a, b):
 
 
 class _Compress:
-    def __init__(self, ratio: int, max_tokens: int, max_requests: int, max_states: int):
+    def __init__(
+        self,
+        ratio: int,
+        max_tokens: int,
+        max_requests: int,
+        max_states: int,
+        *,
+        use_pdl: bool = False,
+    ):
         self.ratio = ratio
         self.max_tokens = max_tokens
         self.max_requests = max_requests
         self.max_states = max_states
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def __call__(
@@ -82,7 +93,12 @@ class _Compress:
             emitted_slots,
             val_row_stride,
             gate_row_stride,
-        ).launch(grid=(self.max_tokens, 1, 1), block=(128, 1, 1), stream=stream)
+        ).launch(
+            grid=(self.max_tokens, 1, 1),
+            block=(128, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
         if cutlass.const_expr(self.ratio == 2):
             # A launch boundary is required: the first token of a request may
             # read its old carry while its last token prepares the next carry.
@@ -98,7 +114,12 @@ class _Compress:
                 pending_position,
                 val_row_stride,
                 gate_row_stride,
-            ).launch(grid=(self.max_requests, 1, 1), block=(128, 1, 1), stream=stream)
+            ).launch(
+                grid=(self.max_requests, 1, 1),
+                block=(128, 1, 1),
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     @cute.kernel
     def kernel(
@@ -122,6 +143,8 @@ class _Compress:
     ):
         token, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         valid = Boolean(False)
         use_pending = Boolean(False)
         state_id = Int64(0)
@@ -215,8 +238,18 @@ class _Compress:
                 tid_off_b = Int64(tid) * Int64(16)
                 val_row_off_b = Int64(token) * val_stride_b + tid_off_b
                 gate_row_off_b = Int64(token) * gate_stride_b + tid_off_b
-                v1_0, v1_1, v1_2, v1_3 = ld_global_nc_v4_u32(val_addr + val_row_off_b)
-                g1_0, g1_1, g1_2, g1_3 = ld_global_nc_v4_u32(gate_addr + gate_row_off_b)
+                if cutlass.const_expr(self.use_pdl):
+                    v1_0, v1_1, v1_2, v1_3 = ld_global_v4_u32(val_addr + val_row_off_b)
+                    g1_0, g1_1, g1_2, g1_3 = ld_global_v4_u32(
+                        gate_addr + gate_row_off_b
+                    )
+                else:
+                    v1_0, v1_1, v1_2, v1_3 = ld_global_nc_v4_u32(
+                        val_addr + val_row_off_b
+                    )
+                    g1_0, g1_1, g1_2, g1_3 = ld_global_nc_v4_u32(
+                        gate_addr + gate_row_off_b
+                    )
                 v0_0 = Uint32(0)
                 v0_1 = Uint32(0)
                 v0_2 = Uint32(0)
@@ -227,15 +260,31 @@ class _Compress:
                 g0_3 = Uint32(0)
                 if use_pending:
                     old_off_b = state_id * Int64(2048) + tid_off_b
-                    v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(pv_addr + old_off_b)
-                    g0_0, g0_1, g0_2, g0_3 = ld_global_nc_v4_u32(pg_addr + old_off_b)
+                    if cutlass.const_expr(self.use_pdl):
+                        v0_0, v0_1, v0_2, v0_3 = ld_global_v4_u32(pv_addr + old_off_b)
+                        g0_0, g0_1, g0_2, g0_3 = ld_global_v4_u32(pg_addr + old_off_b)
+                    else:
+                        v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(
+                            pv_addr + old_off_b
+                        )
+                        g0_0, g0_1, g0_2, g0_3 = ld_global_nc_v4_u32(
+                            pg_addr + old_off_b
+                        )
                 else:
-                    v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(
-                        val_addr + val_row_off_b - val_stride_b
-                    )
-                    g0_0, g0_1, g0_2, g0_3 = ld_global_nc_v4_u32(
-                        gate_addr + gate_row_off_b - gate_stride_b
-                    )
+                    if cutlass.const_expr(self.use_pdl):
+                        v0_0, v0_1, v0_2, v0_3 = ld_global_v4_u32(
+                            val_addr + val_row_off_b - val_stride_b
+                        )
+                        g0_0, g0_1, g0_2, g0_3 = ld_global_v4_u32(
+                            gate_addr + gate_row_off_b - gate_stride_b
+                        )
+                    else:
+                        v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(
+                            val_addr + val_row_off_b - val_stride_b
+                        )
+                        g0_0, g0_1, g0_2, g0_3 = ld_global_nc_v4_u32(
+                            gate_addr + gate_row_off_b - gate_stride_b
+                        )
                 for item in cutlass.range_constexpr(4):
                     if cutlass.const_expr(item == 0):
                         val1, gt1, val0, gt0 = (
@@ -265,13 +314,17 @@ class _Compress:
                             u32_as_f32(v0_3),
                             u32_as_f32(g0_3),
                         )
-                    maximum = fmax_f32(gt0, gt1)
-                    e0 = cute.math.exp(gt0 - maximum, fastmath=True)
-                    e1 = cute.math.exp(gt1 - maximum, fastmath=True)
-                    denominator = e0 + e1
-                    val = Float32(
-                        BFloat16(val0 * (e0 / denominator) + val1 * (e1 / denominator))
+                    e_small = cute.math.exp(
+                        Float32(0.0) - fabs_f32(gt0 - gt1), fastmath=True
                     )
+                    inv_denom = rcp_approx_ftz(Float32(1.0) + e_small)
+                    w_small = e_small * inv_denom
+                    w0 = w_small
+                    w1 = inv_denom
+                    if gt0 >= gt1:
+                        w0 = inv_denom
+                        w1 = w_small
+                    val = Float32(BFloat16(val0 * w0 + val1 * w1))
                     rounded[item] = val
                     sq_buf[Int32(tid * 4 + item)] = val * val
                 cute.arch.sync_threads()
@@ -283,7 +336,12 @@ class _Compress:
                 inverse = cute.math.rsqrt(
                     total / Float32(512.0) + Float32(1e-20), fastmath=True
                 )
-                w0, w1, w2, w3 = ld_global_nc_v4_u32(w_addr + Int64(tid) * Int64(16))
+                if cutlass.const_expr(self.use_pdl):
+                    w0, w1, w2, w3 = ld_global_v4_u32(w_addr + Int64(tid) * Int64(16))
+                else:
+                    w0, w1, w2, w3 = ld_global_nc_v4_u32(
+                        w_addr + Int64(tid) * Int64(16)
+                    )
                 n0 = rounded[0] * inverse * u32_as_f32(w0)
                 n1 = rounded[1] * inverse * u32_as_f32(w1)
                 n2 = rounded[2] * inverse * u32_as_f32(w2)
@@ -312,11 +370,17 @@ class _Compress:
                         else:
                             value0 = Float32(values[val_offset - val_stride])
                             gate0 = Float32(gates[gate_offset - gate_stride])
-                        maximum = fmax_f32(gate0, gate1)
-                        e0 = cute.math.exp(gate0 - maximum, fastmath=True)
-                        e1 = cute.math.exp(gate1 - maximum, fastmath=True)
-                        denominator = e0 + e1
-                        value = value0 * (e0 / denominator) + value * (e1 / denominator)
+                        e_small = cute.math.exp(
+                            Float32(0.0) - fabs_f32(gate0 - gate1), fastmath=True
+                        )
+                        inv_denom = rcp_approx_ftz(Float32(1.0) + e_small)
+                        w_small = e_small * inv_denom
+                        w0 = w_small
+                        w1 = inv_denom
+                        if gate0 >= gate1:
+                            w0 = inv_denom
+                            w1 = w_small
+                        value = value0 * w0 + value * w1
                     # The reference rounds the pooled vector BEFORE computing RMS.
                     value = Float32(BFloat16(value))
                     rounded[item] = value
@@ -334,6 +398,9 @@ class _Compress:
             if tid == 0:
                 emitted[token] = Boolean(True)
                 emitted_slots[token] = Int64(slots[token])
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.kernel
     def commit(
@@ -352,6 +419,8 @@ class _Compress:
     ):
         request, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         nt = Int32(counts[0])
         nr = Int32(counts[1])
         if nr > 0 and nr <= self.max_requests and nt >= 0 and nt <= self.max_tokens:
@@ -372,15 +441,56 @@ class _Compress:
                             tag = last_position
                             val_stride = Int64(val_row_stride)
                             gate_stride = Int64(gate_row_stride)
-                            for item in cutlass.range_constexpr(4):
-                                col = Int64(tid + item * 128)
-                                val_src = Int64(end - 1) * val_stride + col
-                                gate_src = Int64(end - 1) * gate_stride + col
-                                dst = sid * Int64(512) + col
-                                pending_values[dst] = values[val_src]
-                                pending_gates[dst] = gates[gate_src]
+                            val_addr = Int64(values.toint())
+                            gate_addr = Int64(gates.toint())
+                            pv_addr = Int64(pending_values.toint())
+                            pg_addr = Int64(pending_gates.toint())
+                            val_stride_b = val_stride * Int64(4)
+                            gate_stride_b = gate_stride * Int64(4)
+                            vec_ok = (
+                                (
+                                    val_addr
+                                    | gate_addr
+                                    | pv_addr
+                                    | pg_addr
+                                    | val_stride_b
+                                    | gate_stride_b
+                                )
+                                & Int64(15)
+                            ) == Int64(0)
+                            if vec_ok:
+                                tid_off_b = Int64(tid) * Int64(16)
+                                src_row = Int64(end - 1)
+                                if cutlass.const_expr(self.use_pdl):
+                                    v0, v1, v2, v3 = ld_global_v4_u32(
+                                        val_addr + src_row * val_stride_b + tid_off_b
+                                    )
+                                    g0, g1, g2, g3 = ld_global_v4_u32(
+                                        gate_addr + src_row * gate_stride_b + tid_off_b
+                                    )
+                                else:
+                                    v0, v1, v2, v3 = ld_global_nc_v4_u32(
+                                        val_addr + src_row * val_stride_b + tid_off_b
+                                    )
+                                    g0, g1, g2, g3 = ld_global_nc_v4_u32(
+                                        gate_addr + src_row * gate_stride_b + tid_off_b
+                                    )
+                                dst_off_b = sid * Int64(2048) + tid_off_b
+                                st_global_v4_u32(pv_addr + dst_off_b, v0, v1, v2, v3)
+                                st_global_v4_u32(pg_addr + dst_off_b, g0, g1, g2, g3)
+                            else:
+                                for item in cutlass.range_constexpr(4):
+                                    col = Int64(tid + item * 128)
+                                    val_src = Int64(end - 1) * val_stride + col
+                                    gate_src = Int64(end - 1) * gate_stride + col
+                                    dst = sid * Int64(512) + col
+                                    pending_values[dst] = values[val_src]
+                                    pending_gates[dst] = gates[gate_src]
                         if tid == 0:
                             pending_position[sid] = tag
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 _DTYPES = (
@@ -461,7 +571,12 @@ class _CompressNoCommit(_Compress):
             emitted_slots,
             val_row_stride,
             gate_row_stride,
-        ).launch(grid=(self.max_tokens, 1, 1), block=(128, 1, 1), stream=stream)
+        ).launch(
+            grid=(self.max_tokens, 1, 1),
+            block=(128, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
 
 
 class _CompiledCompressPair:
@@ -489,12 +604,20 @@ class _CompiledCompressPair:
         return run_compiled(self.full, args)
 
 
-@program_cache
+def _compress_pdl_key(ratio, max_tokens, max_requests, max_states, device_index):
+    del ratio, max_requests, max_states
+    return (sm120_small_grid_pdl_enabled(device_index, num_tokens=max_tokens),)
+
+
+@program_cache(context_key=_compress_pdl_key)
 def _compile_compress_no_commit(
     ratio, max_tokens, max_requests, max_states, device_index
 ):
-    key = (ratio, max_tokens, max_requests, max_states)
-    entry = _CompressNoCommit(ratio, max_tokens, max_requests, max_states)
+    use_pdl = sm120_small_grid_pdl_enabled(device_index, num_tokens=max_tokens)
+    key = (ratio, max_tokens, max_requests, max_states, int(use_pdl))
+    entry = _CompressNoCommit(
+        ratio, max_tokens, max_requests, max_states, use_pdl=use_pdl
+    )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=entry, cache_key=("no_commit", *key)
     )
@@ -515,15 +638,16 @@ def _compile_compress_no_commit(
             Int32(512),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.mla_compress.cute_no_commit", 2, key
+                "attention.mla_compress.cute_no_commit", 3, key
             ),
         )
 
 
-@program_cache
+@program_cache(context_key=_compress_pdl_key)
 def compile_compress(ratio, max_tokens, max_requests, max_states, device_index):
-    key = (ratio, max_tokens, max_requests, max_states)
-    entry = _Compress(ratio, max_tokens, max_requests, max_states)
+    use_pdl = sm120_small_grid_pdl_enabled(device_index, num_tokens=max_tokens)
+    key = (ratio, max_tokens, max_requests, max_states, int(use_pdl))
+    entry = _Compress(ratio, max_tokens, max_requests, max_states, use_pdl=use_pdl)
     raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=key)
     types = list(_DTYPES)
     if ratio == 1:
@@ -542,7 +666,7 @@ def compile_compress(ratio, max_tokens, max_requests, max_states, device_index):
             Int32(512),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.mla_compress.cute", 3, key
+                "attention.mla_compress.cute", 4, key
             ),
         )
     if ratio != 2:
