@@ -33,7 +33,13 @@ from b12x._lib.intrinsics.memory import get_ptr_as_int64
 from b12x._lib.intrinsics.sync import ld_global_acquire_i32
 from b12x._lib.intrinsics.memory import ld_global_nc_v4_u32
 from b12x._lib.intrinsics.memory import ld_global_v4_f32
+from b12x._lib.intrinsics.conversion import f16x2_to_f32x2
+from b12x._lib.intrinsics.conversion import pack_f32x2_to_f16x2
+from b12x._lib.intrinsics.memory import ld_global_nc_v2_u32
+from b12x._lib.intrinsics.memory import ld_global_v2_u32
 from b12x._lib.intrinsics.memory import ld_global_v4_u32
+from b12x._lib.intrinsics.memory import st_global_cs_v2_u32
+from b12x._lib.intrinsics.memory import st_global_v2_u32
 from b12x._lib.intrinsics.atomics import ld_shared_f32
 from b12x.moe._shared.kernels.activations import normalize_moe_activation
 from b12x.moe._shared.kernels.routing_ids import local_expert_id
@@ -2304,6 +2310,90 @@ class W4A16FusedMoeKernel:
         cute.arch.sync_threads()
 
     @cute.jit
+    def _load_fp16_quad_f32(
+        self,
+        tensor_flat: cute.Tensor,
+        base_i64: Int64,
+    ):
+        w0, w1 = ld_global_nc_v2_u32(get_ptr_as_int64(tensor_flat, base_i64))
+        v0, v1 = f16x2_to_f32x2(w0)
+        v2, v3 = f16x2_to_f32x2(w1)
+        return v0, v1, v2, v3
+
+    @cute.jit
+    def _load_elem_quad_f32(self, tensor_flat: cute.Tensor, base_i64: Int64):
+        w0, w1 = ld_global_v2_u32(get_ptr_as_int64(tensor_flat, base_i64))
+        if cutlass.const_expr(self.is_fp16):
+            v0, v1 = f16x2_to_f32x2(w0)
+            v2, v3 = f16x2_to_f32x2(w1)
+            return v0, v1, v2, v3
+        v0 = u32_as_f32(w0 << Uint32(16))
+        v1 = u32_as_f32(w0 & Uint32(0xFFFF0000))
+        v2 = u32_as_f32(w1 << Uint32(16))
+        v3 = u32_as_f32(w1 & Uint32(0xFFFF0000))
+        return v0, v1, v2, v3
+
+    @cute.jit
+    def _load_rot_input_quad_f32(self, x_input_flat: cute.Tensor, base_i64: Int64):
+        w0, w1 = ld_global_v2_u32(get_ptr_as_int64(x_input_flat, base_i64))
+        if cutlass.const_expr(self.rotation_input_dtype == "bf16"):
+            v0 = cutlass.Float16(u32_as_f32(w0 << Uint32(16))).to(cutlass.Float32)
+            v1 = cutlass.Float16(u32_as_f32(w0 & Uint32(0xFFFF0000))).to(
+                cutlass.Float32
+            )
+            v2 = cutlass.Float16(u32_as_f32(w1 << Uint32(16))).to(cutlass.Float32)
+            v3 = cutlass.Float16(u32_as_f32(w1 & Uint32(0xFFFF0000))).to(
+                cutlass.Float32
+            )
+            return v0, v1, v2, v3
+        v0, v1 = f16x2_to_f32x2(w0)
+        v2, v3 = f16x2_to_f32x2(w1)
+        return v0, v1, v2, v3
+
+    @cute.jit
+    def _store_fp16_quad(
+        self,
+        tensor_flat: cute.Tensor,
+        base_i64: Int64,
+        v0: cutlass.Float32,
+        v1: cutlass.Float32,
+        v2: cutlass.Float32,
+        v3: cutlass.Float32,
+        streaming: Int32,
+    ):
+        addr = get_ptr_as_int64(tensor_flat, base_i64)
+        w0 = pack_f32x2_to_f16x2(v0, v1)
+        w1 = pack_f32x2_to_f16x2(v2, v3)
+        if streaming != Int32(0):
+            st_global_cs_v2_u32(addr, w0, w1)
+        else:
+            st_global_v2_u32(addr, w0, w1)
+
+    @cute.jit
+    def _store_elem_quad(
+        self,
+        tensor_flat: cute.Tensor,
+        base_i64: Int64,
+        v0: cutlass.Float32,
+        v1: cutlass.Float32,
+        v2: cutlass.Float32,
+        v3: cutlass.Float32,
+    ):
+        addr = get_ptr_as_int64(tensor_flat, base_i64)
+        if cutlass.const_expr(self.is_fp16):
+            st_global_v2_u32(
+                addr,
+                pack_f32x2_to_f16x2(v0, v1),
+                pack_f32x2_to_f16x2(v2, v3),
+            )
+        else:
+            st_global_v2_u32(
+                addr,
+                _pack_f32x2_to_bf16x2_rn(v0, v1),
+                _pack_f32x2_to_bf16x2_rn(v2, v3),
+            )
+
+    @cute.jit
     def _run_input_rotation(
         self,
         x_input_flat: cute.Tensor,
@@ -2340,6 +2430,12 @@ class W4A16FusedMoeKernel:
         gw_stride = grid_x * warps_per_cta
         total_units = route_count * nblk
         elem = lane * Int32(4)
+        h_i64 = Int64(self.hidden_size)
+        # Use cache-streaming stores once a_gate + a_up exceed 16 MiB so
+        # write-once prefill outputs do not evict x_input and suh from L2.
+        stream_out = Int32(0)
+        if live_routes > Int32((4 * 1024 * 1024) // self.hidden_size):
+            stream_out = Int32(1)
         unit = gwarp
         while unit < total_units:
             route_pos = unit // nblk
@@ -2367,34 +2463,17 @@ class W4A16FusedMoeKernel:
                 )
             if route >= Int32(0) and route < live_routes and expert >= Int32(0):
                 token = route // Int32(self.top_k)
-                col0 = blk * Int32(128) + elem
-                x_base = token * Int32(self.hidden_size) + col0
+                col0 = Int64(blk * Int32(128) + elem)
+                x_base = Int64(token) * h_i64 + col0
                 if cutlass.const_expr(self.broadcast_suh):
                     s_base = col0
                 else:
-                    s_base = expert * Int32(self.hidden_size) + col0
-                out_base = route * Int32(self.hidden_size) + col0
+                    s_base = Int64(expert) * h_i64 + col0
+                out_base = Int64(route) * h_i64 + col0
 
-                x0 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(0)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x1 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(1)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x2 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(2)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x3 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(3)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                sg0 = suh_gate_flat[s_base + Int32(0)].to(cutlass.Float32)
-                sg1 = suh_gate_flat[s_base + Int32(1)].to(cutlass.Float32)
-                sg2 = suh_gate_flat[s_base + Int32(2)].to(cutlass.Float32)
-                sg3 = suh_gate_flat[s_base + Int32(3)].to(cutlass.Float32)
-                su0 = suh_up_flat[s_base + Int32(0)].to(cutlass.Float32)
-                su1 = suh_up_flat[s_base + Int32(1)].to(cutlass.Float32)
-                su2 = suh_up_flat[s_base + Int32(2)].to(cutlass.Float32)
-                su3 = suh_up_flat[s_base + Int32(3)].to(cutlass.Float32)
+                x0, x1, x2, x3 = self._load_rot_input_quad_f32(x_input_flat, x_base)
+                sg0, sg1, sg2, sg3 = self._load_fp16_quad_f32(suh_gate_flat, s_base)
+                su0, su1, su2, su3 = self._load_fp16_quad_f32(suh_up_flat, s_base)
 
                 g0 = cutlass.Float16(x0 * sg0).to(cutlass.Float32)
                 g1 = cutlass.Float16(x1 * sg1).to(cutlass.Float32)
@@ -2406,14 +2485,12 @@ class W4A16FusedMoeKernel:
                 u3 = cutlass.Float16(x3 * su3).to(cutlass.Float32)
                 gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
                 uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
-                a_gate_flat[out_base + Int32(0)] = cutlass.Float16(gh0)
-                a_gate_flat[out_base + Int32(1)] = cutlass.Float16(gh1)
-                a_gate_flat[out_base + Int32(2)] = cutlass.Float16(gh2)
-                a_gate_flat[out_base + Int32(3)] = cutlass.Float16(gh3)
-                a_up_flat[out_base + Int32(0)] = cutlass.Float16(uh0)
-                a_up_flat[out_base + Int32(1)] = cutlass.Float16(uh1)
-                a_up_flat[out_base + Int32(2)] = cutlass.Float16(uh2)
-                a_up_flat[out_base + Int32(3)] = cutlass.Float16(uh3)
+                self._store_fp16_quad(
+                    a_gate_flat, out_base, gh0, gh1, gh2, gh3, stream_out
+                )
+                self._store_fp16_quad(
+                    a_up_flat, out_base, uh0, uh1, uh2, uh3, stream_out
+                )
             unit += gw_stride
 
     @cute.jit
@@ -2447,6 +2524,10 @@ class W4A16FusedMoeKernel:
         gw_stride = grid_x * warps_per_cta
         total_units = route_count * nblk
         elem = lane * Int32(4)
+        h_i64 = Int64(self.hidden_size)
+        stream_out = Int32(0)
+        if live_routes > Int32((8 * 1024 * 1024) // self.hidden_size):
+            stream_out = Int32(1)
         unit = gwarp
         while unit < total_units:
             route_pos = unit // nblk
@@ -2474,57 +2555,19 @@ class W4A16FusedMoeKernel:
                 )
             if route >= Int32(0) and route < live_routes and expert >= Int32(0):
                 token = route // Int32(self.top_k)
-                col0 = blk * Int32(512) + elem
-                x_base = token * Int32(self.hidden_size) + col0
+                col0 = Int64(blk * Int32(512) + elem)
+                x_base = Int64(token) * h_i64 + col0
 
-                x00 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(0)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x01 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(1)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x02 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(2)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x03 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(3)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x10 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(128)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x11 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(129)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x12 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(130)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x13 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(131)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x20 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(256)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x21 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(257)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x22 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(258)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x23 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(259)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x30 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(384)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x31 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(385)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x32 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(386)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x33 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(387)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
+                x00, x01, x02, x03 = self._load_rot_input_quad_f32(x_input_flat, x_base)
+                x10, x11, x12, x13 = self._load_rot_input_quad_f32(
+                    x_input_flat, x_base + Int64(128)
+                )
+                x20, x21, x22, x23 = self._load_rot_input_quad_f32(
+                    x_input_flat, x_base + Int64(256)
+                )
+                x30, x31, x32, x33 = self._load_rot_input_quad_f32(
+                    x_input_flat, x_base + Int64(384)
+                )
 
                 h00, h01, h02, h03 = self._had128_quad(x00, x01, x02, x03, lane)
                 h10, h11, h12, h13 = self._had128_quad(x10, x11, x12, x13, lane)
@@ -2538,10 +2581,10 @@ class W4A16FusedMoeKernel:
                 if cutlass.const_expr(self.broadcast_suh):
                     s_base = col0
                 else:
-                    s_base = expert * Int32(self.hidden_size) + col0
-                out_base = route * Int32(self.hidden_size) + col0
+                    s_base = Int64(expert) * h_i64 + col0
+                out_base = Int64(route) * h_i64 + col0
                 for group in cutlass.range_constexpr(4):
-                    offset = Int32(group * 128)
+                    offset = Int64(group * 128)
                     if cutlass.const_expr(group == 0):
                         c0, c1, c2, c3 = c00, c01, c02, c03
                     elif cutlass.const_expr(group == 1):
@@ -2550,19 +2593,15 @@ class W4A16FusedMoeKernel:
                         c0, c1, c2, c3 = c20, c21, c22, c23
                     else:
                         c0, c1, c2, c3 = c30, c31, c32, c33
-                    s0 = suh_flat[s_base + offset + Int32(0)].to(cutlass.Float32)
-                    s1 = suh_flat[s_base + offset + Int32(1)].to(cutlass.Float32)
-                    s2 = suh_flat[s_base + offset + Int32(2)].to(cutlass.Float32)
-                    s3 = suh_flat[s_base + offset + Int32(3)].to(cutlass.Float32)
+                    s0, s1, s2, s3 = self._load_fp16_quad_f32(suh_flat, s_base + offset)
                     c0 = cutlass.Float16(c0 * s0).to(cutlass.Float32)
                     c1 = cutlass.Float16(c1 * s1).to(cutlass.Float32)
                     c2 = cutlass.Float16(c2 * s2).to(cutlass.Float32)
                     c3 = cutlass.Float16(c3 * s3).to(cutlass.Float32)
                     o0, o1, o2, o3 = self._had128_quad(c0, c1, c2, c3, lane)
-                    a_shared_flat[out_base + offset + Int32(0)] = cutlass.Float16(o0)
-                    a_shared_flat[out_base + offset + Int32(1)] = cutlass.Float16(o1)
-                    a_shared_flat[out_base + offset + Int32(2)] = cutlass.Float16(o2)
-                    a_shared_flat[out_base + offset + Int32(3)] = cutlass.Float16(o3)
+                    self._store_fp16_quad(
+                        a_shared_flat, out_base + offset, o0, o1, o2, o3, stream_out
+                    )
             unit += gw_stride
 
     @cute.jit
@@ -2594,30 +2633,32 @@ class W4A16FusedMoeKernel:
             if cutlass.const_expr(self.fc1_trellis_pair_kind == "P43"):
                 half = half ^ Int32(1)
             coord = half * Int32(128) + lane * Int32(4)
-        isz = Int32(self.intermediate_size)
-        fc1_base = row * Int32(2 * self.intermediate_size) + slot * isz + coord
-        rot_base = expert * Int32(6 * self.intermediate_size)
-        scale_base = rot_base + slot * isz + coord
-        v0 = fc1_flat[fc1_base + Int32(0)].to(cutlass.Float32)
-        v1 = fc1_flat[fc1_base + Int32(1)].to(cutlass.Float32)
-        v2 = fc1_flat[fc1_base + Int32(2)].to(cutlass.Float32)
-        v3 = fc1_flat[fc1_base + Int32(3)].to(cutlass.Float32)
-        h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
-        h0 *= rotations_flat[scale_base + Int32(0)].to(cutlass.Float32)
-        h1 *= rotations_flat[scale_base + Int32(1)].to(cutlass.Float32)
-        h2 *= rotations_flat[scale_base + Int32(2)].to(cutlass.Float32)
-        h3 *= rotations_flat[scale_base + Int32(3)].to(cutlass.Float32)
-        h0, h1, h2, h3 = self._had128_quad(h0, h1, h2, h3, lane)
+        isz = Int64(self.intermediate_size)
+        fc1_base = (
+            Int64(row) * Int64(2 * self.intermediate_size)
+            + Int64(slot) * isz
+            + Int64(coord)
+        )
+        rot_base = Int64(expert) * Int64(6 * self.intermediate_size)
+        scale_base = rot_base + Int64(slot) * isz + Int64(coord)
+        v0, v1, v2, v3 = self._load_elem_quad_f32(fc1_flat, fc1_base)
+        sc0, sc1, sc2, sc3 = self._load_fp16_quad_f32(rotations_flat, scale_base)
         sign_base = (
             rot_base
-            + Int32(3 * self.intermediate_size)
-            + pre_block * Int32(128)
-            + lane * Int32(4)
+            + Int64(3 * self.intermediate_size)
+            + Int64(pre_block * Int32(128) + lane * Int32(4))
         )
-        h0 *= rotations_flat[sign_base + Int32(0)].to(cutlass.Float32)
-        h1 *= rotations_flat[sign_base + Int32(1)].to(cutlass.Float32)
-        h2 *= rotations_flat[sign_base + Int32(2)].to(cutlass.Float32)
-        h3 *= rotations_flat[sign_base + Int32(3)].to(cutlass.Float32)
+        sg0, sg1, sg2, sg3 = self._load_fp16_quad_f32(rotations_flat, sign_base)
+        h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
+        h0 *= sc0
+        h1 *= sc1
+        h2 *= sc2
+        h3 *= sc3
+        h0, h1, h2, h3 = self._had128_quad(h0, h1, h2, h3, lane)
+        h0 *= sg0
+        h1 *= sg1
+        h2 *= sg2
+        h3 *= sg3
         return h0, h1, h2, h3
 
     @cute.jit
@@ -2742,27 +2783,25 @@ class W4A16FusedMoeKernel:
                 if lane >= Int32(16):
                     v0, v1, v2, v3 = bv0, bv1, bv2, bv3
 
-                isz = Int32(self.intermediate_size)
-                col0 = post_block * Int32(128) + lane * Int32(4)
-                rot_base = expert * Int32(6 * self.intermediate_size)
-                sign_base = rot_base + Int32(5 * self.intermediate_size) + col0
-                v0 *= rotations_flat[sign_base + Int32(0)].to(cutlass.Float32)
-                v1 *= rotations_flat[sign_base + Int32(1)].to(cutlass.Float32)
-                v2 *= rotations_flat[sign_base + Int32(2)].to(cutlass.Float32)
-                v3 *= rotations_flat[sign_base + Int32(3)].to(cutlass.Float32)
+                isz = Int64(self.intermediate_size)
+                col0 = Int64(post_block * Int32(128) + lane * Int32(4))
+                rot_base = Int64(expert) * Int64(6 * self.intermediate_size)
+                sign_base = rot_base + Int64(5 * self.intermediate_size) + col0
+                down_base = rot_base + Int64(2 * self.intermediate_size) + col0
+                sg0, sg1, sg2, sg3 = self._load_fp16_quad_f32(rotations_flat, sign_base)
+                dn0, dn1, dn2, dn3 = self._load_fp16_quad_f32(rotations_flat, down_base)
+                v0 *= sg0
+                v1 *= sg1
+                v2 *= sg2
+                v3 *= sg3
                 v0, v1, v2, v3 = self._had128_quad(v0, v1, v2, v3, lane)
-
-                down_base = rot_base + Int32(2 * self.intermediate_size) + col0
-                v0 *= rotations_flat[down_base + Int32(0)].to(cutlass.Float32)
-                v1 *= rotations_flat[down_base + Int32(1)].to(cutlass.Float32)
-                v2 *= rotations_flat[down_base + Int32(2)].to(cutlass.Float32)
-                v3 *= rotations_flat[down_base + Int32(3)].to(cutlass.Float32)
+                v0 *= dn0
+                v1 *= dn1
+                v2 *= dn2
+                v3 *= dn3
                 v0, v1, v2, v3 = self._had128_quad(v0, v1, v2, v3, lane)
-                out_base = row * isz + col0
-                activated_flat[out_base + Int32(0)] = self._cast_elem(v0)
-                activated_flat[out_base + Int32(1)] = self._cast_elem(v1)
-                activated_flat[out_base + Int32(2)] = self._cast_elem(v2)
-                activated_flat[out_base + Int32(3)] = self._cast_elem(v3)
+                out_base = Int64(row) * isz + col0
+                self._store_elem_quad(activated_flat, out_base, v0, v1, v2, v3)
             unit += gw_stride
 
     @cute.jit
@@ -2794,9 +2833,6 @@ class W4A16FusedMoeKernel:
         route_count = packed_route_count[Int32(0)].to(Int32)
         if cutlass.const_expr(self.direct_topk_routes):
             route_count = live_routes
-        fc1_cols = Int32(self.fc1_cols)
-        isz = Int32(self.intermediate_size)
-        rot_row = Int32(3 * self.intermediate_size)
         gwarp = cta * warps_per_cta + warp_in_cta
         gw_stride = grid_x * warps_per_cta
         total_units = route_count * nblk
@@ -2827,28 +2863,24 @@ class W4A16FusedMoeKernel:
                     weight_num_experts,
                 )
             if row >= Int32(0) and row < live_routes and expert >= Int32(0):
-                col0 = blk * Int32(128) + elem
-                g_base = row * fc1_cols + col0
-                u_base = g_base + isz
-                s_base = expert * rot_row + col0
-                g0 = fc1_bf16_flat[g_base + Int32(0)].to(cutlass.Float32)
-                g1 = fc1_bf16_flat[g_base + Int32(1)].to(cutlass.Float32)
-                g2 = fc1_bf16_flat[g_base + Int32(2)].to(cutlass.Float32)
-                g3 = fc1_bf16_flat[g_base + Int32(3)].to(cutlass.Float32)
-                u0 = fc1_bf16_flat[u_base + Int32(0)].to(cutlass.Float32)
-                u1 = fc1_bf16_flat[u_base + Int32(1)].to(cutlass.Float32)
-                u2 = fc1_bf16_flat[u_base + Int32(2)].to(cutlass.Float32)
-                u3 = fc1_bf16_flat[u_base + Int32(3)].to(cutlass.Float32)
+                col0 = Int64(blk * Int32(128) + elem)
+                isz64 = Int64(self.intermediate_size)
+                g_base = Int64(row) * Int64(self.fc1_cols) + col0
+                u_base = g_base + isz64
+                s_base = Int64(expert) * Int64(3 * self.intermediate_size) + col0
+                g0, g1, g2, g3 = self._load_elem_quad_f32(fc1_bf16_flat, g_base)
+                u0, u1, u2, u3 = self._load_elem_quad_f32(fc1_bf16_flat, u_base)
+                svg0, svg1, svg2, svg3 = self._load_fp16_quad_f32(
+                    rot_scales_flat, s_base
+                )
+                svu0, svu1, svu2, svu3 = self._load_fp16_quad_f32(
+                    rot_scales_flat, s_base + isz64
+                )
+                sd0, sd1, sd2, sd3 = self._load_fp16_quad_f32(
+                    rot_scales_flat, s_base + isz64 + isz64
+                )
                 gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
                 uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
-                svg0 = rot_scales_flat[s_base + Int32(0)].to(cutlass.Float32)
-                svg1 = rot_scales_flat[s_base + Int32(1)].to(cutlass.Float32)
-                svg2 = rot_scales_flat[s_base + Int32(2)].to(cutlass.Float32)
-                svg3 = rot_scales_flat[s_base + Int32(3)].to(cutlass.Float32)
-                svu0 = rot_scales_flat[s_base + isz + Int32(0)].to(cutlass.Float32)
-                svu1 = rot_scales_flat[s_base + isz + Int32(1)].to(cutlass.Float32)
-                svu2 = rot_scales_flat[s_base + isz + Int32(2)].to(cutlass.Float32)
-                svu3 = rot_scales_flat[s_base + isz + Int32(3)].to(cutlass.Float32)
                 ig0 = gh0 * svg0
                 ig1 = gh1 * svg1
                 ig2 = gh2 * svg2
@@ -2857,11 +2889,6 @@ class W4A16FusedMoeKernel:
                 iu1 = uh1 * svu1
                 iu2 = uh2 * svu2
                 iu3 = uh3 * svu3
-                down = isz + isz
-                sd0 = rot_scales_flat[s_base + down + Int32(0)].to(cutlass.Float32)
-                sd1 = rot_scales_flat[s_base + down + Int32(1)].to(cutlass.Float32)
-                sd2 = rot_scales_flat[s_base + down + Int32(2)].to(cutlass.Float32)
-                sd3 = rot_scales_flat[s_base + down + Int32(3)].to(cutlass.Float32)
                 if cutlass.const_expr(self.activation_is_situ):
                     beta = cutlass.Float32(SITU_DEFAULT_BETA)
                     linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
@@ -2923,11 +2950,8 @@ class W4A16FusedMoeKernel:
                     a2 = s2 * iu2 * sd2
                     a3 = s3 * iu3 * sd3
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
-                out_base = row * isz + col0
-                activated_bf16_flat[out_base + Int32(0)] = self._cast_elem(o0)
-                activated_bf16_flat[out_base + Int32(1)] = self._cast_elem(o1)
-                activated_bf16_flat[out_base + Int32(2)] = self._cast_elem(o2)
-                activated_bf16_flat[out_base + Int32(3)] = self._cast_elem(o3)
+                out_base = Int64(row) * isz64 + col0
+                self._store_elem_quad(activated_bf16_flat, out_base, o0, o1, o2, o3)
             unit += gw_stride
 
     @cute.jit
@@ -3270,9 +3294,6 @@ class W4A16FusedMoeKernel:
             warp_in_cta = tid >> Int32(5)
             warps_per_cta = Int32(self.cta_threads // 32)
             nblk = Int32(self.intermediate_size // 128)
-            fc1_cols = Int32(self.fc1_cols)
-            isz = Int32(self.intermediate_size)
-            rot_row = Int32(3 * self.intermediate_size)
             gwarp = cta * warps_per_cta + warp_in_cta
             gw_stride = grid_x * warps_per_cta
             total_units = active_m * Int32(self.top_k) * nblk
@@ -3281,31 +3302,27 @@ class W4A16FusedMoeKernel:
             while unit < total_units:
                 row = unit // nblk
                 blk = unit - row * nblk
-                col0 = blk * Int32(128) + e
-                g_base = row * fc1_cols + col0
-                u_base = g_base + isz
-                s_base = row * rot_row + col0
-                # load 4 gate + 4 up
-                g0 = fc1_bf16_flat[g_base + Int32(0)].to(cutlass.Float32)
-                g1 = fc1_bf16_flat[g_base + Int32(1)].to(cutlass.Float32)
-                g2 = fc1_bf16_flat[g_base + Int32(2)].to(cutlass.Float32)
-                g3 = fc1_bf16_flat[g_base + Int32(3)].to(cutlass.Float32)
-                u0 = fc1_bf16_flat[u_base + Int32(0)].to(cutlass.Float32)
-                u1 = fc1_bf16_flat[u_base + Int32(1)].to(cutlass.Float32)
-                u2 = fc1_bf16_flat[u_base + Int32(2)].to(cutlass.Float32)
-                u3 = fc1_bf16_flat[u_base + Int32(3)].to(cutlass.Float32)
+                col0 = Int64(blk * Int32(128) + e)
+                isz64 = Int64(self.intermediate_size)
+                g_base = Int64(row) * Int64(self.fc1_cols) + col0
+                u_base = g_base + isz64
+                s_base = Int64(row) * Int64(3 * self.intermediate_size) + col0
+                # load 4 gate + 4 up and scale quads
+                g0, g1, g2, g3 = self._load_elem_quad_f32(fc1_bf16_flat, g_base)
+                u0, u1, u2, u3 = self._load_elem_quad_f32(fc1_bf16_flat, u_base)
+                svg0, svg1, svg2, svg3 = self._load_fp16_quad_f32(
+                    rot_scales_flat, s_base
+                )
+                svu0, svu1, svu2, svu3 = self._load_fp16_quad_f32(
+                    rot_scales_flat, s_base + isz64
+                )
+                sd0, sd1, sd2, sd3 = self._load_fp16_quad_f32(
+                    rot_scales_flat, s_base + isz64 + isz64
+                )
                 # blockwise-128 Hadamard on gate and up (pre-silu, output side)
                 gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
                 uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
                 # post-scale svh_gate / svh_up
-                svg0 = rot_scales_flat[s_base + Int32(0)].to(cutlass.Float32)
-                svg1 = rot_scales_flat[s_base + Int32(1)].to(cutlass.Float32)
-                svg2 = rot_scales_flat[s_base + Int32(2)].to(cutlass.Float32)
-                svg3 = rot_scales_flat[s_base + Int32(3)].to(cutlass.Float32)
-                svu0 = rot_scales_flat[s_base + isz + Int32(0)].to(cutlass.Float32)
-                svu1 = rot_scales_flat[s_base + isz + Int32(1)].to(cutlass.Float32)
-                svu2 = rot_scales_flat[s_base + isz + Int32(2)].to(cutlass.Float32)
-                svu3 = rot_scales_flat[s_base + isz + Int32(3)].to(cutlass.Float32)
                 ig2_0 = gh0 * svg0
                 ig2_1 = gh1 * svg1
                 ig2_2 = gh2 * svg2
@@ -3314,12 +3331,6 @@ class W4A16FusedMoeKernel:
                 iu2_1 = uh1 * svu1
                 iu2_2 = uh2 * svu2
                 iu2_3 = uh3 * svu3
-                # silu(gate) * up, then pre-scale suh_down
-                d2 = isz + isz
-                sd0 = rot_scales_flat[s_base + d2 + Int32(0)].to(cutlass.Float32)
-                sd1 = rot_scales_flat[s_base + d2 + Int32(1)].to(cutlass.Float32)
-                sd2 = rot_scales_flat[s_base + d2 + Int32(2)].to(cutlass.Float32)
-                sd3 = rot_scales_flat[s_base + d2 + Int32(3)].to(cutlass.Float32)
                 ig2_0, iu2_0 = self._clamp_swiglu_inputs(ig2_0, iu2_0)
                 ig2_1, iu2_1 = self._clamp_swiglu_inputs(ig2_1, iu2_1)
                 ig2_2, iu2_2 = self._clamp_swiglu_inputs(ig2_2, iu2_2)
@@ -3346,11 +3357,8 @@ class W4A16FusedMoeKernel:
                 a3 = s3 * iu2_3 * sd3
                 # blockwise-128 Hadamard on the activation (post-silu, input side)
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
-                out_base = row * isz + col0
-                activated_bf16_flat[out_base + Int32(0)] = self._cast_elem(o0)
-                activated_bf16_flat[out_base + Int32(1)] = self._cast_elem(o1)
-                activated_bf16_flat[out_base + Int32(2)] = self._cast_elem(o2)
-                activated_bf16_flat[out_base + Int32(3)] = self._cast_elem(o3)
+                out_base = Int64(row) * isz64 + col0
+                self._store_elem_quad(activated_bf16_flat, out_base, o0, o1, o2, o3)
                 unit += gw_stride
             return
         if cutlass.const_expr(

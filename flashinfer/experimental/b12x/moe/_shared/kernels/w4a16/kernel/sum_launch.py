@@ -183,7 +183,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            12,
+            13,
             cache_key,
         ),
     )
@@ -290,6 +290,15 @@ def _w4a16_topk_sum_launch_flat(
     )
     expert_map_addr = dummy_addr if expert_map is None else expert_map.data_ptr()
     svh_addr = dummy_addr if svh_table is None else svh_table.data_ptr()
+    if full_rotation:
+        if fc2_out.data_ptr() % 8 != 0:
+            raise ValueError(
+                f"full_rotation top-k sum requires 8-byte-aligned fc2_out, got {fc2_out.data_ptr():#x}"
+            )
+        if svh_table is not None and svh_table.data_ptr() % 8 != 0:
+            raise ValueError(
+                f"full_rotation top-k sum requires 8-byte-aligned svh_table, got {svh_table.data_ptr():#x}"
+            )
     route_cutlass_dtype = (
         cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     )

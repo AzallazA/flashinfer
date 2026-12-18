@@ -827,7 +827,7 @@ def compile_w4a16_fused_moe(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.fused_moe",
-            9,
+            10,
             compile_key,
         ),
         dsl_compile_options=OptLevel(2),
@@ -1022,6 +1022,10 @@ def _w4a16_fused_moe_launch_flat(
                 f"required {min_rot_elems} fp16 elements "
                 f"(rows={rot_rows}, width={rot_width})"
             )
+        if rot_scales.data_ptr() % 8 != 0:
+            raise ValueError(
+                f"intermediate_rotation requires 8-byte-aligned rot_scales, got {rot_scales.data_ptr():#x}"
+            )
         rot_scales_arg = rot_scales.reshape(-1)
     else:
         rot_scales_arg = _rot_scales_dummy(w13_global_scale.device)
@@ -1042,6 +1046,14 @@ def _w4a16_fused_moe_launch_flat(
         raise ValueError("full_rotation gate/up A scratches must not alias")
     if full_rotation and rotation_input is None:
         raise ValueError("full_rotation launch requires the raw rotation input")
+    if (
+        full_rotation
+        and not external_input_boundary
+        and rotation_input.data_ptr() % 8 != 0
+    ):
+        raise ValueError(
+            f"full_rotation requires 8-byte-aligned rotation_input, got {rotation_input.data_ptr():#x}"
+        )
     if rotation_input is None:
         rotation_input = a_input
     norm_activation = normalize_moe_activation(activation)
@@ -1065,6 +1077,14 @@ def _w4a16_fused_moe_launch_flat(
         if suh_gate_table is None or suh_up_table is None:
             raise ValueError(
                 "full_rotation launch requires suh_gate_table and suh_up_table"
+            )
+        if suh_gate_table.data_ptr() % 8 != 0:
+            raise ValueError(
+                f"full_rotation requires 8-byte-aligned suh_gate_table, got {suh_gate_table.data_ptr():#x}"
+            )
+        if suh_up_table.data_ptr() % 8 != 0:
+            raise ValueError(
+                f"full_rotation requires 8-byte-aligned suh_up_table, got {suh_up_table.data_ptr():#x}"
             )
         suh_gate_arg = suh_gate_table.reshape(-1)
         suh_up_arg = suh_up_table.reshape(-1)

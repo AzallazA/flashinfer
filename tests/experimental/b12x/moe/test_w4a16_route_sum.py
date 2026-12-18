@@ -939,6 +939,7 @@ def test_tp_moe_scratch_plan_bind_rejects_opposite_16bit_output_with_value_error
             swiglu_clamp_after_silu=False,
             swiglu_alpha=1.0,
             swiglu_beta=0.0,
+            relu2_clamp_scale=None,
         ),
         "layout": SimpleNamespace(
             smallm_layout=None,
@@ -999,4 +1000,142 @@ def test_tp_moe_scratch_plan_bind_rejects_opposite_16bit_output_with_value_error
             topk_weights=torch.ones((2, 4), dtype=torch.float32),
             topk_ids=torch.zeros((2, 4), dtype=torch.int32),
             output=output_fp16,
+        )
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("broadcast_svh", [False, True])
+def test_full_rotation_route_sum_4byte_aligned_output(broadcast_svh):
+    """full_rotation top-k sum falls back to scalar stores for non-16B aligned fp32 views."""
+    rows, topk, hidden, experts = 12, 8, 512, 16
+    torch.manual_seed(1042 + int(broadcast_svh))
+    ids = torch.randint(experts, (rows, topk), device="cuda", dtype=torch.int32)
+    ids[-2:, 3:] = -1
+    values = torch.randn((rows, topk, hidden), device="cuda", dtype=torch.float16)
+    weights = torch.softmax(
+        torch.randn((rows, topk), device="cuda", dtype=torch.float32), dim=-1
+    )
+    svh_rows = 1 if broadcast_svh else experts
+    svh = (0.5 + 0.5 * torch.rand((svh_rows, hidden), device="cuda")).to(torch.float16)
+    launcher = compile_w4a16_topk_sum(
+        m=rows,
+        topk=topk,
+        hidden_size=hidden,
+        element_dtype="fp16",
+        full_rotation=True,
+        route_ids_dtype=torch.int32,
+        num_experts=experts,
+        route_num_experts=experts,
+        use_expert_map=False,
+        broadcast_svh=broadcast_svh,
+        float32_output=True,
+    )
+
+    ref_out = torch.full(
+        (rows, hidden), float("nan"), device="cuda", dtype=torch.float32
+    )
+    _w4a16_topk_sum_launch_flat(
+        values,
+        ref_out,
+        rows,
+        topk,
+        hidden,
+        "fp16",
+        torch.cuda.current_stream().cuda_stream,
+        full_rotation=True,
+        num_experts=experts,
+        topk_weights=weights,
+        route_expert_ids=ids,
+        svh_table=svh,
+        launcher=launcher,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(ref_out).all()
+
+    backing = torch.full(
+        (rows * hidden + 8,), float("nan"), device="cuda", dtype=torch.float32
+    )
+    for elem_offset in (1, 2, 3):
+        out4 = backing[elem_offset : elem_offset + rows * hidden].view(rows, hidden)
+        assert out4.is_contiguous()
+        assert out4.data_ptr() % 16 == elem_offset * 4
+        out4.fill_(float("nan"))
+        _w4a16_topk_sum_launch_flat(
+            values,
+            out4,
+            rows,
+            topk,
+            hidden,
+            "fp16",
+            torch.cuda.current_stream().cuda_stream,
+            full_rotation=True,
+            num_experts=experts,
+            topk_weights=weights,
+            route_expert_ids=ids,
+            svh_table=svh,
+            launcher=launcher,
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out4, ref_out, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_full_rotation_route_sum_rejects_misaligned_inputs():
+    """full_rotation top-k sum rejects non-8B-aligned fc2_out and svh_table views."""
+    rows, topk, hidden, experts = 4, 4, 128, 8
+    ids = torch.zeros((rows, topk), device="cuda", dtype=torch.int32)
+    weights = torch.full((rows, topk), 0.25, device="cuda", dtype=torch.float32)
+    out = torch.empty((rows, hidden), device="cuda", dtype=torch.float32)
+    launcher = compile_w4a16_topk_sum(
+        m=rows,
+        topk=topk,
+        hidden_size=hidden,
+        element_dtype="fp16",
+        full_rotation=True,
+        route_ids_dtype=torch.int32,
+        num_experts=experts,
+        route_num_experts=experts,
+        use_expert_map=False,
+        float32_output=True,
+    )
+    fc2_ok = torch.zeros((rows, topk, hidden), device="cuda", dtype=torch.float16)
+    svh_ok = torch.ones((experts, hidden), device="cuda", dtype=torch.float16)
+    fc2_bad = torch.zeros(
+        (rows * topk * hidden + 1,), device="cuda", dtype=torch.float16
+    )[1:].view(rows, topk, hidden)
+    svh_bad = torch.ones((experts * hidden + 1,), device="cuda", dtype=torch.float16)[
+        1:
+    ].view(experts, hidden)
+    assert fc2_bad.data_ptr() % 8 != 0 and svh_bad.data_ptr() % 8 != 0
+
+    with pytest.raises(ValueError, match="8-byte-aligned fc2_out"):
+        _w4a16_topk_sum_launch_flat(
+            fc2_bad,
+            out,
+            rows,
+            topk,
+            hidden,
+            "fp16",
+            torch.cuda.current_stream().cuda_stream,
+            full_rotation=True,
+            num_experts=experts,
+            topk_weights=weights,
+            route_expert_ids=ids,
+            svh_table=svh_ok,
+            launcher=launcher,
+        )
+    with pytest.raises(ValueError, match="8-byte-aligned svh_table"):
+        _w4a16_topk_sum_launch_flat(
+            fc2_ok,
+            out,
+            rows,
+            topk,
+            hidden,
+            "fp16",
+            torch.cuda.current_stream().cuda_stream,
+            full_rotation=True,
+            num_experts=experts,
+            topk_weights=weights,
+            route_expert_ids=ids,
+            svh_table=svh_bad,
+            launcher=launcher,
         )

@@ -21,9 +21,13 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
 )
 from b12x._lib.intrinsics.memory import (
     create_l2_evict_first_policy,
+    get_ptr_as_int64,
+    ld_global_l2_hint_v2_u32,
+    ld_global_nc_v2_u32,
     ld_global_v2_u32,
     st_global_u32,
     st_global_v2_u32,
+    st_global_v4_f32,
     st_global_v4_u32,
 )
 from b12x.comm.pcie._cute_intrinsics import (
@@ -308,10 +312,14 @@ class W4A16TopKSumKernel:
         v3: cutlass.Float32,
     ):
         if cutlass.const_expr(self.output_dtype == "fp32"):
-            output_flat[out_base + Int64(0)] = v0
-            output_flat[out_base + Int64(1)] = v1
-            output_flat[out_base + Int64(2)] = v2
-            output_flat[out_base + Int64(3)] = v3
+            out_addr = out_base_addr + out_base * Int64(4)
+            if (out_addr & Int64(15)) == Int64(0):
+                st_global_v4_f32(out_addr, v0, v1, v2, v3)
+            else:
+                output_flat[out_base + Int64(0)] = v0
+                output_flat[out_base + Int64(1)] = v1
+                output_flat[out_base + Int64(2)] = v2
+                output_flat[out_base + Int64(3)] = v3
         else:
             w0 = self._pack_output_pair(v0, v1)
             w1 = self._pack_output_pair(v2, v3)
@@ -541,6 +549,7 @@ class W4A16TopKSumKernel:
                 reduced = cute.make_tensor(reduced_ptr, cute.make_layout(512))
 
                 if warp < Int32(4):
+                    fc2_l2_policy = create_l2_evict_first_policy()
                     sub = warp
                     col0 = block_col + sub * Int32(128) + lane * Int32(4)
                     acc0 = cutlass.Float32(0.0)
@@ -561,26 +570,28 @@ class W4A16TopKSumKernel:
                             expert = local_expert_id(raw_expert, weight_num_experts)
                         if expert >= Int32(0):
                             weight = topk_weights_flat[row].to(cutlass.Float32)
-                            base = row * Int32(self.hidden_size) + col0
-                            acc0 += (
-                                fc2_flat[base + Int32(0)].to(cutlass.Float32) * weight
+                            base = Int64(row) * Int64(self.hidden_size) + Int64(col0)
+                            vw0, vw1 = ld_global_l2_hint_v2_u32(
+                                get_ptr_as_int64(fc2_flat, base), fc2_l2_policy
                             )
-                            acc1 += (
-                                fc2_flat[base + Int32(1)].to(cutlass.Float32) * weight
-                            )
-                            acc2 += (
-                                fc2_flat[base + Int32(2)].to(cutlass.Float32) * weight
-                            )
-                            acc3 += (
-                                fc2_flat[base + Int32(3)].to(cutlass.Float32) * weight
-                            )
+                            v0, v1 = unpack_f16x2(vw0)
+                            v2, v3 = unpack_f16x2(vw1)
+                            acc0 += v0 * weight
+                            acc1 += v1 * weight
+                            acc2 += v2 * weight
+                            acc3 += v3 * weight
                     acc0, acc1, acc2, acc3 = self._had128_quad(
                         acc0, acc1, acc2, acc3, lane
                     )
-                    acc0 *= svh_flat[col0 + Int32(0)].to(cutlass.Float32)
-                    acc1 *= svh_flat[col0 + Int32(1)].to(cutlass.Float32)
-                    acc2 *= svh_flat[col0 + Int32(2)].to(cutlass.Float32)
-                    acc3 *= svh_flat[col0 + Int32(3)].to(cutlass.Float32)
+                    sw0, sw1 = ld_global_nc_v2_u32(
+                        get_ptr_as_int64(svh_flat, Int64(col0))
+                    )
+                    s0, s1 = unpack_f16x2(sw0)
+                    s2, s3 = unpack_f16x2(sw1)
+                    acc0 *= s0
+                    acc1 *= s1
+                    acc2 *= s2
+                    acc3 *= s3
                     acc0, acc1, acc2, acc3 = self._had128_quad(
                         acc0, acc1, acc2, acc3, lane
                     )
@@ -634,6 +645,8 @@ class W4A16TopKSumKernel:
                 # Each task is one (route, H128 subblock).  Eight warps cover
                 # the 4*topk tasks while retaining the existing independent
                 # warp-local H128 implementation.
+                fc2_l2_policy = create_l2_evict_first_policy()
+                h_i64 = Int64(self.hidden_size)
                 for task_group in cutlass.range_constexpr(
                     (self.topk * 4 + self.route_warps - 1) // self.route_warps
                 ):
@@ -663,20 +676,26 @@ class W4A16TopKSumKernel:
                     hs3 = cutlass.Float32(0.0)
                     col0 = block_col + sub * Int32(128) + lane * Int32(4)
                     if valid_route != Int32(0):
-                        base = row * Int32(self.hidden_size) + col0
-                        v0 = fc2_flat[base + Int32(0)].to(cutlass.Float32)
-                        v1 = fc2_flat[base + Int32(1)].to(cutlass.Float32)
-                        v2 = fc2_flat[base + Int32(2)].to(cutlass.Float32)
-                        v3 = fc2_flat[base + Int32(3)].to(cutlass.Float32)
-                        h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
+                        base = Int64(row) * h_i64 + Int64(col0)
+                        vw0, vw1 = ld_global_l2_hint_v2_u32(
+                            get_ptr_as_int64(fc2_flat, base), fc2_l2_policy
+                        )
+                        v0, v1 = unpack_f16x2(vw0)
+                        v2, v3 = unpack_f16x2(vw1)
                         if cutlass.const_expr(self.broadcast_svh):
-                            sbase = col0
+                            sbase = Int64(col0)
                         else:
-                            sbase = expert * Int32(self.hidden_size) + col0
-                        hs0 = h0 * svh_flat[sbase + Int32(0)].to(cutlass.Float32)
-                        hs1 = h1 * svh_flat[sbase + Int32(1)].to(cutlass.Float32)
-                        hs2 = h2 * svh_flat[sbase + Int32(2)].to(cutlass.Float32)
-                        hs3 = h3 * svh_flat[sbase + Int32(3)].to(cutlass.Float32)
+                            sbase = Int64(expert) * h_i64 + Int64(col0)
+                        sw0, sw1 = ld_global_nc_v2_u32(
+                            get_ptr_as_int64(svh_flat, sbase)
+                        )
+                        s0, s1 = unpack_f16x2(sw0)
+                        s2, s3 = unpack_f16x2(sw1)
+                        h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
+                        hs0 = h0 * s0
+                        hs1 = h1 * s1
+                        hs2 = h2 * s2
+                        hs3 = h3 * s3
                     value_base = route * Int32(512) + sub * Int32(128) + lane * Int32(4)
                     if route < Int32(self.topk):
                         route_values[value_base + Int32(0)] = hs0
@@ -761,6 +780,8 @@ class W4A16TopKSumKernel:
                 route_weights = cute.make_tensor(
                     route_weights_ptr, cute.make_layout(self.topk)
                 )
+                fc2_l2_policy = create_l2_evict_first_policy()
+                h_i64 = Int64(self.hidden_size)
                 for route_group in cutlass.range_constexpr(
                     (self.topk + self.route_warps - 1) // self.route_warps
                 ):
@@ -787,20 +808,22 @@ class W4A16TopKSumKernel:
                     hs2 = cutlass.Float32(0.0)
                     hs3 = cutlass.Float32(0.0)
                     if valid_route != Int32(0):
-                        base = Int64(row) * Int64(self.hidden_size) + Int64(col0)
-                        u0, u1 = ld_global_v2_u32(fc2_base_addr + base * Int64(2))
-                        v0, v1 = unpack_f16x2(u0)
-                        v2, v3 = unpack_f16x2(u1)
-                        h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
+                        base = Int64(row) * h_i64 + Int64(col0)
+                        vw0, vw1 = ld_global_l2_hint_v2_u32(
+                            fc2_base_addr + base * Int64(2), fc2_l2_policy
+                        )
+                        v0, v1 = unpack_f16x2(vw0)
+                        v2, v3 = unpack_f16x2(vw1)
                         if cutlass.const_expr(self.broadcast_svh):
                             sbase = Int64(col0)
                         else:
-                            sbase = Int64(expert) * Int64(self.hidden_size) + Int64(
-                                col0
-                            )
-                        su0, su1 = ld_global_v2_u32(svh_base_addr + sbase * Int64(2))
-                        s0, s1 = unpack_f16x2(su0)
-                        s2, s3 = unpack_f16x2(su1)
+                            sbase = Int64(expert) * h_i64 + Int64(col0)
+                        sw0, sw1 = ld_global_nc_v2_u32(
+                            svh_base_addr + sbase * Int64(2)
+                        )
+                        s0, s1 = unpack_f16x2(sw0)
+                        s2, s3 = unpack_f16x2(sw1)
+                        h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
                         hs0 = h0 * s0
                         hs1 = h1 * s1
                         hs2 = h2 * s2
