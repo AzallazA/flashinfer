@@ -36,6 +36,7 @@ kernel; DMA and hierarchical collectives do not provide this operation.
 - ``DcpAllToAll``: DCP attention exchange with fused LSE reduce-scatter.
 - ``DcpTopKOwnerExchange``: exact DCP candidate owner staging.
 - ``SmP2PAllGather``: zero-DMA SM-P2P ``all_gather_to_dst`` over posted PCIe stores.
+- ``DcpKvReconstruct``: dynamic-``(start_sp, end_sp)`` zero-DMA SM-P2P DCP KV/index reconstructor.
 - ``VocabParallelArgmax``: TP8/TP12/TP16 fused BF16 add and exact global
   greedy argmax.
 
@@ -79,6 +80,8 @@ META = OpMeta(
         "DcpTopKOwnerExchange",
         "SmP2PAllGather",
         "sm_all_gather_reference",
+        "DcpKvReconstruct",
+        "dcp_kv_reconstruct_reference",
         "VocabParallelArgmax",
         "kimi_topk16",
         "parse_oneshot_max_size",
@@ -134,6 +137,8 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         DcpTopKOwnerExchange,
         SmP2PAllGather,
         sm_all_gather_reference,
+        DcpKvReconstruct,
+        dcp_kv_reconstruct_reference,
         DmaAllReduce,
         SUPPORTS_DATA_DONE_EVENT,
         SUPPORTS_DIRECT_DST_TARGETS,
