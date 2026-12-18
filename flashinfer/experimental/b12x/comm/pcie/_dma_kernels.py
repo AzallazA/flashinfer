@@ -54,8 +54,10 @@ from ._dcp_cute_common import _fence_acquire_sys
 
 _THREADS = 256
 _MAX_GRID = 64
-DMA_COPY_MAX_GRID = 64
+DMA_COPY_MAX_GRID = 128
 _SM_COPY_MAX_GRID = DMA_COPY_MAX_GRID
+DEFAULT_ADD3_LOAD_CS = True
+DEFAULT_ADD3_STORE_CS = True
 _ADD3_MAX_GRID = 188
 _QUANT_BLOCK = 128
 _WARPS_PER_CTA = _THREADS // 32
@@ -827,15 +829,16 @@ class _SmCopyLaunch:
 class _Add3Launch:
     """Fused 3-input elementwise reduction with FP32 accumulation and one final round.
 
-    Supports opt-in streaming (.cs / evict-first) global loads and stores when
-    ``load_cs`` or ``store_cs`` is enabled.
+    Defaults to streaming (.cs / evict-first) global loads and stores so
+    single-use DMA scratch inputs and large reduction outputs do not pollute L2
+    during overlapped compute.
     """
 
     def __init__(
         self,
         dtype_name: str,
-        load_cs: bool = False,
-        store_cs: bool = False,
+        load_cs: bool = DEFAULT_ADD3_LOAD_CS,
+        store_cs: bool = DEFAULT_ADD3_STORE_CS,
     ) -> None:
         self._dtype_name = dtype_name
         self._load_cs = bool(load_cs)
@@ -1529,7 +1532,9 @@ def _compiled_sm_copy() -> Callable:
 
 
 def _add3_compile_key(
-    dtype_name: str, load_cs: bool = False, store_cs: bool = False
+    dtype_name: str,
+    load_cs: bool = DEFAULT_ADD3_LOAD_CS,
+    store_cs: bool = DEFAULT_ADD3_STORE_CS,
 ) -> tuple[object, ...]:
     key: list[object] = [dtype_name]
     if load_cs:
@@ -1541,7 +1546,9 @@ def _add3_compile_key(
 
 @program_cache
 def _compiled_add3(
-    dtype_name: str, load_cs: bool = False, store_cs: bool = False
+    dtype_name: str,
+    load_cs: bool = DEFAULT_ADD3_LOAD_CS,
+    store_cs: bool = DEFAULT_ADD3_STORE_CS,
 ) -> Callable:
     dtype = _dtype_type(dtype_name)
     load_cs_flag = bool(load_cs)
@@ -1687,12 +1694,18 @@ class DmaLaunchers:
         return program_keys(self.__b12x_dependencies__)
 
 
+def _require_bool_flag(name: str, value: object) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
+
+
 def compile_launchers(
     *,
     world_size: int,
     wire_mode: str,
-    add3_load_cs: bool = False,
-    add3_store_cs: bool = False,
+    add3_load_cs: bool = DEFAULT_ADD3_LOAD_CS,
+    add3_store_cs: bool = DEFAULT_ADD3_STORE_CS,
 ) -> DmaLaunchers:
     """Resolve the primitive programs reachable by declaration metadata."""
 
@@ -1702,8 +1715,8 @@ def compile_launchers(
     codec = "i8" if mode.startswith("i8") else "mx" if mode.startswith("mx") else "e4m3"
     compressed = bool(mode)
     a2a = mode == "a2a" or mode.endswith("a2a")
-    use_load_cs = bool(add3_load_cs)
-    use_store_cs = bool(add3_store_cs)
+    use_load_cs = _require_bool_flag("add3_load_cs", add3_load_cs)
+    use_store_cs = _require_bool_flag("add3_store_cs", add3_store_cs)
     return DmaLaunchers(
         set_flag=_compiled_flag(False),
         wait_flag=_compiled_flag(True),
