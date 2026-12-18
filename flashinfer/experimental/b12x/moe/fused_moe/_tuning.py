@@ -8,6 +8,7 @@ from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
 from b12x.moe._shared.kernels.activations import (
     is_gated_moe_activation,
     moe_activation_w1_rows,
+    normalize_relu2_clamp_scale_for_activation,
 )
 from b12x.moe._shared.trellis_codebooks import (
     MUL1,
@@ -81,6 +82,7 @@ class MoeDecodeQuery:
     trellis_pair_kinds: tuple[str, ...] | None = None
     intermediate_hadamard_blocks: tuple[int, int] | None = None
     nrv2_rescale_scales: bool = False
+    relu2_clamp_scale: object = None
 
     def to_dict(self) -> dict[str, object]:
         d = {
@@ -151,6 +153,8 @@ class MoeDecodeQuery:
             )
         if self.nrv2_rescale_scales:
             d["nrv2_rescale_scales"] = True
+        if self.relu2_clamp_scale is not None:
+            d["relu2_clamp_scale"] = self.relu2_clamp_scale
         return d
 
 
@@ -646,6 +650,9 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         raise ValueError(
             "MoE intermediate_hadamard_blocks must be a 2-tuple of positive integers"
         )
+    normalize_relu2_clamp_scale_for_activation(
+        query.activation, query.relu2_clamp_scale
+    )
 
 
 def _nvfp4_query(query):

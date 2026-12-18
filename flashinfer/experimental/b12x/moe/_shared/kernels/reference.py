@@ -9,6 +9,7 @@ from b12x._lib.intrinsics.reference import (
     quant_dequant_mxfp8_scaled_torch,
 )
 from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
     GEGLU,
     SITU,
     SITU_DEFAULT_BETA,
@@ -17,6 +18,7 @@ from b12x.moe._shared.kernels.activations import (
     is_gated_moe_activation,
     moe_activation_w1_rows,
     normalize_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
     normalize_swiglu_alpha_for_activation,
     normalize_swiglu_beta_for_activation,
     normalize_swiglu_limit_for_activation,
@@ -187,6 +189,21 @@ def _apply_gated_activation(
         situ_up = SITU_DEFAULT_LINEAR_BETA * torch.tanh(up / SITU_DEFAULT_LINEAR_BETA)
         return situ_gate * situ_up
     return gate * torch.sigmoid(gate) * up
+
+
+def _apply_ungated_activation(
+    fc1_out: torch.Tensor,
+    *,
+    activation: str,
+    relu2_clamp_scale: float | None,
+) -> torch.Tensor:
+    if activation == CLAMPED_RELU2:
+        scale = float(
+            normalize_relu2_clamp_scale_for_activation(activation, relu2_clamp_scale)
+        )
+        clamped = (scale * torch.tanh(fc1_out.float() / scale)).to(torch.bfloat16)
+        return torch.square(torch.relu(clamped.float()))
+    return torch.square(torch.relu(fc1_out))
 
 
 def _make_fp4_lut(device: torch.device) -> torch.Tensor:
@@ -385,6 +402,7 @@ def _trace_nvfp4_route(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     quant_scale_math: str = "direct_division",
 ) -> MoERouteTrace:
     activation, swiglu_limit, swiglu_alpha, swiglu_beta = (
@@ -394,6 +412,9 @@ def _trace_nvfp4_route(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     block_size = 16
     fp8_e4m3_max = float(torch.finfo(torch.float8_e4m3fn).max)
@@ -454,7 +475,15 @@ def _trace_nvfp4_route(
             block_size=block_size,
         )
         fc1_out = (fc1_dequant @ x_dequant) * alpha_fc1
-        intermediate = torch.square(torch.relu(fc1_out)).to(torch.bfloat16).float()
+        intermediate = (
+            _apply_ungated_activation(
+                fc1_out,
+                activation=activation,
+                relu2_clamp_scale=relu2_clamp_scale,
+            )
+            .to(torch.bfloat16)
+            .float()
+        )
 
     int_dequant = _quantize_vec_to_fp4_dequant(
         intermediate,
@@ -519,6 +548,7 @@ def trace_moe_reference_nvfp4_route(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     quant_scale_math: str = "direct_division",
 ) -> MoERouteTrace:
     activation, swiglu_limit, swiglu_alpha, swiglu_beta = (
@@ -528,6 +558,9 @@ def trace_moe_reference_nvfp4_route(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     del E
     _validate_reference_inputs(w1_fp4, I_tp, activation)
@@ -576,6 +609,7 @@ def trace_moe_reference_nvfp4_route(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         quant_scale_math=quant_scale_math,
     )
 
@@ -600,6 +634,7 @@ def moe_reference_f32(
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> torch.Tensor:
     activation, swiglu_limit, swiglu_alpha, swiglu_beta = (
         _normalize_reference_swiglu_params(
@@ -608,6 +643,9 @@ def moe_reference_f32(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     _validate_reference_inputs(w1_fp4, I_tp, activation)
     del E
@@ -736,7 +774,11 @@ def moe_reference_f32(
                     K,
                 )
                 fc1_out = (fc1_dequant @ x_dequant) * alpha_fc1
-                intermediate = torch.square(torch.relu(fc1_out))
+                intermediate = _apply_ungated_activation(
+                    fc1_out,
+                    activation=activation,
+                    relu2_clamp_scale=relu2_clamp_scale,
+                )
 
             int_dequant = quantize_vec_to_fp4_dequant(intermediate, gs_fc2)
             down_dequant = apply_block_scales(
@@ -770,6 +812,7 @@ def moe_reference_w4a16_f32(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> torch.Tensor:
     activation, swiglu_limit, swiglu_alpha, swiglu_beta = (
         _normalize_reference_swiglu_params(
@@ -778,6 +821,9 @@ def moe_reference_w4a16_f32(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     _validate_reference_inputs(w1_fp4, I_tp, activation)
     del E
@@ -840,7 +886,11 @@ def moe_reference_w4a16_f32(
                     block_size=block_size,
                 )
                 fc1_out = (fc1_dequant @ x_f32) * alpha_fc1
-                intermediate = torch.square(torch.relu(fc1_out))
+                intermediate = _apply_ungated_activation(
+                    fc1_out,
+                    activation=activation,
+                    relu2_clamp_scale=relu2_clamp_scale,
+                )
 
             down_dequant = _apply_block_scales(
                 _dequant_fp4(w2_fp4[eid], K, I_tp, fp4_lut),
@@ -873,6 +923,7 @@ def moe_reference_w4a16_fp4_e8m0_k32(
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     w13_layout: str = "w31",
 ) -> torch.Tensor:
     activation, swiglu_limit, swiglu_alpha, swiglu_beta = (
@@ -882,6 +933,9 @@ def moe_reference_w4a16_fp4_e8m0_k32(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     _validate_reference_inputs(w1_fp4, I_tp, activation)
     if int(E) != int(w1_fp4.shape[0]) or int(E) != int(w2_fp4.shape[0]):
@@ -972,7 +1026,11 @@ def moe_reference_w4a16_fp4_e8m0_k32(
                     block_size=block_size,
                 )
                 fc1_out = (fc1_dequant @ x_f32) * alpha_fc1
-                intermediate = torch.square(torch.relu(fc1_out))
+                intermediate = _apply_ungated_activation(
+                    fc1_out,
+                    activation=activation,
+                    relu2_clamp_scale=relu2_clamp_scale,
+                )
 
             down_dequant = _apply_block_scales(
                 _dequant_fp4(w2_fp4[eid], K, I_tp, fp4_lut),
@@ -1008,6 +1066,7 @@ def moe_reference_nvfp4(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     quant_scale_math: str = "direct_division",
 ) -> torch.Tensor:
     """Evaluate the routed NVFP4 reference on the GPU.
@@ -1028,6 +1087,9 @@ def moe_reference_nvfp4(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     _validate_reference_inputs(w1_fp4, I_tp, activation)
     m = x.shape[0]
@@ -1059,6 +1121,7 @@ def moe_reference_nvfp4(
                 swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
+                relu2_clamp_scale=relu2_clamp_scale,
                 quant_scale_math=quant_scale_math,
             )
             assert trace.expert_idx == eid
@@ -1246,6 +1309,7 @@ def moe_reference_w4a8_mx(
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     w13_layout: str = "w13",
 ) -> torch.Tensor:
     """W4A8 MoE oracle: MXFP8 (UE8M0/K32 + E4M3) activations x FP4 weights.
@@ -1265,6 +1329,9 @@ def moe_reference_w4a8_mx(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     if activation == SWIGLUOAI_UNINTERLEAVE:
         raise NotImplementedError(
@@ -1325,7 +1392,11 @@ def moe_reference_w4a8_mx(
             )
         else:
             fc1_out = (xs @ w13_eff.T) * alpha_fc1
-            intermediate = torch.square(torch.relu(fc1_out))
+            intermediate = _apply_ungated_activation(
+                fc1_out,
+                activation=activation,
+                relu2_clamp_scale=relu2_clamp_scale,
+            )
         int_qd = _quant_dequant_mxfp8_rows(intermediate)
         down_out = (int_qd @ w2_eff.T) * alpha_fc2
         route_weight = (topk_weights.float() * route_mask.float()).sum(dim=1)[
@@ -1476,6 +1547,7 @@ def trace_moe_reference_w4a8_route(
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     w13_layout: str = "w13",
 ) -> MoERouteTrace:
     """Single-route stage trace for the w4a8 oracle (kernel debugging aid)."""
@@ -1486,6 +1558,9 @@ def trace_moe_reference_w4a8_route(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     if activation == SWIGLUOAI_UNINTERLEAVE:
         raise NotImplementedError(
@@ -1542,7 +1617,11 @@ def trace_moe_reference_w4a8_route(
         )
     else:
         fc1_out = (w13_eff @ x_qd) * alpha_fc1
-        intermediate = torch.square(torch.relu(fc1_out))
+        intermediate = _apply_ungated_activation(
+            fc1_out,
+            activation=activation,
+            relu2_clamp_scale=relu2_clamp_scale,
+        )
     int_qd = _quant_dequant_mxfp8_rows(intermediate.unsqueeze(0))[0]
     down_out = (w2_eff @ int_qd) * alpha_fc2
     routed_out = router_weight * down_out
