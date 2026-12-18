@@ -158,25 +158,29 @@ def test_prefill_128x256_pdl_env_gating_and_compile_keys(
     sig_params = list(
         inspect.signature(dense_compile._get_compiled_dense_gemm.__wrapped__).parameters
     )
-    assert sig_params[14] == "mma_tiler_mn"
-    assert sig_params[43] == "device_ordinal"
-
-    pos_args = [None] * 44
-    pos_args[14] = (128, 256)
-    pos_args[43] = 0
+    # Only the explicitly requested device supports PDL. Falling back to the
+    # current device must not pass the positional check.
+    monkeypatch.setattr(
+        "b12x._lib.utils.pdl.get_sm_version", lambda dev: 120 if dev == 1 else 90
+    )
+    device_idx = sig_params.index("device_ordinal")
+    pos_args = [None] * (device_idx + 1)
+    pos_args[sig_params.index("mma_tiler_mn")] = (128, 256)
+    pos_args[device_idx] = 1
     monkeypatch.setenv(PREFILL_128X256_PDL_ENV, "0")
     assert dense_compile._dense_gemm_pdl_context_key(*pos_args) == (False,)
     assert dense_compile._dense_gemm_pdl_context_key(
-        mma_tiler_mn=(128, 256), device_ordinal=0
+        mma_tiler_mn=(128, 256), device_ordinal=1
     ) == (False,)
     monkeypatch.setenv(PREFILL_128X256_PDL_ENV, "1")
     assert dense_compile._dense_gemm_pdl_context_key(*pos_args) == (True,)
+    assert dense_compile._dense_gemm_pdl_context_key(*pos_args[:-1]) == (False,)
     assert dense_compile._dense_gemm_pdl_context_key(
-        mma_tiler_mn=(128, 256), device_ordinal=0
+        mma_tiler_mn=(128, 256), device_ordinal=1
     ) == (True,)
     assert (
         dense_compile._dense_gemm_pdl_context_key(
-            mma_tiler_mn=(128, 128), device_ordinal=0
+            mma_tiler_mn=(128, 128), device_ordinal=1
         )
         == ()
     )

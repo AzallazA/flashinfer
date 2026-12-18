@@ -1452,7 +1452,12 @@ def test_sm120_w4a8_routes_output_layout_smem_pdl_ld_parity(monkeypatch):
     monkeypatch.setattr(
         _preparation, "plan_tp_moe_scratch", lambda *_a, **_kw: fake_scratch
     )
-    monkeypatch.setattr(_preparation, "_compact_launches", lambda *_a, **_kw: None)
+
+    def fake_compact_launches(plan, caps, *, w4a8_weight_pack):
+        assert w4a8_weight_pack == _preparation.W4A8_DEFAULT_WEIGHT_PACK
+        return None
+
+    monkeypatch.setattr(_preparation, "_compact_launches", fake_compact_launches)
     monkeypatch.setattr(_preparation, "_nvfp4_decode_tc_launches", lambda *_a: None)
     monkeypatch.setattr(_preparation, "_program_carriers", lambda *_a, **_kw: ())
     monkeypatch.setattr(_preparation, "attach_programs", lambda obj, *_a: obj)

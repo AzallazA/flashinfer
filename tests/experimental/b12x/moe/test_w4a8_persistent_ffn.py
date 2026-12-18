@@ -476,6 +476,7 @@ def test_persistent_megakernels_enforce_and_record_min_compute_sms(monkeypatch):
         LAYER_HIDDEN,
         attach_compiled_meta,
     )
+    from b12x.moe._shared.kernels.w4a8.weights import W4A8_DEFAULT_WEIGHT_PACK
 
     active_sms = {"value": 188}
     launched: list[object] = []
@@ -555,6 +556,7 @@ def test_persistent_megakernels_enforce_and_record_min_compute_sms(monkeypatch):
                 "ctas_per_sm": 2,
                 "sm_count": sm_count,
                 "csf_inline": False,
+                "weight_pack": W4A8_DEFAULT_WEIGHT_PACK,
                 "world_size": 1,
                 "fuse_post_mhc": False,
                 "score_func": "sqrtsoftplus",
@@ -562,7 +564,6 @@ def test_persistent_megakernels_enforce_and_record_min_compute_sms(monkeypatch):
                 "two_shot_w0_min": layer_mod.PUSH_V2_TWO_SHOT_W0_MIN_M,
                 "two_shot_w1_min": layer_mod.PUSH_V2_TWO_SHOT_W1_MIN_M,
                 "inbox_max_rows": 8,
-                "weight_pack": "standard",
             },
         )
         ffn_h = attach_compiled_meta(
@@ -580,11 +581,11 @@ def test_persistent_megakernels_enforce_and_record_min_compute_sms(monkeypatch):
                 "use_pdl": True,
                 "score_func": "sqrtsoftplus",
                 "csf_inline": False,
+                "weight_pack": W4A8_DEFAULT_WEIGHT_PACK,
                 "world_size": 1,
                 "fuse_post_mhc": False,
                 "two_shot_w1_min": ffn_mod.PUSH_V2_TWO_SHOT_W1_MIN_M,
                 "inbox_max_rows": 8,
-                "weight_pack": "standard",
             },
         )
         pre_h = attach_compiled_meta(

@@ -28,6 +28,8 @@
 
 """Dense GEMM launch wrappers and compilation factories."""
 
+import inspect
+
 from b12x._lib.quant.block_codec import DENSE_BLOCK_CODECS
 from typing import Callable
 from cutlass import Int32
@@ -2656,13 +2658,13 @@ def _dense_gemm_target_occupancy(
 
 def _dense_gemm_pdl_context_key(*args, **kwargs):
     mma_tiler_mn = kwargs.get("mma_tiler_mn")
-    if mma_tiler_mn is None and len(args) > 14:
-        mma_tiler_mn = args[14]
+    if mma_tiler_mn is None and len(args) > _MMA_TILER_MN_INDEX:
+        mma_tiler_mn = args[_MMA_TILER_MN_INDEX]
     if mma_tiler_mn != (128, 256):
         return ()
     device_ordinal = kwargs.get("device_ordinal")
-    if device_ordinal is None and len(args) > 43:
-        device_ordinal = args[43]
+    if device_ordinal is None and len(args) > _DEVICE_ORDINAL_INDEX:
+        device_ordinal = args[_DEVICE_ORDINAL_INDEX]
     return (prefill_128x256_pdl_enabled(device_ordinal),)
 
 
@@ -3135,3 +3137,9 @@ def _get_compiled_dense_gemm(
         return result_tensor
 
     return attach_programs(tensor_api, compiled_kernel)
+
+
+# Resolve positions once so signature changes cannot silently shift the PDL key.
+_DENSE_GEMM_PARAMS = tuple(inspect.signature(_get_compiled_dense_gemm).parameters)
+_MMA_TILER_MN_INDEX = _DENSE_GEMM_PARAMS.index("mma_tiler_mn")
+_DEVICE_ORDINAL_INDEX = _DENSE_GEMM_PARAMS.index("device_ordinal")
