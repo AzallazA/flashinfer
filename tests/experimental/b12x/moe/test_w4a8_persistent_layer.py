@@ -2270,3 +2270,59 @@ def test_persistent_pn_cursor_and_smem_layout_contract_cpu() -> None:
             assert wait_pos < pos < sync_pos, (
                 f"{cls.__name__}: {sym} must be after wait and before sync"
             )
+
+
+def test_inter768_oa2048_persistent_layer_layout_matches_oa3072_cpu() -> None:
+    """TP=3 (inter=768) oa=2048 and oa=3072 full-tail layouts share identical byte offsets."""
+    from b12x.moe import persistent
+    from b12x.moe._shared.kernels.persistent_layer import (
+        LAYER_SUPPORTED_MAX_ROWS,
+        persistent_layer_workspace_layout,
+    )
+
+    for mr in LAYER_SUPPORTED_MAX_ROWS:
+        lay_2048 = persistent_layer_workspace_layout(768, mr, oa=2048, full_tail=True)
+        lay_3072 = persistent_layer_workspace_layout(768, mr, oa=3072, full_tail=True)
+        assert lay_2048 == lay_3072
+        assert persistent.persistent_layer_workspace_nbytes(
+            768, mr, oa=2048, full_tail=True
+        ) == persistent.persistent_layer_workspace_nbytes(
+            768, mr, oa=3072, full_tail=True
+        )
+        # Critical self-clearing accumulators and control/atomic counters align identically.
+        for key in (
+            "zacc",
+            "z_fp8_ptx",
+            "z_sf_u32",
+            "y_wob_acc",
+            "woa_arrive",
+            "wob_arrive",
+            "router_arrive",
+            "fc1_tile_arrive",
+            "ctrl",
+        ):
+            assert lay_2048[key] == lay_3072[key]
+
+        # Non-inter=768 (e.g. TP=4 inter=576) preserves its native oa=2048 vs oa=3072 sizing.
+        lay_576_2048 = persistent_layer_workspace_layout(
+            576, mr, oa=2048, full_tail=True
+        )
+        lay_576_3072 = persistent_layer_workspace_layout(
+            576, mr, oa=3072, full_tail=True
+        )
+        assert lay_576_2048["zacc"][1] == mr * 2048 * 4
+        assert lay_576_3072["zacc"][1] == mr * 3072 * 4
+        assert lay_576_2048["total"][1] < lay_576_3072["total"][1]
+
+        # inter=768 with oa=4096 (>= 3072) keeps its larger oa=4096 sizing.
+        lay_768_4096 = persistent_layer_workspace_layout(
+            768, mr, oa=4096, full_tail=True
+        )
+        assert lay_768_4096["zacc"][1] == mr * 4096 * 4
+        assert lay_768_4096["total"][1] > lay_3072["total"][1]
+
+        # full_tail=False keeps zero-sized attention-tail slots for both oa values.
+        ffn_2048 = persistent_layer_workspace_layout(768, mr, oa=2048, full_tail=False)
+        ffn_3072 = persistent_layer_workspace_layout(768, mr, oa=3072, full_tail=False)
+        assert ffn_2048 == ffn_3072
+        assert ffn_2048["zacc"] == (0, 0)
