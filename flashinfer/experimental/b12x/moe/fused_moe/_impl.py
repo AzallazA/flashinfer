@@ -1514,6 +1514,13 @@ class TPMoEScratchPlan:
                 ),
                 None,
             )
+            expected_sum_output_dtype = (
+                _w4a16_element_dtype(output.dtype)
+                if output is not None
+                and output.dtype == a.dtype
+                and output.dtype == self._core_workspace_plan.dtype
+                else "fp32"
+            )
             topk_sum_launch = next(
                 (
                     launch
@@ -1522,6 +1529,8 @@ class TPMoEScratchPlan:
                     and mapped
                     == (output_expert_map is not None or route_expert_map is not None)
                     and launch.broadcast_svh == broadcast_svh
+                    and (getattr(launch, "output_dtype", None) or "fp32")
+                    == expected_sum_output_dtype
                 ),
                 None,
             )
@@ -5312,8 +5321,15 @@ def _build_tp_moe_fp4_binding_from_views(
                 "capacity buffer in FP32 or the input dtype on the input device"
             )
         if output.dtype == a.dtype:
-            output_cast_target = output[:m]
-            output = tensors["full_rotation_output"][:m]
+            desired_out_dtype = _w4a16_element_dtype(output.dtype)
+            if (
+                topk_sum_launch is None
+                or getattr(topk_sum_launch, "output_dtype", None) == desired_out_dtype
+            ):
+                output = output[:m]
+            else:
+                output_cast_target = output[:m]
+                output = tensors["full_rotation_output"][:m]
         else:
             output = output[:m]
         # The persistent fused kernel uses this scratch for grid-barrier state.
@@ -12410,6 +12426,9 @@ def _plan_full_rotation_w4a16_launches(
             for token_count in fused_token_counts
             for broadcast_suh in (False, True)
         )
+        sum_output_dtypes = tuple(
+            dict.fromkeys(("fp32", _w4a16_element_dtype(core_plan.dtype)))
+        )
         topk_sum_launches = tuple(
             (
                 ids_dtype,
@@ -12426,11 +12445,13 @@ def _plan_full_rotation_w4a16_launches(
                     route_ids_dtype=ids_dtype,
                     use_expert_map=mapped,
                     broadcast_svh=broadcast_svh,
+                    output_dtype=out_dtype,
                 ),
             )
             for ids_dtype in (torch.int32, torch.int64)
             for mapped in (False, True)
             for broadcast_svh in (False, True)
+            for out_dtype in sum_output_dtypes
         )
     return fused_launches, topk_sum_launches
 
@@ -19952,22 +19973,28 @@ def b12x_moe_fp4(
                 "the W4A16 weight plan did not materialize its required representation"
             )
         full_rotation = getattr(prepared, "weight_layout", "") == "trellis_t256"
-        output_dtype = torch.float32 if full_rotation else a.dtype
         if output is None:
+            default_output_dtype = torch.float32 if full_rotation else a.dtype
             if _cuda_capturing():
                 raise RuntimeError(
                     "CUDA graph capture requires a caller-owned W4A16 output"
                 )
-            scatter_output = torch.empty(m, k, dtype=output_dtype, device=device)
+            scatter_output = torch.empty(
+                m, k, dtype=default_output_dtype, device=device
+            )
         else:
             scatter_output = output
         if scatter_output.shape != (m, k):
             raise ValueError(
                 f"output must have shape {(m, k)}, got {tuple(scatter_output.shape)}"
             )
-        if scatter_output.dtype != output_dtype:
+        valid_output_dtypes = (torch.float32, a.dtype) if full_rotation else (a.dtype,)
+        if scatter_output.dtype not in valid_output_dtypes:
+            expected_desc = (
+                f"torch.float32 or {a.dtype}" if full_rotation else str(a.dtype)
+            )
             raise ValueError(
-                f"output must have dtype {output_dtype}, got {scatter_output.dtype}"
+                f"output must have dtype {expected_desc}, got {scatter_output.dtype}"
             )
         if scatter_output.device != device:
             raise ValueError(

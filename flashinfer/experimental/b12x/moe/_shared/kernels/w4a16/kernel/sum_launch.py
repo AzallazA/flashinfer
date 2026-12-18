@@ -21,9 +21,32 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
 )
 from b12x.moe._shared.kernels.w4a16.kernel.sum import (
     W4A16TopKSumKernel,
+    _normalize_w4a16_topk_sum_output_dtype,
     _select_w4a16_topk_sum_vec8_tiles_h,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.types import W4A16TopKSumCompileResult
+
+
+def _w4a16_topk_sum_torch_output_dtype(dtype: torch.dtype) -> str:
+    if dtype == torch.float32:
+        return "fp32"
+    if dtype == torch.bfloat16:
+        return "bf16"
+    if dtype == torch.float16:
+        return "fp16"
+    raise TypeError(f"unsupported W4A16 top-k sum output dtype {dtype}")
+
+
+def _cutlass_topk_sum_output_dtype(output_dtype: str):
+    if output_dtype == "fp32":
+        return cutlass.Float32
+    return _cutlass_element_dtype(output_dtype)
+
+
+def _w4a16_topk_sum_output_assumed_align(
+    *, full_rotation: bool, output_dtype: str
+) -> int:
+    return 2 if (full_rotation and output_dtype != "fp32") else 4
 
 
 _SUM_CACHE: dict[tuple, W4A16TopKSumCompileResult] = {}
@@ -45,6 +68,7 @@ def compile_w4a16_topk_sum(
     use_expert_map: bool = False,
     broadcast_svh: bool = False,
     float32_output: bool = False,
+    output_dtype: str | None = None,
     apply_topk_weights: bool | None = None,
     discard_input: bool = False,
 ) -> W4A16TopKSumCompileResult:
@@ -58,12 +82,19 @@ def compile_w4a16_topk_sum(
     route_cutlass_dtype = (
         cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     )
+    resolved_output_dtype = _normalize_w4a16_topk_sum_output_dtype(
+        element_dtype=element_dtype,
+        full_rotation=bool(full_rotation),
+        float32_output=bool(float32_output),
+        output_dtype=output_dtype,
+    )
+    resolved_float32_output = resolved_output_dtype == "fp32"
     vec8_tiles_h = _select_w4a16_topk_sum_vec8_tiles_h(
         m=m,
         topk=topk,
         hidden_size=hidden_size,
         full_rotation=full_rotation,
-        float32_output=float32_output,
+        float32_output=resolved_float32_output,
     )
     cache_key = (
         "w4a16_topk_sum",
@@ -77,7 +108,8 @@ def compile_w4a16_topk_sum(
         str(route_ids_dtype),
         bool(use_expert_map),
         bool(broadcast_svh),
-        bool(float32_output),
+        resolved_float32_output,
+        resolved_output_dtype,
         apply_topk_weights,
         vec8_tiles_h,
         discard_input,
@@ -94,8 +126,16 @@ def compile_w4a16_topk_sum(
         )
 
     fc2_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
-    output_dtype = cutlass.Float32 if full_rotation or float32_output else cutlass_dtype
-    output_fake = make_ptr(output_dtype, 4, cute.AddressSpace.gmem, assumed_align=4)
+    output_cutlass_dtype = _cutlass_topk_sum_output_dtype(resolved_output_dtype)
+    output_assumed_align = _w4a16_topk_sum_output_assumed_align(
+        full_rotation=full_rotation, output_dtype=resolved_output_dtype
+    )
+    output_fake = make_ptr(
+        output_cutlass_dtype,
+        output_assumed_align,
+        cute.AddressSpace.gmem,
+        assumed_align=output_assumed_align,
+    )
     topk_weights_fake = make_ptr(
         cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4
     )
@@ -120,7 +160,8 @@ def compile_w4a16_topk_sum(
         route_num_experts=route_num_experts,
         use_expert_map=use_expert_map,
         broadcast_svh=broadcast_svh,
-        float32_output=float32_output,
+        float32_output=resolved_float32_output,
+        output_dtype=resolved_output_dtype,
         apply_topk_weights=apply_topk_weights,
         vec8_tiles_h=vec8_tiles_h,
         discard_input=discard_input,
@@ -142,7 +183,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            11,
+            12,
             cache_key,
         ),
     )
@@ -161,6 +202,7 @@ def compile_w4a16_topk_sum(
         apply_topk_weights=apply_topk_weights,
         vec8_tiles_h=vec8_tiles_h,
         discard_input=discard_input,
+        output_dtype=resolved_output_dtype,
     )
     attach_programs(result, compiled)
     _SUM_CACHE[cache_key] = result
@@ -206,6 +248,16 @@ def _w4a16_topk_sum_launch_flat(
         raise ValueError(
             "prepared W4A16 output rotation layout differs from the bound table"
         )
+    actual_output_dtype = _w4a16_topk_sum_torch_output_dtype(output.dtype)
+    if launcher is not None:
+        planned_output_dtype = getattr(launcher, "output_dtype", None) or (
+            "fp32" if full_rotation else element_dtype
+        )
+        if planned_output_dtype != actual_output_dtype:
+            raise ValueError(
+                "prepared W4A16 top-k sum output dtype differs from the bound output: "
+                f"planned={planned_output_dtype!r}, bound={actual_output_dtype!r}"
+            )
     applies_weights = (
         bool(getattr(launcher, "apply_topk_weights", False))
         if launcher is not None
@@ -228,7 +280,8 @@ def _w4a16_topk_sum_launch_flat(
         route_ids_dtype=route_ids_dtype,
         use_expert_map=expert_map is not None,
         broadcast_svh=broadcast_svh,
-        float32_output=output.dtype == torch.float32,
+        float32_output=(not full_rotation and output.dtype == torch.float32),
+        output_dtype=actual_output_dtype,
     )
     dummy_addr = fc2_out.data_ptr()
     weights_addr = dummy_addr if topk_weights is None else topk_weights.data_ptr()
@@ -249,12 +302,12 @@ def _w4a16_topk_sum_launch_flat(
             assumed_align=16,
         ),
         make_ptr(
-            cutlass.Float32
-            if full_rotation or output.dtype == torch.float32
-            else _cutlass_element_dtype(element_dtype),
+            _cutlass_topk_sum_output_dtype(actual_output_dtype),
             output.data_ptr(),
             cute.AddressSpace.gmem,
-            assumed_align=4,
+            assumed_align=_w4a16_topk_sum_output_assumed_align(
+                full_rotation=full_rotation, output_dtype=actual_output_dtype
+            ),
         ),
         make_ptr(
             cutlass.Float32,

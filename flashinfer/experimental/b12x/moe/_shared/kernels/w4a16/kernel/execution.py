@@ -648,9 +648,9 @@ def run_w4a16_moe(
         element_dtype = _normalize_element_dtype(prepared_dtype)
         if element_dtype != "fp16":
             raise TypeError("full_rotation requires fp16 prepared weights/scratch")
-        if output.dtype != torch.float32:
+        if output.dtype not in {torch.float32, a_input.dtype}:
             raise TypeError(
-                f"full_rotation output must be torch.float32, got {output.dtype}"
+                f"full_rotation output must be torch.float32 or {a_input.dtype}, got {output.dtype}"
             )
     else:
         element_dtype = rotation_input_dtype
@@ -1911,6 +1911,11 @@ def run_w4a16_moe(
     sum_expert_map = output_expert_map if output_expert_map is not None else expert_map
     sum_uses_map = sum_expert_map is not None
     if topk_sum_launch is not None:
+        expected_output_dtype = (
+            "fp32"
+            if output.dtype == torch.float32
+            else _normalize_element_dtype(output.dtype)
+        )
         expected_sum = (
             topk,
             hidden_size,
@@ -1920,6 +1925,7 @@ def run_w4a16_moe(
             0 if not sum_uses_map else int(sum_expert_map.numel()),
             topk_ids.dtype,
             sum_uses_map,
+            expected_output_dtype,
         )
         actual_sum = (
             int(topk_sum_launch.topk),
@@ -1930,6 +1936,8 @@ def run_w4a16_moe(
             int(getattr(topk_sum_launch, "route_num_experts", 0)),
             getattr(topk_sum_launch, "route_ids_dtype", torch.int32),
             bool(getattr(topk_sum_launch, "use_expert_map", False)),
+            getattr(topk_sum_launch, "output_dtype", None)
+            or ("fp32" if full_rotation else element_dtype),
         )
         if actual_sum != expected_sum:
             raise RuntimeError(

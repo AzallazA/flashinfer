@@ -396,3 +396,607 @@ def test_route_sum_4byte_aligned_output(
         )
         torch.cuda.synchronize()
         torch.testing.assert_close(out4, ref_out, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_full_rotation_output_dtype_contracts_and_cache_keys(monkeypatch):
+    """Direct BF16/FP16 full-rotation top-k sum validates dtypes and keeps m-invariant cache keys."""
+    from b12x.moe._shared.kernels.w4a16.kernel import sum_launch
+    from b12x.moe._shared.kernels.w4a16.kernel.sum import W4A16TopKSumKernel
+
+    k_k6 = W4A16TopKSumKernel(
+        topk=6,
+        hidden_size=5120,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=384,
+        output_dtype="bf16",
+    )
+    assert k_k6.output_dtype == "bf16"
+    assert k_k6.route_warps == 6
+    assert k_k6.cta_threads == 192
+    assert k_k6.prefill_slab_warps == 4
+
+    k_k16 = W4A16TopKSumKernel(
+        topk=16,
+        hidden_size=2048,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=64,
+        output_dtype="fp32",
+    )
+    assert k_k16.route_warps == 8
+    assert k_k16.cta_threads == 256
+
+    with pytest.raises(ValueError, match="conflicts"):
+        W4A16TopKSumKernel(
+            topk=6,
+            hidden_size=512,
+            element_dtype="fp16",
+            full_rotation=True,
+            num_experts=8,
+            float32_output=True,
+            output_dtype="bf16",
+        )
+    with pytest.raises(ValueError, match="unsupported output_dtype"):
+        W4A16TopKSumKernel(
+            topk=6,
+            hidden_size=512,
+            element_dtype="fp16",
+            full_rotation=True,
+            num_experts=8,
+            output_dtype="fp8",
+        )
+
+    compiled_calls = []
+    monkeypatch.setattr(sum_launch, "_SUM_CACHE", {})
+    monkeypatch.setattr(sum_launch, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(sum_launch, "attach_programs", lambda result, *_args: result)
+
+    def _fake_compile(kernel, *_args, compile_spec, **_kwargs):
+        compiled_calls.append((kernel, compile_spec))
+        return object()
+
+    monkeypatch.setattr(sum_launch, "b12x_compile", _fake_compile)
+
+    r_fp32_small = sum_launch.compile_w4a16_topk_sum(
+        m=3,
+        topk=6,
+        hidden_size=5120,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=384,
+    )
+    r_fp32_large = sum_launch.compile_w4a16_topk_sum(
+        m=4096,
+        topk=6,
+        hidden_size=5120,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=384,
+        output_dtype="fp32",
+    )
+    r_bf16_small = sum_launch.compile_w4a16_topk_sum(
+        m=3,
+        topk=6,
+        hidden_size=5120,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=384,
+        output_dtype="bf16",
+    )
+    r_bf16_large = sum_launch.compile_w4a16_topk_sum(
+        m=4096,
+        topk=6,
+        hidden_size=5120,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=384,
+        output_dtype="bf16",
+    )
+    assert r_fp32_small.output_dtype == "fp32"
+    assert r_bf16_small.output_dtype == "bf16"
+    assert r_fp32_small.compiled is r_fp32_large.compiled
+    assert r_bf16_small.compiled is r_bf16_large.compiled
+    assert len(compiled_calls) == 2
+    assert compiled_calls[0][1] != compiled_calls[1][1]
+
+    # Launcher output_dtype mismatch is rejected before kernel invocation.
+    with pytest.raises(ValueError, match="output dtype differs"):
+        sum_launch._w4a16_topk_sum_launch_flat(
+            torch.empty((3, 6, 5120), dtype=torch.float16),
+            torch.empty((3, 5120), dtype=torch.bfloat16),
+            3,
+            6,
+            5120,
+            "fp16",
+            0,
+            full_rotation=True,
+            num_experts=384,
+            topk_weights=torch.ones((3, 6), dtype=torch.float32),
+            route_expert_ids=torch.zeros((3, 6), dtype=torch.int32),
+            svh_table=torch.ones((384, 5120), dtype=torch.float16),
+            launcher=r_fp32_small,
+        )
+
+
+@pytest.mark.parametrize("rows", [3, 64, 128, 192])
+@pytest.mark.parametrize("topk", [3, 6, 8])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("broadcast_svh", [False, True])
+@pytest.mark.parametrize("use_map", [False, True])
+def test_full_rotation_direct_low_precision_output_matches_fp32_cast(
+    rows: int,
+    topk: int,
+    out_dtype: torch.dtype,
+    broadcast_svh: bool,
+    use_map: bool,
+):
+    """Direct BF16/FP16 full-rotation sum (both decode CTA-per-slab and prefill warp-per-slab) is bitwise equal to FP32+cast."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
+        _w4a16_topk_sum_launch_flat,
+        compile_w4a16_topk_sum,
+    )
+
+    hidden = 512
+    experts = 16
+    route_experts = 24 if use_map else experts
+    gen = torch.Generator(device="cuda").manual_seed(
+        101 + rows * 7 + topk * 13 + int(broadcast_svh) + 2 * int(use_map)
+    )
+    fc2_out = torch.randn(
+        (rows, topk, hidden), device="cuda", dtype=torch.float16, generator=gen
+    )
+    weights = torch.randn(
+        (rows, topk), device="cuda", dtype=torch.float32, generator=gen
+    )
+    ids = torch.randint(
+        -1, route_experts, (rows, topk), device="cuda", dtype=torch.int32, generator=gen
+    )
+    expert_map = None
+    if use_map:
+        expert_map = torch.full((route_experts,), -1, device="cuda", dtype=torch.int32)
+        expert_map[:experts] = torch.arange(experts, device="cuda", dtype=torch.int32)
+    svh_shape = (1, hidden) if broadcast_svh else (experts, hidden)
+    svh = torch.randn(svh_shape, device="cuda", dtype=torch.float16, generator=gen)
+
+    # Reference: FP32 kernel output cast to out_dtype.
+    fp32_out = torch.full(
+        (rows, hidden), float("nan"), device="cuda", dtype=torch.float32
+    )
+    fp32_launcher = compile_w4a16_topk_sum(
+        m=rows,
+        topk=topk,
+        hidden_size=hidden,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=experts,
+        route_num_experts=(route_experts if use_map else 0),
+        route_ids_dtype=torch.int32,
+        use_expert_map=use_map,
+        broadcast_svh=broadcast_svh,
+        output_dtype="fp32",
+    )
+    _w4a16_topk_sum_launch_flat(
+        fc2_out,
+        fp32_out,
+        rows,
+        topk,
+        hidden,
+        "fp16",
+        torch.cuda.current_stream().cuda_stream,
+        full_rotation=True,
+        num_experts=experts,
+        topk_weights=weights,
+        route_expert_ids=ids,
+        expert_map=expert_map,
+        svh_table=svh,
+        launcher=fp32_launcher,
+    )
+
+    out_dtype_str = "bf16" if out_dtype == torch.bfloat16 else "fp16"
+    direct_launcher = compile_w4a16_topk_sum(
+        m=rows,
+        topk=topk,
+        hidden_size=hidden,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=experts,
+        route_num_experts=(route_experts if use_map else 0),
+        route_ids_dtype=torch.int32,
+        use_expert_map=use_map,
+        broadcast_svh=broadcast_svh,
+        output_dtype=out_dtype_str,
+    )
+    direct_out = torch.full(
+        (rows, hidden), float("nan"), device="cuda", dtype=out_dtype
+    )
+    _w4a16_topk_sum_launch_flat(
+        fc2_out,
+        direct_out,
+        rows,
+        topk,
+        hidden,
+        "fp16",
+        torch.cuda.current_stream().cuda_stream,
+        full_rotation=True,
+        num_experts=experts,
+        topk_weights=weights,
+        route_expert_ids=ids,
+        expert_map=expert_map,
+        svh_table=svh,
+        launcher=direct_launcher,
+    )
+    torch.cuda.synchronize()
+    # Independent PyTorch Hadamard-128 reference verifies both kernels against ground truth.
+    h_mat = torch.tensor(
+        [[1.0, 1.0], [1.0, -1.0]], device="cuda", dtype=torch.float32
+    ) * (0.5**0.5)
+    h128 = h_mat
+    for _ in range(6):
+        h128 = torch.kron(h128, h_mat)
+    ref = torch.zeros((rows, hidden), device="cuda", dtype=torch.float32)
+    for r in range(topk):
+        raw = ids[:, r]
+        if use_map:
+            in_range = (raw >= 0) & (raw < route_experts)
+            mapped = torch.where(
+                in_range,
+                expert_map[raw.clamp(0, route_experts - 1).long()],
+                torch.full_like(raw, -1),
+            )
+            local = torch.where(
+                (mapped >= 0) & (mapped < experts), mapped, torch.full_like(mapped, -1)
+            )
+        else:
+            local = torch.where(
+                (raw >= 0) & (raw < experts), raw, torch.full_like(raw, -1)
+            )
+        valid = local >= 0
+        x = fc2_out[:, r, :].float().view(rows, hidden // 128, 128)
+        hx = torch.matmul(x, h128).view(rows, hidden)
+        scale = (
+            svh[0].float().unsqueeze(0)
+            if broadcast_svh
+            else svh[local.clamp(0, experts - 1).long()].float()
+        )
+        ref += torch.where(
+            valid.unsqueeze(-1),
+            hx * scale * weights[:, r : r + 1],
+            torch.zeros_like(hx),
+        )
+    torch.testing.assert_close(fp32_out, ref, rtol=1e-3, atol=2e-3)
+    expected = fp32_out.to(out_dtype)
+    assert torch.equal(direct_out, expected)
+
+    # Also check unaligned 4-byte and 2-byte output slice fallbacks.
+    if rows in (3, 128) and not broadcast_svh and not use_map:
+        for elem_offset, expected_mod8 in ((2, 4), (1, 2)):
+            backing = torch.full(
+                (rows * hidden + 8,), float("nan"), device="cuda", dtype=out_dtype
+            )
+            out_unaligned = backing[elem_offset : elem_offset + rows * hidden].view(
+                rows, hidden
+            )
+            assert out_unaligned.data_ptr() % 8 == expected_mod8
+            _w4a16_topk_sum_launch_flat(
+                fc2_out,
+                out_unaligned,
+                rows,
+                topk,
+                hidden,
+                "fp16",
+                torch.cuda.current_stream().cuda_stream,
+                full_rotation=True,
+                num_experts=experts,
+                topk_weights=weights,
+                route_expert_ids=ids,
+                svh_table=svh,
+                launcher=direct_launcher,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(out_unaligned, expected)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_b12x_moe_fp4_full_rotation_accepts_direct_low_precision_output(
+    monkeypatch, out_dtype: torch.dtype
+):
+    from types import SimpleNamespace
+    from b12x.moe.fused_moe import _impl
+    import b12x.moe._shared.kernels.w4a16.kernel.execution as w4a16_exec
+
+    m, k, n, topk, experts_n = 3, 512, 256, 4, 4
+    act_dtype = torch.bfloat16 if out_dtype == torch.float32 else out_dtype
+    a = torch.zeros((m, k), dtype=act_dtype)
+    output = torch.zeros((m, k), dtype=out_dtype)
+    topk_weights = torch.ones((m, topk), dtype=torch.float32)
+    topk_ids = torch.zeros((m, topk), dtype=torch.int32)
+    w1_t = torch.empty((experts_n, 1, 1), dtype=torch.uint8)
+    w2_t = torch.empty((experts_n, 1, 1), dtype=torch.uint8)
+    s1_t = torch.empty((experts_n, 1, 1), dtype=torch.uint8)
+    s2_t = torch.empty((experts_n, 1, 1), dtype=torch.uint8)
+    prepared = SimpleNamespace(
+        weight_layout="trellis_t256",
+        w13=w1_t,
+        w2=w2_t,
+        w13_scale=s1_t,
+        w2_scale=s2_t,
+        intermediate_rotations=torch.ones(1),
+        gate_suh=torch.ones(1),
+        up_suh=torch.ones(1),
+        down_svh=torch.ones(1),
+        workspace=None,
+    )
+    sum_dtype = (
+        "fp32"
+        if out_dtype == torch.float32
+        else ("bf16" if out_dtype == torch.bfloat16 else "fp16")
+    )
+    spec = SimpleNamespace(
+        activation="silu",
+        source_format="exl3",
+        w13_layout="w13",
+        quant_mode="w4a16",
+        unit_scale_contract=False,
+        io_dtype=str(act_dtype).split(".")[-1],
+    )
+    expert_plan = _impl.MoEWeightPreparationPlan(
+        specs=(spec,),
+        num_experts=experts_n,
+        hidden_size=k,
+        intermediate_size=n,
+        transforms=("runtime_alphas",),
+        weight_layouts=("mma_packed", "trellis_native"),
+        scale_layouts=(),
+        storage_policy="keep_source",
+        trellis_bits=3,
+        trellis_codebook="mcg",
+    )
+    experts = _impl.B12XFP4ExpertWeights(
+        plan=expert_plan,
+        a1_gscale=torch.ones((experts_n,), dtype=torch.float32),
+        w1_fp4=w1_t,
+        w1_blockscale=s1_t,
+        w1_alphas=torch.ones((experts_n,), dtype=torch.float32),
+        a2_gscale=torch.ones((experts_n,), dtype=torch.float32),
+        w2_fp4=w2_t,
+        w2_blockscale=s2_t,
+        w2_alphas=torch.ones((experts_n,), dtype=torch.float32),
+        representation=_impl._PreparedWeightRepresentation(
+            quant_mode="w4a16",
+            layout=expert_plan.required_weight_layout("w4a16"),
+            value=prepared,
+        ),
+    )
+    plan = SimpleNamespace(
+        implementation="w4a16",
+        quant_mode="w4a16",
+        activation="silu",
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        apply_router_weight_on_input=False,
+        fast_math=True,
+        decode_config=SimpleNamespace(w4a16_route_mode="auto"),
+        prepared_payload=prepared,
+        inline_scales=None,
+        max_rows=m,
+        max_tokens_per_launch=m,
+    )
+    binding = _impl.TPMoEFP4Binding(
+        a=a,
+        experts=experts,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        implementation="w4a16",
+        state_E=experts_n,
+        weight_E=experts_n,
+        max_rows=m,
+        k=k,
+        n=n,
+        num_topk=topk,
+        device=a.device,
+        dtype=act_dtype,
+        execution_plan=plan,
+        output=output,
+        output_cast_target=None,
+        fast_math=True,
+        quant_mode="w4a16",
+        routed_rows_capacity=m * topk,
+        intermediate_cache13=torch.empty(1),
+        intermediate_cache2=torch.empty(1),
+        prefill_sum_accum=None,
+        fc1_c_tmp=torch.empty(1),
+        fc2_c_tmp=torch.empty(1),
+        packed_route_indices=torch.empty(1, dtype=torch.int32),
+        block_expert_ids=torch.empty(1, dtype=torch.int32),
+        packed_route_count=torch.empty(1, dtype=torch.int32),
+        expert_offsets=torch.empty(1, dtype=torch.int32),
+        expert_counts=torch.empty(1, dtype=torch.int32),
+        fused_launch=SimpleNamespace(),
+        topk_sum_launch=SimpleNamespace(output_dtype=sum_dtype),
+        route_block_size_m=8,
+        rotation_a_gate=torch.empty(1),
+        rotation_a_up=torch.empty(1),
+        kernel_workspace=torch.empty(1, dtype=torch.int32),
+    )
+    seen = {}
+
+    def _fake_run_w4a16_moe(*args, output, topk_sum_launch, **kwargs):
+        seen["output_dtype"] = output.dtype
+        seen["sum_dtype"] = topk_sum_launch.output_dtype
+        return output
+
+    monkeypatch.setattr(w4a16_exec, "run_w4a16_moe", _fake_run_w4a16_moe)
+    monkeypatch.setattr(
+        _impl, "replace", lambda obj, **kw: SimpleNamespace(**{**vars(obj), **kw})
+    )
+    res = _impl.b12x_moe_fp4(binding=binding)
+    assert res is output
+    assert seen == {"output_dtype": out_dtype, "sum_dtype": sum_dtype}
+
+    bad_dtype = torch.float16 if act_dtype == torch.bfloat16 else torch.bfloat16
+    bad_binding = _impl.TPMoEFP4Binding(
+        **{**vars(binding), "output": torch.zeros((m, k), dtype=bad_dtype)}
+    )
+    with pytest.raises(ValueError, match="output must have dtype"):
+        _impl.b12x_moe_fp4(binding=bad_binding)
+
+
+@pytest.mark.cpu_only
+def test_compile_w4a16_topk_sum_unifies_float32_output_and_fp32_output_dtype_cache_key(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from b12x.moe._shared.kernels.w4a16.kernel import sum_launch
+
+    recorded = []
+    monkeypatch.setattr(sum_launch, "_SUM_CACHE", {})
+    monkeypatch.setattr(sum_launch, "attach_programs", lambda res, _compiled: res)
+    monkeypatch.setattr(sum_launch, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(sum_launch, "make_ptr", lambda *args, **kwargs: None)
+
+    def _fake_compile(kernel, *args, compile_spec, **kwargs):
+        recorded.append((kernel, compile_spec))
+        return SimpleNamespace(tag=len(recorded))
+
+    monkeypatch.setattr(sum_launch, "b12x_compile", _fake_compile)
+    res_flag = sum_launch.compile_w4a16_topk_sum(
+        m=4,
+        topk=8,
+        hidden_size=512,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=16,
+        float32_output=True,
+    )
+    res_str = sum_launch.compile_w4a16_topk_sum(
+        m=4,
+        topk=8,
+        hidden_size=512,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=16,
+        output_dtype="fp32",
+    )
+    res_default = sum_launch.compile_w4a16_topk_sum(
+        m=4,
+        topk=8,
+        hidden_size=512,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=16,
+    )
+    assert len(recorded) == 1
+    assert res_flag.compiled is res_str.compiled is res_default.compiled
+    assert res_flag.output_dtype == "fp32"
+
+
+@pytest.mark.cpu_only
+def test_tp_moe_scratch_plan_bind_rejects_opposite_16bit_output_with_value_error(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from b12x.moe.fused_moe import _impl
+
+    weight_plan = SimpleNamespace(
+        w4a16_full_rotation=True,
+        w4a16_weight_layout="trellis_t256",
+    )
+    rep_val = SimpleNamespace(
+        gate_suh=torch.ones((512,), dtype=torch.float32),
+        down_svh=torch.ones((512,), dtype=torch.float32),
+    )
+    experts = _impl.B12XFP4ExpertWeights.__new__(_impl.B12XFP4ExpertWeights)
+    for k, v in {
+        "plan": weight_plan,
+        "representation": SimpleNamespace(value=rep_val),
+    }.items():
+        object.__setattr__(experts, k, v)
+    monkeypatch.setattr(
+        _impl.B12XFP4ExpertWeights, "representation_for", lambda self, mode: rep_val
+    )
+
+    plan = _impl.TPMoEScratchPlan.__new__(_impl.TPMoEScratchPlan)
+    for k, v in {
+        "caps": SimpleNamespace(
+            weight_plan=weight_plan,
+            max_tokens=4,
+            k=512,
+            num_topk=4,
+            prequantized_input=False,
+            smallm_tokens=0,
+            quant_mode="w4a16",
+            w4a16_fast_math=False,
+            apply_router_weight_on_input=False,
+            decode_config=None,
+            swiglu_limit=None,
+            swiglu_clamp_after_silu=False,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+        ),
+        "layout": SimpleNamespace(
+            smallm_layout=None,
+            route_workspace_nbytes=0,
+            core_workspace_nbytes=0,
+            total_nbytes=0,
+        ),
+        "_scratch_specs": (),
+        "_core_workspace_plan": SimpleNamespace(
+            dtype=torch.bfloat16,
+            projection_mixed_trellis=False,
+            exl3_roofline=False,
+            full_rotation=True,
+            w4a16_full_rotation=True,
+            w4a16_weight_layout="trellis_t256",
+            hidden_size=512,
+            intermediate_size=256,
+            num_local_experts=4,
+            topk=4,
+        ),
+        "launch_plan": SimpleNamespace(route_mode="packed"),
+        "_prewarmed_route_pack_launches": (),
+        "_prewarmed_fused_launches": [(4, SimpleNamespace(broadcast_suh=True))],
+        "_prewarmed_topk_sum_launches": [
+            (
+                torch.int32,
+                False,
+                SimpleNamespace(broadcast_svh=True, output_dtype="fp32"),
+            ),
+            (
+                torch.int32,
+                False,
+                SimpleNamespace(broadcast_svh=True, output_dtype="bf16"),
+            ),
+        ],
+    }.items():
+        object.__setattr__(plan, k, v)
+
+    monkeypatch.setattr(_impl, "scratch_tensor", lambda scratch, *a, **kw: scratch)
+    monkeypatch.setattr(_impl, "_map_core_workspace_views", lambda *a, **kw: {})
+    monkeypatch.setattr(
+        _impl,
+        "_build_tp_moe_fp4_binding_from_views",
+        lambda **kw: (_ for _ in ()).throw(
+            ValueError(
+                f"full-rotation W4A16 MoE output must have dtype torch.float32 or {kw['a'].dtype}"
+            )
+        ),
+    )
+
+    a = torch.zeros((2, 512), dtype=torch.bfloat16)
+    output_fp16 = torch.zeros((2, 512), dtype=torch.float16)
+    with pytest.raises(ValueError, match="output must have dtype"):
+        plan.bind(
+            scratch=torch.empty((0,), dtype=torch.uint8),
+            a=a,
+            experts=experts,
+            topk_weights=torch.ones((2, 4), dtype=torch.float32),
+            topk_ids=torch.zeros((2, 4), dtype=torch.int32),
+            output=output_fp16,
+        )
