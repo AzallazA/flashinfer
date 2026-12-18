@@ -3339,8 +3339,11 @@ def launch_selected_paged_gqa_direct(
     output_gate: torch.Tensor | None = None,
     key_scales: torch.Tensor | None = None,
     value_scales: torch.Tensor | None = None,
+    selected_forward_fp8: bool | None = None,
 ) -> None:
     """Launch direct attention, optionally gated by BF16 per-head sigmoid logits."""
+    if selected_forward_fp8 is not None and not isinstance(selected_forward_fp8, bool):
+        raise ValueError("selected_forward_fp8 must be a bool or None")
     block_scale_mode = _resolve_block_scale_mode(
         query=query,
         key_cache=key_cache,
@@ -3361,6 +3364,7 @@ def launch_selected_paged_gqa_direct(
         direct_output=True,
         return_lse=output_lse is not None,
         kv_warps=kv_warps,
+        selected_forward_fp8=selected_forward_fp8,
         gate_stride=gate_stride,
         selection_width=int(selected_positions.shape[-1]),
         selection_groups=int(selected_positions.shape[1])
@@ -3389,6 +3393,7 @@ def launch_selected_paged_gqa_direct(
                 direct_output=True,
                 return_lse=output_lse is not None,
                 kv_warps=kv_warps,
+                selected_forward_fp8=selected_forward_fp8,
                 output_gate=output_gate,
                 selection_width=int(selected_positions.shape[-1]),
                 selection_groups=int(selected_positions.shape[1])

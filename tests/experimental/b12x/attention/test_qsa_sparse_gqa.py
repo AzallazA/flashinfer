@@ -1908,3 +1908,90 @@ def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(
     ).item()
     assert cos >= 0.999, f"expected cosine similarity >= 0.999, got {cos}"
     assert rel_l2 <= 0.06, f"expected relative L2 error <= 0.06, got {rel_l2}"
+
+
+def test_launch_sparse_paged_gqa_explicit_selected_forward_fp8():
+    device = require_sm120()
+    from b12x.attention.paged import launch_selected_paged_gqa_direct
+    from b12x.attention.paged._controls import paged_controls
+
+    torch.manual_seed(20261217)
+    rows, q_heads, kv_heads, head_dim = 129, 12, 1, 256
+    q = torch.randn((rows, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    k = (
+        (torch.randn((8, 64, kv_heads, head_dim), device=device) * 16)
+        .clamp(-448, 448)
+        .to(torch.float8_e4m3fn)
+    )
+    v = (
+        (torch.randn((8, 64, kv_heads, head_dim), device=device) * 16)
+        .clamp(-448, 448)
+        .to(torch.float8_e4m3fn)
+    )
+    desc = torch.tensor([1.0 / 16.0], dtype=torch.float32, device=device)
+    bt = torch.arange(8, dtype=torch.int32, device=device).unsqueeze(0)
+    req = torch.zeros((rows,), dtype=torch.int32, device=device)
+    sel = torch.randint(0, 512, (rows, 2051), dtype=torch.int32, device=device)
+    qpos = torch.full((rows,), 511, dtype=torch.int64, device=device)
+
+    out_env_fp8 = torch.empty_like(q)
+    out_explicit_fp8 = torch.empty_like(q)
+    out_env_bf16 = torch.empty_like(q)
+    out_explicit_bf16 = torch.empty_like(q)
+
+    common = dict(
+        query=q,
+        key_cache=k,
+        value_cache=v,
+        k_descale=desc,
+        v_descale=desc,
+        block_table=bt,
+        request_ids=req,
+        selected_positions=sel,
+        query_positions=qpos,
+        partial_output=None,
+        partial_lse=None,
+        softmax_scale=head_dim**-0.5,
+        block_n=16,
+        splits=1,
+        direct_kv_warps=4,
+    )
+
+    with paged_controls({"B12X_SELECTED_FORWARD_FP8": "1"}):
+        launch_sparse_paged_gqa(**common, output=out_env_fp8)
+        launch_sparse_paged_gqa(
+            **common, output=out_explicit_bf16, selected_forward_fp8=False
+        )
+
+    with paged_controls({"B12X_SELECTED_FORWARD_FP8": "0"}):
+        launch_sparse_paged_gqa(**common, output=out_env_bf16)
+        launch_sparse_paged_gqa(
+            **common, output=out_explicit_fp8, selected_forward_fp8=True
+        )
+
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_explicit_fp8, out_env_fp8)
+    assert torch.equal(out_explicit_bf16, out_env_bf16)
+    assert not torch.equal(out_explicit_fp8, out_explicit_bf16)
+
+    with pytest.raises(ValueError, match="selected_forward_fp8"):
+        launch_sparse_paged_gqa(
+            **common, output=out_explicit_fp8, selected_forward_fp8=1
+        )
+    with pytest.raises(ValueError, match="selected_forward_fp8"):
+        launch_selected_paged_gqa_direct(
+            query=q,
+            key_cache=k,
+            value_cache=v,
+            k_descale=desc,
+            v_descale=desc,
+            block_table=bt,
+            request_ids=req,
+            selected_positions=sel,
+            query_positions=qpos,
+            output=out_explicit_fp8,
+            output_lse=None,
+            softmax_scale=head_dim**-0.5,
+            kv_warps=4,
+            selected_forward_fp8="1",
+        )

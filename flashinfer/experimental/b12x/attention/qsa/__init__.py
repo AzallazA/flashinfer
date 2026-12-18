@@ -48,6 +48,7 @@ META = OpMeta(
         "run",
         "run_sharded_attention",
         "select",
+        "select_groups",
         "split_row_limit",
         "write_fp8_block128_kv",
         "attend",
@@ -97,6 +98,7 @@ if TYPE_CHECKING:
         plan,
         run,
         select,
+        select_groups,
         write_fp8_block128_kv,
     )
 

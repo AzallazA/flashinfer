@@ -385,11 +385,14 @@ def launch_sparse_paged_gqa(
     block_n: int,
     splits: int,
     direct_kv_warps: int = 2,
+    selected_forward_fp8: bool | None = None,
     _prepared: dict[str, object] | None = None,
     key_scales: torch.Tensor | None = None,
     value_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch the allocation-free CuTe Qwen sparse GQA into ``output``."""
+    if selected_forward_fp8 is not None and not isinstance(selected_forward_fp8, bool):
+        raise ValueError("selected_forward_fp8 must be a bool or None")
     if compile_only_launches_enabled():
         direct = int(query.shape[0]) > split_row_limit(int(key_cache.shape[2]))
         if _prepared is not None:
@@ -411,6 +414,7 @@ def launch_sparse_paged_gqa(
             value_cache=value_cache,
             request_ids=request_ids,
             direct_output=direct,
+            selected_forward_fp8=selected_forward_fp8,
             output_gate=output_gate if direct else None,
             return_lse=output_lse is not None if direct else True,
             kv_warps=int(direct_kv_warps) if direct else 2,
@@ -593,6 +597,7 @@ def launch_sparse_paged_gqa(
             output_gate=output_gate,
             softmax_scale=softmax_scale,
             kv_warps=int(direct_kv_warps),
+            selected_forward_fp8=selected_forward_fp8,
             key_scales=key_scales,
             value_scales=value_scales,
         )

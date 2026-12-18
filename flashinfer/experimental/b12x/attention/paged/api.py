@@ -33,6 +33,7 @@ from .planner import (
     plan_extend_graph_capacity as extend_graph_capacity,
     plan_verify_graph_capacity as verify_graph_capacity,
 )
+from ._selected_forward import launch_selected_paged_gqa_direct
 from ._window_contract import (
     compile_window_attention,
     compile_window_stage,
@@ -154,4 +155,5 @@ __all__ = [
     "run_window_attention",
     "run_window_stage",
     "validate_output_gate",
+    "launch_selected_paged_gqa_direct",
 ]

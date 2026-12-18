@@ -4338,3 +4338,443 @@ def test_selected_forward_fp8_is_frozen_before_qsa_preparation(
             if enabled
             else "attention.paged.selected_forward"
         )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"selected_forward_fp8": 1},
+        {"selected_forward_fp8": "1"},
+        {"kv_dtype": torch.bfloat16, "selected_forward_fp8": True},
+        {"kv_format": "nvfp4_4o6kv", "selected_forward_fp8": True},
+        {
+            "kv_dtype": torch.float8_e4m3fn,
+            "dcp_size": 2,
+            "cp_kv_cache_interleave_size": 4,
+            "selected_forward_fp8": True,
+        },
+        {
+            "kv_dtype": torch.float8_e4m3fn,
+            "head_dim": 192,
+            "selected_forward_fp8": True,
+        },
+        {
+            "kv_dtype": torch.float8_e4m3fn,
+            "q_heads": 32,
+            "kv_heads": 1,
+            "selected_forward_fp8": True,
+        },
+    ],
+)
+def test_caps_selected_forward_fp8_validation(kwargs):
+    with pytest.raises(ValueError, match="selected_forward_fp8"):
+        _caps(**kwargs)
+
+
+def test_caps_selected_forward_fp8_accepts_gqa16_boundary():
+    caps = _caps(
+        kv_dtype=torch.float8_e4m3fn,
+        head_dim=256,
+        q_heads=16,
+        kv_heads=1,
+        selected_forward_fp8=True,
+    )
+    assert caps.selected_forward_fp8 is True
+
+
+def test_caps_selected_forward_fp8_overrides_env(tmp_path):
+    from b12x._lib.compile_plan import program_keys
+    from b12x.attention.paged._controls import paged_controls
+
+    name = "B12X_SELECTED_FORWARD_FP8"
+    for env_val, cap_val, expected in (
+        ("0", True, True),
+        ("1", False, False),
+        ("0", None, False),
+        ("1", None, True),
+    ):
+        caps = _caps(
+            kv_dtype=torch.float8_e4m3fn,
+            kv_heads=1,
+            q_heads=12,
+            max_q_rows=129,
+            selected_forward_fp8=cap_val,
+        )
+        with paged_controls({name: env_val}):
+            plan = qsa.plan(caps, invocation=_invocation(caps))
+        assert plan.query.selected_forward_fp8 is expected
+        binding = _allocate_binding(caps, plan=plan, cache_dir=tmp_path)
+        (direct,) = program_keys(binding.state.programs.sparse["direct"])
+        assert direct.name == (
+            "attention.paged.selected_forward_fp8"
+            if expected
+            else "attention.paged.selected_forward"
+        )
+
+
+@pytest.mark.parametrize("score_workspace_bytes", [None, 48 * 1024])
+def test_select_groups_matches_run_groups_only_and_is_read_only(
+    score_workspace_bytes, tmp_path
+):
+    torch.manual_seed(20261217)
+    caps = _caps(
+        kv_dtype=torch.float8_e4m3fn,
+        max_batch=2,
+        max_raw_state_slots=2,
+        max_q_rows=16,
+        max_seq_len=4096,
+        main_page_size=64,
+        compressed_page_size=16,
+        num_main_cache_pages=128,
+        num_compressed_cache_pages=128,
+        index_heads=4,
+        position_axes=3,
+        mrope_sections=(11, 11, 10),
+        mrope_interleaved=True,
+        score_workspace_bytes=score_workspace_bytes,
+    )
+    # Use a strided index_query (simulating a fused Q/K projection slice) and strided rope_positions.
+    fused = torch.randn((16, 4 * 128 + 128), dtype=torch.bfloat16, device=caps.device)
+    strided_iq = fused[:, : 4 * 128].view(16, 4, 128)
+    strided_rk = fused[:, 4 * 128 :]
+    rope_backing = torch.zeros((3, 16), dtype=torch.int64, device=caps.device)
+    strided_rope = rope_backing.T
+
+    plan = qsa.plan(
+        caps,
+        invocation=_invocation(
+            caps,
+            index_query={"dtype": "bfloat16", "strides": tuple(strided_iq.stride())},
+            raw_index_key={"dtype": "bfloat16", "strides": tuple(strided_rk.stride())},
+            rope_positions={"dtype": "int64", "strides": tuple(strided_rope.stride())},
+        ),
+    )
+    binding = _allocate_binding(caps, plan=plan, cache_dir=tmp_path)
+    assert (binding.state.num_score_chunks > 1) == (score_workspace_bytes is not None)
+
+    # Populate compressed_k_cache with non-trivial representatives and block tables.
+    binding.compressed_k_cache.normal_(std=0.25)
+    binding.compressed_block_table[0, :64] = torch.arange(
+        64, dtype=torch.int32, device=caps.device
+    )
+    binding.compressed_block_table[1, :64] = torch.arange(
+        64, 128, dtype=torch.int32, device=caps.device
+    )
+    binding.raw_state_slot_ids[0] = 0
+    binding.raw_state_slot_ids[1] = 1
+
+    request_ids = torch.tensor(
+        [0, 0, 0, 0, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1],
+        dtype=torch.int64,
+        device=caps.device,
+    )
+    query_positions = torch.tensor(
+        [
+            2500,
+            2501,
+            2502,
+            2503,
+            3100,
+            3101,
+            3102,
+            3103,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+        ],
+        dtype=torch.int64,
+        device=caps.device,
+    )
+    rope_backing.copy_(query_positions.clamp_min(0).unsqueeze(0).expand(3, 16))
+    sequence_lengths = torch.tensor([2504, 3104], dtype=torch.int32, device=caps.device)
+    query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32, device=caps.device)
+    num_accepted = torch.tensor([1, 1], dtype=torch.int32, device=caps.device)
+    is_prefilling = torch.tensor([True, True], dtype=torch.bool, device=caps.device)
+    query = torch.randn(
+        (16, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=caps.device
+    )
+
+    # Snapshot every persistent cache & non-scratch output buffer before select_groups().
+    snap_comp = binding.compressed_k_cache.clone()
+    snap_raw_k = binding.raw_k_ring.clone()
+    snap_raw_pos = binding.raw_logical_positions.clone()
+    snap_raw_rope = binding.raw_rope_positions.clone()
+    snap_raw_anchor = binding.raw_interval_start_positions.clone()
+    binding.output.fill_(3.25)
+    binding.selected_positions.fill_(-7)
+    snap_out = binding.output.clone()
+    snap_sel = binding.selected_positions.clone()
+
+    sel = qsa.select_groups(
+        binding,
+        index_query=strided_iq,
+        request_ids=request_ids,
+        query_positions=query_positions,
+        rope_positions=strided_rope,
+        sequence_lengths=sequence_lengths,
+    )
+    torch.cuda.synchronize(caps.device)
+    got_ids = sel.group_ids.clone()
+    got_scores = sel.scores.clone()
+
+    # Verify read-only contract: no cache, ring, output, or selected_positions mutated.
+    assert torch.equal(binding.compressed_k_cache, snap_comp)
+    assert torch.equal(binding.raw_k_ring, snap_raw_k)
+    assert torch.equal(binding.raw_logical_positions, snap_raw_pos)
+    assert torch.equal(binding.raw_rope_positions, snap_raw_rope)
+    assert torch.equal(binding.raw_interval_start_positions, snap_raw_anchor)
+    assert torch.equal(binding.output, snap_out)
+    assert torch.equal(binding.selected_positions, snap_sel)
+
+    # Verify torch.compile(fullgraph=True) executes b12x::qsa_select_groups cleanly.
+    compiled_fn = torch.compile(
+        lambda iq, req, qpos, rope, slen: qsa.select_groups(
+            binding,
+            index_query=iq,
+            request_ids=req,
+            query_positions=qpos,
+            rope_positions=rope,
+            sequence_lengths=slen,
+        ),
+        fullgraph=True,
+    )
+    binding.scratch.zero_()
+    comp_sel = compiled_fn(
+        strided_iq, request_ids, query_positions, strided_rope, sequence_lengths
+    )
+    torch.cuda.synchronize(caps.device)
+    assert torch.equal(comp_sel.group_ids, got_ids)
+    assert torch.equal(comp_sel.scores, got_scores)
+
+    # Verify CUDA graph capture and replay reproduce exact results.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_sel = qsa.select_groups(
+            binding,
+            index_query=strided_iq,
+            request_ids=request_ids,
+            query_positions=query_positions,
+            rope_positions=strided_rope,
+            sequence_lengths=sequence_lengths,
+        )
+    binding.scratch.zero_()
+    graph.replay()
+    torch.cuda.synchronize(caps.device)
+    assert torch.equal(graph_sel.group_ids, got_ids)
+    assert torch.equal(graph_sel.scores, got_scores)
+    graph.reset()
+
+    # Compare against qsa.run(..., selection_only=True, groups_only=True) with inactive raw_slots
+    # (so compressed_k_cache is not altered before scoring).
+    binding.raw_state_slot_ids.fill_(-1)
+    qsa.run(
+        binding,
+        query=query,
+        index_query=strided_iq,
+        raw_index_key=strided_rk,
+        request_ids=request_ids,
+        query_positions=query_positions,
+        rope_positions=strided_rope,
+        sequence_lengths=sequence_lengths,
+        query_start_loc=query_start_loc,
+        num_accepted_tokens=num_accepted,
+        is_prefilling=is_prefilling,
+        selection_only=True,
+        groups_only=True,
+    )
+    torch.cuda.synchronize(caps.device)
+    assert torch.equal(got_ids, binding.topk_group_ids[:16])
+    assert torch.equal(got_scores, binding.topk_values[:16])
+
+
+def test_select_groups_large_rows_chunked_and_striped_chunk0(tmp_path):
+    # Exercise both L2-striped chunk-0 (rows 0..2048, max_groups=4096) and
+    # stabilized tail chunk (rows 2048..2560 > workspace_q_rows=2048).
+    torch.manual_seed(20261218)
+    rows = 2560
+    caps = _caps(
+        kv_dtype=torch.float8_e4m3fn,
+        max_batch=1,
+        max_raw_state_slots=1,
+        max_q_rows=rows,
+        max_seq_len=16384,
+        main_page_size=64,
+        compressed_page_size=16,
+        num_main_cache_pages=256,
+        num_compressed_cache_pages=256,
+        index_heads=4,
+        position_axes=3,
+        mrope_sections=(11, 11, 10),
+        mrope_interleaved=True,
+    )
+    plan = qsa.plan(caps, invocation=_invocation(caps))
+    binding = _allocate_binding(caps, plan=plan, cache_dir=tmp_path)
+    assert binding.state.workspace_q_rows == 2048
+
+    binding.compressed_k_cache.normal_(std=0.2)
+    binding.compressed_block_table[0, :256] = torch.arange(
+        256, dtype=torch.int32, device=caps.device
+    )
+    binding.raw_state_slot_ids.fill_(-1)
+
+    iq = torch.randn((rows, 4, 128), dtype=torch.bfloat16, device=caps.device)
+    rk = torch.zeros((rows, 128), dtype=torch.bfloat16, device=caps.device)
+    req = torch.zeros((rows,), dtype=torch.int64, device=caps.device)
+    qpos = torch.arange(16384 - rows, 16384, dtype=torch.int64, device=caps.device)
+    rope = qpos.unsqueeze(1).expand(rows, 3).contiguous()
+    seq_lens = torch.tensor([16384], dtype=torch.int32, device=caps.device)
+    qsl = torch.tensor([0, rows], dtype=torch.int32, device=caps.device)
+    acc = torch.tensor([1], dtype=torch.int32, device=caps.device)
+    pref = torch.tensor([True], dtype=torch.bool, device=caps.device)
+    query = torch.zeros(
+        (rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=caps.device
+    )
+
+    sel = qsa.select_groups(
+        binding,
+        index_query=iq,
+        request_ids=req,
+        query_positions=qpos,
+        rope_positions=rope,
+        sequence_lengths=seq_lens,
+    )
+    torch.cuda.synchronize(caps.device)
+    got_ids = sel.group_ids.clone()
+    got_scores = sel.scores.clone()
+
+    qsa.run(
+        binding,
+        query=query,
+        index_query=iq,
+        raw_index_key=rk,
+        request_ids=req,
+        query_positions=qpos,
+        rope_positions=rope,
+        sequence_lengths=seq_lens,
+        query_start_loc=qsl,
+        num_accepted_tokens=acc,
+        is_prefilling=pref,
+        selection_only=True,
+        groups_only=True,
+    )
+    torch.cuda.synchronize(caps.device)
+    assert torch.equal(got_ids, binding.topk_group_ids[:rows])
+    assert torch.equal(got_scores, binding.topk_values[:rows])
+
+
+def test_select_groups_validation(tmp_path):
+    caps = _caps(
+        kv_dtype=torch.float8_e4m3fn,
+        max_q_rows=8,
+        index_heads=4,
+        position_axes=3,
+        mrope_sections=(11, 11, 10),
+        mrope_interleaved=True,
+    )
+    plan = qsa.plan(caps, invocation=_invocation(caps))
+    binding = _allocate_binding(caps, plan=plan, cache_dir=tmp_path)
+
+    iq = torch.randn((8, 4, 128), dtype=torch.bfloat16, device=caps.device)
+    req = torch.zeros((8,), dtype=torch.int64, device=caps.device)
+    qpos = torch.zeros((8,), dtype=torch.int64, device=caps.device)
+    rope = torch.zeros((8, 3), dtype=torch.int64, device=caps.device)
+    seq_lens = torch.zeros((caps.max_batch,), dtype=torch.int32, device=caps.device)
+
+    # Reject dcp_size > 1
+    dcp_caps = _caps(
+        kv_dtype=torch.float8_e4m3fn,
+        dcp_size=2,
+        cp_kv_cache_interleave_size=4,
+        max_q_rows=8,
+        index_heads=4,
+        position_axes=3,
+        mrope_sections=(11, 11, 10),
+        mrope_interleaved=True,
+    )
+    dcp_plan = qsa.plan(dcp_caps, invocation=_invocation(dcp_caps))
+    dcp_binding = _allocate_binding(dcp_caps, plan=dcp_plan, cache_dir=tmp_path)
+    with pytest.raises(ValueError, match="dcp_size=1"):
+        qsa.select_groups(
+            dcp_binding,
+            index_query=iq,
+            request_ids=req,
+            query_positions=qpos,
+            rope_positions=rope,
+            sequence_lengths=seq_lens,
+        )
+
+    # Reject draft_selection
+    draft_caps = _caps(
+        kv_dtype=torch.float8_e4m3fn,
+        max_q_rows=8,
+        max_speculative_tokens=2,
+        index_heads=4,
+        position_axes=3,
+        mrope_sections=(11, 11, 10),
+        mrope_interleaved=True,
+    )
+    draft_plan = qsa.plan(draft_caps, invocation=_invocation(draft_caps))
+    draft_binding = _allocate_binding(draft_caps, plan=draft_plan, cache_dir=tmp_path)
+    ds_plan = qsa.draft_selection_plan(draft_plan)
+    ds_state = ds_plan.bind(
+        storage=torch.zeros(
+            ds_plan.storage_specs()[0].shape,
+            dtype=torch.uint8,
+            device=draft_caps.device,
+        )
+    )
+    draft_binding = replace(draft_binding, draft_selection=ds_state)
+    with pytest.raises(ValueError, match="draft_selection"):
+        qsa.select_groups(
+            draft_binding,
+            index_query=iq,
+            request_ids=req,
+            query_positions=qpos,
+            rope_positions=rope,
+            sequence_lengths=seq_lens,
+        )
+
+    # Reject selection_stream
+    stream_binding = replace(
+        binding, selection_stream=torch.cuda.Stream(device=caps.device)
+    )
+    with pytest.raises(ValueError, match="selection_stream"):
+        qsa.select_groups(
+            stream_binding,
+            index_query=iq,
+            request_ids=req,
+            query_positions=qpos,
+            rope_positions=rope,
+            sequence_lengths=seq_lens,
+        )
+
+    # Reject ABI mismatch (strided index_query against contiguous plan)
+    strided_iq = torch.randn((8, 640), dtype=torch.bfloat16, device=caps.device)[
+        :, :512
+    ].view(8, 4, 128)
+    with pytest.raises(ValueError, match="ABI"):
+        qsa.select_groups(
+            binding,
+            index_query=strided_iq,
+            request_ids=req,
+            query_positions=qpos,
+            rope_positions=rope,
+            sequence_lengths=seq_lens,
+        )
+
+    # Reject aliasing with scratch
+    aliased_req = binding.scratch[: 8 * 8].view(torch.int64)
+    with pytest.raises(ValueError, match="alias|overlap"):
+        qsa.select_groups(
+            binding,
+            index_query=iq,
+            request_ids=aliased_req,
+            query_positions=qpos,
+            rope_positions=rope,
+            sequence_lengths=seq_lens,
+        )

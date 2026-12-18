@@ -6,7 +6,7 @@ from b12x._lib.program_cache import program_cache
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import field, dataclass, replace
 
 import torch
 
@@ -304,6 +304,12 @@ class Caps:
     (None selects the 128 MiB default). Selection scores a sequence's groups in
     as many chunks as that bound requires, so a larger bound trades scratch
     memory for fewer selection passes.
+
+    ``selected_forward_fp8`` controls the FP8 Tensor Core direct selected-
+    position forward kernel (``None`` inherits ``B12X_SELECTED_FORWARD_FP8``,
+    defaulting off; ``True`` requires ``dcp_size == 1``, FP8 E4M3 KV,
+    ``head_dim == 256``, and ``q_heads // kv_heads <= 16``; ``False`` forces
+    the BF16-unpack kernel regardless of the environment).
     """
 
     device: torch.device | str
@@ -337,6 +343,7 @@ class Caps:
     cp_kv_cache_interleave_size: int = 1
     attention_splits: int = 0
     score_workspace_bytes: int | None = None
+    selected_forward_fp8: bool | None = None
 
     def __post_init__(self) -> None:
         _validate_attention_splits(self.attention_splits)
@@ -405,6 +412,24 @@ class Caps:
         )
         object.__setattr__(self, "kv_dtype", resolved_kv_dtype)
         object.__setattr__(self, "kv_format", resolved_kv_format)
+        if self.selected_forward_fp8 is not None and not isinstance(
+            self.selected_forward_fp8, bool
+        ):
+            raise ValueError("selected_forward_fp8 must be a bool or None")
+        if self.selected_forward_fp8 is True and (
+            int(self.dcp_size) != 1
+            or not use_selected_forward_fp8(
+                fp8_kv=resolved_kv_format == "float8_e4m3fn",
+                head_dim=int(self.head_dim),
+                q_heads=int(self.q_heads),
+                kv_heads=int(self.kv_heads),
+                enabled=True,
+            )
+        ):
+            raise ValueError(
+                "QSA selected_forward_fp8 requires dcp_size=1, FP8 E4M3 KV, "
+                "head_dim=256, and q_heads // kv_heads <= 16"
+            )
         if int(self.index_kv_heads) != 1:
             raise ValueError("QSA requires exactly one index KV head")
         if int(self.q_heads) % int(self.kv_heads):
@@ -589,6 +614,16 @@ class _ScratchLayout:
     output_lse_nbytes: int
     draft_positions_offset_bytes: int
     total_nbytes: int
+    topk_indices_offset_key: str = field(init=False, repr=False, compare=False)
+    topk_values_offset_key: str = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "topk_indices_offset_key", str(int(self.topk_indices_offset_bytes))
+        )
+        object.__setattr__(
+            self, "topk_values_offset_key", str(int(self.topk_values_offset_bytes))
+        )
 
 
 @dataclass(frozen=True)
@@ -1400,6 +1435,31 @@ def _require_runtime_abi(
     _require_operand_abi(expected_operands, operands)
 
 
+def _require_selection_abi(
+    expected: FrozenMapping,
+    *,
+    request_ids: torch.Tensor,
+    rope_positions: torch.Tensor,
+    index_query: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    compressed_block_table: torch.Tensor,
+    index_q_norm_weight: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+) -> None:
+    operands = dict(
+        request_ids=request_ids,
+        rope_positions=rope_positions,
+        index_query=index_query,
+        compressed_k_cache=compressed_k_cache,
+        compressed_block_table=compressed_block_table,
+        index_q_norm_weight=index_q_norm_weight,
+        rope_cos=rope_cos,
+        rope_sin=rope_sin,
+    )
+    _require_operand_abi(expected["operands"], operands)
+
+
 def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> QsaQuery:
     abi = _abi_from_invocation(caps, invocation)
     return QsaQuery(
@@ -1409,6 +1469,7 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> QsaQuery:
             head_dim=caps.head_dim,
             q_heads=caps.q_heads,
             kv_heads=caps.kv_heads,
+            enabled=caps.selected_forward_fp8,
         ),
         q_dtype=str(caps.dtype).removeprefix("torch."),
         kv_dtype=caps.kv_format,
@@ -2684,6 +2745,328 @@ def bind(
     return _bind_materialized(state, plan=plan, **kwargs)
 
 
+def _selection_scratch_views(
+    scratch: torch.Tensor,
+    *,
+    rows: int,
+    work_rows: int,
+    index_heads: int,
+    index_head_dim: int,
+    group_budget: int,
+    score_workspace_width: int,
+    prepared_query_offset_bytes: int,
+    score_offset_bytes: int,
+    eligible_counts_offset_bytes: int,
+    merge_lengths_offset_bytes: int,
+    topk_values_offset_bytes: int,
+    topk_indices_offset_bytes: int,
+    topk_values_b_offset_bytes: int,
+    topk_indices_b_offset_bytes: int,
+    topk_offset_bytes: int,
+) -> tuple[torch.Tensor, ...]:
+    prepared_query = _scratch_view(
+        scratch,
+        offset_bytes=prepared_query_offset_bytes,
+        shape=(work_rows, index_heads, index_head_dim),
+        dtype=torch.bfloat16,
+    )
+    scores = _scratch_view(
+        scratch,
+        offset_bytes=score_offset_bytes,
+        shape=(work_rows, score_workspace_width),
+        dtype=torch.float32,
+    )
+    eligible_counts = _scratch_view(
+        scratch,
+        offset_bytes=eligible_counts_offset_bytes,
+        shape=(work_rows,),
+        dtype=torch.int32,
+    )
+    merge_lengths = _scratch_view(
+        scratch,
+        offset_bytes=merge_lengths_offset_bytes,
+        shape=(work_rows,),
+        dtype=torch.int32,
+    )
+    topk_values = _scratch_view(
+        scratch,
+        offset_bytes=topk_values_offset_bytes,
+        shape=(rows, group_budget),
+        dtype=torch.float32,
+    )
+    topk_ids = _scratch_view(
+        scratch,
+        offset_bytes=topk_indices_offset_bytes,
+        shape=(rows, group_budget),
+        dtype=torch.int32,
+    )
+    topk_values_b = _scratch_view(
+        scratch,
+        offset_bytes=topk_values_b_offset_bytes,
+        shape=(work_rows, group_budget),
+        dtype=torch.float32,
+    )
+    topk_ids_b = _scratch_view(
+        scratch,
+        offset_bytes=topk_indices_b_offset_bytes,
+        shape=(work_rows, group_budget),
+        dtype=torch.int32,
+    )
+    stable_topk_blocks = math.ceil(score_workspace_width / _STABLE_TOPK_BLOCK)
+    stable_offset = topk_offset_bytes
+    # The prepared top-k copy can issue 16-byte loads. Put its buffers
+    # first so an odd number of 8-byte count pairs cannot shift them.
+    # Both supported group budgets (512 and 2048) keep each row aligned.
+    stable_values = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows, group_budget),
+        dtype=torch.float32,
+    )
+    stable_offset += work_rows * group_budget * torch.float32.itemsize
+    stable_ids = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows, group_budget),
+        dtype=torch.int32,
+    )
+    stable_offset += work_rows * group_budget * torch.int32.itemsize
+    stable_count_nbytes = work_rows * stable_topk_blocks * torch.int32.itemsize
+    tie_counts = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows, stable_topk_blocks),
+        dtype=torch.int32,
+    )
+    stable_offset += stable_count_nbytes
+    greater_counts = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows, stable_topk_blocks),
+        dtype=torch.int32,
+    )
+    stable_offset += stable_count_nbytes
+    thresholds = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows,),
+        dtype=torch.float32,
+    )
+    stable_offset += work_rows * torch.float32.itemsize
+    greater_totals = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows,),
+        dtype=torch.int32,
+    )
+    return (
+        prepared_query,
+        scores,
+        eligible_counts,
+        merge_lengths,
+        topk_values,
+        topk_ids,
+        topk_values_b,
+        topk_ids_b,
+        stable_values,
+        stable_ids,
+        tie_counts,
+        greater_counts,
+        thresholds,
+        greater_totals,
+    )
+
+
+def _launch_selection_chunk(
+    *,
+    index_query_chunk: torch.Tensor,
+    chunk_request_ids: torch.Tensor,
+    chunk_positions: torch.Tensor,
+    chunk_rope: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    compressed_block_table: torch.Tensor,
+    index_q_norm_weight: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+    chunk_prepared: torch.Tensor,
+    chunk_scores: torch.Tensor,
+    chunk_eligible: torch.Tensor,
+    chunk_merge_lengths: torch.Tensor,
+    chunk_topk_values: torch.Tensor,
+    chunk_topk_ids: torch.Tensor,
+    chunk_topk_values_b: torch.Tensor,
+    chunk_topk_ids_b: torch.Tensor,
+    chunk_tie_counts: torch.Tensor,
+    chunk_greater_counts: torch.Tensor,
+    chunk_stable_values: torch.Tensor,
+    chunk_stable_ids: torch.Tensor,
+    chunk_thresholds: torch.Tensor,
+    chunk_greater_totals: torch.Tensor,
+    caps: Caps,
+    group_budget: int,
+    score_chunk_groups: int,
+    num_score_chunks: int,
+    groups_only: bool,
+    sm_count: int,
+    support: Mapping[str, object] | None,
+) -> None:
+    from ._kernels import (
+        launch_copy_stable_topk,
+        launch_prepare_index_query,
+        launch_score_representatives_tiled,
+        launch_stabilize_topk,
+        launch_stage_topk_carry,
+        launch_topk_groups,
+    )
+
+    chunk_rows = int(index_query_chunk.shape[0])
+    launch_prepare_index_query(
+        index_query=index_query_chunk,
+        request_ids=chunk_request_ids,
+        norm_weight=index_q_norm_weight,
+        rope_positions=chunk_rope,
+        rope_cos=rope_cos,
+        rope_sin=rope_sin,
+        prepared_query=chunk_prepared,
+        caps=caps,
+        _prepared=support,
+    )
+    for score_chunk in range(int(num_score_chunks)):
+        group_offset = score_chunk * int(score_chunk_groups)
+        group_count = min(int(score_chunk_groups), int(caps.max_groups) - group_offset)
+        if group_offset:
+            launch_stage_topk_carry(
+                prior_values=chunk_topk_values,
+                eligible_counts=chunk_eligible,
+                scores=chunk_scores,
+                group_offset=group_offset,
+                group_budget=group_budget,
+                skip_empty_merge=True,
+                sm_count=sm_count,
+                _prepared=support,
+            )
+        chunk0_stripe_eligible = _supports_chunk0_stripe(
+            group_offset=group_offset,
+            dcp_size=int(caps.dcp_size),
+            chunk_rows=chunk_rows,
+            group_count=group_count,
+        )
+        stripe_chunk0_stable = bool(groups_only) and chunk0_stripe_eligible
+        if stripe_chunk0_stable:
+            # L2-striped chunk-0 scoring + stable-tie TopK: keep chunk_scores[:nr]
+            # L2-resident across score and top-k, avoid StableSelectionKernel's
+            # full-row re-scan, and sort each stripe's compact winners into
+            # canonical descending (score, -group_id) order while still hot in L2.
+            for s0 in range(0, chunk_rows, _STRIPE_CHUNK0_ROWS):
+                s1 = min(s0 + _STRIPE_CHUNK0_ROWS, chunk_rows)
+                sr = slice(s0, s1)
+                nr = s1 - s0
+                launch_score_representatives_tiled(
+                    prepared_query=chunk_prepared[sr],
+                    query_positions=chunk_positions[sr],
+                    request_ids=chunk_request_ids[sr],
+                    sequence_lengths=sequence_lengths,
+                    compressed_cache=compressed_k_cache,
+                    compressed_block_table=compressed_block_table,
+                    scores=chunk_scores[:nr],
+                    eligible_counts=chunk_eligible[sr],
+                    merge_lengths=chunk_merge_lengths[sr],
+                    group_offset=group_offset,
+                    group_count=group_count,
+                    caps=caps,
+                    reuse_eligible=False,
+                    skip_empty_merge=False,
+                    sm_count=sm_count,
+                    _prepared=support,
+                )
+                launch_topk_groups(
+                    scores=chunk_scores[:nr],
+                    eligible_counts=chunk_merge_lengths[sr],
+                    topk_values=chunk_stable_values[:nr],
+                    topk_group_ids=chunk_stable_ids[:nr],
+                    group_budget=group_budget,
+                    skip_negative_lengths=False,
+                    stable_ties=True,
+                    sm_count=sm_count,
+                    _prepared=support,
+                )
+                launch_copy_stable_topk(
+                    stable_values=chunk_stable_values[:nr],
+                    stable_ids=chunk_stable_ids[:nr],
+                    topk_values=chunk_topk_values[sr],
+                    topk_group_ids=chunk_topk_ids[sr],
+                    merge_lengths=chunk_merge_lengths[sr],
+                    group_budget=group_budget,
+                    sm_count=sm_count,
+                    _prepared=support,
+                )
+                if compile_only_launches_enabled():
+                    break
+        else:
+            launch_score_representatives_tiled(
+                prepared_query=chunk_prepared,
+                query_positions=chunk_positions,
+                request_ids=chunk_request_ids,
+                sequence_lengths=sequence_lengths,
+                compressed_cache=compressed_k_cache,
+                compressed_block_table=compressed_block_table,
+                scores=chunk_scores,
+                eligible_counts=chunk_eligible,
+                merge_lengths=chunk_merge_lengths,
+                group_offset=group_offset,
+                group_count=group_count,
+                caps=caps,
+                reuse_eligible=bool(group_offset),
+                skip_empty_merge=bool(group_offset),
+                sm_count=sm_count,
+                _prepared=support,
+            )
+            launch_topk_groups(
+                scores=chunk_scores,
+                eligible_counts=chunk_merge_lengths,
+                topk_values=chunk_topk_values_b,
+                topk_group_ids=chunk_topk_ids_b,
+                group_budget=group_budget,
+                skip_negative_lengths=bool(group_offset),
+                sm_count=sm_count,
+                _prepared=support,
+            )
+            if compile_only_launches_enabled() and chunk0_stripe_eligible:
+                # Also pre-compile the stable_ties=True row_topk carrier used by
+                # L2-striped groups_only=True execution under frozen sessions.
+                launch_topk_groups(
+                    scores=chunk_scores[:_STRIPE_CHUNK0_ROWS],
+                    eligible_counts=chunk_merge_lengths[:_STRIPE_CHUNK0_ROWS],
+                    topk_values=chunk_stable_values[:_STRIPE_CHUNK0_ROWS],
+                    topk_group_ids=chunk_stable_ids[:_STRIPE_CHUNK0_ROWS],
+                    group_budget=group_budget,
+                    skip_negative_lengths=False,
+                    stable_ties=True,
+                    sm_count=sm_count,
+                    _prepared=support,
+                )
+            launch_stabilize_topk(
+                scores=chunk_scores,
+                merge_lengths=chunk_merge_lengths,
+                prior_ids=chunk_topk_ids,
+                eligible_counts=chunk_eligible,
+                topk_values=chunk_topk_values,
+                topk_group_ids=chunk_topk_ids,
+                radix_topk_values=chunk_topk_values_b,
+                tie_counts=chunk_tie_counts,
+                greater_counts=chunk_greater_counts,
+                stable_values=chunk_stable_values,
+                stable_ids=chunk_stable_ids,
+                thresholds=chunk_thresholds,
+                greater_totals=chunk_greater_totals,
+                group_offset=group_offset,
+                group_budget=group_budget,
+                sm_count=sm_count,
+                _prepared=support,
+            )
+
+
 def _qsa_decode_impl(
     query: torch.Tensor | None,
     index_query: torch.Tensor,
@@ -2797,100 +3180,38 @@ def _qsa_decode_impl(
     if not 0 < work_rows <= max_q_rows or rows > int(output.shape[0]):
         raise RuntimeError("invalid planned QSA workspace row capacity")
     group_budget = int(budget) // int(compress_ratio)
-    prepared_query = _scratch_view(
+    (
+        prepared_query,
+        scores,
+        eligible_counts,
+        merge_lengths,
+        topk_values,
+        topk_ids,
+        topk_values_b,
+        topk_ids_b,
+        stable_values,
+        stable_ids,
+        tie_counts,
+        greater_counts,
+        thresholds,
+        greater_totals,
+    ) = _selection_scratch_views(
         scratch,
-        offset_bytes=int(prepared_query_offset_bytes),
-        shape=(work_rows, index_heads, index_head_dim),
-        dtype=torch.bfloat16,
-    )
-    scores = _scratch_view(
-        scratch,
-        offset_bytes=int(score_offset_bytes),
-        shape=(work_rows, int(score_workspace_width)),
-        dtype=torch.float32,
-    )
-    eligible_counts = _scratch_view(
-        scratch,
-        offset_bytes=int(eligible_counts_offset_bytes),
-        shape=(work_rows,),
-        dtype=torch.int32,
-    )
-    merge_lengths = _scratch_view(
-        scratch,
-        offset_bytes=int(merge_lengths_offset_bytes),
-        shape=(work_rows,),
-        dtype=torch.int32,
-    )
-    topk_values = _scratch_view(
-        scratch,
-        offset_bytes=int(topk_values_offset_bytes),
-        shape=(rows, group_budget),
-        dtype=torch.float32,
-    )
-    topk_ids = _scratch_view(
-        scratch,
-        offset_bytes=int(topk_indices_offset_bytes),
-        shape=(rows, group_budget),
-        dtype=torch.int32,
-    )
-    topk_values_b = _scratch_view(
-        scratch,
-        offset_bytes=int(topk_values_b_offset_bytes),
-        shape=(work_rows, group_budget),
-        dtype=torch.float32,
-    )
-    topk_ids_b = _scratch_view(
-        scratch,
-        offset_bytes=int(topk_indices_b_offset_bytes),
-        shape=(work_rows, group_budget),
-        dtype=torch.int32,
-    )
-    stable_topk_blocks = math.ceil(int(score_workspace_width) / _STABLE_TOPK_BLOCK)
-    stable_offset = int(topk_offset_bytes)
-    # The prepared top-k copy can issue 16-byte loads. Put its buffers
-    # first so an odd number of 8-byte count pairs cannot shift them.
-    # Both supported group budgets (512 and 2048) keep each row aligned.
-    stable_values = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows, group_budget),
-        dtype=torch.float32,
-    )
-    stable_offset += work_rows * group_budget * torch.float32.itemsize
-    stable_ids = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows, group_budget),
-        dtype=torch.int32,
-    )
-    stable_offset += work_rows * group_budget * torch.int32.itemsize
-    stable_count_nbytes = work_rows * stable_topk_blocks * torch.int32.itemsize
-    tie_counts = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows, stable_topk_blocks),
-        dtype=torch.int32,
-    )
-    stable_offset += stable_count_nbytes
-    greater_counts = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows, stable_topk_blocks),
-        dtype=torch.int32,
-    )
-    stable_offset += stable_count_nbytes
-    thresholds = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows,),
-        dtype=torch.float32,
-    )
-    stable_offset += work_rows * torch.float32.itemsize
-    greater_totals = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows,),
-        dtype=torch.int32,
+        rows=rows,
+        work_rows=work_rows,
+        index_heads=index_heads,
+        index_head_dim=index_head_dim,
+        group_budget=group_budget,
+        score_workspace_width=int(score_workspace_width),
+        prepared_query_offset_bytes=int(prepared_query_offset_bytes),
+        score_offset_bytes=int(score_offset_bytes),
+        eligible_counts_offset_bytes=int(eligible_counts_offset_bytes),
+        merge_lengths_offset_bytes=int(merge_lengths_offset_bytes),
+        topk_values_offset_bytes=int(topk_values_offset_bytes),
+        topk_indices_offset_bytes=int(topk_indices_offset_bytes),
+        topk_values_b_offset_bytes=int(topk_values_b_offset_bytes),
+        topk_indices_b_offset_bytes=int(topk_indices_b_offset_bytes),
+        topk_offset_bytes=int(topk_offset_bytes),
     )
     partial_output_storage = _scratch_view(
         scratch,
@@ -2914,14 +3235,8 @@ def _qsa_decode_impl(
         _resolve_sm_count,
         launch_commit_raw_ring,
         launch_compress_completed_groups,
-        launch_copy_stable_topk,
         launch_expand_global_selected_groups,
         launch_expand_selected_groups,
-        launch_prepare_index_query,
-        launch_score_representatives_tiled,
-        launch_stabilize_topk,
-        launch_stage_topk_carry,
-        launch_topk_groups,
     )
 
     # Completion consumes the old ring before the current suffix can wrap it.
@@ -2988,153 +3303,40 @@ def _qsa_decode_impl(
         chunk_thresholds = thresholds[:chunk_rows]
         chunk_greater_totals = greater_totals[:chunk_rows]
 
-        launch_prepare_index_query(
-            index_query=index_query[row_slice],
-            request_ids=chunk_request_ids,
-            norm_weight=index_q_norm_weight,
-            rope_positions=chunk_rope,
+        final_ids = chunk_topk_ids
+        _launch_selection_chunk(
+            index_query_chunk=index_query[row_slice],
+            chunk_request_ids=chunk_request_ids,
+            chunk_positions=chunk_positions,
+            chunk_rope=chunk_rope,
+            sequence_lengths=sequence_lengths,
+            compressed_k_cache=compressed_k_cache,
+            compressed_block_table=compressed_block_table,
+            index_q_norm_weight=index_q_norm_weight,
             rope_cos=rope_cos,
             rope_sin=rope_sin,
-            prepared_query=chunk_prepared,
+            chunk_prepared=chunk_prepared,
+            chunk_scores=chunk_scores,
+            chunk_eligible=chunk_eligible,
+            chunk_merge_lengths=chunk_merge_lengths,
+            chunk_topk_values=chunk_topk_values,
+            chunk_topk_ids=chunk_topk_ids,
+            chunk_topk_values_b=chunk_topk_values_b,
+            chunk_topk_ids_b=chunk_topk_ids_b,
+            chunk_tie_counts=chunk_tie_counts,
+            chunk_greater_counts=chunk_greater_counts,
+            chunk_stable_values=chunk_stable_values,
+            chunk_stable_ids=chunk_stable_ids,
+            chunk_thresholds=chunk_thresholds,
+            chunk_greater_totals=chunk_greater_totals,
             caps=caps,
-            _prepared=None if programs is None else programs.support,
+            group_budget=group_budget,
+            score_chunk_groups=int(score_chunk_groups),
+            num_score_chunks=int(num_score_chunks),
+            groups_only=bool(groups_only),
+            sm_count=sm_count,
+            support=None if programs is None else programs.support,
         )
-        final_ids = chunk_topk_ids
-        for score_chunk in range(int(num_score_chunks)):
-            group_offset = score_chunk * int(score_chunk_groups)
-            group_count = min(
-                int(score_chunk_groups), int(caps.max_groups) - group_offset
-            )
-            if group_offset:
-                launch_stage_topk_carry(
-                    prior_values=chunk_topk_values,
-                    eligible_counts=chunk_eligible,
-                    scores=chunk_scores,
-                    group_offset=group_offset,
-                    group_budget=group_budget,
-                    skip_empty_merge=True,
-                    sm_count=sm_count,
-                    _prepared=None if programs is None else programs.support,
-                )
-            chunk0_stripe_eligible = _supports_chunk0_stripe(
-                group_offset=group_offset,
-                dcp_size=int(caps.dcp_size),
-                chunk_rows=chunk_rows,
-                group_count=group_count,
-            )
-            stripe_chunk0_stable = bool(groups_only) and chunk0_stripe_eligible
-            if stripe_chunk0_stable:
-                # L2-striped chunk-0 scoring + stable-tie TopK: keep chunk_scores[:nr]
-                # L2-resident across score and top-k, avoid StableSelectionKernel's
-                # full-row re-scan, and sort each stripe's compact winners into
-                # canonical descending (score, -group_id) order while still hot in L2.
-                for s0 in range(0, chunk_rows, _STRIPE_CHUNK0_ROWS):
-                    s1 = min(s0 + _STRIPE_CHUNK0_ROWS, chunk_rows)
-                    sr = slice(s0, s1)
-                    nr = s1 - s0
-                    launch_score_representatives_tiled(
-                        prepared_query=chunk_prepared[sr],
-                        query_positions=chunk_positions[sr],
-                        request_ids=chunk_request_ids[sr],
-                        sequence_lengths=sequence_lengths,
-                        compressed_cache=compressed_k_cache,
-                        compressed_block_table=compressed_block_table,
-                        scores=chunk_scores[:nr],
-                        eligible_counts=chunk_eligible[sr],
-                        merge_lengths=chunk_merge_lengths[sr],
-                        group_offset=group_offset,
-                        group_count=group_count,
-                        caps=caps,
-                        reuse_eligible=False,
-                        skip_empty_merge=False,
-                        sm_count=sm_count,
-                        _prepared=None if programs is None else programs.support,
-                    )
-                    launch_topk_groups(
-                        scores=chunk_scores[:nr],
-                        eligible_counts=chunk_merge_lengths[sr],
-                        topk_values=chunk_stable_values[:nr],
-                        topk_group_ids=chunk_stable_ids[:nr],
-                        group_budget=group_budget,
-                        skip_negative_lengths=False,
-                        stable_ties=True,
-                        sm_count=sm_count,
-                        _prepared=None if programs is None else programs.support,
-                    )
-                    launch_copy_stable_topk(
-                        stable_values=chunk_stable_values[:nr],
-                        stable_ids=chunk_stable_ids[:nr],
-                        topk_values=chunk_topk_values[sr],
-                        topk_group_ids=chunk_topk_ids[sr],
-                        merge_lengths=chunk_merge_lengths[sr],
-                        group_budget=group_budget,
-                        sm_count=sm_count,
-                        _prepared=None if programs is None else programs.support,
-                    )
-                    if compile_only_launches_enabled():
-                        break
-            else:
-                launch_score_representatives_tiled(
-                    prepared_query=chunk_prepared,
-                    query_positions=chunk_positions,
-                    request_ids=chunk_request_ids,
-                    sequence_lengths=sequence_lengths,
-                    compressed_cache=compressed_k_cache,
-                    compressed_block_table=compressed_block_table,
-                    scores=chunk_scores,
-                    eligible_counts=chunk_eligible,
-                    merge_lengths=chunk_merge_lengths,
-                    group_offset=group_offset,
-                    group_count=group_count,
-                    caps=caps,
-                    reuse_eligible=bool(group_offset),
-                    skip_empty_merge=bool(group_offset),
-                    sm_count=sm_count,
-                    _prepared=None if programs is None else programs.support,
-                )
-                launch_topk_groups(
-                    scores=chunk_scores,
-                    eligible_counts=chunk_merge_lengths,
-                    topk_values=chunk_topk_values_b,
-                    topk_group_ids=chunk_topk_ids_b,
-                    group_budget=group_budget,
-                    skip_negative_lengths=bool(group_offset),
-                    sm_count=sm_count,
-                    _prepared=None if programs is None else programs.support,
-                )
-                if compile_only_launches_enabled() and chunk0_stripe_eligible:
-                    # Also pre-compile the stable_ties=True row_topk carrier used by
-                    # L2-striped groups_only=True execution under frozen sessions.
-                    launch_topk_groups(
-                        scores=chunk_scores[:_STRIPE_CHUNK0_ROWS],
-                        eligible_counts=chunk_merge_lengths[:_STRIPE_CHUNK0_ROWS],
-                        topk_values=chunk_stable_values[:_STRIPE_CHUNK0_ROWS],
-                        topk_group_ids=chunk_stable_ids[:_STRIPE_CHUNK0_ROWS],
-                        group_budget=group_budget,
-                        skip_negative_lengths=False,
-                        stable_ties=True,
-                        sm_count=sm_count,
-                        _prepared=None if programs is None else programs.support,
-                    )
-                launch_stabilize_topk(
-                    scores=chunk_scores,
-                    merge_lengths=chunk_merge_lengths,
-                    prior_ids=chunk_topk_ids,
-                    eligible_counts=chunk_eligible,
-                    topk_values=chunk_topk_values,
-                    topk_group_ids=chunk_topk_ids,
-                    radix_topk_values=chunk_topk_values_b,
-                    tie_counts=chunk_tie_counts,
-                    greater_counts=chunk_greater_counts,
-                    stable_values=chunk_stable_values,
-                    stable_ids=chunk_stable_ids,
-                    thresholds=chunk_thresholds,
-                    greater_totals=chunk_greater_totals,
-                    group_offset=group_offset,
-                    group_budget=group_budget,
-                    sm_count=sm_count,
-                    _prepared=None if programs is None else programs.support,
-                )
 
         selected = selected_positions[row_slice]
         if int(caps.dcp_size) == 1 and not groups_only:
@@ -4500,6 +4702,332 @@ def select(
     return LocalSelection(group_ids=group_ids[:rows], scores=scores[:rows])
 
 
+@torch.library.custom_op("b12x::qsa_select_groups", mutates_args=("scratch",))
+def _qsa_select_groups_op(
+    plan_handle: int,
+    index_query: torch.Tensor,
+    request_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    rope_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    scratch: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    compressed_block_table: torch.Tensor,
+    index_q_norm_weight: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+) -> None:
+    state = require_prepared(
+        plan_from_handle(plan_handle), "attention.qsa", index_query.device
+    )
+    if not isinstance(state, _MaterializedPlan) or not isinstance(
+        state.programs, QsaPrograms
+    ):
+        raise RuntimeError("QSA select_groups requires a retained native plan")
+    caps = state.caps
+    if int(caps.dcp_size) != 1:
+        raise ValueError("select_groups() requires a dcp_size=1 QSA plan")
+    rows = int(index_query.shape[0])
+    if not 0 < rows <= int(caps.max_q_rows):
+        raise ValueError("query rows must be within the planned QSA capacity")
+    layout = state._layout
+    if (
+        scratch.device != caps.device
+        or scratch.dtype != torch.uint8
+        or not scratch.is_contiguous()
+        or scratch.numel() < int(layout.total_nbytes)
+    ):
+        raise ValueError(
+            "QSA select_groups scratch buffer does not cover the planned layout"
+        )
+    _require_selection_abi(
+        state.abi,
+        request_ids=request_ids,
+        rope_positions=rope_positions,
+        index_query=index_query,
+        compressed_k_cache=compressed_k_cache,
+        compressed_block_table=compressed_block_table,
+        index_q_norm_weight=index_q_norm_weight,
+        rope_cos=rope_cos,
+        rope_sin=rope_sin,
+    )
+    _require_mutation_alias_contract(
+        mutable=(("scratch", scratch),),
+        read_only=(
+            ("index_query", index_query),
+            ("request_ids", request_ids),
+            ("query_positions", query_positions),
+            ("rope_positions", rope_positions),
+            ("sequence_lengths", sequence_lengths),
+            ("compressed_k_cache", compressed_k_cache),
+            ("compressed_block_table", compressed_block_table),
+            ("index_q_norm_weight", index_q_norm_weight),
+            ("rope_cos", rope_cos),
+            ("rope_sin", rope_sin),
+        ),
+    )
+    work_rows = int(state.workspace_q_rows)
+    if not 0 < work_rows <= int(caps.max_q_rows):
+        raise RuntimeError("invalid planned QSA workspace row capacity")
+    group_budget = int(caps.group_budget)
+    (
+        prepared_query,
+        scores,
+        eligible_counts,
+        merge_lengths,
+        topk_values,
+        topk_ids,
+        topk_values_b,
+        topk_ids_b,
+        stable_values,
+        stable_ids,
+        tie_counts,
+        greater_counts,
+        thresholds,
+        greater_totals,
+    ) = _selection_scratch_views(
+        scratch,
+        rows=rows,
+        work_rows=work_rows,
+        index_heads=int(caps.index_heads),
+        index_head_dim=int(caps.index_head_dim),
+        group_budget=group_budget,
+        score_workspace_width=int(state.score_workspace_width),
+        prepared_query_offset_bytes=int(layout.prepared_query_offset_bytes),
+        score_offset_bytes=int(layout.score_offset_bytes),
+        eligible_counts_offset_bytes=int(layout.eligible_counts_offset_bytes),
+        merge_lengths_offset_bytes=int(layout.merge_lengths_offset_bytes),
+        topk_values_offset_bytes=int(layout.topk_values_offset_bytes),
+        topk_indices_offset_bytes=int(layout.topk_indices_offset_bytes),
+        topk_values_b_offset_bytes=int(layout.topk_values_b_offset_bytes),
+        topk_indices_b_offset_bytes=int(layout.topk_indices_b_offset_bytes),
+        topk_offset_bytes=int(layout.topk_offset_bytes),
+    )
+    from ._kernels import _resolve_sm_count
+
+    sm_count = _resolve_sm_count(scores.device, None)
+    for row_offset in range(0, rows, work_rows):
+        chunk_rows = min(work_rows, rows - row_offset)
+        row_slice = slice(row_offset, row_offset + chunk_rows)
+        _launch_selection_chunk(
+            index_query_chunk=index_query[row_slice],
+            chunk_request_ids=request_ids[row_slice],
+            chunk_positions=query_positions[row_slice],
+            chunk_rope=rope_positions[row_slice],
+            sequence_lengths=sequence_lengths,
+            compressed_k_cache=compressed_k_cache,
+            compressed_block_table=compressed_block_table,
+            index_q_norm_weight=index_q_norm_weight,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            chunk_prepared=prepared_query[:chunk_rows],
+            chunk_scores=scores[:chunk_rows],
+            chunk_eligible=eligible_counts[:chunk_rows],
+            chunk_merge_lengths=merge_lengths[:chunk_rows],
+            chunk_topk_values=topk_values[row_slice],
+            chunk_topk_ids=topk_ids[row_slice],
+            chunk_topk_values_b=topk_values_b[:chunk_rows],
+            chunk_topk_ids_b=topk_ids_b[:chunk_rows],
+            chunk_tie_counts=tie_counts[:chunk_rows],
+            chunk_greater_counts=greater_counts[:chunk_rows],
+            chunk_stable_values=stable_values[:chunk_rows],
+            chunk_stable_ids=stable_ids[:chunk_rows],
+            chunk_thresholds=thresholds[:chunk_rows],
+            chunk_greater_totals=greater_totals[:chunk_rows],
+            caps=caps,
+            group_budget=group_budget,
+            score_chunk_groups=int(state.score_chunk_groups),
+            num_score_chunks=int(state.num_score_chunks),
+            groups_only=True,
+            sm_count=sm_count,
+            support=state.programs.support,
+        )
+
+
+@_qsa_select_groups_op.register_fake
+def _qsa_select_groups_fake(
+    plan_handle: int,
+    index_query: torch.Tensor,
+    request_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    rope_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    scratch: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    compressed_block_table: torch.Tensor,
+    index_q_norm_weight: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+) -> None:
+    return None
+
+
+def select_groups(
+    binding: Binding,
+    *,
+    index_query: torch.Tensor,
+    request_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    rope_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+) -> LocalSelection:
+    """Score already-populated compressed groups and return stable top-k group IDs and scores.
+
+    Unlike :func:`run` and :func:`select`, this entry is read-only with respect
+    to persistent selector caches (``compressed_k_cache`` and the raw ring) and
+    leaves ``binding.output`` and ``binding.selected_positions`` untouched. It
+    is intended for ``dcp_size == 1`` callers (such as TP-sharded QSA) that
+    update replicated selector caches once via ``run(..., cache_only=True)``
+    before scoring a row or group shard independently.
+
+    Preconditions: ``binding`` must have ``dcp_size == 1``,
+    ``binding.selection_stream is None`` (executes on the calling stream), and
+    ``binding.draft_selection is None``.
+
+    Scratch lifetime: the returned :class:`LocalSelection` tensors
+    (``group_ids`` and ``scores``) are live views into ``binding.scratch`` and
+    are overwritten by any subsequent :func:`select_groups`, :func:`run`,
+    :func:`select`, or :func:`attend` call on the same ``binding``. Callers must
+    consume or copy them before invoking another QSA call on ``binding``.
+    """
+    if not isinstance(binding, Binding) or not isinstance(binding.plan, Plan):
+        raise TypeError("QSA select_groups requires a prepared binding")
+    caps = binding.state.caps
+    if int(caps.dcp_size) != 1:
+        raise ValueError(
+            "select_groups() requires dcp_size=1; use select() for DCP QSA"
+        )
+    if binding.selection_stream is not None:
+        raise ValueError(
+            "select_groups() requires the calling stream (no selection_stream)"
+        )
+    if binding.draft_selection is not None:
+        raise ValueError(
+            "select_groups() cannot be combined with bound draft_selection anchor recording"
+        )
+    if not isinstance(index_query, torch.Tensor):
+        raise TypeError("index_query must be a tensor")
+    if index_query.device.type != "cuda":
+        raise RuntimeError("QSA select_groups requires a CUDA device")
+    rows = int(index_query.shape[0])
+    if not 0 < rows <= int(caps.max_q_rows):
+        raise ValueError("query rows must be within the planned QSA capacity")
+    if rows > int(binding.topk_group_ids.shape[0]):
+        raise ValueError("query rows exceed the bound QSA top-k capacity")
+    for tensor, name, shape, dtypes in (
+        (
+            index_query,
+            "index_query",
+            (rows, int(caps.index_heads), int(caps.index_head_dim)),
+            (torch.bfloat16,),
+        ),
+        (request_ids, "request_ids", (rows,), (torch.int32, torch.int64)),
+        (query_positions, "query_positions", (rows,), (torch.int64,)),
+        (
+            rope_positions,
+            "rope_positions",
+            (rows, int(caps.position_axes)),
+            (torch.int64,),
+        ),
+        (
+            sequence_lengths,
+            "sequence_lengths",
+            (int(caps.max_batch),),
+            (torch.int32,),
+        ),
+    ):
+        _check_tensor(
+            tensor,
+            name=name,
+            device=caps.device,
+            shape=shape,
+            dtype=dtypes,
+            contiguous=name not in ("rope_positions", "index_query"),
+        )
+    tail_elements = math.prod(index_query.shape[1:])
+    if (
+        int(index_query.stride(0)) < tail_elements
+        or int(index_query.stride(-1)) != 1
+        or (
+            index_query.ndim == 3
+            and int(index_query.stride(1)) != int(index_query.shape[2])
+        )
+    ):
+        raise ValueError("index_query requires non-overlapping dense rows")
+    if int(rope_positions.stride(0)) <= 0 or int(rope_positions.stride(1)) <= 0:
+        raise ValueError("rope_positions must have positive row and axis strides")
+    _require_non_overlapping_layout("rope_positions", rope_positions)
+    if not torch.compiler.is_compiling():
+        _require_selection_abi(
+            binding.state.abi,
+            request_ids=request_ids,
+            rope_positions=rope_positions,
+            index_query=index_query,
+            compressed_k_cache=binding.compressed_k_cache,
+            compressed_block_table=binding.compressed_block_table,
+            index_q_norm_weight=binding.index_q_norm_weight,
+            rope_cos=binding.rope_cos,
+            rope_sin=binding.rope_sin,
+        )
+        _require_mutation_alias_contract(
+            mutable=(("scratch", binding.scratch),),
+            read_only=(
+                ("index_query", index_query),
+                ("request_ids", request_ids),
+                ("query_positions", query_positions),
+                ("rope_positions", rope_positions),
+                ("sequence_lengths", sequence_lengths),
+                ("compressed_k_cache", binding.compressed_k_cache),
+                ("compressed_block_table", binding.compressed_block_table),
+                ("index_q_norm_weight", binding.index_q_norm_weight),
+                ("rope_cos", binding.rope_cos),
+                ("rope_sin", binding.rope_sin),
+            ),
+        )
+    _qsa_select_groups_op(
+        binding.plan.handle,
+        index_query,
+        request_ids,
+        query_positions,
+        rope_positions,
+        sequence_lengths,
+        binding.scratch,
+        binding.compressed_k_cache,
+        binding.compressed_block_table,
+        binding.index_q_norm_weight,
+        binding.rope_cos,
+        binding.rope_sin,
+    )
+    layout = binding.state._layout
+    group_budget = int(caps.group_budget)
+    # Keep per-plan scratch offsets static under torch.compile; AOTAutograd
+    # divides symbolic storage offsets by itemsize twice on returned
+    # uint8->int32/float32 views across multi-plan recompiles.
+    indices_offset = (
+        int(layout.topk_indices_offset_key)
+        if torch.compiler.is_compiling()
+        else int(layout.topk_indices_offset_bytes)
+    )
+    values_offset = (
+        int(layout.topk_values_offset_key)
+        if torch.compiler.is_compiling()
+        else int(layout.topk_values_offset_bytes)
+    )
+    group_ids = _scratch_view(
+        binding.scratch,
+        offset_bytes=indices_offset,
+        shape=(rows, group_budget),
+        dtype=torch.int32,
+    )
+    scores = _scratch_view(
+        binding.scratch,
+        offset_bytes=values_offset,
+        shape=(rows, group_budget),
+        dtype=torch.float32,
+    )
+    return LocalSelection(group_ids=group_ids, scores=scores)
+
+
 def attend(
     binding: Binding,
     *,
@@ -5028,6 +5556,7 @@ __all__ = [
     "bind",
     "run",
     "select",
+    "select_groups",
     "attend",
     "attend_reuse",
     "is_supported",

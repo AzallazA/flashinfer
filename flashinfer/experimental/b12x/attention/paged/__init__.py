@@ -71,6 +71,7 @@ META = OpMeta(
         "run_window_attention",
         "run_window_stage",
         "validate_output_gate",
+        "launch_selected_paged_gqa_direct",
     ),
     dtypes=("bf16", "fp16", "fp8_e4m3"),
     recipes=("dense", "msa_block_sparse"),
@@ -119,6 +120,7 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         invocation_from_descriptors,
         invocation_from_tensors,
         is_supported,
+        launch_selected_paged_gqa_direct,
         plan,
         run,
     )
