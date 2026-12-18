@@ -89,6 +89,8 @@ def _recurrent(kda, tensors=None):
         max_state_slots=4,
         key_heads=key_heads,
         value_heads=value_heads,
+        gate_activation="sigmoid" if kda else "silu",
+        decay_mode="kda" if kda else "scalar_gdn",
     )
     arguments = tensors | (
         {"raw_g": tensors["a"], "raw_beta": tensors["b"]} if kda else {}

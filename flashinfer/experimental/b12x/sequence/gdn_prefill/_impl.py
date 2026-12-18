@@ -75,10 +75,10 @@ class Caps:
             object.__setattr__(self, name, positive(name, getattr(self, name)))
         if (
             self.value_heads % self.key_heads != 0
-            or self.value_heads // self.key_heads not in (2, 3)
+            or self.value_heads // self.key_heads not in (1, 2, 3)
         ):
             raise ValueError(
-                "GDN prefill requires two or three value heads per key head"
+                "GDN prefill requires one, two, or three value heads per key head"
             )
         if self.max_seqs > 4096:
             raise ValueError("max_seqs must be at most 4096")

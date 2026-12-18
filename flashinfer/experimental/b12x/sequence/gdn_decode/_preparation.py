@@ -53,7 +53,7 @@ def invocation_from_tensors(caps: Caps, *, scratch=None, **tensors) -> FrozenMap
     del scratch
     if not isinstance(caps, Caps):
         raise TypeError("invocation metadata requires GDN Caps")
-    kda = caps.key_heads == caps.value_heads
+    kda = caps.is_kda
     required = set(_OPERANDS)
     if kda:
         required = (required - {"a", "b"}) | {"raw_g", "raw_beta"}
@@ -112,6 +112,7 @@ def _query_from_caps(caps, invocation):
         state_index_columns=caps.state_index_columns,
         max_state_slots=caps.max_state_slots,
         null_state_index=caps.null_state_index,
+        decay_mode=caps.decay_mode,
         **dict(invocation),
         recover_speculative_state=caps.recover_speculative_state,
     )
@@ -128,6 +129,7 @@ def _caps(query, ordinal):
         state_index_columns=query.state_index_columns,
         state_dtype=getattr(torch, query.state_dtype),
         gate_activation=query.gate_activation,
+        decay_mode=query.decay_mode,
         qk_l2norm=query.qk_l2norm,
         null_state_index=query.null_state_index,
         recover_speculative_state=query.recover_speculative_state,
@@ -157,7 +159,7 @@ def _metadata_binding(query, layout):
         caps.value_heads,
         caps.state_index_columns,
     )
-    kda = caps.key_heads == h
+    kda = caps.is_kda
 
     def tensor(name, shape, dtype=torch.bfloat16, strides=None):
         if strides is None:
@@ -239,7 +241,7 @@ def compile_decode(query_payload, config_payload, ordinal):
     layout = _scratch_layout(_caps(query, ordinal), config=config)
     b = _metadata_binding(query, layout)
     caps = layout.caps
-    kda = caps.key_heads == caps.value_heads
+    kda = caps.is_kda
     use_pdl = _pdl_enabled(ordinal)
     with torch.cuda.device(ordinal):
         commit = None
@@ -379,7 +381,7 @@ class _GdnState:
     def __post_init__(self):
         q = self.query
         values = {
-            "_kda": q.key_heads == q.value_heads,
+            "_kda": q.is_kda,
             "_has_null": q.null_state_index is not None,
             "_null": int(q.null_state_index or 0),
             "_value_tiles": triton.cdiv(128, self.layout.recurrent_block_v),
@@ -387,7 +389,7 @@ class _GdnState:
             "_norm_fp32": q.norm_weight_dtype == "float32",
             "_alignments": tuple(
                 q.pointer_alignments[name]
-                if name in aligned_operands(q.key_heads == q.value_heads)
+                if name in aligned_operands(q.is_kda)
                 else None
                 for name in _OPERANDS
             ),

@@ -58,11 +58,11 @@ def recurrent_gdn(
     heads = v.shape[1]
     if (
         heads % q.shape[1] != 0
-        or heads // q.shape[1] not in (2, 3)
+        or heads // q.shape[1] not in (1, 2, 3)
         or q.shape != k.shape
     ):
         raise ValueError(
-            "GDN requires matching Q/K and two or three value heads per key head"
+            "GDN requires matching Q/K and one, two, or three value heads per key head"
         )
     head_ratio = heads // q.shape[1]
     qf = l2_normalize(q, eps) if qk_l2norm else q.float()

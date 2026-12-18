@@ -87,6 +87,7 @@ def _make_case(
     columns: int | None = None,
     accepted: tuple[int, ...] | None = None,
     activation: str = "sigmoid",
+    decay_mode: str | None = None,
     state_dtype: torch.dtype = torch.float32,
     a_log_dtype: torch.dtype = torch.float32,
     dt_bias_dtype: torch.dtype = torch.float32,
@@ -111,6 +112,7 @@ def _make_case(
         state_index_columns=columns,
         state_dtype=state_dtype,
         gate_activation=activation,
+        decay_mode=decay_mode,
         qk_l2norm=qk_l2norm,
     )
     query_start_loc = torch.full(
@@ -1224,6 +1226,374 @@ def test_gdn_decode_ratio_2_matches_reference(query_lengths: tuple[int, ...]) ->
     torch.cuda.synchronize(device)
     live = sum(query_lengths)
     torch.testing.assert_close(actual[:live], expected[:live], rtol=1e-2, atol=2e-2)
+    torch.testing.assert_close(
+        tensors["recurrent_state"], expected_state, rtol=1e-5, atol=2e-5
+    )
+
+
+def test_gdn_decode_decay_mode_and_ratio_1_contract_cpu() -> None:
+    from b12x.sequence import gdn_prefill
+    from b12x.sequence.gdn_decode import _fused_verify as fused
+    from b12x.sequence.gdn_decode import _tuning as decode_tuning
+    from b12x.sequence.gdn_prefill import _tuning as prefill_tuning
+    from b12x.sequence import short_conv
+
+    # Default decay_mode preserves KDA for equal-head sigmoid and selects
+    # scalar_gdn for equal-head silu or grouped heads.
+    kda_q = decode_tuning.GdnQuery(
+        gate_activation="sigmoid",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=16,
+        value_heads=16,
+        max_seqs=2,
+        max_tokens=8,
+        state_index_columns=4,
+    )
+    assert kda_q.decay_mode == "kda"
+    assert kda_q.is_kda is True
+    assert decode_tuning.TUNING.default_config(kda_q, None).backend == "triton"
+
+    silu_eq_q = decode_tuning.GdnQuery(
+        gate_activation="silu",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=16,
+        value_heads=16,
+        max_seqs=2,
+        max_tokens=8,
+        state_index_columns=4,
+    )
+    assert silu_eq_q.decay_mode == "scalar_gdn"
+    assert silu_eq_q.is_kda is False
+    assert silu_eq_q.dt_bias_dtype == "float32"
+    assert silu_eq_q.kda_strides is None
+    decode_tuning.TUNING.validate_query(silu_eq_q, None)
+    cfg = decode_tuning.TUNING.default_config(silu_eq_q, None)
+    assert cfg.backend == "cutedsl"
+    assert cfg.recurrent_block_v == 32
+    decode_tuning.TUNING.validate_config(silu_eq_q, cfg, None)
+
+    sigmoid_eq_q = decode_tuning.GdnQuery(
+        gate_activation="sigmoid",
+        decay_mode="scalar_gdn",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=16,
+        value_heads=16,
+        max_seqs=2,
+        max_tokens=8,
+        state_index_columns=4,
+    )
+    assert sigmoid_eq_q.is_kda is False
+    decode_tuning.TUNING.validate_query(sigmoid_eq_q, None)
+    assert decode_tuning.TUNING.default_config(sigmoid_eq_q, None).backend == "cutedsl"
+
+    with pytest.raises(ValueError, match="equal key and value heads"):
+        decode_tuning.TUNING.validate_query(
+            decode_tuning.GdnQuery(
+                gate_activation="sigmoid",
+                decay_mode="kda",
+                qk_l2norm=True,
+                state_dtype="float32",
+                key_heads=16,
+                value_heads=32,
+                max_seqs=2,
+                max_tokens=8,
+                state_index_columns=4,
+            ),
+            None,
+        )
+    with pytest.raises(ValueError, match="one, two, or three"):
+        decode_tuning.TUNING.validate_query(
+            decode_tuning.GdnQuery(
+                gate_activation="silu",
+                qk_l2norm=True,
+                state_dtype="float32",
+                key_heads=16,
+                value_heads=64,
+                max_seqs=2,
+                max_tokens=8,
+                state_index_columns=4,
+            ),
+            None,
+        )
+    with pytest.raises(ValueError, match="KDA recovery"):
+        decode_tuning.TUNING.validate_query(
+            decode_tuning.GdnQuery(
+                gate_activation="silu",
+                decay_mode="scalar_gdn",
+                qk_l2norm=True,
+                state_dtype="float32",
+                key_heads=16,
+                value_heads=16,
+                max_seqs=2,
+                max_tokens=8,
+                state_index_columns=4,
+                recover_speculative_state=True,
+            ),
+            None,
+        )
+
+    # Fused verify enforces KDA vs scalar_gdn plan matching when heads are equal.
+    kh, vh, window, tokens, seqs, slots, spec = 4, 4, 4, 8, 2, 4, 3
+    channels = (2 * kh + vh) * 128
+    conv_caps = short_conv.Caps(
+        device=torch.device("cpu"),
+        mode="decode",
+        channels=channels,
+        kernel_size=4,
+        max_tokens=tokens,
+        max_seqs=seqs,
+        max_state_slots=slots,
+        max_speculative_tokens=spec,
+    )
+    conv_weight = torch.empty((channels, 4), dtype=torch.bfloat16)
+    conv_state = torch.empty((slots, channels, 3 + spec), dtype=torch.bfloat16)
+    norm_weight = torch.empty((128,), dtype=torch.float32)
+    conv_plan = short_conv.plan(
+        conv_caps,
+        invocation=short_conv.invocation_from_tensors(
+            x=torch.empty((tokens, channels), dtype=torch.bfloat16),
+            conv_weight=conv_weight,
+            query_start_loc=torch.zeros((seqs + 1,), dtype=torch.int32),
+            state_slot_ids=torch.zeros((seqs,), dtype=torch.int64),
+            state_is_fresh=torch.zeros((seqs,), dtype=torch.bool),
+            num_accepted_tokens=torch.ones((seqs,), dtype=torch.int32),
+            num_seqs=torch.zeros((1,), dtype=torch.int32),
+            num_tokens=torch.zeros((1,), dtype=torch.int32),
+            conv_state=conv_state,
+            out=torch.empty((tokens, channels), dtype=torch.bfloat16),
+        ),
+    )
+    kda_rec_q = decode_tuning.GdnQuery(
+        gate_activation="sigmoid",
+        decay_mode="kda",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=kh,
+        value_heads=vh,
+        max_seqs=seqs,
+        max_tokens=tokens,
+        state_index_columns=window,
+        recover_speculative_state=True,
+    )
+    scalar_eq_q = decode_tuning.GdnQuery(
+        gate_activation="silu",
+        decay_mode="scalar_gdn",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=kh,
+        value_heads=vh,
+        max_seqs=seqs,
+        max_tokens=tokens,
+        state_index_columns=window,
+    )
+    with pytest.raises(ValueError, match="scalar-GDN"):
+        fused.plan_kda_fused_verify(
+            kda_rec_q,
+            conv_plan,
+            conv_weight=conv_weight,
+            norm_weight=norm_weight,
+            conv_state=conv_state,
+            decay_mode="scalar_gdn",
+            record_width=window,
+        )
+    fused_scalar = fused.plan_kda_fused_verify(
+        scalar_eq_q,
+        conv_plan,
+        conv_weight=conv_weight,
+        norm_weight=norm_weight,
+        conv_state=conv_state,
+        decay_mode="scalar_gdn",
+        round_normalized=True,
+        record_width=window,
+    )
+    assert fused_scalar.scratch_specs() == ()
+    # Legacy equal-head sigmoid query (without recover_speculative_state) remains
+    # accepted when the caller explicitly selects decay_mode="scalar_gdn".
+    legacy_sigmoid_eq_q = decode_tuning.GdnQuery(
+        gate_activation="sigmoid",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=kh,
+        value_heads=vh,
+        max_seqs=seqs,
+        max_tokens=tokens,
+        state_index_columns=window,
+    )
+    fused_legacy = fused.plan_kda_fused_verify(
+        legacy_sigmoid_eq_q,
+        conv_plan,
+        conv_weight=conv_weight,
+        norm_weight=norm_weight,
+        conv_state=conv_state,
+        decay_mode="scalar_gdn",
+        round_normalized=True,
+        record_width=window,
+    )
+    assert fused_legacy.scratch_specs() == ()
+
+    # gdn_prefill query & CPU reference accept head_ratio == 1.
+    prefill_q = prefill_tuning.GdnPrefillQuery(
+        key_heads=16,
+        value_heads=16,
+        head_dim=128,
+        max_seqs=2,
+        max_tokens=16,
+        max_state_slots=2,
+        qk_l2norm=True,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        intermediate_dtype="float32",
+        checkpoint_export=False,
+    )
+    prefill_tuning.TUNING.validate_query(prefill_q, None)
+    q = torch.randn((4, 16, 128), dtype=torch.bfloat16)
+    k = torch.randn((4, 16, 128), dtype=torch.bfloat16)
+    v = torch.randn((4, 16, 128), dtype=torch.bfloat16)
+    a = torch.randn((4, 16), dtype=torch.bfloat16)
+    b = torch.randn((4, 16), dtype=torch.bfloat16)
+    a_log = torch.randn((16,), dtype=torch.float32) * 0.1
+    dt_bias = torch.randn((16,), dtype=torch.bfloat16) * 0.1
+    state = torch.zeros((16, 128, 128), dtype=torch.float32)
+    out, out_state, checkpoint = gdn_prefill.reference.recurrent_gdn(
+        q,
+        k,
+        v,
+        a,
+        b,
+        a_log,
+        dt_bias,
+        initial_state=state,
+    )
+    assert out.shape == (4, 16, 128)
+    assert out_state.shape == (16, 128, 128)
+    assert checkpoint is None
+
+
+@pytest.mark.parametrize("query_lengths", [(1,), (1, 1), (4, 2, 1)])
+@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
+def test_gdn_decode_ratio_1_matches_reference(
+    query_lengths: tuple[int, ...], activation: str
+) -> None:
+    device = require_sm120()
+    columns = max(query_lengths)
+    max_seqs = len(query_lengths)
+    binding, tensors = _make_case(
+        device=device,
+        query_lengths=query_lengths,
+        max_tokens=max_seqs * columns,
+        max_seqs=max_seqs,
+        key_heads=16,
+        value_heads=16,
+        columns=columns,
+        accepted=query_lengths,
+        activation=activation,
+        decay_mode="scalar_gdn",
+    )
+    expected_state = tensors["recurrent_state"].clone()
+    expected = gdn.reference.decode(
+        tensors["mixed_qkv"],
+        tensors["a"],
+        tensors["b"],
+        tensors["z"],
+        tensors["A_log"],
+        tensors["dt_bias"],
+        tensors["norm_weight"],
+        expected_state,
+        tensors["query_start_loc"],
+        tensors["num_accepted_tokens"],
+        tensors["state_indices"],
+        tensors["num_seqs"],
+        tensors["num_tokens"],
+        key_heads=16,
+        value_heads=16,
+        gate_activation=activation,
+    )
+    actual = gdn.run(binding)
+    torch.cuda.synchronize(device)
+    live = sum(query_lengths)
+    torch.testing.assert_close(actual[:live], expected[:live], rtol=1e-2, atol=2e-2)
+    torch.testing.assert_close(
+        tensors["recurrent_state"], expected_state, rtol=1e-5, atol=2e-5
+    )
+
+
+def test_gdn_decode_ratio_1_null_state_sentinel_zeroes_output_without_mutation() -> (
+    None
+):
+    device = require_sm120()
+    query_lengths = (3, 2)
+    columns = 4
+    max_seqs = 2
+    max_tokens = max_seqs * columns
+    state_slots = 4
+    null_index = -1
+    caps = gdn.Caps(
+        device=device,
+        max_tokens=max_tokens,
+        max_seqs=max_seqs,
+        max_state_slots=state_slots,
+        key_heads=16,
+        value_heads=16,
+        state_index_columns=columns,
+        state_dtype=torch.float32,
+        gate_activation="silu",
+        decay_mode="scalar_gdn",
+        qk_l2norm=True,
+        null_state_index=null_index,
+    )
+    state_indices = torch.tensor(
+        [[0, 1, 2, 3], [null_index, null_index, null_index, null_index]],
+        dtype=torch.int32,
+        device=device,
+    )
+    tensors = {
+        "mixed_qkv": _randn((max_tokens, caps.packed_qkv_width), device=device),
+        "a": _randn((max_tokens, 16), device=device),
+        "b": _randn((max_tokens, 16), device=device),
+        "z": _randn((max_tokens, 16, 128), device=device),
+        "A_log": _randn((16,), device=device, dtype=torch.float32, scale=0.1),
+        "dt_bias": _randn((16,), device=device, dtype=torch.bfloat16, scale=0.1),
+        "norm_weight": (1.0 + _randn((128,), device=device, scale=0.05)).contiguous(),
+        "recurrent_state": _randn(
+            (state_slots, 16, 128, 128), device=device, dtype=torch.float32, scale=0.1
+        ),
+        "query_start_loc": torch.tensor([0, 3, 5], dtype=torch.int32, device=device),
+        "num_accepted_tokens": torch.tensor([1, 1], dtype=torch.int32, device=device),
+        "state_indices": state_indices,
+        "num_seqs": torch.tensor([2], dtype=torch.int32, device=device),
+        "num_tokens": torch.tensor([5], dtype=torch.int32, device=device),
+        "output": torch.full(
+            (max_tokens, 16, 128), 3.0, dtype=torch.bfloat16, device=device
+        ),
+    }
+    expected_state = tensors["recurrent_state"].clone()
+    binding = _prepare(caps, tensors)
+    expected = gdn.reference.decode(
+        tensors["mixed_qkv"],
+        tensors["a"],
+        tensors["b"],
+        tensors["z"],
+        tensors["A_log"],
+        tensors["dt_bias"],
+        tensors["norm_weight"],
+        expected_state,
+        tensors["query_start_loc"],
+        tensors["num_accepted_tokens"],
+        tensors["state_indices"],
+        tensors["num_seqs"],
+        tensors["num_tokens"],
+        key_heads=16,
+        value_heads=16,
+        gate_activation="silu",
+        null_state_index=null_index,
+    )
+    actual = gdn.run(binding)
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(actual[:3], expected[:3], rtol=1e-2, atol=2e-2)
+    assert torch.equal(actual[3:5], torch.zeros_like(actual[3:5]))
     torch.testing.assert_close(
         tensors["recurrent_state"], expected_state, rtol=1e-5, atol=2e-5
     )

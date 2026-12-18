@@ -20,6 +20,7 @@ from ._tuning import GdnConfig
 
 
 GateActivation = Literal["silu", "sigmoid"]
+DecayMode = Literal["kda", "scalar_gdn"]
 
 
 def _canonical_device(device: torch.device | str) -> torch.device:
@@ -52,6 +53,7 @@ class Caps:
     model_dtype: torch.dtype = torch.bfloat16
     state_dtype: torch.dtype = torch.float32
     gate_activation: GateActivation = "silu"
+    decay_mode: DecayMode | None = None
     qk_l2norm: bool = True
     null_state_index: int | None = None
     recover_speculative_state: bool = False
@@ -85,14 +87,6 @@ class Caps:
             )
         if self.value_heads % self.key_heads:
             raise ValueError("value_heads must be divisible by key_heads")
-        if self.recover_speculative_state and (
-            self.key_heads != self.value_heads
-            or self.state_dtype != torch.float32
-            or not self.qk_l2norm
-        ):
-            raise ValueError(
-                "KDA recovery requires equal heads, FP32 state and Q/K normalization"
-            )
         if self.model_dtype != torch.bfloat16:
             raise TypeError(
                 f"model_dtype must be torch.bfloat16, got {self.model_dtype}"
@@ -107,6 +101,35 @@ class Caps:
                 "gate_activation must be 'silu' or 'sigmoid', got "
                 f"{self.gate_activation!r}"
             )
+        decay_mode = self.decay_mode
+        if decay_mode is None:
+            decay_mode = (
+                "kda"
+                if self.key_heads == self.value_heads
+                and self.gate_activation == "sigmoid"
+                else "scalar_gdn"
+            )
+        if decay_mode not in ("kda", "scalar_gdn"):
+            raise ValueError(
+                f"decay_mode must be 'kda' or 'scalar_gdn', got {decay_mode!r}"
+            )
+        if decay_mode == "kda":
+            if self.key_heads != self.value_heads:
+                raise ValueError(
+                    "KDA decode requires key_heads=value_heads, got "
+                    f"{self.key_heads}/{self.value_heads}"
+                )
+            if self.gate_activation != "sigmoid":
+                raise ValueError("KDA decode requires sigmoid gating")
+        if self.recover_speculative_state and (
+            decay_mode != "kda"
+            or self.state_dtype != torch.float32
+            or not self.qk_l2norm
+        ):
+            raise ValueError(
+                "KDA recovery requires equal heads, FP32 state and Q/K normalization"
+            )
+        object.__setattr__(self, "decay_mode", decay_mode)
         null_state_index = self.null_state_index
         if null_state_index is not None:
             if isinstance(null_state_index, bool):
@@ -120,6 +143,10 @@ class Caps:
         object.__setattr__(self, "state_index_columns", columns)
         object.__setattr__(self, "qk_l2norm", bool(self.qk_l2norm))
         object.__setattr__(self, "null_state_index", null_state_index)
+
+    @property
+    def is_kda(self) -> bool:
+        return self.decay_mode == "kda"
 
     @property
     def value_heads_per_key_head(self) -> int:
@@ -399,6 +426,8 @@ def _bind(
     if not isinstance(plan, _GdnLayout):
         raise TypeError("GDN binding requires its materialized scratch layout")
     caps = plan.caps
+    if caps.is_kda:
+        raise ValueError("KDA plan requires bind_kda")
     scratch_storage = scratch_tensor(scratch, plan.scratch_specs(), owner="GDN decode")
     model = (caps.model_dtype,)
     parameter = (torch.bfloat16, torch.float32)
@@ -607,10 +636,10 @@ def _bind_kda(
     if not isinstance(plan, _GdnLayout):
         raise TypeError("KDA binding requires its materialized scratch layout")
     caps = plan.caps
-    if caps.key_heads != caps.value_heads:
+    if not caps.is_kda:
         raise ValueError(
-            "KDA decode requires key_heads=value_heads, got "
-            f"{caps.key_heads}/{caps.value_heads}"
+            "KDA decode requires a KDA plan with key_heads=value_heads, got "
+            f"decay_mode={caps.decay_mode!r}, {caps.key_heads}/{caps.value_heads}"
         )
     if caps.gate_activation != "sigmoid":
         raise ValueError(

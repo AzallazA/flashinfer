@@ -2692,6 +2692,13 @@ def _kda_fused_verify_contract():
     return _KDA_FUSED_VERIFY_CONTRACT
 
 
+def _query_is_kda(query) -> bool:
+    is_kda = getattr(query, "is_kda", None)
+    if is_kda is not None:
+        return bool(is_kda)
+    return query.key_heads == query.value_heads
+
+
 def plan_kda_fused_verify(
     recurrence_plan,
     conv_plan,
@@ -2731,13 +2738,21 @@ def plan_kda_fused_verify(
     if decay_mode == "kda":
         if not query.recover_speculative_state:
             raise ValueError("fused KDA verify requires recover_speculative_state")
-        if block_v not in (16, 32) or query.value_heads != query.key_heads:
+        if (
+            not _query_is_kda(query)
+            or block_v not in (16, 32)
+            or query.value_heads != query.key_heads
+        ):
             raise ValueError(
                 "fused KDA verify requires recurrent_block_v 16 or 32 and KDA heads"
             )
         expected_channels = 3 * query.value_heads * 128
         eff_record_width = 0
     else:
+        if query.recover_speculative_state:
+            raise ValueError(
+                "fused scalar-GDN verify requires a scalar-GDN recurrence plan"
+            )
         if (
             block_v not in (16, 32)
             or query.value_heads % query.key_heads != 0
@@ -2964,6 +2979,10 @@ def _prepare_scalar_gdn(
             raise ValueError(
                 f"fused scalar-GDN verify requires active SM count ({active_sms}) >= cluster size ({tiles})"
             )
+    if query.recover_speculative_state:
+        raise ValueError(
+            "fused scalar-GDN verify requires a scalar-GDN recurrence plan"
+        )
     if (
         block_v not in (16, 32)
         or query.value_heads % query.key_heads != 0
@@ -3447,7 +3466,11 @@ def prepare(
     cq = require_prepared(conv.plan, "sequence.short_conv").query
     if not query.recover_speculative_state:
         raise ValueError("fused KDA verify requires recover_speculative_state")
-    if block_v not in (16, 32) or query.value_heads != query.key_heads:
+    if (
+        not _query_is_kda(query)
+        or block_v not in (16, 32)
+        or query.value_heads != query.key_heads
+    ):
         raise ValueError(
             "fused KDA verify requires recurrent_block_v 16 or 32 and KDA heads"
         )

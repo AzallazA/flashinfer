@@ -74,6 +74,7 @@ class GdnQuery:
     state_index_columns: int
     max_state_slots: int = 1
     null_state_index: int | None = None
+    decay_mode: str | None = None
     a_log_dtype: str = "float32"
     dt_bias_dtype: str | None = None
     norm_weight_dtype: str = "bfloat16"
@@ -82,10 +83,27 @@ class GdnQuery:
     pointer_alignments: FrozenMapping | None = None
     recover_speculative_state: bool = False
 
+    @property
+    def is_kda(self) -> bool:
+        return self.decay_mode == "kda"
+
     def __post_init__(self):
-        kda = self.key_heads == self.value_heads
+        decay_mode = self.decay_mode
+        if decay_mode is None:
+            decay_mode = (
+                "kda"
+                if self.key_heads == self.value_heads
+                and self.gate_activation == "sigmoid"
+                else "scalar_gdn"
+            )
+        object.__setattr__(self, "decay_mode", decay_mode)
+        kda = decay_mode == "kda"
         if self.dt_bias_dtype is None:
-            object.__setattr__(self, "dt_bias_dtype", "float32" if kda else "bfloat16")
+            object.__setattr__(
+                self,
+                "dt_bias_dtype",
+                "float32" if self.key_heads == self.value_heads else "bfloat16",
+            )
         strides = self.kda_strides
         if kda:
             strides = (
@@ -163,7 +181,7 @@ def _use_sm121_recovery_block_v16(
         device is not None
         and device.compute_capability == (12, 1)
         and query.recover_speculative_state
-        and query.key_heads == query.value_heads
+        and query.is_kda
         and 1 <= query.state_index_columns <= _SM121_RECOVERY_BLOCK_V16_MAX_COLUMNS
         and _SM121_RECOVERY_BLOCK_V16_MIN_HEADS
         <= query.value_heads
@@ -208,7 +226,13 @@ def _validate_query(query: GdnQuery, _device: DeviceIdentity | None) -> None:
         raise ValueError(
             "GDN token capacity must fit at most eight state columns per sequence"
         )
-    kda = query.key_heads == query.value_heads
+    if query.decay_mode not in ("kda", "scalar_gdn"):
+        raise ValueError(
+            f"decay_mode must be 'kda' or 'scalar_gdn', got {query.decay_mode!r}"
+        )
+    kda = query.is_kda
+    if kda and query.key_heads != query.value_heads:
+        raise ValueError("KDA decode requires equal key and value heads")
     if type(query.recover_speculative_state) is not bool:
         raise TypeError("recover_speculative_state must be boolean")
     if query.recover_speculative_state and (
@@ -219,9 +243,11 @@ def _validate_query(query: GdnQuery, _device: DeviceIdentity | None) -> None:
         )
     if not kda and (
         query.value_heads % query.key_heads != 0
-        or query.value_heads // query.key_heads not in (2, 3)
+        or query.value_heads // query.key_heads not in (1, 2, 3)
     ):
-        raise ValueError("Qwen GDN requires two or three value heads per key head")
+        raise ValueError(
+            "Qwen GDN requires one, two, or three value heads per key head"
+        )
     if query.gate_activation not in ("silu", "sigmoid") or (
         kda and query.gate_activation != "sigmoid"
     ):
@@ -276,15 +302,13 @@ def _validate_config(
         raise ValueError(
             f"GDN recurrent_block_v must be 16 or 32, got {config.recurrent_block_v}"
         )
-    if query.key_heads != query.value_heads and config.recurrent_block_v != 32:
+    if not query.is_kda and config.recurrent_block_v != 32:
         raise ValueError("Qwen GDN requires recurrent_block_v=32")
 
 
 def _backend(query: GdnQuery) -> str:
     return (
-        "triton"
-        if query.key_heads == query.value_heads and not query.recover_speculative_state
-        else "cutedsl"
+        "triton" if query.is_kda and not query.recover_speculative_state else "cutedsl"
     )
 
 
@@ -307,7 +331,7 @@ def _encode_query(query: GdnQuery) -> dict[str, object]:
 
 TUNING = TuningContract(
     component_id="attention.gdn",
-    query_schema_version=22,
+    query_schema_version=23,
     config_schema_version=22,
     query_fields=_KEY_FIELDS,
     config_fields=frozenset({"backend", "recurrent_block_v"}),

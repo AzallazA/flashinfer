@@ -221,9 +221,11 @@ def _validate_query(query: GdnPrefillQuery, device) -> None:
     if (
         query.key_heads <= 0
         or query.value_heads % query.key_heads != 0
-        or query.value_heads // query.key_heads not in (2, 3)
+        or query.value_heads // query.key_heads not in (1, 2, 3)
     ):
-        raise ValueError("GDN prefill requires two or three value heads per key head")
+        raise ValueError(
+            "GDN prefill requires one, two, or three value heads per key head"
+        )
     if query.head_dim != 128:
         raise ValueError(
             f"sequence.gdn_prefill requires head_dim 128, got {query.head_dim}"

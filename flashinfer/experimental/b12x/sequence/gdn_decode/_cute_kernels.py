@@ -388,9 +388,9 @@ class _PackedRecurrentQwenKernel:
         self.key_heads = int(key_heads)
         self.value_heads = int(value_heads)
         self.head_ratio = self.value_heads // self.key_heads
-        if self.value_heads % self.key_heads != 0 or self.head_ratio not in (2, 3):
+        if self.value_heads % self.key_heads != 0 or self.head_ratio not in (1, 2, 3):
             raise ValueError(
-                "CuTe Qwen GDN requires two or three value heads per key head"
+                "CuTe Qwen GDN requires one, two, or three value heads per key head"
             )
         self.work_ctas = min(
             _MAX_WORK_CTAS,
@@ -1215,27 +1215,39 @@ class _PackedRecurrentQwenKernel:
                     + accepted_column.to(Int64) * state_index_column_stride
                 )
                 source_index = state_indices[source_index_offset].to(Int64)
-                grouped_heads = (end - start > Int32(1)) & (bounded_seqs > Int32(1))
-                value_head_in_group = value_head % Int32(self.head_ratio)
-                group_leader = value_head_in_group == Int32(0)
-                ungrouped_tail = value_head_in_group == Int32(_GROUPED_VALUE_HEADS)
-                if cutlass.const_expr(self.has_null_state_index):
-                    if source_index == Int64(self.null_state_index):
-                        if Int32(lane) % Int32(_KEY_LANES_PER_ROW) == Int32(0):
-                            if grouped_heads:
-                                if group_leader:
-                                    for value_head_offset in cutlass.range_constexpr(
-                                        _GROUPED_VALUE_HEADS
-                                    ):
+                if cutlass.const_expr(self.head_ratio >= _GROUPED_VALUE_HEADS):
+                    grouped_heads = (end - start > Int32(1)) & (bounded_seqs > Int32(1))
+                    value_head_in_group = value_head % Int32(self.head_ratio)
+                    group_leader = value_head_in_group == Int32(0)
+                    ungrouped_tail = value_head_in_group == Int32(_GROUPED_VALUE_HEADS)
+                    if cutlass.const_expr(self.has_null_state_index):
+                        if source_index == Int64(self.null_state_index):
+                            if Int32(lane) % Int32(_KEY_LANES_PER_ROW) == Int32(0):
+                                if grouped_heads:
+                                    if group_leader:
+                                        for (
+                                            value_head_offset
+                                        ) in cutlass.range_constexpr(
+                                            _GROUPED_VALUE_HEADS
+                                        ):
+                                            self._zero_request(
+                                                output,
+                                                start,
+                                                end,
+                                                value_head + Int32(value_head_offset),
+                                                value_row,
+                                                output_token_stride,
+                                            )
+                                    elif ungrouped_tail:
                                         self._zero_request(
                                             output,
                                             start,
                                             end,
-                                            value_head + Int32(value_head_offset),
+                                            value_head,
                                             value_row,
                                             output_token_stride,
                                         )
-                                elif ungrouped_tail:
+                                else:
                                     self._zero_request(
                                         output,
                                         start,
@@ -1244,14 +1256,96 @@ class _PackedRecurrentQwenKernel:
                                         value_row,
                                         output_token_stride,
                                     )
+                        else:
+                            if grouped_heads:
+                                if group_leader:
+                                    self._run_grouped_request(
+                                        mixed_qkv,
+                                        a,
+                                        b,
+                                        A_log,
+                                        dt_bias,
+                                        recurrent_state,
+                                        state_indices,
+                                        output,
+                                        request,
+                                        key_head,
+                                        value_row,
+                                        start,
+                                        end,
+                                        source_index,
+                                        state_slot_stride,
+                                        mixed_token_stride,
+                                        a_token_stride,
+                                        b_token_stride,
+                                        output_token_stride,
+                                        state_index_request_stride,
+                                        state_index_column_stride,
+                                        scale,
+                                        state_base_ptr,
+                                        state_aligned,
+                                        mixed_base_ptr,
+                                        mixed_aligned,
+                                    )
+                                elif ungrouped_tail:
+                                    self._run_request(
+                                        mixed_qkv,
+                                        a,
+                                        b,
+                                        A_log,
+                                        dt_bias,
+                                        recurrent_state,
+                                        state_indices,
+                                        output,
+                                        request,
+                                        value_head,
+                                        key_head,
+                                        value_row,
+                                        start,
+                                        end,
+                                        source_index,
+                                        state_slot_stride,
+                                        mixed_token_stride,
+                                        a_token_stride,
+                                        b_token_stride,
+                                        output_token_stride,
+                                        state_index_request_stride,
+                                        state_index_column_stride,
+                                        scale,
+                                        state_base_ptr,
+                                        state_aligned,
+                                        mixed_base_ptr,
+                                        mixed_aligned,
+                                    )
                             else:
-                                self._zero_request(
+                                self._run_request(
+                                    mixed_qkv,
+                                    a,
+                                    b,
+                                    A_log,
+                                    dt_bias,
+                                    recurrent_state,
+                                    state_indices,
                                     output,
+                                    request,
+                                    value_head,
+                                    key_head,
+                                    value_row,
                                     start,
                                     end,
-                                    value_head,
-                                    value_row,
+                                    source_index,
+                                    state_slot_stride,
+                                    mixed_token_stride,
+                                    a_token_stride,
+                                    b_token_stride,
                                     output_token_stride,
+                                    state_index_request_stride,
+                                    state_index_column_stride,
+                                    scale,
+                                    state_base_ptr,
+                                    state_aligned,
+                                    mixed_base_ptr,
+                                    mixed_aligned,
                                 )
                     else:
                         if grouped_heads:
@@ -1345,37 +1439,18 @@ class _PackedRecurrentQwenKernel:
                                 mixed_aligned,
                             )
                 else:
-                    if grouped_heads:
-                        if group_leader:
-                            self._run_grouped_request(
-                                mixed_qkv,
-                                a,
-                                b,
-                                A_log,
-                                dt_bias,
-                                recurrent_state,
-                                state_indices,
-                                output,
-                                request,
-                                key_head,
-                                value_row,
-                                start,
-                                end,
-                                source_index,
-                                state_slot_stride,
-                                mixed_token_stride,
-                                a_token_stride,
-                                b_token_stride,
-                                output_token_stride,
-                                state_index_request_stride,
-                                state_index_column_stride,
-                                scale,
-                                state_base_ptr,
-                                state_aligned,
-                                mixed_base_ptr,
-                                mixed_aligned,
-                            )
-                        elif ungrouped_tail:
+                    if cutlass.const_expr(self.has_null_state_index):
+                        if source_index == Int64(self.null_state_index):
+                            if Int32(lane) % Int32(_KEY_LANES_PER_ROW) == Int32(0):
+                                self._zero_request(
+                                    output,
+                                    start,
+                                    end,
+                                    value_head,
+                                    value_row,
+                                    output_token_stride,
+                                )
+                        else:
                             self._run_request(
                                 mixed_qkv,
                                 a,
