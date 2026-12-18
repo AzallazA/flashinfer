@@ -3029,6 +3029,22 @@ class PCIeOneshotAllReduce:
             local_ptr = ipc.cudaMalloc(size_in_bytes)
             if zero_fill:
                 ipc.cudaMemset(local_ptr, 0, size_in_bytes)
+                # cudaMemset is host-async on stream 0; drain it before
+                # exporting the IPC handle so peers cannot race the zero-fill.
+                # Custom recording-allocator IPC adapters (e.g., VMM peer slabs)
+                # may expose cudaDeviceSynchronize instead of cudaStreamSynchronize.
+                sync_stream = getattr(ipc, "cudaStreamSynchronize", None)
+                if sync_stream is not None:
+                    sync_stream(0)
+                else:
+                    sync_dev = getattr(ipc, "cudaDeviceSynchronize", None)
+                    if sync_dev is not None:
+                        sync_dev()
+                    else:
+                        raise AttributeError(
+                            "IPC adapter must implement cudaStreamSynchronize "
+                            "or cudaDeviceSynchronize when zero_fill=True"
+                        )
             local_handle = ipc.cudaIpcGetMemHandleBytes(local_ptr)
         except Exception as exc:
             prepare_error = exc

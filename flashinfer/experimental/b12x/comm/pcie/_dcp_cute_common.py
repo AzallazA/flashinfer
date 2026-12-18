@@ -212,6 +212,22 @@ def block_pair_barrier(
     _fence_acquire_sys()
 
 
+def pad_ptrs(
+    values: Sequence[int],
+    world_size: int,
+    *,
+    max_peers: int = _MAX_RANKS,
+) -> tuple[int, ...]:
+    """Pad a rank-indexed pointer sequence to ``max_peers`` entries."""
+    if len(values) != world_size:
+        raise ValueError("pointer bundle does not match world size")
+    if world_size <= 0 or world_size > max_peers:
+        raise ValueError(f"world_size must be in [1, {max_peers}], got {world_size}")
+    padded = [int(value) for value in values]
+    padded.extend([padded[-1]] * (max_peers - len(padded)))
+    return tuple(padded)
+
+
 def signal_bytes(max_blocks: int) -> int:
     """Return the exact native ``Signal`` layout size."""
     return (max_blocks * _MAX_RANKS + 2 * max_blocks * _MAX_RANKS * _FLAG_STRIDE) * 4
@@ -222,5 +238,6 @@ __all__ = [
     "_fence_acquire_sys",
     "_store_release_sys_u32",
     "block_pair_barrier",
+    "pad_ptrs",
     "signal_bytes",
 ]
