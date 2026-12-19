@@ -69,6 +69,9 @@ def _surface_for_runtime(runtime) -> str:
     name = runtime.__class__.__name__
     return {
         "PCIeDCPTopKOwnerExchange": "DcpTopKOwnerExchange.stage_candidates",
+        "PCIeSmP2PAllGather": "SmP2PAllGather.all_gather_to_dst",
+        "PCIeDCPKVGather": "DcpKvGather.gather",
+        "PCIeDCPKVReconstruct": "DcpKvReconstruct.reconstruct",
         "PCIeVocabParallelArgmax": "VocabParallelArgmax.fused_add_argmax",
         "PCIeHierarchicalAllReduce": "PCIeHierarchicalAllReduce.all_reduce",
         "PCIeIslandRSAllReduce": "PCIeIslandRSAllReduce.all_reduce",
@@ -128,6 +131,201 @@ def query_from_runtime(
             "candidate_plane_elems": int(runtime._candidate_plane_elems),
             "slab_bytes": _runtime_slab_bytes(runtime),
             "slots": 2,
+        }
+    elif surface == "SmP2PAllGather.all_gather_to_dst":
+        inp, out = raw["inp"], raw.get("out")
+        runtime_device = getattr(runtime, "device", None)
+        if runtime_device is not None and inp.device != runtime_device:
+            raise ValueError(
+                f"input device {inp.device} does not match channel device {runtime_device}"
+            )
+        if not inp.is_contiguous():
+            raise ValueError("SM-P2P all_gather_to_dst requires contiguous input")
+        shard_bytes = int(inp.numel()) * int(inp.element_size())
+        if shard_bytes <= 0 or shard_bytes % 16 != 0:
+            raise ValueError(
+                f"SM-P2P all_gather_to_dst requires positive 16-byte aligned shard bytes, got {shard_bytes}"
+            )
+        if shard_bytes > int(runtime.shard_capacity):
+            raise ValueError(
+                f"input shard bytes ({shard_bytes}) exceeds channel shard_capacity ({runtime.shard_capacity})"
+            )
+        if (
+            runtime_device is not None
+            and runtime_device.type == "cuda"
+            and not hasattr(inp, "fake_mode")
+            and int(inp.data_ptr()) % 16 != 0
+        ):
+            raise ValueError(
+                "SM-P2P all_gather_to_dst requires 16-byte aligned src and dst pointers"
+            )
+        if out is not None:
+            if runtime_device is not None and out.device != runtime_device:
+                raise ValueError(
+                    f"output device {out.device} does not match channel device {runtime_device}"
+                )
+            expected_shape = (
+                int(runtime.world_size),
+                *tuple(int(s) for s in inp.shape),
+            )
+            if (
+                not out.is_contiguous()
+                or out.dtype != inp.dtype
+                or tuple(int(s) for s in out.shape) != expected_shape
+            ):
+                raise ValueError(
+                    f"SM-P2P all_gather_to_dst output must be contiguous {inp.dtype} {expected_shape}"
+                )
+            if not hasattr(inp, "fake_mode") and not hasattr(out, "fake_mode"):
+                src_ptr = int(inp.data_ptr())
+                dst_ptr = int(out.data_ptr())
+                out_bytes = int(runtime.world_size) * shard_bytes
+                if src_ptr < dst_ptr + out_bytes and dst_ptr < src_ptr + shard_bytes:
+                    raise ValueError(
+                        "SM-P2P all_gather_to_dst output overlaps input storage"
+                    )
+                if runtime_device is not None and runtime_device.type == "cuda":
+                    if dst_ptr % 16 != 0:
+                        raise ValueError(
+                            "SM-P2P all_gather_to_dst requires 16-byte aligned src and dst pointers"
+                        )
+        controls = {
+            "threads": int(runtime.threads),
+            "blocks": int(runtime.blocks),
+            "shard_bytes": shard_bytes,
+            "inp": _tensor_call(inp),
+            "output": None if out is None else _tensor_call(out),
+        }
+        setup = {
+            "max_bytes": int(runtime.max_bytes),
+            "shard_capacity": int(runtime.shard_capacity),
+            "slab_bytes": _runtime_slab_bytes(runtime),
+        }
+    elif surface == "DcpKvGather.gather":
+        from .pcie_dcp_kv_gather import compute_gather_launch_config
+
+        global_indices = raw["global_indices"]
+        latent_cache = raw["latent_cache"]
+        page_table = raw["page_table"]
+        request_ids = raw.get("request_ids")
+        scratch_indices = raw.get("scratch_indices")
+        rows = int(global_indices.shape[0])
+        if rows <= 0 or rows > int(runtime.max_rows):
+            raise ValueError(f"rows must be in (0, {runtime.max_rows}]")
+        if int(global_indices.shape[1]) != int(runtime.topk):
+            raise ValueError(
+                f"topk {global_indices.shape[1]} does not match configured topk {runtime.topk}"
+            )
+        write_scratch_indices = bool(raw.get("write_scratch_indices", True))
+        if not write_scratch_indices and scratch_indices is not None:
+            raise ValueError(
+                "scratch_indices must be None when write_scratch_indices=False"
+            )
+        has_request_ids = request_ids is not None
+        resolved_threads, blocks = compute_gather_launch_config(
+            rows=rows,
+            topk=int(runtime.topk),
+            threads=raw.get("threads"),
+            block_limit=raw.get("block_limit"),
+            max_resident_blocks=int(runtime._max_resident_blocks),
+            world_size=int(runtime.world_size),
+        )
+        controls = {
+            "topk": int(runtime.topk),
+            "record_bytes": int(runtime.record_bytes),
+            "rows": rows,
+            "threads": int(resolved_threads),
+            "blocks": int(blocks),
+            "has_request_ids": has_request_ids,
+            "write_scratch_indices": write_scratch_indices,
+            "group_records": int(raw["group_records"]),
+            "local_page_records": int(raw["local_page_records"]),
+            "global_indices": _tensor_call(global_indices),
+            "latent_cache": _tensor_call(latent_cache),
+            "page_table": _tensor_call(page_table),
+        }
+        if has_request_ids:
+            controls["request_ids"] = _tensor_call(request_ids)
+        if scratch_indices is not None:
+            controls["scratch_indices"] = _tensor_call(scratch_indices)
+        if raw.get("slot") is not None:
+            slot = int(raw["slot"])
+            if slot not in (0, 1):
+                raise ValueError(f"slot must be 0 or 1, got {slot!r}")
+            controls["slot"] = slot
+        setup = {
+            "max_rows": int(runtime.max_rows),
+            "topk": int(runtime.topk),
+            "record_bytes": int(runtime.record_bytes),
+            "max_resident_blocks": int(runtime._max_resident_blocks),
+            "slot_bytes": int(runtime.slot_bytes),
+            "slab_bytes": _runtime_slab_bytes(runtime),
+            "slots": 2,
+        }
+    elif surface == "DcpKvReconstruct.reconstruct":
+        import torch
+
+        from .pcie_dcp_kv_reconstruct import (
+            _validate_planar_index_geometry,
+            compute_chunk_superpages,
+        )
+
+        cache = raw["cache"]
+        page_table = raw["page_table"]
+        dst = raw["dst"]
+        start_sp = raw["start_sp"]
+        end_sp = raw["end_sp"]
+        if start_sp.dtype != end_sp.dtype or start_sp.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError(
+                f"start_sp ({start_sp.dtype}) and end_sp ({end_sp.dtype}) must both be int32 or both be int64"
+            )
+        bounds_i64 = start_sp.dtype == torch.int64
+        planar_index = bool(raw.get("planar_index", False))
+        max_superpages = int(raw["max_superpages"])
+        local_page_bytes = int(raw["local_page_bytes"])
+        group_bytes = int(raw["group_bytes"])
+        if (
+            local_page_bytes <= 0
+            or local_page_bytes % 16 != 0
+            or group_bytes <= 0
+            or group_bytes % 16 != 0
+            or local_page_bytes % group_bytes != 0
+        ):
+            raise ValueError(
+                f"group_bytes ({group_bytes}) must be a positive multiple of 16 dividing local_page_bytes ({local_page_bytes})"
+            )
+        if planar_index:
+            _validate_planar_index_geometry(
+                local_page_bytes=local_page_bytes,
+                group_bytes=group_bytes,
+                cycles_per_superpage=local_page_bytes // group_bytes,
+            )
+        compute_chunk_superpages(
+            shard_capacity=int(runtime.shard_capacity),
+            local_page_bytes=local_page_bytes,
+            max_superpages=max_superpages,
+        )
+        controls = {
+            "threads": int(runtime.threads),
+            "blocks": int(runtime.blocks),
+            "bounds_i64": bounds_i64,
+            "planar_index": planar_index,
+            "max_superpages": max_superpages,
+            "local_page_bytes": local_page_bytes,
+            "group_bytes": group_bytes,
+            "cache": _tensor_call(cache),
+            "page_table": _tensor_call(page_table),
+            "dst": _tensor_call(dst),
+            "start_sp": _tensor_call(start_sp),
+            "end_sp": _tensor_call(end_sp),
+        }
+        setup = {
+            "max_shard_bytes": int(runtime.max_shard_bytes),
+            "shard_capacity": int(runtime.shard_capacity),
+            "slab_bytes": _runtime_slab_bytes(runtime),
         }
     elif surface == "VocabParallelArgmax.fused_add_argmax":
         base, bias = raw["base"], raw["bias"]
@@ -311,6 +509,39 @@ def compile_owner_surface(query_payload, ordinal):
                 call["threads"],
                 length_aware=call.get("length_aware", False),
             )
+        if query.surface == "SmP2PAllGather.all_gather_to_dst":
+            from ._sm_allgather_cute import _get_compiled_sm_p2p_all_gather
+
+            return _get_compiled_sm_p2p_all_gather(
+                world_size=query.world_size,
+                rank=query.rank,
+                threads=int(call["threads"]),
+                device_index=ordinal,
+            )
+        if query.surface == "DcpKvGather.gather":
+            from ._dcp_kv_gather_cute import _get_compiled_kv_gather
+
+            return _get_compiled_kv_gather(
+                world_size=query.world_size,
+                rank=query.rank,
+                topk=int(call["topk"]),
+                record_bytes=int(call["record_bytes"]),
+                threads=int(call["threads"]),
+                has_request_ids=bool(call.get("has_request_ids", False)),
+                write_scratch_indices=bool(call.get("write_scratch_indices", True)),
+                device_index=ordinal,
+            )
+        if query.surface == "DcpKvReconstruct.reconstruct":
+            from ._dcp_kv_reconstruct_cute import _get_compiled_dcp_kv_reconstruct
+
+            return _get_compiled_dcp_kv_reconstruct(
+                world_size=query.world_size,
+                rank=query.rank,
+                threads=int(call["threads"]),
+                bounds_i64=bool(call.get("bounds_i64", False)),
+                planar_index=bool(call.get("planar_index", False)),
+                device_index=ordinal,
+            )
         if query.surface == "VocabParallelArgmax.fused_add_argmax":
             from ._vocab_argmax_cute import get_vocab_argmax_launcher
 
@@ -420,6 +651,7 @@ def plan(
     """Declare one fixed existing PCIe runtime specialization."""
     if not isinstance(query, PcieQuery):
         raise TypeError("query must be PcieQuery")
+    TUNING.validate_query(query, None)
     if invocation:
         raise ValueError("PCIe invocation semantics belong in PcieQuery")
     if query.surface not in _surfaces_for_runtime(runtime):
@@ -431,6 +663,21 @@ def plan(
         and query.call["blocks"] != runtime.blocks
     ):
         raise ValueError("query differs from the island owner's fixed physical grid")
+    if query.surface in (
+        "SmP2PAllGather.all_gather_to_dst",
+        "DcpKvReconstruct.reconstruct",
+    ) and (
+        int(query.call["blocks"]) != int(runtime.blocks)
+        or int(query.call["threads"]) != int(runtime.threads)
+    ):
+        raise ValueError(
+            "query launch geometry differs from the SM-P2P owner's fixed grid"
+        )
+    if query.surface == "DcpKvGather.gather" and (
+        int(query.call["topk"]) != int(runtime.topk)
+        or int(query.call["record_bytes"]) != int(runtime.record_bytes)
+    ):
+        raise ValueError("query geometry differs from the DCP KV gather owner")
 
     slab = int(query.setup["slab_bytes"])
     memory = FixedMemoryRequirements(
@@ -478,10 +725,16 @@ def collective(runtime, *, key: str) -> CollectiveRequirement:
     group = getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)
     if group is None:
         raise ValueError("PCIe runtime has no established process group")
-    return CollectiveRequirement(
-        key=key,
-        ranks=tuple(int(rank) for rank in dist.get_process_group_ranks(group)),
-    )
+    world_size = getattr(runtime, "world_size", None)
+    if world_size is None:
+        raise ValueError("PCIe runtime must expose its world_size")
+    ranks = tuple(int(rank) for rank in dist.get_process_group_ranks(group))
+    if len(ranks) != int(world_size):
+        raise ValueError(
+            f"PCIe runtime process group size ({len(ranks)}) must match "
+            f"runtime world_size ({int(world_size)})"
+        )
+    return CollectiveRequirement(key=key, ranks=ranks)
 
 
 def prepared_call(state, **actual):
@@ -505,6 +758,157 @@ def prepared_call(state, **actual):
 
         return PreparedCall(
             run=run,
+            capture_safe=True,
+            capture_context=lambda: runtime._capture_prepared(state),
+        )
+    if query.surface == "SmP2PAllGather.all_gather_to_dst":
+        inp = actual["inp"]
+        out = actual.get("out")
+        if not inp.is_contiguous():
+            raise ValueError("SM-P2P all_gather_to_dst requires contiguous input")
+        shard_bytes = int(inp.numel()) * int(inp.element_size())
+        runtime._validate_prepared_state(state, shard_bytes=shard_bytes)
+        if out is None:
+            import torch
+
+            out = torch.empty(
+                (runtime.world_size, *inp.shape),
+                dtype=inp.dtype,
+                device=inp.device,
+            )
+        return PreparedCall(
+            run=lambda: runtime._run_prepared(state, inp, out=out),
+            output=out,
+            capture_safe=True,
+            capture_context=lambda: runtime._capture_prepared(state),
+        )
+    if query.surface == "DcpKvGather.gather":
+        import torch
+
+        from .pcie_dcp_kv_gather import compute_gather_launch_config
+
+        global_indices = actual["global_indices"]
+        latent_cache = actual["latent_cache"]
+        page_table = actual["page_table"]
+        request_ids = actual.get("request_ids")
+        if global_indices.ndim != 2 or global_indices.dtype != torch.int32:
+            raise ValueError("global_indices must be int32 [rows, topk]")
+        rows = int(global_indices.shape[0])
+        if int(query.call["rows"]) != rows:
+            raise ValueError("rows differs from the prepared DCP KV gather plan")
+        write_scratch_indices = bool(
+            actual.get(
+                "write_scratch_indices",
+                query.call.get("write_scratch_indices", True),
+            )
+        )
+        group_records = int(actual.get("group_records", query.call["group_records"]))
+        local_page_records = int(
+            actual.get("local_page_records", query.call["local_page_records"])
+        )
+        threads_arg = actual.get("threads")
+        block_limit_arg = actual.get("block_limit")
+        resolved_threads, blocks = compute_gather_launch_config(
+            rows=rows,
+            topk=int(runtime.topk),
+            threads=int(query.call["threads"]) if threads_arg is None else threads_arg,
+            block_limit=(
+                int(query.call["blocks"])
+                if block_limit_arg is None
+                else block_limit_arg
+            ),
+            max_resident_blocks=int(runtime._max_resident_blocks),
+            world_size=int(runtime.world_size),
+        )
+        runtime._validate_prepared_state(
+            state,
+            rows=rows,
+            has_request_ids=request_ids is not None,
+            write_scratch_indices=write_scratch_indices,
+            group_records=group_records,
+            local_page_records=local_page_records,
+            threads=resolved_threads,
+            blocks=blocks,
+        )
+        scratch_indices = actual.get("scratch_indices")
+        if not write_scratch_indices and scratch_indices is not None:
+            raise ValueError(
+                "scratch_indices must be None when write_scratch_indices=False"
+            )
+        if write_scratch_indices and scratch_indices is None:
+            scratch_indices = torch.empty(
+                tuple(global_indices.shape),
+                dtype=torch.int32,
+                device=runtime.device,
+            )
+        slot = actual.get("slot", query.call.get("slot"))
+        wait_for_prior_consumer = actual.get("wait_for_prior_consumer")
+        return PreparedCall(
+            run=lambda: runtime._run_prepared(
+                state,
+                global_indices,
+                latent_cache,
+                page_table,
+                group_records=group_records,
+                local_page_records=local_page_records,
+                scratch_indices=scratch_indices,
+                request_ids=request_ids,
+                threads=resolved_threads,
+                block_limit=blocks,
+                wait_for_prior_consumer=wait_for_prior_consumer,
+                slot=slot,
+                write_scratch_indices=write_scratch_indices,
+            )[1],
+            output=scratch_indices,
+            capture_safe=True,
+            capture_context=lambda: runtime._capture_prepared(state),
+        )
+    if query.surface == "DcpKvReconstruct.reconstruct":
+        import torch
+
+        cache = actual["cache"]
+        page_table = actual["page_table"]
+        dst = actual["dst"]
+        start_sp = actual["start_sp"]
+        end_sp = actual["end_sp"]
+        if start_sp.dtype != end_sp.dtype or start_sp.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError(
+                f"start_sp ({start_sp.dtype}) and end_sp ({end_sp.dtype}) must both be int32 or both be int64"
+            )
+        bounds_i64 = start_sp.dtype == torch.int64
+        max_superpages = int(actual.get("max_superpages", query.call["max_superpages"]))
+        local_page_bytes = int(
+            actual.get("local_page_bytes", query.call["local_page_bytes"])
+        )
+        group_bytes = int(actual.get("group_bytes", query.call["group_bytes"]))
+        planar_index = bool(
+            actual.get("planar_index", query.call.get("planar_index", False))
+        )
+        runtime._validate_prepared_state(
+            state,
+            bounds_i64=bounds_i64,
+            planar_index=planar_index,
+            max_superpages=max_superpages,
+            local_page_bytes=local_page_bytes,
+            group_bytes=group_bytes,
+        )
+        return PreparedCall(
+            run=lambda: runtime._run_prepared(
+                state,
+                cache,
+                page_table,
+                dst,
+                start_sp,
+                end_sp,
+                max_superpages=max_superpages,
+                local_page_bytes=local_page_bytes,
+                group_bytes=group_bytes,
+                planar_index=planar_index,
+            ),
+            output=dst,
             capture_safe=True,
             capture_context=lambda: runtime._capture_prepared(state),
         )

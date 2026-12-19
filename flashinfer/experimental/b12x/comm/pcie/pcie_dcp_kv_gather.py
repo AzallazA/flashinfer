@@ -28,6 +28,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from b12x._lib.utils.device import get_visible_sm_count
+from b12x.preparation.types import CollectiveRequirement, Plan, require_prepared
 
 from ._cuda_ipc import CudaRTLibrary
 from ._dcp_cute_common import signal_bytes
@@ -505,6 +506,11 @@ class PCIeDCPKVGather(_IPCChannel):
             self._scratch_views = ()
 
     @property
+    def group(self) -> Optional[ProcessGroup]:
+        """ProcessGroup alias matching other PCIe collective channels."""
+        return self.exchange_group
+
+    @property
     def next_slot(self) -> int:
         """Return the ping-pong buffer slot (0 or 1) to be used by the next call."""
         return self._next_slot
@@ -546,6 +552,142 @@ class PCIeDCPKVGather(_IPCChannel):
     def close_coordinated(self) -> None:
         """Collectively close peer mappings before freeing exported storage."""
         self.close()
+
+    def query_from_runtime(
+        self,
+        global_indices: torch.Tensor,
+        latent_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        *,
+        group_records: int,
+        local_page_records: int,
+        scratch_indices: torch.Tensor | None = None,
+        request_ids: torch.Tensor | None = None,
+        threads: int | None = None,
+        block_limit: int | None = None,
+        slot: int | None = None,
+        write_scratch_indices: bool = True,
+    ):
+        """Return an immutable ``PcieQuery`` describing this DCP KV gather call."""
+        from ._owner_preparation import query_from_runtime
+
+        return query_from_runtime(
+            self,
+            surface="DcpKvGather.gather",
+            call={
+                "global_indices": global_indices,
+                "latent_cache": latent_cache,
+                "page_table": page_table,
+                "group_records": group_records,
+                "local_page_records": local_page_records,
+                "scratch_indices": scratch_indices,
+                "request_ids": request_ids,
+                "threads": threads,
+                "block_limit": block_limit,
+                "slot": slot,
+                "write_scratch_indices": write_scratch_indices,
+            },
+        )
+
+    def plan(
+        self,
+        global_indices: torch.Tensor,
+        latent_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        *,
+        group_records: int,
+        local_page_records: int,
+        scratch_indices: torch.Tensor | None = None,
+        request_ids: torch.Tensor | None = None,
+        threads: int | None = None,
+        block_limit: int | None = None,
+        slot: int | None = None,
+        write_scratch_indices: bool = True,
+    ) -> Plan:
+        """Declare a ``b12x.preparation.Plan`` for this DCP KV gather channel."""
+        from ._owner_preparation import plan
+
+        return plan(
+            self.query_from_runtime(
+                global_indices,
+                latent_cache,
+                page_table,
+                group_records=group_records,
+                local_page_records=local_page_records,
+                scratch_indices=scratch_indices,
+                request_ids=request_ids,
+                threads=threads,
+                block_limit=block_limit,
+                slot=slot,
+                write_scratch_indices=write_scratch_indices,
+            ),
+            runtime=self,
+        )
+
+    def collective(self, *, key: str) -> CollectiveRequirement:
+        """Return the ``CollectiveRequirement`` for this channel's process group."""
+        from ._owner_preparation import collective
+
+        return collective(self, key=key)
+
+    def prepare(
+        self,
+        session,
+        global_indices: torch.Tensor,
+        latent_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        *,
+        name: str,
+        group_records: int,
+        local_page_records: int,
+        scratch_indices: torch.Tensor | None = None,
+        request_ids: torch.Tensor | None = None,
+        threads: int | None = None,
+        block_limit: int | None = None,
+        wait_for_prior_consumer: bool | None = None,
+        slot: int | None = None,
+        write_scratch_indices: bool = True,
+        coordinator=None,
+    ) -> Plan:
+        """Declare and prepare a DCP KV gather plan through ``PreparationSession``."""
+        from ._owner_preparation import prepared_call
+
+        declared = self.plan(
+            global_indices,
+            latent_cache,
+            page_table,
+            group_records=group_records,
+            local_page_records=local_page_records,
+            scratch_indices=scratch_indices,
+            request_ids=request_ids,
+            threads=threads,
+            block_limit=block_limit,
+            slot=slot,
+            write_scratch_indices=write_scratch_indices,
+        )
+        session.prepare(
+            (
+                declared.request(
+                    name=name,
+                    prepare_call=lambda state: prepared_call(
+                        state,
+                        global_indices=global_indices,
+                        latent_cache=latent_cache,
+                        page_table=page_table,
+                        group_records=group_records,
+                        local_page_records=local_page_records,
+                        scratch_indices=scratch_indices,
+                        request_ids=request_ids,
+                        wait_for_prior_consumer=wait_for_prior_consumer,
+                        slot=slot,
+                        write_scratch_indices=write_scratch_indices,
+                    ),
+                    collective=self.collective(key=name),
+                ),
+            ),
+            coordinator=coordinator,
+        )
+        return declared
 
     def prepare_kernel(
         self,
@@ -699,7 +841,7 @@ class PCIeDCPKVGather(_IPCChannel):
         )
 
     @contextmanager
-    def capture(self, stream: object = None):
+    def capture(self, stream: object = None, *, plan: Plan | None = None):
         """Serialize CUDA graph capture with ping-pong slot alternation.
 
         The first ``gather()`` inside a capture context issues an entry
@@ -707,6 +849,9 @@ class PCIeDCPKVGather(_IPCChannel):
         across back-to-back replays; subsequent calls within the same capture
         alternate slots ``0 <-> 1`` with zero extra entry barriers.
         """
+        if plan is not None:
+            state = require_prepared(plan, "comm.pcie", self.device)
+            state.require_runtime(self)
         if self._closed:
             raise RuntimeError("PCIeDCPKVGather is closed")
         if self._capture_context_depth:
@@ -729,6 +874,125 @@ class PCIeDCPKVGather(_IPCChannel):
             self._capture_calls_in_ctx = 0
             self._capture_stream = None
             self._last_slot = None
+
+    @contextmanager
+    def _capture_prepared(self, state, stream: object = None):
+        """Enter capture for a materialized ``_OwnerState`` during session priming."""
+        state.require_runtime(self)
+        with self.capture(stream=stream):
+            yield self
+
+    def _validate_prepared_state(
+        self,
+        state,
+        *,
+        rows: int,
+        has_request_ids: bool,
+        write_scratch_indices: bool,
+        group_records: int,
+        local_page_records: int,
+        threads: int,
+        blocks: int,
+    ) -> None:
+        state.require_runtime(self)
+        if state.query.surface != "DcpKvGather.gather":
+            raise ValueError(
+                f"prepared plan surface {state.query.surface!r} does not match DcpKvGather.gather"
+            )
+        prepared_call = state.query.call
+        if int(prepared_call["rows"]) != int(rows):
+            raise ValueError("rows differs from the prepared DCP KV gather plan")
+        if bool(prepared_call.get("has_request_ids", False)) != bool(has_request_ids):
+            raise ValueError(
+                "request_ids presence differs from the prepared DCP KV gather plan"
+            )
+        if bool(prepared_call.get("write_scratch_indices", True)) != bool(
+            write_scratch_indices
+        ):
+            raise ValueError(
+                "write_scratch_indices differs from the prepared DCP KV gather plan"
+            )
+        if (
+            "group_records" in prepared_call
+            and int(prepared_call["group_records"]) != int(group_records)
+        ) or (
+            "local_page_records" in prepared_call
+            and int(prepared_call["local_page_records"]) != int(local_page_records)
+        ):
+            raise ValueError(
+                "page record geometry differs from the prepared DCP KV gather plan"
+            )
+        if int(prepared_call["threads"]) != int(threads) or int(
+            prepared_call["blocks"]
+        ) != int(blocks):
+            raise ValueError(
+                "launch geometry differs from the prepared DCP KV gather plan"
+            )
+
+    def _run_prepared(
+        self,
+        state,
+        global_indices: torch.Tensor,
+        latent_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        *,
+        group_records: int,
+        local_page_records: int,
+        scratch_indices: torch.Tensor | None = None,
+        request_ids: torch.Tensor | None = None,
+        threads: int | None = None,
+        block_limit: int | None = None,
+        wait_for_prior_consumer: bool | None = None,
+        slot: int | None = None,
+        write_scratch_indices: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Invoke an already-materialized ``_OwnerState`` launcher during session priming."""
+        state.require_runtime(self)
+        if state.query.surface != "DcpKvGather.gather":
+            raise ValueError(
+                f"prepared plan surface {state.query.surface!r} does not match DcpKvGather.gather"
+            )
+        if global_indices.ndim != 2 or global_indices.dtype != torch.int32:
+            raise ValueError("global_indices must be int32 [rows, topk]")
+        rows = int(global_indices.shape[0])
+        prepared_call = state.query.call
+        if int(prepared_call["rows"]) != rows:
+            raise ValueError("rows differs from the prepared DCP KV gather plan")
+        resolved_threads, blocks = compute_gather_launch_config(
+            rows=rows,
+            topk=self.topk,
+            threads=int(prepared_call["threads"]) if threads is None else threads,
+            block_limit=(
+                int(prepared_call["blocks"]) if block_limit is None else block_limit
+            ),
+            max_resident_blocks=self._max_resident_blocks,
+            world_size=self.world_size,
+        )
+        self._validate_prepared_state(
+            state,
+            rows=rows,
+            has_request_ids=request_ids is not None,
+            write_scratch_indices=bool(write_scratch_indices),
+            group_records=int(group_records),
+            local_page_records=int(local_page_records),
+            threads=resolved_threads,
+            blocks=blocks,
+        )
+        return self.gather(
+            global_indices,
+            latent_cache,
+            page_table,
+            group_records=group_records,
+            local_page_records=local_page_records,
+            scratch_indices=scratch_indices,
+            request_ids=request_ids,
+            threads=resolved_threads,
+            block_limit=blocks,
+            wait_for_prior_consumer=wait_for_prior_consumer,
+            slot=slot,
+            write_scratch_indices=write_scratch_indices,
+            launcher=state.launcher(),
+        )
 
     def _plan_slot_and_entry_barrier(
         self,
@@ -797,6 +1061,7 @@ class PCIeDCPKVGather(_IPCChannel):
         wait_for_prior_consumer: bool | None = None,
         slot: int | None = None,
         write_scratch_indices: bool = True,
+        plan: Plan | None = None,
         launcher=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Push locally-owned NVFP4 records contiguously to all ranks' active scratch slot.
@@ -822,12 +1087,17 @@ class PCIeDCPKVGather(_IPCChannel):
             slot: Explicit ping-pong slot (``0`` or ``1``); ``None`` uses ``next_slot``.
             write_scratch_indices: Whether to compute and write ``scratch_indices``
                 (default ``True``). When ``False``, returns ``(gathered_kv, None)``.
+            plan: Optional ``PreparationSession``-prepared ``Plan``; when supplied,
+                executes the prepared launcher without consulting runtime compilation
+                caches and defaults omitted ``threads``/``block_limit`` from the plan.
             launcher: Optional compiled/mock launcher override.
 
         Returns:
             ``(gathered_kv, scratch_indices)`` where ``gathered_kv`` is this rank's
             active ping-pong view ``uint8 [rows, topk, record_bytes]``.
         """
+        if plan is not None and launcher is not None:
+            raise ValueError("cannot pass both plan and launcher")
         if self._closed:
             raise RuntimeError("PCIeDCPKVGather is closed")
         if (
@@ -959,14 +1229,42 @@ class PCIeDCPKVGather(_IPCChannel):
                 if not hasattr(tensor, "fake_mode") and tensor.data_ptr() % 4 != 0:
                     raise ValueError(f"{name} base pointer must be 4-byte aligned")
 
+        state = None
+        effective_threads = threads
+        effective_block_limit = block_limit
+        if plan is not None:
+            state = require_prepared(plan, "comm.pcie", self.device)
+            state.require_runtime(self)
+            if state.query.surface != "DcpKvGather.gather":
+                raise ValueError(
+                    f"prepared plan surface {state.query.surface!r} does not match DcpKvGather.gather"
+                )
+            prepared_call = state.query.call
+            if effective_threads is None:
+                effective_threads = int(prepared_call["threads"])
+            if effective_block_limit is None:
+                effective_block_limit = int(prepared_call["blocks"])
+
         resolved_threads, blocks = compute_gather_launch_config(
             rows=rows,
             topk=topk,
-            threads=threads,
-            block_limit=block_limit,
+            threads=effective_threads,
+            block_limit=effective_block_limit,
             max_resident_blocks=self._max_resident_blocks,
             world_size=self.world_size,
         )
+        if state is not None:
+            self._validate_prepared_state(
+                state,
+                rows=rows,
+                has_request_ids=request_ids is not None,
+                write_scratch_indices=emit_scratch_indices,
+                group_records=int(group_records),
+                local_page_records=int(local_page_records),
+                threads=resolved_threads,
+                blocks=blocks,
+            )
+            launcher = state.launcher()
         with _device_guard(self.device):
             self._bind_stream()
             capturing = (
