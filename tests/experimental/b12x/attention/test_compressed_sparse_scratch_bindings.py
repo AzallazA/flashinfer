@@ -306,9 +306,43 @@ def test_indexer_common_plan_selects_measured_glm_decode_routes(rows) -> None:
         )
     )
 
-    # GLM keeps fused through rows 16; rows >= 32 measured faster on the
-    # streamed tiled route at every capacity bucket.
+    # GLM keeps fused through rows 16 when not targeting SM121; rows >= 32
+    # measured faster on the streamed tiled route at every capacity bucket.
     expected = "paged_fused" if rows <= 16 else "paged_tiled"
+    assert plan.layout.route == expected
+
+
+@pytest.mark.parametrize("num_q_heads", [4, 32])
+@pytest.mark.parametrize("minor,sm_count,max_fused", [(0, 170, 16), (1, 48, 12)])
+@pytest.mark.parametrize("rows", [1, 4, 8, 12, 13, 16, 32])
+def test_indexer_common_plan_selects_sm12x_topk2048_decode_routes(
+    monkeypatch, num_q_heads: int, minor: int, sm_count: int, max_fused: int, rows: int
+) -> None:
+    props = type(
+        "_Props",
+        (),
+        {
+            "major": 12,
+            "minor": minor,
+            "multi_processor_count": sm_count,
+            "name": f"test SM12{minor} device",
+        },
+    )()
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+
+    plan = plan_indexer_scratch(
+        B12XIndexerScratchCaps(
+            device="cuda",
+            source_layout=INDEXER_SOURCE_LAYOUT_PAGED,
+            num_q_heads=num_q_heads,
+            max_q_rows=rows,
+            max_page_table_width=1024,
+            topk=2048,
+            mode="decode",
+        )
+    )
+
+    expected = "paged_fused" if rows <= max_fused else "paged_tiled"
     assert plan.layout.route == expected
 
 

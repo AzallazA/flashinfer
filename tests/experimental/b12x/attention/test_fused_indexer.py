@@ -287,6 +287,64 @@ def test_fused_indexer_scratch_rows_cover_4head_topk2048_policy():
     )
 
 
+@pytest.mark.parametrize("num_heads", [4, 32])
+@pytest.mark.parametrize("width", [8192, 16384, 32768, 131072])
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 12])
+def test_fused_indexer_route_covers_sm121_topk2048_through_12_rows(
+    num_heads, width, rows
+):
+    assert resolve_fused_indexer_path(
+        topk=2048,
+        num_rows=rows,
+        width=width,
+        num_heads=num_heads,
+        compute_capability=(12, 1),
+    )
+
+
+@pytest.mark.parametrize("num_heads", [4, 32])
+@pytest.mark.parametrize("width", [8192, 16384, 32768, 131072])
+@pytest.mark.parametrize("rows", [13, 14, 15, 16, 32])
+def test_fused_indexer_route_uses_tiled_above_12_rows_on_sm121_topk2048(
+    num_heads, width, rows
+):
+    assert not resolve_fused_indexer_path(
+        topk=2048,
+        num_rows=rows,
+        width=width,
+        num_heads=num_heads,
+        compute_capability=(12, 1),
+    )
+    if rows <= 16:
+        assert resolve_fused_indexer_path(
+            topk=2048,
+            num_rows=rows,
+            width=width,
+            num_heads=num_heads,
+            compute_capability=(12, 0),
+        )
+
+
+@pytest.mark.parametrize("num_heads", [4, 32])
+def test_fused_indexer_scratch_rows_cap_sm121_topk2048_at_12(num_heads):
+    assert (
+        fused_indexer_scratch_max_rows(
+            topk=2048,
+            num_heads=num_heads,
+            compute_capability=(12, 1),
+        )
+        == 12
+    )
+    assert (
+        fused_indexer_scratch_max_rows(
+            topk=2048,
+            num_heads=num_heads,
+            compute_capability=(12, 0),
+        )
+        == 16
+    )
+
+
 @pytest.mark.parametrize("rows", [32, 64])
 def test_fused_indexer_route_stops_after_glm_decode_buckets(rows):
     # Rows >= 32 belong to the streamed tiled route: measured wins at every
@@ -1609,9 +1667,10 @@ def test_paged_scratch_shared_arena_poisoned_merge_state_no_deadlock(initialize:
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required for fused indexer"
 )
-@pytest.mark.parametrize("rows", [8, 16])
+@pytest.mark.parametrize("rows", [8, 12, 16])
 def test_fused_indexer_paged_4head_extended_rows_matches_reference(rows: int):
-    """4-head top-k-2048 decode routes to paged_fused through 16 rows and matches reference."""
+    """4-head top-k-2048 decode follows the device row cutoff and matches reference."""
+    from b12x.attention import dsa_indexer
     from b12x.attention.dsa_indexer.scratch import (
         B12XIndexerPagedScratchCaps,
         plan_indexer_paged_scratch,
@@ -1620,6 +1679,8 @@ def test_fused_indexer_paged_4head_extended_rows_matches_reference(rows: int):
     device = torch.device("cuda")
     heads, topk, seqlen = 4, 2048, 4096
     max_pages = seqlen // _PS
+    cc = torch.cuda.get_device_capability(device)
+    expected_route = "paged_tiled" if cc == (12, 1) and rows > 12 else "paged_fused"
     plan = plan_indexer_paged_scratch(
         B12XIndexerPagedScratchCaps(
             device=device,
@@ -1631,7 +1692,63 @@ def test_fused_indexer_paged_4head_extended_rows_matches_reference(rows: int):
             mode="decode",
         )
     )
-    assert plan.layout.route == "paged_fused"
+    assert plan.layout.route == expected_route
+    if expected_route == "paged_tiled":
+        q_fp8, weights, k_fp8, k_scales, page_table, seqlens = _build_case(
+            rows, heads, seqlen, topk, seed=409 + rows, device=device
+        )
+        num_pages = int(k_fp8.shape[0])
+        k_cache = torch.empty(
+            (num_pages, _PS * (128 + 4)), dtype=torch.uint8, device=device
+        )
+        k_cache[:, : _PS * 128].copy_(k_fp8.view(torch.uint8).reshape(num_pages, -1))
+        k_cache[:, _PS * 128 :].copy_(k_scales.view(torch.uint8).reshape(num_pages, -1))
+        active_width = torch.tensor([seqlen], dtype=torch.int32, device=device)
+        out_i = torch.empty((rows, topk), dtype=torch.int32, device=device)
+        out_v = torch.empty((rows, topk), dtype=torch.float32, device=device)
+        inputs = dict(
+            q_fp8=q_fp8,
+            query_weights=weights,
+            index_k_cache=k_cache,
+            page_table=page_table,
+            cache_lengths=seqlens,
+            active_width=active_width,
+            output_indices=out_i,
+            output_scores=out_v,
+        )
+        caps = dsa_indexer.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_page_table_width=max_pages,
+            topk=topk,
+            mode="decode",
+            page_size=_PS,
+            cache_format="fp8",
+        )
+        api_plan = dsa_indexer.plan(
+            caps, invocation=dsa_indexer.invocation_from_tensors(caps, **inputs)
+        )
+        ws = max(256, api_plan.memory_requirements().scratch_nbytes)
+        scratch = torch.empty((ws,), dtype=torch.uint8, device=device)
+        binding = dsa_indexer.bind(api_plan, scratch=scratch, **inputs)
+        dsa_indexer.run(binding)
+        torch.cuda.synchronize(device)
+        golden = _golden_varlen_scores(
+            q_fp8, weights, k_fp8, k_scales, page_table, seqlens
+        )
+        _assert_varlen_topk_matches_golden(out_i, out_v, golden, topk, atol=2e-2)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            dsa_indexer.run(binding)
+        for _ in range(5):
+            out_i.fill_(-1)
+            out_v.fill_(float("nan"))
+            graph.replay()
+        torch.cuda.synchronize(device)
+        _assert_varlen_topk_matches_golden(out_i, out_v, golden, topk, atol=2e-2)
+        return
 
     q_fp8, weights, k_fp8, k_scales, page_table, seqlens = _build_case(
         rows, heads, seqlen, topk, seed=409 + rows, device=device
