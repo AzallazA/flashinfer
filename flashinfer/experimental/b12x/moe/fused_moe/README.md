@@ -145,15 +145,18 @@ W4A16 plans with `csf_inline_scales=False`; SM120 keeps `groups_per_task=8` and
 additionally enable shared-memory exception staging (`shared_exceptions=True`)
 when the active expanded scale output footprint (`min(routes, num_experts)`
 experts) is at most 24 MiB.
-For eligible non-CSF gated `w4a8_mx` (`fp4_e8m0_k32`) plans on SM121 (see
+For eligible non-CSF `w4a8_mx` (`fp4_e8m0_k32`) plans on SM121 (see
 `_sm121_w4a8_mx_default_config` in `_tuning.py` for the full guard predicate),
-untuned defaults select grouped `dynamic` `dynamic_tile_m=128` for non-compact
-BF16 decode (`1 <= num_tokens <= 4`, `intermediate_size >= 256`), non-compact
-prefill (`num_tokens >= 128`, `routed_rows >= 12 * num_experts`, capped at
-`num_tokens <= 2048` for `num_experts == 256, intermediate_size == 1024, silu`),
-and compact-N64 prefill (`intermediate_size % 128 == 64`, `num_tokens > 128`,
-`routed_rows >= 8 * num_experts`), keeping `micro`, `M16`, `M32`, and `M64`
-reachable in `TUNING.choices`.
+untuned defaults select grouped `dynamic` `dynamic_tile_m=128` for gated
+(`silu`, `situ`) non-compact BF16 decode (`1 <= num_tokens <= 4`,
+`intermediate_size >= 256`, `hidden_size >= 1024`), gated non-compact prefill
+(`num_tokens >= 128`, `routed_rows >= 12 * num_experts`, `hidden_size >= 1024`,
+capped at `num_tokens <= 2048` for `num_experts == 256, intermediate_size == 1024, silu`),
+gated compact-N64 prefill (`intermediate_size % 128 == 64`, `num_tokens > 128`,
+`routed_rows >= 8 * num_experts`, `hidden_size >= 1024`), and ungated
+`clamped_relu2` prefill (`num_tokens >= 128`, `routed_rows > 16 * num_experts`,
+`hidden_size >= 768`, `intermediate_size >= 128`), keeping `micro`, `M16`,
+`M32`, and `M64` reachable in `TUNING.choices`.
 
 M16/M32 inline candidates at routing densities above one tile per expert are
 searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.

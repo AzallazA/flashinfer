@@ -1020,11 +1020,18 @@ def test_gpu_synthetic_nemochonk_geometry_parity(intermediate_size: int):
         expected_impl = "micro" if num_tokens <= 4 else "dynamic"
         assert binding.implementation == expected_impl
         if expected_impl == "dynamic":
-            expected_tile_m = (
-                64
-                if num_tokens * top_k >= 36 * e
-                else (32 if num_tokens * top_k > 16 * e else 16)
-            )
+            if (
+                torch.cuda.get_device_capability(device) == (12, 1)
+                and num_tokens >= 128
+                and num_tokens * top_k > 16 * e
+            ):
+                expected_tile_m = 128
+            else:
+                expected_tile_m = (
+                    64
+                    if num_tokens * top_k >= 36 * e
+                    else (32 if num_tokens * top_k > 16 * e else 16)
+                )
             assert binding.execution_plan.execution.tile_m == expected_tile_m
 
         ref_mistral = _mistral_clamped_relu2_reference(
@@ -1271,7 +1278,7 @@ def test_gpu_split_materialized_clamped_relu2_parity(intermediate_size: int):
             else None
         )
 
-        # Verify default dispatch (notably M=2048 -> split-materialized M64).
+        # Verify default dispatch (M=2048 -> split-materialized M128 on SM121, M64 on SM120).
         out_def, b_def = _run_prepared_clamped_relu2(
             experts=experts,
             a=x,
@@ -1280,7 +1287,10 @@ def test_gpu_split_materialized_clamped_relu2_parity(intermediate_size: int):
         )
         assert b_def.implementation == "dynamic"
         if num_tokens == 2048:
-            assert b_def.execution_plan.execution.tile_m == 64
+            expected_tile_m = (
+                128 if torch.cuda.get_device_capability(device) == (12, 1) else 64
+            )
+            assert b_def.execution_plan.execution.tile_m == expected_tile_m
         m_def = compare_to_reference(out_def, ref_mistral)
         assert m_def.cos >= 0.9985, f"N={n} M={num_tokens} default: {m_def}"
 

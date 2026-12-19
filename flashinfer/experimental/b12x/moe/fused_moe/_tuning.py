@@ -2197,7 +2197,7 @@ def _sm121_w4a8_mx_default_config(
     config: MoeDecodeConfig,
     device: DeviceIdentity | None,
 ) -> MoeDecodeConfig:
-    """Promote eligible SM121 non-CSF gated W4A8-MX plans to split-materialized M128.
+    """Promote eligible SM121 non-CSF W4A8-MX plans to split-materialized M128.
 
     On GB10 (SM121, 48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), the three-stage
     split-materialized W4A8-MX M128 kernels dynamically narrow active-row
@@ -2220,21 +2220,29 @@ def _sm121_w4a8_mx_default_config(
       ``num_tokens > 128``, ``routed_rows >= 8 * num_experts``,
       ``hidden_size >= 1024``): promotes grouped ``dynamic`` M16/M64 to M128
       across BF16 and pre-quantized MXFP8 inputs.
+    - Ungated ``clamped_relu2`` W4A8-MX prefill (``num_tokens >= 128``,
+      ``routed_rows > 16 * num_experts``, ``hidden_size >= 768``,
+      ``intermediate_size >= 128``): promotes grouped ``dynamic`` M32/M64 to
+      M128 across BF16 and pre-quantized MXFP8 inputs while leaving
+      ``routed_rows <= 16 * num_experts`` (for example, ``M <= 512`` at
+      ``E=512, top_k=10``) on ``micro`` or ``dynamic`` M16/M32.
     """
+    is_clamped_relu2 = query.activation == CLAMPED_RELU2
+    min_hidden_size = 768 if is_clamped_relu2 else 1024
     if (
         device is None
         or device.compute_capability != (12, 1)
         or query.quant_mode != "w4a8_mx"
         or query.source_format != "fp4_e8m0_k32"
         or query.csf_inline_scales
-        or query.activation not in {"silu", "situ"}
+        or query.activation not in {"silu", "situ", CLAMPED_RELU2}
         or query.io_dtype != "bfloat16"
         or query.output_layout != "token"
         or query.apply_router_weight_on_input
         or query.split_fc1_scales
         or query.collect_activation_amax
         or query.hidden_size % 256 != 0
-        or query.hidden_size < 1024
+        or query.hidden_size < min_hidden_size
         or query.intermediate_size % 32 != 0
         or query.intermediate_size < 128
         or query.controls.get("dynamic_tile_mn") is not None
@@ -2246,7 +2254,14 @@ def _sm121_w4a8_mx_default_config(
         return config
 
     is_compact_n64 = query.intermediate_size % 128 == 64
-    if is_compact_n64:
+    if is_clamped_relu2:
+        promote = bool(
+            config.backend == "dynamic"
+            and config.dynamic_tile_m in {32, 64}
+            and query.num_tokens >= 128
+            and query.routed_rows > 16 * query.num_experts
+        )
+    elif is_compact_n64:
         promote = bool(
             config.backend == "dynamic"
             and not _compact_n64_external_route_plan_requires_m16(query)
