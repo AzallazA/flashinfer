@@ -169,7 +169,21 @@ def test_sm121_default_selects_prefill_128x256_in_qualified_region(
     assert cfg.split_k_slices == 1
     assert cfg.large_m_unroll is True
     assert cfg.preserve_raster is want_raster
-    assert cfg.prefill_variant == ("v15_241_dp" if entry_point == "gemm.mm" else None)
+    tiles_256 = ((m + 127) // 128) * ((n + 255) // 256)
+    rem = tiles_256 % 48
+    want_sk = (
+        entry_point == "gemm.mm"
+        and m >= 1536
+        and k >= 3072
+        and tiles_256 > 48
+        and 0 < rem <= 24
+    )
+    expected_pv = (
+        "v15_241_sk"
+        if want_sk
+        else ("v15_241_dp" if entry_point == "gemm.mm" else None)
+    )
+    assert cfg.prefill_variant == expected_pv
     DENSE_TUNING.validate_config(q, cfg, GB10)
     DENSE_TUNING.parameter_space(q, GB10).validate(DENSE_TUNING.config_payload(cfg))
 
@@ -188,10 +202,10 @@ def test_sm121_default_selects_prefill_128x256_in_qualified_region(
         (1024, 1024, 2048, 3072, {}),
         (1024, 1024, 8192, 2048, {}),
         (1024, 1024, 8192, 4096, {}),
-        (1536, 1536, 1536, 4096, {}),
-        (2048, 2048, 4096, 3072, {}),
-        (2048, 2048, 4096, 4096, {}),
-        (2048, 2048, 4096, 8192, {}),
+        (1536, 1536, 1536, 4096, {"workspace_form": "owned", "workspace_nbytes": None}),
+        (2048, 2048, 4096, 3072, {"workspace_form": "owned", "workspace_nbytes": None}),
+        (2048, 2048, 4096, 4096, {"workspace_form": "owned", "workspace_nbytes": None}),
+        (2048, 2048, 4096, 8192, {"workspace_form": "owned", "workspace_nbytes": None}),
         # expected_m=None preserves M-independent frozen-resolution reuse.
         (4096, None, 4096, 4096, {}),
         (8192, None, 8256, 2560, {}),
@@ -206,8 +220,8 @@ def test_sm121_default_selects_prefill_128x256_in_qualified_region(
         # 48-SM wave-tail guard: M=4096, N=2048 (5.33 vs 10.67 waves) with M*K <= 16 MiB.
         (4096, 4096, 2048, 2048, {}),
         (4096, 4096, 2048, 2560, {}),
-        (4096, 4096, 2048, 3072, {}),
-        (4096, 4096, 2048, 4096, {}),
+        (4096, 4096, 2048, 3072, {"workspace_form": "owned", "workspace_nbytes": None}),
+        (4096, 4096, 2048, 4096, {"workspace_form": "owned", "workspace_nbytes": None}),
         # Non-qualified query modes / flags.
         (4096, 4096, 4096, 4096, {"batch": 2}),
         (4096, 4096, 4096, 4096, {"output_dtype": "float16"}),
@@ -887,3 +901,310 @@ def test_sm121_prefill_128x256_m1024_default_cudagraph_parity(
             out.float().flatten(), ref.float().flatten(), dim=0
         ).item()
         assert cos > 0.999, f"cosine {cos}"
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "want_tile", "want_pv", "want_raster"),
+    [
+        # Mid-batch (128, 64, 128) bands: M=256..384 narrow/medium-N and M=512..768 wide-N.
+        (256, 512, 3072, (128, 64, 128), None, None),
+        (256, 2048, 3072, (128, 64, 128), None, None),
+        (256, 3072, 768, (128, 64, 128), None, None),
+        (256, 3072, 2048, (128, 64, 128), None, None),
+        (256, 4096, 3072, (128, 64, 128), None, None),
+        (384, 3072, 1536, (128, 64, 128), None, None),
+        (512, 4096, 3072, (128, 64, 128), None, False),
+        (512, 4096, 4096, (128, 64, 128), None, False),
+        (512, 6144, 3072, (128, 64, 128), None, False),
+        (512, 8192, 4096, (128, 64, 128), None, False),
+        (512, 9216, 3072, (128, 64, 128), None, False),
+        (512, 12288, 3072, (128, 64, 128), None, False),
+        (512, 18432, 3072, (128, 64, 128), None, False),
+        (768, 18432, 3072, (128, 64, 128), None, False),
+        # Short-K BK64 (128, 128, 64) band: M=2048..3072, K=768..1280, N=2048..4096.
+        (2048, 2048, 768, (128, 128, 64), None, False),
+        (2048, 3072, 768, (128, 128, 64), None, False),
+        (2048, 3072, 1024, (128, 128, 64), None, False),
+        (2048, 3072, 1280, (128, 128, 64), None, False),
+        (3072, 2048, 768, (128, 128, 64), None, False),
+        (3072, 3072, 768, (128, 128, 64), None, False),
+        (3072, 4096, 768, (128, 128, 64), None, False),
+        (3072, 4096, 1024, (128, 128, 64), None, False),
+        (3072, 3072, 1280, (128, 128, 64), None, False),
+        # Stream-K v15_241_sk half-wave tail (0 < rem <= 24, M >= 1536, K >= 3072).
+        (1536, 1536, 4096, (128, 256, 64), "v15_241_sk", False),
+        (1536, 2560, 3072, (128, 256, 64), "v15_241_sk", False),
+        (2048, 2560, 3072, (128, 256, 64), "v15_241_sk", False),
+        (2048, 4096, 3072, (128, 256, 64), "v15_241_sk", False),
+        (2048, 4096, 4096, (128, 256, 64), "v15_241_sk", False),
+        (2048, 4096, 8192, (128, 256, 64), "v15_241_sk", False),
+        (2048, 4096, 14336, (128, 256, 64), "v15_241_sk", False),
+        (3072, 1792, 3072, (128, 256, 64), "v15_241_sk", True),
+        (3072, 2304, 3072, (128, 256, 64), "v15_241_sk", True),
+        (4096, 1280, 4096, (128, 256, 64), "v15_241_sk", True),
+        (4096, 2048, 3072, (128, 256, 64), "v15_241_sk", True),
+        (4096, 2048, 4096, (128, 256, 64), "v15_241_sk", True),
+        (4096, 2048, 6144, (128, 256, 64), "v15_241_sk", True),
+        (4096, 8192, 4096, (128, 256, 64), "v15_241_sk", True),
+    ],
+)
+def test_sm121_midbatch_shortk_and_streamk_defaults(
+    m: int,
+    n: int,
+    k: int,
+    want_tile: tuple[int, int, int],
+    want_pv: str | None,
+    want_raster: bool | None,
+) -> None:
+    q = _query(m, n, k, expected_m=m, entry_point="gemm.mm", autotune_effort="default")
+    cfg = DENSE_TUNING.default_config(q, GB10)
+    assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == want_tile
+    assert cfg.prefill_variant == want_pv
+    assert cfg.preserve_raster is want_raster
+    DENSE_TUNING.validate_config(q, cfg, GB10)
+    DENSE_TUNING.parameter_space(q, GB10).validate(DENSE_TUNING.config_payload(cfg))
+    choices = {c for _, c in DENSE_TUNING.choices(q, GB10)}
+    assert cfg in choices
+
+    # Non-SM121 low-SM (SM120-48SM, SimpleNamespace(sm_count=48)) and high-SM SM120/SM103
+    # must stay completely unaffected by SM121-only overrides.
+    if want_pv is None:
+        # Both entry points select the same mid-batch / short-K tile on SM121.
+        q_bs = _query(
+            m,
+            n,
+            k,
+            expected_m=m,
+            entry_point="gemm.blockscaled.mm",
+            autotune_effort="default",
+        )
+        cfg_bs = DENSE_TUNING.default_config(q_bs, GB10)
+        assert (cfg_bs.tile_m, cfg_bs.tile_n, cfg_bs.tile_k) == want_tile
+        assert cfg_bs.prefill_variant is None
+        DENSE_TUNING.validate_config(q_bs, cfg_bs, GB10)
+    else:
+        # Without provided workspace or via gemm.blockscaled.mm, Stream-K is never forced.
+        q_owned = _query(
+            m,
+            n,
+            k,
+            expected_m=m,
+            entry_point="gemm.mm",
+            workspace_form="owned",
+            workspace_nbytes=None,
+        )
+        assert (
+            DENSE_TUNING.default_config(q_owned, GB10).prefill_variant != "v15_241_sk"
+        )
+        q_zero_ws = _query(
+            m,
+            n,
+            k,
+            expected_m=m,
+            entry_point="gemm.mm",
+            workspace_form="provided",
+            workspace_nbytes=0,
+        )
+        assert (
+            DENSE_TUNING.default_config(q_zero_ws, GB10).prefill_variant != "v15_241_sk"
+        )
+        q_bs = _query(m, n, k, expected_m=m, entry_point="gemm.blockscaled.mm")
+        assert DENSE_TUNING.default_config(q_bs, GB10).prefill_variant is None
+
+    for other_dev in (
+        SM120_LOW,
+        SimpleNamespace(sm_count=48),
+        SM120_170,
+        SM120_188,
+        SM103,
+    ):
+        other_cfg = DENSE_TUNING.default_config(q, other_dev)
+        assert other_cfg.prefill_variant != "v15_241_sk"
+        DENSE_TUNING.validate_config(q, other_cfg, other_dev)
+
+
+def test_sm121_midbatch_shortk_streamk_boundaries_and_non_sm121_invariance() -> None:
+    # Stream-K counterexamples: rem > 24 (32, 36), K < 3072, M < 1536, rem == 0.
+    for m, n, k in (
+        (1024, 2048, 6144),  # M < 1536
+        (1536, 1792, 3072),  # rem = 36 > 24
+        (2048, 2048, 6144),  # rem = 32 > 24
+        (2048, 8192, 4096),  # rem = 32 > 24
+        (4096, 2048, 2048),  # K < 3072
+        (4096, 4096, 14336),  # rem = 32 > 24
+        (4096, 18432, 3072),  # rem = 0
+    ):
+        q = _query(m, n, k, expected_m=m, entry_point="gemm.mm")
+        cfg = DENSE_TUNING.default_config(q, GB10)
+        assert cfg.prefill_variant != "v15_241_sk", (m, n, k, cfg)
+
+    # Short-K boundaries: M=4096 retains (64, 128, 128), M=1024 retains default.
+    q_m4096_k768 = _query(4096, 3072, 768, expected_m=4096)
+    assert DENSE_TUNING.default_config(q_m4096_k768, GB10).tile_k == 128
+    # Mid-batch boundaries: M=512 deep-K (> 6144) and expected_m=None keep baseline defaults.
+    q_m512_k14k = _query(512, 4096, 14336, expected_m=512)
+    assert (
+        DENSE_TUNING.default_config(q_m512_k14k, GB10).tile_m,
+        DENSE_TUNING.default_config(q_m512_k14k, GB10).tile_n,
+    ) == (64, 128)
+    q_no_hint = _query(512, 18432, 3072, expected_m=None)
+    assert (
+        DENSE_TUNING.default_config(q_no_hint, GB10).tile_m,
+        DENSE_TUNING.default_config(q_no_hint, GB10).tile_n,
+    ) == (64, 128)
+
+    # SM120-48SM retains baseline (64, 128, 128) on M=512 N=18432 and (128, 64, 128) on M=3072 K=768.
+    q_512 = _query(512, 18432, 3072, expected_m=512)
+    assert DENSE_TUNING.default_config(q_512, SM120_LOW).tile_m == 64
+    assert DENSE_TUNING.default_config(q_512, GB10).tile_m == 128
+    q_k768 = _query(3072, 3072, 768, expected_m=3072)
+    assert DENSE_TUNING.default_config(q_k768, SM120_LOW).tile_k == 128
+    assert DENSE_TUNING.default_config(q_k768, GB10).tile_k == 64
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "want_tile", "want_pv"),
+    [
+        (256, 3072, 768, (128, 64, 128), None),
+        (512, 6144, 3072, (128, 64, 128), None),
+        (3072, 3072, 768, (128, 128, 64), None),
+        (2048, 2560, 3072, (128, 256, 64), "v15_241_sk"),
+        (2048, 4096, 3072, (128, 256, 64), "v15_241_sk"),
+        (4096, 2048, 3072, (128, 256, 64), "v15_241_sk"),
+    ],
+)
+def test_sm121_midbatch_shortk_streamk_default_cudagraph_parity(
+    m: int,
+    n: int,
+    k: int,
+    want_tile: tuple[int, int, int],
+    want_pv: str | None,
+) -> None:
+    device = require_b12x()
+    detected = detect_device(device)
+    ident = detected.identity
+    if ident.compute_capability != (12, 1):
+        pytest.skip("SM121 MXFP8 prefill default parity test requires SM121")
+
+    gen = torch.Generator(device=device).manual_seed(2026 + m + n + k)
+    a_vals = (torch.randn((m, k), generator=gen, device=device) * 0.25).to(
+        torch.float8_e4m3fn
+    )
+    b_vals = (torch.randn((n, k), generator=gen, device=device) * 0.25).to(
+        torch.float8_e4m3fn
+    )
+    a_scales = torch.randint(
+        125, 130, (m, k // 32), device=device, generator=gen, dtype=torch.uint8
+    )
+    b_scales = torch.randint(
+        125, 130, (n, k // 32), device=device, generator=gen, dtype=torch.uint8
+    )
+    a = pack_mxfp8_linear_weight(a_vals, a_scales).weight
+    b = pack_mxfp8_linear_weight(b_vals, b_scales).weight
+    lhs = (a.values.view(m, k, 1), a.scale_mma)
+    rhs = (b.values.view(n, k, 1), b.scale_mma)
+    out = torch.empty_strided(
+        (m, n, 1), (n, 1, m * n), dtype=torch.bfloat16, device=device
+    )
+    out.fill_(float("nan"))
+    ws = torch.empty((8 * 1024 * 1024,), dtype=torch.float32, device=device)
+    if want_pv == "v15_241_sk":
+        from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+
+        assert ws.numel() * 4 >= streamk_required_bytes(m, n, 1, k, ident.sm_count)
+
+    q = _query(
+        m,
+        n,
+        k,
+        expected_m=m,
+        entry_point="gemm.mm",
+        workspace_form="provided",
+        workspace_nbytes=ws.numel() * 4,
+        autotune_effort="off",
+    )
+    cfg = DENSE_TUNING.default_config(q, ident)
+    assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == want_tile
+    assert cfg.prefill_variant == want_pv
+
+    pl = gemm.plan(q)
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=8
+    ) as session:
+        session.prepare(
+            (
+                pl.request(
+                    name=f"sm121_prefill_{m}_{n}_{k}",
+                    prepare_call=lambda _st: PreparedCall(
+                        run=lambda: gemm.mm(lhs, rhs, out=out, workspace=ws, plan=pl),
+                        owners=(a.values, a.scale_mma, b.values, b.scale_mma, out, ws),
+                    ),
+                ),
+            )
+        )
+        session.freeze()
+        g = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(g):
+                gemm.mm(lhs, rhs, out=out, workspace=ws, plan=pl)
+            out.fill_(float("nan"))
+            g.replay()
+            torch.cuda.synchronize()
+        finally:
+            g.reset()
+        assert torch.isfinite(out).all()
+        ref = _mxfp8_fp32_ref(a_vals, a_scales, b_vals, b_scales).to(torch.bfloat16)
+        cos = torch.nn.functional.cosine_similarity(
+            out[:, :, 0].float().flatten(), ref.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.9999, f"cosine {cos}"
+
+
+def test_sm121_high_sm_profile_respects_bk64_force_unroll_and_choices() -> None:
+    """Synthetic high-SM SM121 profiles (>64 SMs) stay inside ParameterSpace across all efforts."""
+    high_sm_121 = DeviceIdentity("nvidia", (12, 1), 188, "Synthetic SM121 188-SM")
+    for m, n, k in (
+        (256, 3072, 768),
+        (512, 9216, 3072),
+        (2048, 3072, 768),
+        (3072, 3072, 768),
+        (3072, 4096, 1024),
+    ):
+        for effort in ("off", "default", "audit"):
+            q = _query(
+                m,
+                n,
+                k,
+                expected_m=m,
+                entry_point="gemm.mm",
+                workspace_form="provided",
+                workspace_nbytes=32 * 1024 * 1024,
+                autotune_effort=effort,
+            )
+            cfg = DENSE_TUNING.default_config(q, high_sm_121)
+            DENSE_TUNING.validate_config(q, cfg, high_sm_121)
+            DENSE_TUNING.parameter_space(q, high_sm_121).validate(
+                DENSE_TUNING.config_payload(cfg)
+            )
+            assert cfg in {c for _, c in DENSE_TUNING.choices(q, high_sm_121)}
+
+
+def test_sm121_streamk_excludes_mismatched_max_rows_and_expected_m() -> None:
+    """Stream-K auto-default requires max_rows == expected_m to avoid rem/workspace mismatches."""
+    for max_rows, expected_m, n, k in (
+        (4096, 2048, 4096, 3072),
+        (2560, 1536, 1280, 3072),
+    ):
+        q = _query(
+            max_rows,
+            n,
+            k,
+            expected_m=expected_m,
+            entry_point="gemm.mm",
+            workspace_form="provided",
+            workspace_nbytes=32 * 1024 * 1024,
+            autotune_effort="off",
+        )
+        cfg = DENSE_TUNING.default_config(q, GB10)
+        assert cfg.prefill_variant != "v15_241_sk"
+        DENSE_TUNING.validate_config(q, cfg, GB10)

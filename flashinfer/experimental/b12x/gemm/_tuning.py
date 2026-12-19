@@ -564,8 +564,148 @@ def _effective_sm_count(query, device):
     return getattr(device, "sm_count", None)
 
 
+def _positive_sm_count(query, device) -> int | None:
+    raw = _effective_sm_count(query, device)
+    if raw is None or int(raw) <= 0:
+        return None
+    return int(raw)
+
+
 def _is_sm121_device(device) -> bool:
     return getattr(device, "compute_capability", None) == (12, 1)
+
+
+def _sm121_prefill_128x256_streamk_default(query: DenseGemmQuery, device) -> bool:
+    """Select 2-wave Stream-K (v15_241_sk) on SM121 Prefill128x256 half-wave tails.
+
+    On GB10 (48 SMs), Prefill128x256 pure data-parallel launches suffer a large
+    final-wave bubble whenever ``0 < tiles_256 % sm_count <= sm_count // 2``
+    (1..24 orphan tiles leaving at least half of the 48 SMs idle). For
+    ``gemm.mm`` callers that provide transient workspace at ``expected_m >= 1536``
+    and ``in_features >= 3072`` (>= 48 BK64 iterations to amortize FP32 partial
+    reduction), 2-wave Stream-K removes that tail without regressing ``rem > 24``
+    or shorter-K shapes.
+    """
+    if (
+        not _is_sm121_device(device)
+        or query.recipe != "mxfp8"
+        or query.entry_point != "gemm.mm"
+        or query.workspace_form != "provided"
+        or query.batch != 1
+        or query.output_dtype != "bfloat16"
+        or query.sfb_k_replicated
+        or query.strided_a
+        or query.overrides
+        or query.expected_m is None
+        or query.max_rows != query.expected_m
+        or query.max_rows < 1536
+        or query.out_features < 1280
+        or query.out_features % 8 != 0
+        or query.in_features < 3072
+        or query.in_features % 128 != 0
+    ):
+        return False
+    sm_count = _positive_sm_count(query, device)
+    if sm_count is None:
+        return False
+    m_tiles = (query.expected_m + 127) // 128
+    tiles_256 = m_tiles * ((query.out_features + 255) // 256)
+    full_waves, rem = divmod(tiles_256, sm_count)
+    if full_waves < 1 or rem == 0 or rem > sm_count // 2:
+        return False
+    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+
+    sk_bytes = streamk_required_bytes(
+        query.max_rows,
+        query.out_features,
+        query.batch,
+        query.in_features,
+        sm_count,
+    )
+    if sk_bytes <= 0:
+        return False
+    if query.workspace_nbytes is not None and query.workspace_nbytes < sk_bytes:
+        return False
+    return True
+
+
+def _sm121_midbatch_or_shortk_mxfp8_default(
+    query: DenseGemmQuery, device
+) -> DenseGemmConfig | None:
+    """Select SM121 mid-batch (128, 64, 128) and short-K (128, 128, 64) defaults.
+
+    On GB10 (48 SMs, 273 GB/s LPDDR5X):
+    - Mid-batch ``256 <= expected_m <= 768``: ``(64, 128, 128)`` splits rows into
+      4..12 M-tiles and reloads weights twice as often as ``(128, 64, 128)``.
+      Select ``(128, 64, 128)`` for ``512 <= expected_m <= 768`` with
+      ``N >= 4096, K <= 6144`` and for ``256 <= expected_m < 512`` with
+      ``512 <= N <= 4096, K <= 3072``.
+    - Short-K prefill ``2048 <= expected_m <= 3072`` with ``768 <= K <= 1280``
+      and ``2048 <= N <= 4096``: ``BK=128`` exposes only 6..10 K-loop stages,
+      whereas ``(128, 128, 64)`` doubles pipeline depth while keeping 128-row
+      weight reuse.
+    """
+    if (
+        not _is_sm121_device(device)
+        or query.recipe != "mxfp8"
+        or query.batch != 1
+        or query.output_dtype != "bfloat16"
+        or query.sfb_k_replicated
+        or query.strided_a
+        or query.overrides
+        or query.expected_m is None
+        or query.out_features % 8 != 0
+        or query.in_features % 128 != 0
+    ):
+        return None
+    sm_count = _positive_sm_count(query, device)
+    if sm_count is None or not _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
+        sm_count
+    ):
+        return None
+    exp_m = query.expected_m
+    n = query.out_features
+    k = query.in_features
+    if (512 <= exp_m <= 768 and query.max_rows >= 512 and n >= 4096 and k <= 6144) or (
+        256 <= exp_m < 512 and query.max_rows >= 256 and 512 <= n <= 4096 and k <= 3072
+    ):
+        return DenseGemmConfig(
+            backend="cutedsl",
+            tile_m=128,
+            tile_n=64,
+            tile_k=128,
+            load_path="tma",
+            swap_ab=False,
+            split_k_slices=1,
+            large_m_unroll=False,
+            target_occupancy=None,
+            programmatic_serialization=False,
+            evict_first=False,
+            preserve_raster=(False if query.max_rows >= 512 else None),
+            prefill_variant=None,
+        )
+    if (
+        2048 <= exp_m <= 3072
+        and query.max_rows >= 2048
+        and 2048 <= n <= 4096
+        and 768 <= k <= 1280
+    ):
+        return DenseGemmConfig(
+            backend="cutedsl",
+            tile_m=128,
+            tile_n=128,
+            tile_k=64,
+            load_path="tma",
+            swap_ab=False,
+            split_k_slices=1,
+            large_m_unroll=False,
+            target_occupancy=None,
+            programmatic_serialization=False,
+            evict_first=False,
+            preserve_raster=False,
+            prefill_variant=None,
+        )
+    return None
 
 
 def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
@@ -598,14 +738,9 @@ def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
         or query.in_features % 128 != 0
     ):
         return False
-    raw_sm_count = (
-        query.sm_count
-        if query.sm_count is not None
-        else getattr(device, "sm_count", None)
-    )
-    if raw_sm_count is None or int(raw_sm_count) <= 0:
+    sm_count = _positive_sm_count(query, device)
+    if sm_count is None:
         return False
-    sm_count = int(raw_sm_count)
     n_tiles_128 = (query.out_features + 127) // 128
     m_tiles = (query.expected_m + 127) // 128
     tiles_256 = m_tiles * ((query.out_features + 255) // 256)
@@ -930,6 +1065,22 @@ def validate_config(query, config, device):
 
 
 def default_config(query, device):
+    if _sm121_prefill_128x256_streamk_default(query, device):
+        return DenseGemmConfig(
+            backend="cutedsl",
+            tile_m=128,
+            tile_n=256,
+            tile_k=64,
+            load_path="tma",
+            swap_ab=False,
+            split_k_slices=1,
+            large_m_unroll=True,
+            target_occupancy=None,
+            programmatic_serialization=False,
+            evict_first=False,
+            preserve_raster=query.expected_m >= 3072,
+            prefill_variant="v15_241_sk",
+        )
     if _use_sm121_prefill_128x256_default(query, device):
         return DenseGemmConfig(
             backend="cutedsl",
@@ -946,6 +1097,9 @@ def default_config(query, device):
             preserve_raster=query.expected_m >= 3072,
             prefill_variant=("v15_241_dp" if query.entry_point == "gemm.mm" else None),
         )
+    sm121_mxfp8 = _sm121_midbatch_or_shortk_mxfp8_default(query, device)
+    if sm121_mxfp8 is not None:
+        return sm121_mxfp8
     from ._preparation import _default_lowering
 
     p = _default_lowering(query, device)
