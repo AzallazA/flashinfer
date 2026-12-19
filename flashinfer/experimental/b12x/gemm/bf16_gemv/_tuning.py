@@ -265,6 +265,24 @@ def _sm121_medium_m_wide_tc_split2(query, sm121: bool) -> bool:
     )
 
 
+def _sm121_wide_lm_tc_split2(query, sm121: bool) -> bool:
+    """On SM121 (48 SMs, 24 MiB L2), 2-CTA DSMEM split-K TC-GEMV uses zero
+    caller scratch when auto-DSMEM is active on full-device SM121 (falling back
+    to split-K workspace when B12X_TC_GEMV_DSMEM_SPLIT=0 or under a partitioned
+    green context) and beats cuBLAS (M=9..16) and Bf16PrefillKernel (bias-free
+    M=17..64) across measured vocab-scale heads (131072 <= N <= 1048560,
+    2048 <= K <= 4096, K % 128 == 0)."""
+    if not (sm121 and _tc_eligible(query) and query.in_features % 128 == 0):
+        return False
+    if (query.out_features + 15) // 16 > _CUDA_MAX_GRID_Y:
+        return False
+    if not (query.out_features >= 131072 and 2048 <= query.in_features <= 4096):
+        return False
+    if 9 <= query.max_rows <= 16:
+        return True
+    return query.bias_dtype is None and 17 <= query.max_rows <= 64
+
+
 def _sm121_dense_prefill_default(
     query, sm121: bool, weight_bytes: int
 ) -> GemvConfig | None:
@@ -384,7 +402,9 @@ def default_config(query, device):
     mixed_vector_cfg = _sm121_mixed_vector_default(query, sm121, weight_bytes)
     if mixed_vector_cfg is not None:
         return mixed_vector_cfg
-    if _sm121_medium_m_wide_tc_split2(query, sm121):
+    if _sm121_medium_m_wide_tc_split2(query, sm121) or _sm121_wide_lm_tc_split2(
+        query, sm121
+    ):
         return GemvConfig(backend="tc", split_k=2)
     if (
         sm121
@@ -585,9 +605,11 @@ def _tc_split_k_candidates(query, device=None):
                 continue
             if chunks % sk == 0 and min_ctas <= n_blocks * sk <= max_ctas:
                 cands.append(sk)
+    sm121_dev = _device_compute_capability(device) == (12, 1)
     if (
-        _sm121_medium_m_wide_tc_split2(
-            query, _device_compute_capability(device) == (12, 1)
+        (
+            _sm121_medium_m_wide_tc_split2(query, sm121_dev)
+            or _sm121_wide_lm_tc_split2(query, sm121_dev)
         )
         and chunks % 2 == 0
         and 2 not in cands
@@ -764,7 +786,9 @@ def _parameters(query, device):
         and query.out_features <= 64
         and any(sk > 1 for sk in tc_splits)
     )
-    sm121_wide_tc_split2 = _sm121_medium_m_wide_tc_split2(query, sm121)
+    sm121_wide_tc_split2 = _sm121_medium_m_wide_tc_split2(
+        query, sm121
+    ) or _sm121_wide_lm_tc_split2(query, sm121)
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -870,7 +894,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=36,
+    candidate_contract_version=37,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

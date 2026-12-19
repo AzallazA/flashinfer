@@ -535,6 +535,29 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
     k = query.padded_in_features
     m = query.num_tokens
     sm121 = device is not None and device.compute_capability == (12, 1)
+    # On SM121 (48 SMs, 24 MiB L2), vocab-scale NVFP4 projections
+    # (N >= 131072, K >= 3072, K % 256 == 0) saturate LPDDR5X bandwidth through
+    # single-split strided-K256 16-warp tile_n=16 CTAs with zero caller scratch:
+    # up to M <= 16 when K <= 3072 (at most one 256-element K-chunk per warp)
+    # and up to M <= 12 when K >= 4096 (avoiding multi-iteration register pressure
+    # at M=14..16).
+    if (
+        sm121
+        and query.recipe == "nvfp4"
+        and n >= 131072
+        and k >= 3072
+        and k % 256 == 0
+        and (m <= 12 or (m <= 16 and k <= 3072))
+    ):
+        return BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=16,
+            tile_k=64,
+            split_k=1,
+            mma_warps=16,
+            a16_backend="tc_gemv",
+        )
     # On SM121, K-warp split tiles (tile_n in (16, 32)) require
     # K % (256 * split_k * mma_warps) == 0 to keep chunk_k=256 weight loads;
     # non-1024-multiple K values drop to chunk_k=128 or 64. The N-warp split
@@ -895,6 +918,23 @@ def _a16_default_config(query, device):
                 tile_k=256,
                 split_k=1,
             )
+    # On SM121 (48 SMs, 24 MiB L2), vocab-scale NVFP4 A16 projections above the
+    # 80-row TC-GEMV ceiling (81 <= M <= 160, N >= 131072) lose occupancy under
+    # 128x128 tiles; 32x64 (M <= 96) and 32x128 (97 <= M <= 160) with tile_k=64
+    # double SM residency and require no split-K scratch.
+    if (
+        device.compute_capability == (12, 1)
+        and query.recipe == "nvfp4"
+        and n >= 131072
+        and 81 <= m <= 160
+    ):
+        return BlockscaledConfig(
+            mode="a16",
+            tile_m=32,
+            tile_n=64 if m <= 96 else 128,
+            tile_k=64,
+            split_k=1,
+        )
     tile_m = 16 if iq2 else max(16, min(64, 1 << (m.bit_length() - 1)))
     if query.recipe == "nvfp4" and m > 16 and (n + 127) // 128 >= sms / 2:
         if m <= 32:
@@ -1868,6 +1908,16 @@ def _tuning_parameters(query, device):
                 if nvfp4_tc_gemv:
                     if parameters["tc_gemv_dsmem"] is not None:
                         return False
+                    if (
+                        _is_sm121_device(device)
+                        and query.recipe == "nvfp4"
+                        and parameters["tile_n"] == 16
+                        and parameters["split_k"] == 1
+                        and tc_active_k >= 1024
+                        and tc_active_k % 256 == 0
+                        and query.num_tokens <= 16
+                    ):
+                        return parameters["mma_warps"] in (4, 8, 16)
                     if chunks_per_split <= 8:
                         return parameters["mma_warps"] in (2, 4)
                     return parameters["mma_warps"] in (4, 8)
@@ -2199,7 +2249,11 @@ def _tuning_parameters(query, device):
             else ((2, 4, 8) if mxfp8_tc_gemv else (2, 4))
         )
         if query.recipe == "mxfp8"
-        else (None, 2, 4, 8)
+        else (
+            (None, 2, 4, 8, 16)
+            if _is_sm121_device(device) and query.recipe == "nvfp4"
+            else (None, 2, 4, 8)
+        )
         if nvfp4_tc_gemv
         else (None, 2, 4, 8, 16)
         if q8_tc_gemv
@@ -2459,7 +2513,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=83,
+    candidate_contract_version=84,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
