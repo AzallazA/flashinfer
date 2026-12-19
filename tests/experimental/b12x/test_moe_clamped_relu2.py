@@ -62,6 +62,34 @@ _NEMOCHONK_CLAMP_SCALE = 16.0
 _NEMOCHONK_ROUTED_SCALE = 3.16
 
 
+def _expected_default_clamped_relu2_impl(
+    device: torch.device,
+    *,
+    num_tokens: int,
+    intermediate_size: int,
+    num_experts: int,
+    hidden_size: int = _NEMOCHONK_K,
+    deterministic: bool = False,
+) -> str:
+    if deterministic:
+        return "dynamic"
+    micro_cap = 8 if num_experts >= 256 else 4
+    if num_tokens > micro_cap:
+        return "dynamic"
+    if (
+        torch.cuda.get_device_capability(device) == (12, 1)
+        and hidden_size >= 768
+        and hidden_size % 256 == 0
+        and intermediate_size % 128 == 0
+        and (
+            (intermediate_size >= 3072 and num_tokens >= 3)
+            or (intermediate_size >= 2048 and num_tokens >= 6)
+        )
+    ):
+        return "dynamic"
+    return "micro"
+
+
 def _sm120_device() -> DeviceIdentity:
     return DeviceIdentity(
         vendor="nvidia",
@@ -1017,7 +1045,13 @@ def test_gpu_synthetic_nemochonk_geometry_parity(intermediate_size: int):
             topk_ids=topk_ids,
             topk_weights=topk_weights,
         )
-        expected_impl = "micro" if num_tokens <= 4 else "dynamic"
+        expected_impl = _expected_default_clamped_relu2_impl(
+            device,
+            num_tokens=num_tokens,
+            intermediate_size=n,
+            num_experts=e,
+            hidden_size=k,
+        )
         assert binding.implementation == expected_impl
         if expected_impl == "dynamic":
             if (
@@ -1625,13 +1659,19 @@ def test_gpu_real_nemochonk_layer5_checkpoint_parity(tp_size: int):
             clamp_scale=_NEMOCHONK_CLAMP_SCALE,
         )
         metrics = compare_to_reference(out, ref)
-        if num_tokens <= 4:
-            assert binding.implementation == "micro"
+        expected_impl = _expected_default_clamped_relu2_impl(
+            device,
+            num_tokens=num_tokens,
+            intermediate_size=n_shard,
+            num_experts=_NEMOCHONK_E,
+            hidden_size=_NEMOCHONK_K,
+        )
+        assert binding.implementation == expected_impl
+        if expected_impl == "micro":
             assert metrics.cos >= 0.9998, (
                 f"real L5 TP{tp_size} M={num_tokens}: {metrics}"
             )
         else:
-            assert binding.implementation == "dynamic"
             assert metrics.cos >= 0.9990, (
                 f"real L5 TP{tp_size} M={num_tokens}: {metrics}"
             )
@@ -1665,15 +1705,22 @@ def test_gpu_tiny_decode_sparse_clamped_relu2_m5_to_m8_parity():
             topk_ids[2, :3] = -1
             topk_ids[7, :] = -1
 
-        out, binding = _run_prepared_clamped_relu2(
+        expected_default = _expected_default_clamped_relu2_impl(
+            device,
+            num_tokens=num_tokens,
+            intermediate_size=n,
+            num_experts=e,
+            hidden_size=k,
+        )
+        out_def, binding_def = _run_prepared_clamped_relu2(
             experts=experts,
             a=x,
             topk_ids=topk_ids,
             topk_weights=topk_weights,
         )
-        assert binding.implementation == "micro"
+        assert binding_def.implementation == expected_default
         if num_tokens == 8:
-            assert torch.all(out[7] == 0)
+            assert torch.all(out_def[7] == 0)
         ref = _mistral_clamped_relu2_reference(
             x,
             w1_fp4,
@@ -1684,6 +1731,26 @@ def test_gpu_tiny_decode_sparse_clamped_relu2_m5_to_m8_parity():
             topk_weights,
             clamp_scale=_NEMOCHONK_CLAMP_SCALE,
         )
+        if expected_default == "micro":
+            out, binding = out_def, binding_def
+        else:
+            assert compare_to_reference(out_def, ref).cos >= 0.9985, (
+                f"E={e} N={n} M={num_tokens} default dynamic"
+            )
+            out, binding = _run_prepared_clamped_relu2(
+                experts=experts,
+                a=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                override=fm.MoeDecodeConfig(
+                    backend="micro",
+                    route_planner="internal",
+                    max_active_clusters=None,
+                ),
+            )
+            assert binding.implementation == "micro"
+            if num_tokens == 8:
+                assert torch.all(out[7] == 0)
         metrics = compare_to_reference(out, ref)
         assert metrics.cos >= 0.9995, f"E={e} N={n} M={num_tokens}: {metrics}"
 
@@ -1860,8 +1927,13 @@ def test_gpu_cuda_graph_capture_and_replay_zero_alloc(
             scratch=scratch,
             input_scales_static=True,
         )
-        expected_impl = (
-            "micro" if (num_tokens <= 8 and not deterministic) else "dynamic"
+        expected_impl = _expected_default_clamped_relu2_impl(
+            device,
+            num_tokens=num_tokens,
+            intermediate_size=n,
+            num_experts=e,
+            hidden_size=k,
+            deterministic=deterministic,
         )
         assert binding.implementation == expected_impl
 

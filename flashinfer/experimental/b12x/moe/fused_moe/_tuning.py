@@ -2307,6 +2307,65 @@ def _sm121_w4a8_mx_default_config(
     )
 
 
+def _sm121_clamped_relu2_default_config(
+    query: MoeDecodeQuery,
+    config: MoeDecodeConfig,
+    device: DeviceIdentity | None,
+) -> MoeDecodeConfig:
+    """Route wide SM121 W4A8-MX clamped_relu2 decode from tiny_decode to grouped M16.
+
+    On GB10 (SM121, 48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), ``tiny_decode``
+    (``backend="micro"``) evaluates each ``(token, top_k)`` route independently
+    and round-trips FP32 intermediates through global memory, while grouped
+    monolithic ``dynamic`` M16 deduplicates expert weight reads across tokens
+    and keeps intermediates on-chip. For wide BF16 ``clamped_relu2`` shards
+    (``hidden_size >= 768``), grouped ``dynamic`` M16 beats ``tiny_decode``
+    across diffuse, skewed, and correlated routing starting at:
+
+    - ``num_tokens >= 3`` for ``intermediate_size >= 3072`` (e.g. TP1 ``I=4096``),
+    - ``num_tokens >= 6`` for ``intermediate_size >= 2048`` (e.g. TP2 ``I=2048``).
+
+    Narrower shards (``intermediate_size < 2048``, e.g. TP4 ``I=1024``) and
+    smaller token counts retain ``micro``. ``micro`` remains reachable in
+    ``TUNING.choices`` and through explicit ``MoeDecodeConfig`` overrides, and
+    non-SM121 devices are unchanged.
+    """
+    if (
+        device is None
+        or device.compute_capability != (12, 1)
+        or config.backend != "micro"
+        or query.quant_mode != "w4a8_mx"
+        or query.source_format != "fp4_e8m0_k32"
+        or query.csf_inline_scales
+        or query.activation != CLAMPED_RELU2
+        or query.io_dtype != "bfloat16"
+        or query.output_layout != "token"
+        or query.apply_router_weight_on_input
+        or query.split_fc1_scales
+        or query.prequantized_input
+        or query.collect_activation_amax
+        or query.hidden_size < 768
+        or query.hidden_size % 256 != 0
+        or query.intermediate_size % 128 != 0
+        or query.controls.get("dynamic_tile_mn") is not None
+        or query.controls.get("dynamic_work_source") == "ready_queue"
+    ):
+        return config
+    promote = (query.intermediate_size >= 3072 and query.num_tokens >= 3) or (
+        query.intermediate_size >= 2048 and query.num_tokens >= 6
+    )
+    if not promote:
+        return config
+    return replace(
+        config,
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=16,
+        dynamic_route_mode="grouped",
+    )
+
+
 def _default_config(
     query: MoeDecodeQuery, device: DeviceIdentity | None
 ) -> MoeDecodeConfig:
@@ -2388,6 +2447,7 @@ def _default_config(
     if sm121_tile_m is not None:
         config = replace(config, dynamic_tile_m=sm121_tile_m)
     config = _sm121_w4a8_mx_default_config(query, config, device)
+    config = _sm121_clamped_relu2_default_config(query, config, device)
     # Restrict packed_m32 and split_phase_pdl defaults to SM120 (12, 0) so
     # SM121 (GB10) preserves its measured monolithic M32 and CSF inline defaults.
     sm120_device = device is not None and device.compute_capability == (12, 0)

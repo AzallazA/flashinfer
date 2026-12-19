@@ -217,7 +217,7 @@ def test_sm121_clamped_relu2_routed_rows_threshold_across_shapes(
     [
         (1, False, "micro", None),
         (4, False, "micro", None),
-        (8, False, "micro", None),
+        (8, False, "dynamic", 16),
         (16, False, "dynamic", 16),
         (64, False, "dynamic", 16),
         (128, False, "dynamic", 16),

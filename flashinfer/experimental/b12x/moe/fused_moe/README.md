@@ -157,6 +157,14 @@ gated compact-N64 prefill (`intermediate_size % 128 == 64`, `num_tokens > 128`,
 `clamped_relu2` prefill (`num_tokens >= 128`, `routed_rows > 16 * num_experts`,
 `hidden_size >= 768`, `intermediate_size >= 128`), keeping `micro`, `M16`,
 `M32`, and `M64` reachable in `TUNING.choices`.
+For eligible non-CSF BF16 `clamped_relu2` `w4a8_mx` (`fp4_e8m0_k32`) decode
+plans on SM121 with `hidden_size >= 768` (`hidden_size % 256 == 0`) and
+`intermediate_size % 128 == 0` (see `_sm121_clamped_relu2_default_config` in
+`_tuning.py`), untuned defaults route `micro` to grouped `dynamic`
+`dynamic_tile_m=16` from `num_tokens >= 3` when `intermediate_size >= 3072` and
+from `num_tokens >= 6` when `intermediate_size >= 2048`, while leaving narrower
+shards (`intermediate_size < 2048`), smaller token counts, non-SM121 devices,
+and `TUNING.choices` unchanged.
 
 M16/M32 inline candidates at routing densities above one tile per expert are
 searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.
