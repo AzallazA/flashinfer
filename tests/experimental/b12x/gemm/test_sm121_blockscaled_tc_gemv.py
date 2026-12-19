@@ -126,9 +126,9 @@ def test_sm121_mxfp8_tc_gemv_paired_k_and_m32_defaults() -> None:
     _check(8, 8192, 1536, 4, 4)
     _check(24, 8192, 1536, 1, 4)
     _check(32, 8192, 1536, 1, 4)
-    _check(4, 8192, 3072, 2, 4)
+    _check(4, 8192, 3072, 4, 12)
     _check(8, 8192, 5120, 2, 4)
-    _check(1, 4096, 6144, 4, 4)
+    _check(1, 4096, 6144, 4, 24)
     _check(16, 4096, 6144, 4, 4)
     _check(8, 8192, 7168, 2, 4)
     # Power-of-two multiples with chunks_per_split % 16 == 0 retain warps=8.
@@ -1133,3 +1133,190 @@ def test_sm121_audit_dsmem_true_sm_count_gating_and_candidate_ineligible(
         wo_tc.compile_grouped_woa_tc_gemv(
             0, 2, 1024, 4096, 8, 4, 4, use_pdl=False, use_dsmem=True
         )
+
+
+def test_sm121_mxfp8_tc_gemv_k_mult_3072_defaults_and_smem_bounds() -> None:
+    """SM121 MXFP8 TC-GEMV enables sk=4 up to n_blocks=1536 and warps=12/24 on K%3072==0."""
+    from dataclasses import replace
+
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        BlockscaledQuery,
+        TUNING,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+
+    def _q(m: int, n: int, k: int) -> BlockscaledQuery:
+        return BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=m,
+            in_features=k,
+            padded_in_features=k,
+            out_features=n,
+            source_contiguous=True,
+            autotune_effort="default",
+        )
+
+    for m, n, k, exp_sk, exp_w in (
+        (1, 16896, 3072, 4, 12),
+        (4, 16896, 3072, 4, 12),
+        (16, 16896, 3072, 4, 12),
+        (32, 16896, 3072, 1, 12),
+        (1, 3072, 12288, 4, 24),
+        (16, 3072, 12288, 4, 24),
+        (1, 8448, 3072, 4, 12),
+        (32, 8448, 3072, 1, 12),
+        (1, 3072, 6144, 4, 24),
+        (16, 3072, 6144, 4, 4),
+        (32, 3072, 6144, 1, 12),
+    ):
+        q = _q(m, n, k)
+        cfg = TUNING.default_config(q, sm121)
+        TUNING.validate_config(q, cfg, sm121)
+        assert cfg == BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=16,
+            tile_k=64,
+            split_k=exp_sk,
+            mma_warps=exp_w,
+            a16_backend="tc_gemv",
+        ), (m, n, k, cfg)
+        choices = {c for _, c in TUNING.choices(q, sm121)}
+        assert cfg in choices
+        off = {c for _, c in TUNING.choices(replace(q, autotune_effort="off"), sm121)}
+        assert off == {cfg}
+
+    # SM120 defaults remain unaffected.
+    assert TUNING.default_config(_q(4, 16896, 3072), sm120).mma_warps in (4, 8)
+
+
+def test_sm121_mxfp8_tc_gemv_k_mult_3072_boundary_and_parameter_space_rejections() -> (
+    None
+):
+    """Verify n_blocks<=1536 boundary, tile_n=32 rejection, K%3072!=0 invariance, and non-tc_gemv parameter_space filtering."""
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        BlockscaledQuery,
+        TUNING,
+        _tc_gemv_default_config,
+        _validate_config,
+        mxfp8_a16_tc_gemv_splits,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+
+    def _q(m: int, n: int, k: int) -> BlockscaledQuery:
+        return BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=m,
+            in_features=k,
+            padded_in_features=k,
+            out_features=n,
+            source_contiguous=True,
+            autotune_effort="default",
+            activation_mode="a16",
+            workspace_nbytes=16 * 1024 * 1024,
+        )
+
+    q_1536 = _q(4, 1536 * 16, 3072)
+    q_1537 = _q(4, 1537 * 16, 3072)
+    assert 4 in mxfp8_a16_tc_gemv_splits(q_1536, 16, sm121)
+    assert mxfp8_a16_tc_gemv_splits(q_1537, 16, sm121) == (1,)
+
+    for bad_w in (12, 24):
+        bad_cfg = BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=32,
+            tile_k=64,
+            split_k=1,
+            mma_warps=bad_w,
+            a16_backend="tc_gemv",
+        )
+        with pytest.raises(ValueError):
+            _validate_config(q_1536, bad_cfg, sm121)
+
+    cfg_4608 = _tc_gemv_default_config(_q(24, 4096, 4608), sm121)
+    assert cfg_4608.split_k == 2 and cfg_4608.mma_warps == 4, cfg_4608
+    cfg_m24_3072 = _tc_gemv_default_config(_q(24, 4096, 3072), sm121)
+    assert cfg_m24_3072.split_k == 2 and cfg_m24_3072.mma_warps == 4, cfg_m24_3072
+
+    space = TUNING.parameter_space(_q(32, 8448, 3072), sm121)
+    for bad_w in (12, 24):
+        with pytest.raises(ValueError):
+            space.validate(
+                {
+                    "mode": "a16",
+                    "a16_backend": "auto",
+                    "tile_m": 16,
+                    "tile_n": 32,
+                    "tile_k": 64,
+                    "split_k": 1,
+                    "mma_warps": bad_w,
+                    "tc_gemv_dsmem": None,
+                    "dense_config": None,
+                    "fuse_swiglu": False,
+                    "prefill_variant": None,
+                }
+            )
+
+
+@pytest.mark.parametrize(
+    "m,n,k,exp_sk,exp_warps",
+    [
+        (4, 16896, 3072, 4, 12),
+        (32, 16896, 3072, 1, 12),
+        (4, 3072, 12288, 4, 24),
+        (32, 3072, 6144, 1, 12),
+    ],
+)
+def test_sm121_mxfp8_tc_gemv_k_mult_3072_gpu_parity(
+    m: int, n: int, k: int, exp_sk: int, exp_warps: int
+) -> None:
+    from b12x.gemm.blockscaled import mm, plan, query_from_call
+    from b12x.gemm.blockscaled._a16 import _weight_parts
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device) != (12, 1):
+        pytest.skip("SM121 default-path GPU parity test")
+    torch.manual_seed(9100 + m * 31 + n + k)
+    weight, decoded, _ = make_weight("mxfp8", n, k)
+    source = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.25
+    out = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    workspace = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device=device)
+    values, scales, gain, _ = _weight_parts(weight)
+    with PreparationSession(device=device, autotune=False) as session:
+        decl = plan(query_from_call(source, weight, out=out, workspace=workspace))
+        session.prepare(
+            (
+                decl.request(
+                    name=f"mxfp8_{m}_{n}_{k}",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(
+                            source,
+                            values,
+                            scales,
+                            gain,
+                            out=out,
+                            workspace=workspace,
+                        )
+                    ),
+                ),
+            )
+        )
+        cfg = decl.selection.config
+        assert cfg.split_k == exp_sk and cfg.mma_warps == exp_warps, cfg
+        out.fill_(float("nan"))
+        mm(source, weight, plan=decl, out=out, workspace=workspace)
+    ref = torch.mm(source.float(), decoded.float().T)
+    torch.testing.assert_close(out.float(), ref, rtol=3e-2, atol=3e-2)
+    cos = torch.nn.functional.cosine_similarity(
+        out.float().flatten(), ref.flatten(), dim=0
+    ).item()
+    assert cos > 0.999, f"cosine {cos}"
