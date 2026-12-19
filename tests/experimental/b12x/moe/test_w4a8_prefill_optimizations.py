@@ -889,14 +889,14 @@ def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:
 
 
 def test_sm121_preserves_monolithic_m32_and_unpruned_default_choices():
-    """SM121 (GB10) keeps packed_m32=False, split_phase_pdl=False, and unpruned M32 choices."""
+    """SM121 (GB10) promotes mid-batch M32 (<= 16 * E) to packed_m32, preserves large-batch monolithic M32, keeps split_phase_pdl=False, and leaves M32 choices unpruned."""
     sm121 = DeviceIdentity("nvidia", (12, 1), 48, "Synthetic SM121")
-    for num_tokens, expected_tile_m in (
-        (256, 32),
-        (512, 128),
-        (1024, 128),
-        (2048, 128),
-        (4096, 32),
+    for num_tokens, expected_tile_m, expected_packed_m32 in (
+        (256, 32, True),
+        (512, 128, False),
+        (1024, 128, False),
+        (2048, 128, False),
+        (4096, 32, False),
     ):
         q = _make_w4a8_query(
             num_tokens=num_tokens,
@@ -910,7 +910,7 @@ def test_sm121_preserves_monolithic_m32_and_unpruned_default_choices():
         cfg = TUNING.default_config(q, sm121)
         assert cfg.backend == "dynamic"
         assert cfg.dynamic_tile_m == expected_tile_m
-        assert cfg.packed_m32 is False
+        assert cfg.packed_m32 is expected_packed_m32
         assert cfg.split_phase_pdl is False
         choices = [c for _, c in TUNING.choices(q, sm121)]
         assert cfg in choices

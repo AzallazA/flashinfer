@@ -165,6 +165,19 @@ plans on SM121 with `hidden_size >= 768` (`hidden_size % 256 == 0`) and
 from `num_tokens >= 6` when `intermediate_size >= 2048`, while leaving narrower
 shards (`intermediate_size < 2048`), smaller token counts, non-SM121 devices,
 and `TUNING.choices` unchanged.
+For eligible non-CSF BF16 and prequantized MXFP8 `w4a8_mx` (`fp4_e8m0_k32`,
+`silu`/`situ`/`clamped_relu2`, `hidden_size % 256 == 0`,
+`intermediate_size % 128 == 0`, `routed_rows <= 16 * num_experts`) mid-batch
+plans on SM121 (see `_sm121_w4a8_mx_packed_m32_default_config` in `_tuning.py`),
+untuned defaults promote grouped `dynamic` `dynamic_tile_m=32` (monolithic M32)
+and grouped `dynamic` `dynamic_tile_m=16` when
+`hidden_size >= 2 * intermediate_size` or when
+`hidden_size >= intermediate_size` and `routed_rows >= 8 * num_experts` to
+compact `packed_m32` (`dynamic_tile_m=32`, `packed_m32=True`,
+`split_phase_pdl=False`). Narrow-hidden BF16 M16 plans
+(`hidden_size < intermediate_size`), CSF inline-scale plans, compact-N64
+shards, large-batch M32 plans above `16 * num_experts`, non-SM121 devices, and
+`TUNING.choices` are unchanged.
 
 M16/M32 inline candidates at routing densities above one tile per expert are
 searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.

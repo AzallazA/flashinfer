@@ -177,11 +177,27 @@ def test_sm121_non_compact_w4a8_mx_below_12_rows_per_expert_preserves_m16_and_cs
 ) -> None:
     monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
 
-    # Non-CSF r/e = 8 (< 12) stays on M16 for BF16 input on SM121.
-    q_m16 = _make_query(num_experts=128, intermediate_size=768, num_tokens=128, top_k=8)
+    # Non-CSF r/e = 8 (< 12) with H >= 2*I promotes to packed M32 (not M128);
+    # narrow-hidden H < I stays on M16.
+    q_pm32 = _make_query(
+        num_experts=128, intermediate_size=768, num_tokens=128, top_k=8
+    )
+    cfg_pm32 = TUNING.default_config(q_pm32, _SM121)
+    assert cfg_pm32.backend == "dynamic"
+    assert cfg_pm32.dynamic_tile_m == 32
+    assert cfg_pm32.packed_m32 is True
+
+    q_m16 = _make_query(
+        num_experts=128,
+        hidden_size=1024,
+        intermediate_size=2048,
+        num_tokens=128,
+        top_k=8,
+    )
     cfg_m16 = TUNING.default_config(q_m16, _SM121)
     assert cfg_m16.backend == "dynamic"
     assert cfg_m16.dynamic_tile_m == 16
+    assert cfg_m16.packed_m32 is False
 
     # Non-CSF r/e = 12, 16, 32, and 36 promote to M128 on SM121.
     for tokens in (192, 256, 512, 576):

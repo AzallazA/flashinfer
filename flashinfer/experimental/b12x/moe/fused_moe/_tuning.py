@@ -2366,6 +2366,81 @@ def _sm121_clamped_relu2_default_config(
     )
 
 
+def _sm121_w4a8_mx_packed_m32_default_config(
+    query: MoeDecodeQuery,
+    config: MoeDecodeConfig,
+    device: DeviceIdentity | None,
+) -> MoeDecodeConfig:
+    """Promote eligible SM121 non-CSF W4A8-MX mid-batch defaults to packed M32.
+
+    On GB10 (SM121, 48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), monolithic grouped
+    ``dynamic`` M16 scatters and quantizes hidden-width inputs per padded
+    expert tile and splits experts above 16 rows across multiple weight passes,
+    while monolithic M32 runs the uncompacted split-materialized path. In the
+    mid-batch regime (``routed_rows <= 16 * num_experts``) below the M128
+    prefill band, compact ``packed_m32`` (``dynamic_tile_m=32``,
+    ``packed_m32=True``, ``split_phase_pdl=False``) shares dense input
+    quantization across routes and reduces expert-weight streaming and scratch
+    memory:
+
+    - Monolithic grouped M32 plans (including prequantized MXFP8 inputs and
+      BF16 M32 bands) promote to ``packed_m32=True`` with identical scratch.
+    - Monolithic grouped M16 plans promote to ``packed_m32=True`` when
+      ``hidden_size >= 2 * intermediate_size`` (input-dominated geometry across
+      mid-batch token counts) or when ``hidden_size >= intermediate_size`` and
+      ``routed_rows >= 8 * num_experts`` (dense mid-batch band).
+
+    Narrow-hidden latent geometries (``hidden_size < intermediate_size`` on
+    BF16 M16), CSF inline-scale plans, compact-N64 shards, large-batch M32
+    plans above ``16 * num_experts``, ``micro`` and M64/M128 defaults,
+    non-SM121 devices, and ``TUNING.choices`` are unchanged.
+    """
+    if (
+        device is None
+        or device.compute_capability != (12, 1)
+        or config.backend != "dynamic"
+        or config.dynamic_route_mode != "grouped"
+        or config.dynamic_tile_m not in {16, 32}
+        or config.packed_m32
+        or query.quant_mode != "w4a8_mx"
+        or query.source_format != "fp4_e8m0_k32"
+        or query.csf_inline_scales
+        or query.activation not in {"silu", "situ", CLAMPED_RELU2}
+        or query.io_dtype != "bfloat16"
+        or query.output_layout != "token"
+        or query.apply_router_weight_on_input
+        or query.split_fc1_scales
+        or query.collect_activation_amax
+        or query.routed_rows > 16 * query.num_experts
+        or query.controls.get("dynamic_tile_mn") is not None
+        or query.controls.get("dynamic_work_source") == "ready_queue"
+        or query.controls.get("dynamic_w4a8_materialized") is False
+        or query.controls.get("dynamic_w4a8_repacked") is False
+        or query.controls.get("dynamic_w4a8_share_input") is False
+    ):
+        return config
+    promote = (
+        config.dynamic_tile_m == 32
+        or query.hidden_size >= 2 * query.intermediate_size
+        or (
+            query.hidden_size >= query.intermediate_size
+            and query.routed_rows >= 8 * query.num_experts
+        )
+    )
+    if not promote:
+        return config
+    candidate = replace(
+        config,
+        max_active_clusters=None,
+        dynamic_tile_m=32,
+        dynamic_route_mode="grouped",
+        packed_m32=True,
+    )
+    if not _packed_m32_eligible(query, candidate):
+        return config
+    return candidate
+
+
 def _default_config(
     query: MoeDecodeQuery, device: DeviceIdentity | None
 ) -> MoeDecodeConfig:
@@ -2448,8 +2523,11 @@ def _default_config(
         config = replace(config, dynamic_tile_m=sm121_tile_m)
     config = _sm121_w4a8_mx_default_config(query, config, device)
     config = _sm121_clamped_relu2_default_config(query, config, device)
-    # Restrict packed_m32 and split_phase_pdl defaults to SM120 (12, 0) so
-    # SM121 (GB10) preserves its measured monolithic M32 and CSF inline defaults.
+    config = _sm121_w4a8_mx_packed_m32_default_config(query, config, device)
+    # Keep the [256, 2048] packed_m32 and split_phase_pdl defaults scoped to
+    # SM120 (12, 0); SM121 (GB10) mid-batch packed_m32 promotion is handled by
+    # _sm121_w4a8_mx_packed_m32_default_config while preserving CSF inline and
+    # large-batch (> 16 * num_experts) monolithic M32 defaults.
     sm120_device = device is not None and device.compute_capability == (12, 0)
     # Pre-check packed_m32 before _csf_default_config (so _csf_inline_eligible
     # sees the situ arm) and re-check after (for M16 -> M32 promotion).

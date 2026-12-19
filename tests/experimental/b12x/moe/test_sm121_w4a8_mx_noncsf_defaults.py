@@ -350,27 +350,27 @@ def test_sm121_compact_n64_w4a8_mx_prefill_re8_promotes_to_m128(
             "micro",
             None,
         ),
-        # M=5..64 non-compact stays on M16/M32 below r/e=12.
+        # Mid-batch non-compact below r/e=12 with H >= 2*I promotes to packed M32 (not M128).
         (
             dict(
                 num_experts=256, hidden_size=2048, intermediate_size=512, num_tokens=8
             ),
             "dynamic",
-            16,
+            32,
         ),
         (
             dict(
                 num_experts=256, hidden_size=2048, intermediate_size=512, num_tokens=256
             ),
             "dynamic",
-            16,
+            32,
         ),
         (
             dict(
                 num_experts=64, hidden_size=4096, intermediate_size=512, num_tokens=96
             ),
             "dynamic",
-            16,
+            32,
         ),
         # Compact-N64 at M <= 128 or r/e < 8 stays on M16 (BF16) / M64 (prequant).
         (

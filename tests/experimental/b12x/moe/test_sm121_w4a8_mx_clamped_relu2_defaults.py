@@ -188,8 +188,8 @@ def test_sm121_clamped_relu2_prefill_promotes_to_m128(
         (512, 10, 192, 1024, 128),
         (512, 10, 320, 512, 16),
         (512, 10, 320, 1024, 128),
-        # Minimum eligible intermediate_size (128).
-        (128, 8, 128, 256, 16),
+        # Minimum eligible intermediate_size (128): H=768 >= 2*I promotes r/e == 16 to packed M32; r/e > 16 promotes to M128.
+        (128, 8, 128, 256, 32),
         (128, 8, 128, 512, 128),
     ],
 )
