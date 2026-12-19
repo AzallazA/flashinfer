@@ -64,6 +64,7 @@ from b12x._lib.intrinsics.memory import (
     shared_ptr_to_u32,
     st_shared_v4_u32,
 )
+from b12x._lib.intrinsics.math import rcp_approx_ftz
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.program_cache import register_program_cache
@@ -217,8 +218,63 @@ def _cp_async_load_128b_zfill(
     )
 
 
+@dsl_user_op
+def _cp_async_load_4b_zfill(
+    smem_addr: Int32,
+    gmem_addr: Int64,
+    src_bytes: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """4-byte cp.async using PTX src-size (0 or 4) instead of the predicate form in _lib/intrinsics/memory.py."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Int32(src_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.ca.shared.global [$0], [$1], 4, $2;",
+        "r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_load_8b_zfill(
+    smem_addr: Int32,
+    gmem_addr: Int64,
+    src_bytes: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """8-byte cp.async using PTX src-size (0 or 8) for paired block-128 scale loads with zero-fill."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Int32(src_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.ca.shared.global [$0], [$1], 8, $2;",
+        "r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 _FP8_KV_STRIDE = 272
-_FP8_Q_STRIDE = 272
+_FP8_K_STRIDE = 256
+_FP8_Q_STRIDE = 256
 
 
 @dsl_user_op
@@ -249,6 +305,9 @@ class _FP8SelectedPositionPagedForwardKernel:
         selection_width: int = _SELECTION_WIDTH,
         head_dim: int = _HEAD_DIM,
         gate_stride: int = -1,
+        kv_is_fp8_block128: bool = False,
+        key_scale_strides: tuple[int, int, int] | None = None,
+        value_scale_strides: tuple[int, int, int] | None = None,
     ) -> None:
         self.q_heads = int(q_heads)
         self.kv_heads = int(kv_heads)
@@ -268,6 +327,61 @@ class _FP8SelectedPositionPagedForwardKernel:
             raise ValueError(
                 "FP8 selected forward requires positive page size and selection width"
             )
+        self.kv_is_fp8_block128 = bool(kv_is_fp8_block128)
+        if self.kv_is_fp8_block128:
+            if self.head_dim != 256:
+                raise ValueError(
+                    "FP8 block-128 selected forward requires head_dim == 256"
+                )
+            if key_scale_strides is None or value_scale_strides is None:
+                raise ValueError(
+                    "FP8 block-128 selected forward requires key_scale_strides and value_scale_strides"
+                )
+            (
+                self.key_scale_page_stride,
+                self.key_scale_token_stride,
+                self.key_scale_head_stride,
+            ) = map(int, key_scale_strides)
+            (
+                self.value_scale_page_stride,
+                self.value_scale_token_stride,
+                self.value_scale_head_stride,
+            ) = map(int, value_scale_strides)
+            self.shared_scale_strides = tuple(map(int, key_scale_strides)) == tuple(
+                map(int, value_scale_strides)
+            )
+            self.key_scale_from_key_base = (
+                self.key_page_stride == self.key_scale_page_stride * 128
+                and self.key_token_stride == self.key_scale_token_stride * 128
+                and self.key_head_stride == self.key_scale_head_stride * 128
+            )
+            self.value_scale_from_value_base = (
+                self.value_page_stride == self.value_scale_page_stride * 128
+                and self.value_token_stride == self.value_scale_token_stride * 128
+                and self.value_head_stride == self.value_scale_head_stride * 128
+            )
+            self.key_scale_vec2 = (
+                (self.key_scale_page_stride % 2 == 0)
+                and (self.key_scale_token_stride % 2 == 0)
+                and (self.key_scale_head_stride % 2 == 0)
+            )
+            self.value_scale_vec2 = (
+                (self.value_scale_page_stride % 2 == 0)
+                and (self.value_scale_token_stride % 2 == 0)
+                and (self.value_scale_head_stride % 2 == 0)
+            )
+        else:
+            self.key_scale_page_stride = 0
+            self.key_scale_token_stride = 0
+            self.key_scale_head_stride = 0
+            self.value_scale_page_stride = 0
+            self.value_scale_token_stride = 0
+            self.value_scale_head_stride = 0
+            self.shared_scale_strides = True
+            self.key_scale_from_key_base = True
+            self.value_scale_from_value_base = True
+            self.key_scale_vec2 = True
+            self.value_scale_vec2 = True
         self.selection_width = int(selection_width)
         self.gate_stride = int(gate_stride)
 
@@ -277,8 +391,8 @@ class _FP8SelectedPositionPagedForwardKernel:
         query: cute.Pointer,
         key_cache: cute.Pointer,
         value_cache: cute.Pointer,
-        k_descale: cute.Pointer,
-        v_descale: cute.Pointer,
+        k_scales_or_descale: cute.Pointer,
+        v_scales_or_descale: cute.Pointer,
         block_table: cute.Pointer,
         request_ids: cute.Pointer,
         selected_positions: cute.Pointer,
@@ -300,8 +414,8 @@ class _FP8SelectedPositionPagedForwardKernel:
             query,
             key_cache,
             value_cache,
-            k_descale,
-            v_descale,
+            k_scales_or_descale,
+            v_scales_or_descale,
             block_table,
             request_ids,
             selected_positions,
@@ -328,6 +442,8 @@ class _FP8SelectedPositionPagedForwardKernel:
         selected_positions: cute.Pointer,
         key_bases: cute.Tensor,
         value_bases: cute.Tensor,
+        key_scale_bases: cute.Tensor,
+        value_scale_bases: cute.Tensor,
         num_cache_pages: Int64,
         table_width: Int64,
         thread: Int32,
@@ -354,6 +470,8 @@ class _FP8SelectedPositionPagedForwardKernel:
                     page_off = logical_pos % Int64(self.page_size)
             kb = Int64(-1)
             vb = Int64(-1)
+            ksb = Int64(-1)
+            vsb = Int64(-1)
             if valid:
                 kb = (
                     phys_page * Int64(self.key_page_stride)
@@ -368,32 +486,185 @@ class _FP8SelectedPositionPagedForwardKernel:
                         + page_off * Int64(self.value_token_stride)
                         + kv_head.to(Int64) * Int64(self.value_head_stride)
                     )
+                if const_expr(
+                    self.kv_is_fp8_block128 and not self.key_scale_from_key_base
+                ):
+                    ksb = (
+                        phys_page * Int64(self.key_scale_page_stride)
+                        + page_off * Int64(self.key_scale_token_stride)
+                        + kv_head.to(Int64) * Int64(self.key_scale_head_stride)
+                    )
+                if const_expr(
+                    self.kv_is_fp8_block128
+                    and not self.shared_scale_strides
+                    and not self.value_scale_from_value_base
+                ):
+                    vsb = (
+                        phys_page * Int64(self.value_scale_page_stride)
+                        + page_off * Int64(self.value_scale_token_stride)
+                        + kv_head.to(Int64) * Int64(self.value_scale_head_stride)
+                    )
             key_bases[stage * Int32(32) + thread] = kb
             if const_expr(not self.shared_cache_strides):
                 value_bases[stage * Int32(32) + thread] = vb
+            if const_expr(self.kv_is_fp8_block128 and not self.key_scale_from_key_base):
+                key_scale_bases[stage * Int32(32) + thread] = ksb
+            if const_expr(
+                self.kv_is_fp8_block128
+                and not self.shared_scale_strides
+                and not self.value_scale_from_value_base
+            ):
+                value_scale_bases[stage * Int32(32) + thread] = vsb
+
+    @cute.jit
+    def _resolve_key_scale_base(
+        self,
+        stage: Int32,
+        tok: Int32,
+        key_bases: cute.Tensor,
+        key_scale_bases: cute.Tensor,
+    ):
+        if const_expr(self.key_scale_from_key_base):
+            kb = Int64(key_bases[stage * Int32(32) + tok])
+            s_ok = kb >= Int64(0)
+            ksb = kb >> Int64(7)
+        else:
+            ksb = Int64(key_scale_bases[stage * Int32(32) + tok])
+            s_ok = ksb >= Int64(0)
+        return s_ok, ksb
+
+    @cute.jit
+    def _resolve_value_scale_base(
+        self,
+        stage: Int32,
+        tok: Int32,
+        key_bases: cute.Tensor,
+        value_bases: cute.Tensor,
+        key_scale_bases: cute.Tensor,
+        value_scale_bases: cute.Tensor,
+    ):
+        if const_expr(self.shared_scale_strides):
+            s_ok, vsb = self._resolve_key_scale_base(
+                stage, tok, key_bases, key_scale_bases
+            )
+        elif const_expr(self.value_scale_from_value_base):
+            vb = (
+                Int64(key_bases[stage * Int32(32) + tok])
+                if const_expr(self.shared_cache_strides)
+                else Int64(value_bases[stage * Int32(32) + tok])
+            )
+            s_ok = vb >= Int64(0)
+            vsb = vb >> Int64(7)
+        else:
+            vsb = Int64(value_scale_bases[stage * Int32(32) + tok])
+            s_ok = vsb >= Int64(0)
+        return s_ok, vsb
 
     @cute.jit
     def _issue_k(
         self,
         stage: Int32,
         key_cache: cute.Pointer,
+        key_scales: cute.Pointer,
+        value_scales: cute.Pointer,
         key_bases: cute.Tensor,
+        value_bases: cute.Tensor,
+        key_scale_bases: cute.Tensor,
+        value_scale_bases: cute.Tensor,
         k_smem_base: Int32,
+        s_k_scales: cute.Tensor,
+        s_v_scales: cute.Tensor,
         thread: Int32,
     ) -> None:
-        k_stage_off = stage * Int32(32 * _FP8_KV_STRIDE)
+        k_stage_off = stage * Int32(32 * _FP8_K_STRIDE)
         for vi in cutlass.range_constexpr(4):
             lin = thread + Int32(vi * 128)
             tok = lin >> Int32(4)
             dim_byte = (lin & Int32(15)) << Int32(4)
+            swz_byte = dim_byte ^ ((tok & Int32(7)) << Int32(4))
             kb = Int64(key_bases[stage * Int32(32) + tok])
             ok = kb >= Int64(0)
             safe_kb = Int64(cutlass.select_(ok, kb, Int64(0)))
             _cp_async_load_128b_zfill(
-                k_smem_base + k_stage_off + tok * Int32(_FP8_KV_STRIDE) + dim_byte,
+                k_smem_base + k_stage_off + tok * Int32(_FP8_K_STRIDE) + swz_byte,
                 _pointer_as_int64(key_cache, safe_kb + dim_byte.to(Int64)),
                 cutlass.select_(ok, Int32(16), Int32(0)),
             )
+        if const_expr(self.kv_is_fp8_block128):
+            # Single-buffered scales: safe without double buffering because the previous tile's
+            # scale reads finish before the barrier preceding _issue_k(nxt_stage).
+            if const_expr(self.key_scale_vec2 and self.value_scale_vec2):
+                # Warp 0 stages 32 x 8B key scale pairs; warp 1 stages 32 x 8B value scale pairs.
+                # Fall back to two 4B copies if a sliced view is only 4B-aligned.
+                if thread < Int32(32):
+                    s_ok, ksb = self._resolve_key_scale_base(
+                        stage, thread, key_bases, key_scale_bases
+                    )
+                    safe_ksb = Int64(cutlass.select_(s_ok, ksb, Int64(0)))
+                    g_k = _pointer_as_int64(key_scales, safe_ksb)
+                    s_k = shared_ptr_to_u32(s_k_scales.iterator) + thread * Int32(8)
+                    if (_pointer_as_int64(key_scales, Int64(0)) & Int64(7)) == Int64(0):
+                        _cp_async_load_8b_zfill(
+                            s_k, g_k, cutlass.select_(s_ok, Int32(8), Int32(0))
+                        )
+                    else:
+                        n4 = cutlass.select_(s_ok, Int32(4), Int32(0))
+                        _cp_async_load_4b_zfill(s_k, g_k, n4)
+                        _cp_async_load_4b_zfill(s_k + Int32(4), g_k + Int64(4), n4)
+                elif thread < Int32(64):
+                    s_tok = thread - Int32(32)
+                    s_ok, vsb = self._resolve_value_scale_base(
+                        stage,
+                        s_tok,
+                        key_bases,
+                        value_bases,
+                        key_scale_bases,
+                        value_scale_bases,
+                    )
+                    safe_vsb = Int64(cutlass.select_(s_ok, vsb, Int64(0)))
+                    g_v = _pointer_as_int64(value_scales, safe_vsb)
+                    s_v = shared_ptr_to_u32(s_v_scales.iterator) + s_tok * Int32(8)
+                    if (_pointer_as_int64(value_scales, Int64(0)) & Int64(7)) == Int64(
+                        0
+                    ):
+                        _cp_async_load_8b_zfill(
+                            s_v, g_v, cutlass.select_(s_ok, Int32(8), Int32(0))
+                        )
+                    else:
+                        n4 = cutlass.select_(s_ok, Int32(4), Int32(0))
+                        _cp_async_load_4b_zfill(s_v, g_v, n4)
+                        _cp_async_load_4b_zfill(s_v + Int32(4), g_v + Int64(4), n4)
+            else:
+                if thread < Int32(64):
+                    s_tok = thread >> Int32(1)
+                    s_blk = thread & Int32(1)
+                    s_ok, ksb = self._resolve_key_scale_base(
+                        stage, s_tok, key_bases, key_scale_bases
+                    )
+                    safe_ksb = Int64(cutlass.select_(s_ok, ksb, Int64(0)))
+                    _cp_async_load_4b_zfill(
+                        shared_ptr_to_u32(s_k_scales.iterator) + thread * Int32(4),
+                        _pointer_as_int64(key_scales, safe_ksb + s_blk.to(Int64)),
+                        cutlass.select_(s_ok, Int32(4), Int32(0)),
+                    )
+                else:
+                    v_lin = thread - Int32(64)
+                    s_tok = v_lin >> Int32(1)
+                    s_blk = v_lin & Int32(1)
+                    s_ok, vsb = self._resolve_value_scale_base(
+                        stage,
+                        s_tok,
+                        key_bases,
+                        value_bases,
+                        key_scale_bases,
+                        value_scale_bases,
+                    )
+                    safe_vsb = Int64(cutlass.select_(s_ok, vsb, Int64(0)))
+                    _cp_async_load_4b_zfill(
+                        shared_ptr_to_u32(s_v_scales.iterator) + v_lin * Int32(4),
+                        _pointer_as_int64(value_scales, safe_vsb + s_blk.to(Int64)),
+                        cutlass.select_(s_ok, Int32(4), Int32(0)),
+                    )
 
     @cute.jit
     def _issue_v(
@@ -428,8 +699,8 @@ class _FP8SelectedPositionPagedForwardKernel:
         query: cute.Pointer,
         key_cache: cute.Pointer,
         value_cache: cute.Pointer,
-        k_descale: cute.Pointer,
-        v_descale: cute.Pointer,
+        k_scales_or_descale: cute.Pointer,
+        v_scales_or_descale: cute.Pointer,
         block_table: cute.Pointer,
         request_ids: cute.Pointer,
         selected_positions: cute.Pointer,
@@ -453,16 +724,18 @@ class _FP8SelectedPositionPagedForwardKernel:
             Uint8, cute.make_layout((16 * _FP8_Q_STRIDE,)), byte_alignment=128
         )
         q_scale = allocator.allocate_tensor(
-            Uint32, cute.make_layout((16 * 8,)), byte_alignment=16
+            Uint8, cute.make_layout((16 * 8,)), byte_alignment=16
         )
         k_fp8 = allocator.allocate_tensor(
-            Uint8, cute.make_layout((2 * 32 * _FP8_KV_STRIDE,)), byte_alignment=128
+            Uint8, cute.make_layout((2 * 32 * _FP8_K_STRIDE,)), byte_alignment=128
         )
         v_fp8 = allocator.allocate_tensor(
             Uint8, cute.make_layout((32 * _FP8_KV_STRIDE,)), byte_alignment=128
         )
         p_fp8 = allocator.allocate_tensor(
-            Uint8, cute.make_layout((16 * 32,)), byte_alignment=128
+            Uint8,
+            cute.make_layout(((2 if self.kv_is_fp8_block128 else 1) * 16 * 32,)),
+            byte_alignment=128,
         )
         key_bases = allocator.allocate_tensor(
             Int64, cute.make_layout((2 * 32,)), byte_alignment=16
@@ -472,11 +745,49 @@ class _FP8SelectedPositionPagedForwardKernel:
             cute.make_layout((1 if self.shared_cache_strides else 2 * 32,)),
             byte_alignment=16,
         )
+        key_scale_bases = allocator.allocate_tensor(
+            Int64,
+            cute.make_layout(
+                (
+                    2 * 32
+                    if (self.kv_is_fp8_block128 and not self.key_scale_from_key_base)
+                    else 1,
+                )
+            ),
+            byte_alignment=16,
+        )
+        value_scale_bases = allocator.allocate_tensor(
+            Int64,
+            cute.make_layout(
+                (
+                    2 * 32
+                    if (
+                        self.kv_is_fp8_block128
+                        and not self.shared_scale_strides
+                        and not self.value_scale_from_value_base
+                    )
+                    else 1,
+                )
+            ),
+            byte_alignment=16,
+        )
+        s_k_scales = allocator.allocate_tensor(
+            Float32,
+            cute.make_layout((32 * 2 if self.kv_is_fp8_block128 else 1,)),
+            byte_alignment=16,
+        )
+        s_v_scales = allocator.allocate_tensor(
+            Float32,
+            cute.make_layout((32 * 2 if self.kv_is_fp8_block128 else 1,)),
+            byte_alignment=16,
+        )
         s_row_max = allocator.allocate_tensor(
             Float32, cute.make_layout((4 * 16,)), byte_alignment=16
         )
-        s_row_sum = allocator.allocate_tensor(
-            Float32, cute.make_layout((4 * 16,)), byte_alignment=16
+        s_v_max = allocator.allocate_tensor(
+            Float32,
+            cute.make_layout((2 if self.kv_is_fp8_block128 else 1,)),
+            byte_alignment=16,
         )
         s_any_valid = allocator.allocate_tensor(
             Int32, cute.make_layout((2,)), byte_alignment=16
@@ -546,20 +857,35 @@ class _FP8SelectedPositionPagedForwardKernel:
             sb = Uint32(cutlass.select_(sb < Uint32(1), Uint32(1), sb))
             sfa_byte = sb
             inv_sfa = _fp8_u32_to_f32((Uint32(254) - sb) << Uint32(23))
-        q_scale[qh * Int32(8) + qblk] = sfa_byte
-        q_dst = q_smem_base + qh * Int32(_FP8_Q_STRIDE) + qblk * Int32(32)
-        for p in cutlass.range_constexpr(8):
+        q_scale[qh * Int32(8) + qblk] = Uint8(sfa_byte)
+        q_row_base = q_smem_base + qh * Int32(_FP8_Q_STRIDE)
+        q_swz = (qh & Int32(7)) << Int32(4)
+        q_dst0 = q_row_base + ((qblk * Int32(32)) ^ q_swz)
+        q_dst1 = q_row_base + ((qblk * Int32(32) + Int32(16)) ^ q_swz)
+        for p in cutlass.range_constexpr(4):
             packed4 = _fp8_cvt_f32x4_to_e4m3x4(
                 q_vals[p * 4 + 0] * inv_sfa,
                 q_vals[p * 4 + 1] * inv_sfa,
                 q_vals[p * 4 + 2] * inv_sfa,
                 q_vals[p * 4 + 3] * inv_sfa,
             )
-            _fp8_st_shared_u32(q_dst + Int32(p * 4), packed4)
+            _fp8_st_shared_u32(q_dst0 + Int32(p * 4), packed4)
+        for p in cutlass.range_constexpr(4):
+            packed4 = _fp8_cvt_f32x4_to_e4m3x4(
+                q_vals[(p + 4) * 4 + 0] * inv_sfa,
+                q_vals[(p + 4) * 4 + 1] * inv_sfa,
+                q_vals[(p + 4) * 4 + 2] * inv_sfa,
+                q_vals[(p + 4) * 4 + 3] * inv_sfa,
+            )
+            _fp8_st_shared_u32(q_dst1 + Int32(p * 4), packed4)
 
-        k_scale_val = Float32(k_descale[0])
-        v_scale_val = Float32(v_descale[0])
-        scale_log2 = softmax_scale * k_scale_val * Float32(_LOG2_E)
+        v_scale_val = Float32(1.0)
+        if const_expr(self.kv_is_fp8_block128):
+            scale_log2 = softmax_scale * Float32(_LOG2_E)
+        else:
+            k_scale_val = Float32(k_scales_or_descale[0])
+            v_scale_val = Float32(v_scales_or_descale[0])
+            scale_log2 = softmax_scale * k_scale_val * Float32(_LOG2_E)
         neg_inf = Float32(-float("inf"))
 
         out_acc = cute.make_rmem_tensor((8, 4), Float32)
@@ -571,8 +897,10 @@ class _FP8SelectedPositionPagedForwardKernel:
 
         a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
         a_col = (lane >> Int32(4)) * Int32(16)
+        a_swz = (lane & Int32(7)) << Int32(4)
         b_row = lane & Int32(7)
         b_col = ((lane >> Int32(3)) & Int32(1)) * Int32(16)
+        b_swz = b_row << Int32(4)
         sfa_head = gid + (lane & Int32(1)) * Int32(8)
         h0_ok = gid < Int32(self.heads_per_kv)
         h1_ok = (gid + Int32(8)) < Int32(self.heads_per_kv)
@@ -599,6 +927,8 @@ class _FP8SelectedPositionPagedForwardKernel:
             selected_positions,
             key_bases,
             value_bases,
+            key_scale_bases,
+            value_scale_bases,
             num_cache_pages,
             table_width,
             thread,
@@ -609,7 +939,20 @@ class _FP8SelectedPositionPagedForwardKernel:
                 s_any_valid[0] = cutlass.select_(m_any != Uint32(0), Int32(1), Int32(0))
         cute.arch.sync_threads()
         if Int32(s_any_valid[0]) != Int32(0):
-            self._issue_k(Int32(0), key_cache, key_bases, k_smem_base, thread)
+            self._issue_k(
+                Int32(0),
+                key_cache,
+                k_scales_or_descale,
+                v_scales_or_descale,
+                key_bases,
+                value_bases,
+                key_scale_bases,
+                value_scale_bases,
+                k_smem_base,
+                s_k_scales,
+                s_v_scales,
+                thread,
+            )
         cute.arch.cp_async_commit_group()
 
         for tile in cutlass.range(total_tiles):
@@ -622,39 +965,112 @@ class _FP8SelectedPositionPagedForwardKernel:
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.sync_threads()
 
-                k_stage_addr = k_smem_base + cur_stage * Int32(32 * _FP8_KV_STRIDE)
+                k_stage_addr = k_smem_base + cur_stage * Int32(32 * _FP8_K_STRIDE)
                 kb_off = cur_stage * Int32(32)
                 qk0 = Float32(0.0)
                 qk1 = Float32(0.0)
                 qk2 = Float32(0.0)
                 qk3 = Float32(0.0)
                 cand_base = warp * Int32(8)
-                for blk in cutlass.range_constexpr(8):
-                    ko = Int32(blk * 32)
-                    a0, a1, a2, a3 = _fp8_ldmatrix_x4(
-                        q_smem_base + a_row * Int32(_FP8_Q_STRIDE) + ko + a_col
-                    )
-                    sfa = Uint32(q_scale[sfa_head * Int32(8) + Int32(blk)])
-                    b0, b1 = _fp8_ldmatrix_x2(
-                        k_stage_addr
-                        + (cand_base + b_row) * Int32(_FP8_KV_STRIDE)
-                        + ko
-                        + b_col
-                    )
-                    qk0, qk1, qk2, qk3 = _mxfp8_mma_m16n8k32(
-                        qk0,
-                        qk1,
-                        qk2,
-                        qk3,
-                        a0,
-                        a1,
-                        a2,
-                        a3,
-                        b0,
-                        b1,
-                        sfa,
-                        Uint32(0x7F),
-                    )
+                if const_expr(self.kv_is_fp8_block128):
+                    for blk in cutlass.range_constexpr(4):
+                        ko = Int32(blk * 32)
+                        a0, a1, a2, a3 = _fp8_ldmatrix_x4(
+                            q_smem_base
+                            + a_row * Int32(_FP8_Q_STRIDE)
+                            + ((ko + a_col) ^ a_swz)
+                        )
+                        sfa = Uint32(q_scale[sfa_head * Int32(8) + Int32(blk)])
+                        b0, b1 = _fp8_ldmatrix_x2(
+                            k_stage_addr
+                            + (cand_base + b_row) * Int32(_FP8_K_STRIDE)
+                            + ((ko + b_col) ^ b_swz)
+                        )
+                        qk0, qk1, qk2, qk3 = _mxfp8_mma_m16n8k32(
+                            qk0,
+                            qk1,
+                            qk2,
+                            qk3,
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b0,
+                            b1,
+                            sfa,
+                            Uint32(0x7F),
+                        )
+                    ks0_0 = Float32(s_k_scales[col0 * Int32(2) + Int32(0)])
+                    ks1_0 = Float32(s_k_scales[col1 * Int32(2) + Int32(0)])
+                    qk0 = qk0 * ks0_0
+                    qk1 = qk1 * ks1_0
+                    qk2 = qk2 * ks0_0
+                    qk3 = qk3 * ks1_0
+                    qk0_hi = Float32(0.0)
+                    qk1_hi = Float32(0.0)
+                    qk2_hi = Float32(0.0)
+                    qk3_hi = Float32(0.0)
+                    for blk in cutlass.range_constexpr(4, 8):
+                        ko = Int32(blk * 32)
+                        a0, a1, a2, a3 = _fp8_ldmatrix_x4(
+                            q_smem_base
+                            + a_row * Int32(_FP8_Q_STRIDE)
+                            + ((ko + a_col) ^ a_swz)
+                        )
+                        sfa = Uint32(q_scale[sfa_head * Int32(8) + Int32(blk)])
+                        b0, b1 = _fp8_ldmatrix_x2(
+                            k_stage_addr
+                            + (cand_base + b_row) * Int32(_FP8_K_STRIDE)
+                            + ((ko + b_col) ^ b_swz)
+                        )
+                        qk0_hi, qk1_hi, qk2_hi, qk3_hi = _mxfp8_mma_m16n8k32(
+                            qk0_hi,
+                            qk1_hi,
+                            qk2_hi,
+                            qk3_hi,
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b0,
+                            b1,
+                            sfa,
+                            Uint32(0x7F),
+                        )
+                    ks0_1 = Float32(s_k_scales[col0 * Int32(2) + Int32(1)])
+                    ks1_1 = Float32(s_k_scales[col1 * Int32(2) + Int32(1)])
+                    qk0 = qk0 + qk0_hi * ks0_1
+                    qk1 = qk1 + qk1_hi * ks1_1
+                    qk2 = qk2 + qk2_hi * ks0_1
+                    qk3 = qk3 + qk3_hi * ks1_1
+                else:
+                    for blk in cutlass.range_constexpr(8):
+                        ko = Int32(blk * 32)
+                        a0, a1, a2, a3 = _fp8_ldmatrix_x4(
+                            q_smem_base
+                            + a_row * Int32(_FP8_Q_STRIDE)
+                            + ((ko + a_col) ^ a_swz)
+                        )
+                        sfa = Uint32(q_scale[sfa_head * Int32(8) + Int32(blk)])
+                        b0, b1 = _fp8_ldmatrix_x2(
+                            k_stage_addr
+                            + (cand_base + b_row) * Int32(_FP8_K_STRIDE)
+                            + ((ko + b_col) ^ b_swz)
+                        )
+                        qk0, qk1, qk2, qk3 = _mxfp8_mma_m16n8k32(
+                            qk0,
+                            qk1,
+                            qk2,
+                            qk3,
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b0,
+                            b1,
+                            sfa,
+                            Uint32(0x7F),
+                        )
 
                 v0 = Int64(key_bases[kb_off + col0]) >= Int64(0)
                 v1 = Int64(key_bases[kb_off + col1]) >= Int64(0)
@@ -672,6 +1088,30 @@ class _FP8SelectedPositionPagedForwardKernel:
                 if tid == Int32(0):
                     s_row_max[warp * Int32(16) + gid] = lm0
                     s_row_max[warp * Int32(16) + gid + Int32(8)] = lm1
+                if const_expr(self.kv_is_fp8_block128):
+                    # Warps 0 and 1 compute per-half tile max |v_scale| across the 32 tokens in
+                    # parallel and pre-scale s_v_scales into [-448, 448], sharing the s_row_max barrier.
+                    if warp < Int32(2):
+                        vs_val = Float32(s_v_scales[lane * Int32(2) + warp])
+                        vm = cutlass.select_(vs_val >= Float32(0.0), vs_val, -vs_val)
+                        vm = cutlass.max(vm, cute.arch.shuffle_sync_bfly(vm, offset=16))
+                        vm = cutlass.max(vm, cute.arch.shuffle_sync_bfly(vm, offset=8))
+                        vm = cutlass.max(vm, cute.arch.shuffle_sync_bfly(vm, offset=4))
+                        vm = cutlass.max(vm, cute.arch.shuffle_sync_bfly(vm, offset=2))
+                        vm = cutlass.max(vm, cute.arch.shuffle_sync_bfly(vm, offset=1))
+                        vm_ok = vm > Float32(1e-35)
+                        # Approximate reciprocal may overshoot 448.0 by ~1 ULP on the max-scale
+                        # token and relies on cvt.rn.satfinite.e4m3x2.f32 to clamp; sharing one
+                        # s_v_max across 32 tokens quantizes |v_scale| << vm toward E4M3 subnormals.
+                        iv = cutlass.select_(
+                            vm_ok,
+                            Float32(448.0)
+                            * rcp_approx_ftz(cutlass.select_(vm_ok, vm, Float32(1.0))),
+                            Float32(0.0),
+                        )
+                        s_v_scales[lane * Int32(2) + warp] = vs_val * iv
+                        if lane == Int32(0):
+                            s_v_max[warp] = vm * Float32(1.0 / 448.0)
                 cute.arch.sync_threads()
 
                 tm0 = cutlass.max(
@@ -741,22 +1181,74 @@ class _FP8SelectedPositionPagedForwardKernel:
                 row_l0 = row_l0 * os0 + (e0 + e1) * p_peak0
                 row_l1 = row_l1 * os1 + (e2 + e3) * p_peak1
 
-                st_shared_u8(
-                    p_smem_base + gid * Int32(32) + pcol0_perm,
-                    Uint8(cvt_f32_to_e4m3(e0 * Float32(448.0))),
-                )
-                st_shared_u8(
-                    p_smem_base + gid * Int32(32) + pcol1_perm,
-                    Uint8(cvt_f32_to_e4m3(e1 * Float32(448.0))),
-                )
-                st_shared_u8(
-                    p_smem_base + (gid + Int32(8)) * Int32(32) + pcol0_perm,
-                    Uint8(cvt_f32_to_e4m3(e2 * Float32(448.0))),
-                )
-                st_shared_u8(
-                    p_smem_base + (gid + Int32(8)) * Int32(32) + pcol1_perm,
-                    Uint8(cvt_f32_to_e4m3(e3 * Float32(448.0))),
-                )
+                if const_expr(self.kv_is_fp8_block128):
+                    # Multiply softmax weights by pre-normalized per-token value scales (in [-448, 448]).
+                    v_half = warp >> Int32(1)
+                    v_unscale = Float32(s_v_max[v_half])
+                    p_unscale0 = p_peak0 * v_unscale
+                    p_unscale1 = p_peak1 * v_unscale
+
+                    ns0 = Float32(s_v_scales[col0 * Int32(2) + Int32(0)])
+                    ns1 = Float32(s_v_scales[col1 * Int32(2) + Int32(0)])
+                    st_shared_u8(
+                        p_smem_base + gid * Int32(32) + pcol0_perm,
+                        Uint8(cvt_f32_to_e4m3(e0 * ns0)),
+                    )
+                    st_shared_u8(
+                        p_smem_base + gid * Int32(32) + pcol1_perm,
+                        Uint8(cvt_f32_to_e4m3(e1 * ns1)),
+                    )
+                    # Rows 8..15 of p_fp8 stay unused when heads_per_kv <= 8; PV MMA rows are
+                    # independent and h1_ok guards all row 8..15 output stores.
+                    if const_expr(self.heads_per_kv > 8):
+                        st_shared_u8(
+                            p_smem_base + (gid + Int32(8)) * Int32(32) + pcol0_perm,
+                            Uint8(cvt_f32_to_e4m3(e2 * ns0)),
+                        )
+                        st_shared_u8(
+                            p_smem_base + (gid + Int32(8)) * Int32(32) + pcol1_perm,
+                            Uint8(cvt_f32_to_e4m3(e3 * ns1)),
+                        )
+
+                    ns0 = Float32(s_v_scales[col0 * Int32(2) + Int32(1)])
+                    ns1 = Float32(s_v_scales[col1 * Int32(2) + Int32(1)])
+                    p_smem_b1 = p_smem_base + Int32(16 * 32)
+                    st_shared_u8(
+                        p_smem_b1 + gid * Int32(32) + pcol0_perm,
+                        Uint8(cvt_f32_to_e4m3(e0 * ns0)),
+                    )
+                    st_shared_u8(
+                        p_smem_b1 + gid * Int32(32) + pcol1_perm,
+                        Uint8(cvt_f32_to_e4m3(e1 * ns1)),
+                    )
+                    if const_expr(self.heads_per_kv > 8):
+                        st_shared_u8(
+                            p_smem_b1 + (gid + Int32(8)) * Int32(32) + pcol0_perm,
+                            Uint8(cvt_f32_to_e4m3(e2 * ns0)),
+                        )
+                        st_shared_u8(
+                            p_smem_b1 + (gid + Int32(8)) * Int32(32) + pcol1_perm,
+                            Uint8(cvt_f32_to_e4m3(e3 * ns1)),
+                        )
+                else:
+                    p_unscale0 = p_peak0 * Float32(1.0 / 448.0)
+                    p_unscale1 = p_peak1 * Float32(1.0 / 448.0)
+                    st_shared_u8(
+                        p_smem_base + gid * Int32(32) + pcol0_perm,
+                        Uint8(cvt_f32_to_e4m3(e0 * Float32(448.0))),
+                    )
+                    st_shared_u8(
+                        p_smem_base + gid * Int32(32) + pcol1_perm,
+                        Uint8(cvt_f32_to_e4m3(e1 * Float32(448.0))),
+                    )
+                    st_shared_u8(
+                        p_smem_base + (gid + Int32(8)) * Int32(32) + pcol0_perm,
+                        Uint8(cvt_f32_to_e4m3(e2 * Float32(448.0))),
+                    )
+                    st_shared_u8(
+                        p_smem_base + (gid + Int32(8)) * Int32(32) + pcol1_perm,
+                        Uint8(cvt_f32_to_e4m3(e3 * Float32(448.0))),
+                    )
 
                 cute.arch.cp_async_wait_group(0)
                 if tile + Int32(1) < Int32(total_tiles):
@@ -773,6 +1265,8 @@ class _FP8SelectedPositionPagedForwardKernel:
                         selected_positions,
                         key_bases,
                         value_bases,
+                        key_scale_bases,
+                        value_scale_bases,
                         num_cache_pages,
                         table_width,
                         thread,
@@ -791,15 +1285,33 @@ class _FP8SelectedPositionPagedForwardKernel:
                     nxt_stage = cur_stage ^ Int32(1)
                     if Int32(s_any_valid[nxt_stage]) != Int32(0):
                         self._issue_k(
-                            nxt_stage, key_cache, key_bases, k_smem_base, thread
+                            nxt_stage,
+                            key_cache,
+                            k_scales_or_descale,
+                            v_scales_or_descale,
+                            key_bases,
+                            value_bases,
+                            key_scale_bases,
+                            value_scale_bases,
+                            k_smem_base,
+                            s_k_scales,
+                            s_v_scales,
+                            thread,
                         )
                     cute.arch.cp_async_commit_group()
 
-                p_unscale0 = p_peak0 * Float32(1.0 / 448.0)
-                p_unscale1 = p_peak1 * Float32(1.0 / 448.0)
-                pa0, pa1, pa2, pa3 = _fp8_ldmatrix_x4(
-                    p_smem_base + a_row * Int32(32) + a_col
-                )
+                if const_expr(self.kv_is_fp8_block128):
+                    # Warps 0-1 accumulate dims 0..127 (half 0); warps 2-3 accumulate dims 128..255 (half 1).
+                    pa0, pa1, pa2, pa3 = _fp8_ldmatrix_x4(
+                        p_smem_base
+                        + (warp >> Int32(1)) * Int32(16 * 32)
+                        + a_row * Int32(32)
+                        + a_col
+                    )
+                else:
+                    pa0, pa1, pa2, pa3 = _fp8_ldmatrix_x4(
+                        p_smem_base + a_row * Int32(32) + a_col
+                    )
                 for nt in cutlass.range_constexpr(8):
                     dim_base = warp * Int32(64) + Int32(nt * 8)
                     vb0, vb1 = load_b_fp8_perm(
@@ -842,6 +1354,8 @@ class _FP8SelectedPositionPagedForwardKernel:
                         selected_positions,
                         key_bases,
                         value_bases,
+                        key_scale_bases,
+                        value_scale_bases,
                         num_cache_pages,
                         table_width,
                         thread,
@@ -857,7 +1371,18 @@ class _FP8SelectedPositionPagedForwardKernel:
                     cute.arch.sync_threads()
                     if Int32(s_any_valid[nxt_stage]) != Int32(0):
                         self._issue_k(
-                            nxt_stage, key_cache, key_bases, k_smem_base, thread
+                            nxt_stage,
+                            key_cache,
+                            k_scales_or_descale,
+                            v_scales_or_descale,
+                            key_bases,
+                            value_bases,
+                            key_scale_bases,
+                            value_scale_bases,
+                            k_smem_base,
+                            s_k_scales,
+                            s_v_scales,
+                            thread,
                         )
                     cute.arch.cp_async_commit_group()
 
@@ -865,22 +1390,24 @@ class _FP8SelectedPositionPagedForwardKernel:
         row_l0 = row_l0 + cute.arch.shuffle_sync_bfly(row_l0, offset=1)
         row_l1 = row_l1 + cute.arch.shuffle_sync_bfly(row_l1, offset=2)
         row_l1 = row_l1 + cute.arch.shuffle_sync_bfly(row_l1, offset=1)
+        # Reuse s_row_max for final denominator reduction after the tile loop completes.
+        cute.arch.sync_threads()
         if tid == Int32(0):
-            s_row_sum[warp * Int32(16) + gid] = row_l0
-            s_row_sum[warp * Int32(16) + gid + Int32(8)] = row_l1
+            s_row_max[warp * Int32(16) + gid] = row_l0
+            s_row_max[warp * Int32(16) + gid + Int32(8)] = row_l1
         cute.arch.sync_threads()
 
         tot_l0 = (
-            Float32(s_row_sum[gid])
-            + Float32(s_row_sum[Int32(16) + gid])
-            + Float32(s_row_sum[Int32(32) + gid])
-            + Float32(s_row_sum[Int32(48) + gid])
+            Float32(s_row_max[gid])
+            + Float32(s_row_max[Int32(16) + gid])
+            + Float32(s_row_max[Int32(32) + gid])
+            + Float32(s_row_max[Int32(48) + gid])
         )
         tot_l1 = (
-            Float32(s_row_sum[gid + Int32(8)])
-            + Float32(s_row_sum[Int32(24) + gid])
-            + Float32(s_row_sum[Int32(40) + gid])
-            + Float32(s_row_sum[Int32(56) + gid])
+            Float32(s_row_max[gid + Int32(8)])
+            + Float32(s_row_max[Int32(24) + gid])
+            + Float32(s_row_max[Int32(40) + gid])
+            + Float32(s_row_max[Int32(56) + gid])
         )
         inv_l0 = cutlass.select_(
             tot_l0 > Float32(0.0), v_scale_val / tot_l0, Float32(0.0)
@@ -2904,7 +3431,7 @@ def _cache_key(
         device_index = torch.cuda.current_device()
     eff_return_lse = bool(return_lse) if direct_output else True
     use_fp8_tc = (
-        block_scale_mode is None
+        (block_scale_mode is None or block_scale_mode == "fp8_block128")
         and direct_output
         and not eff_return_lse
         and selection_groups == 1
@@ -3051,6 +3578,9 @@ def _compile(
                 selection_width=selection_width,
                 head_dim=head_dim,
                 gate_stride=gate_stride,
+                kv_is_fp8_block128=kv_is_fp8_block128,
+                key_scale_strides=key_scale_strides,
+                value_scale_strides=value_scale_strides,
             )
         else:
             kernel = _SelectedPositionPagedForwardKernel(
@@ -3109,8 +3639,10 @@ def _compile(
         )
         if kv_has_block_scales:
             compile_spec = KernelCompileSpec.from_key(
-                "attention.paged.selected_forward",
-                10,
+                "attention.paged.selected_forward_fp8"
+                if use_fp8_tc
+                else "attention.paged.selected_forward",
+                2 if use_fp8_tc else 10,
                 (*base_spec_values, key_scale_strides, value_scale_strides),
                 labels=(*base_spec_labels, "key_scale_strides", "value_scale_strides"),
             )
@@ -3119,7 +3651,7 @@ def _compile(
                 "attention.paged.selected_forward_fp8"
                 if use_fp8_tc
                 else "attention.paged.selected_forward",
-                1 if use_fp8_tc else 9,
+                2 if use_fp8_tc else 9,
                 base_spec_values,
                 labels=base_spec_labels,
             )
