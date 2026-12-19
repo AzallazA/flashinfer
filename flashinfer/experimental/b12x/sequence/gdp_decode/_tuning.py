@@ -18,6 +18,8 @@ VALUE_HEAD_DIM = 64
 MAX_HOUSEHOLDER = 4
 MAX_WIDTH = 8
 BLOCK_V_CHOICES = (8, 16, 32)
+_SM121_BLOCK_V32_MIN_HOUSEHOLDER = 3
+_SM121_BLOCK_V32_MIN_WIDTH = 6
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -66,9 +68,20 @@ def _default_config(
     device: DeviceIdentity | None,
 ) -> GdpDecodeConfig:
     # V = 64 rows split into 4 CTAs/head at block_v=16 (4 warps/CTA, matching
-    # 1 + H = 4 parallel Q/K normalizations for H = 3). For tiny single-request
-    # grids where 8 CTAs/head still fits inside a single wave, block_v=8 doubles
-    # SM occupancy.
+    # 1 + H = 4 parallel Q/K normalizations for H = 3). On SM121 (48 SMs),
+    # wide multi-token windows (max_width >= 6) with H >= 3 select block_v=32
+    # (8 warps/CTA, 2 CTAs/head) to halve redundant per-CTA Q/K normalization,
+    # gate evaluation, and token metadata reads across decode, verification,
+    # and speculative commit. For tiny single-request grids on high-SM GPUs
+    # where 8 CTAs/head still fits inside a single wave, block_v=8 doubles SM
+    # occupancy.
+    if (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and query.num_householder >= _SM121_BLOCK_V32_MIN_HOUSEHOLDER
+        and query.max_width >= _SM121_BLOCK_V32_MIN_WIDTH
+    ):
+        return GdpDecodeConfig(backend=BACKEND, block_v=32)
     sm_count = getattr(device, "sm_count", 0) or 0
     if (
         sm_count >= 128

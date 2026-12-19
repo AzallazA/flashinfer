@@ -64,9 +64,10 @@ META = OpMeta(
     test_path="tests/experimental/b12x/test_gdp_decode.py",
     since="1.4.0",
     notes=(
-        "SM120-verified CuTe-DSL Gated DeltaProduct decode and speculative "
-        "record-and-commit recovery (K=128, V=64, H=1..4, FP32 state and beta); "
-        "SM121 is not yet hardware-verified."
+        "SM120- and SM121-verified CuTe-DSL Gated DeltaProduct decode and "
+        "speculative record-and-commit recovery (K=128, V=64, H=1..4, FP32 "
+        "state and beta); SM121 defaults to block_v=32 for H >= 3 and "
+        "max_width >= 6."
     ),
 )
 

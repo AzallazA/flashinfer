@@ -26,9 +26,11 @@ V_SPLIT_CHOICES = (16, 32, 64)
 STAGE_CHOICES = (2, 3, 4)
 
 # Single-window L2 workspace budget: 72 MiB covers 2048 tokens at 24 heads
-# (128 tiles x 24 heads x 21.6 KiB = 64.9 MiB) in one window on SM120's 96 MiB L2.
+# (128 tiles x 24 heads x 21.25 KiB = 63.75 MiB) in one window on SM120's
+# 96 MiB L2; 8 MiB keeps prepared records resident inside SM121's 24 MiB L2
+# alongside streaming Q/K/V/output and FP32 recurrent state.
 SM120_WINDOW_BYTES_BUDGET = 72 << 20
-SM121_WINDOW_BYTES_BUDGET = 16 << 20
+SM121_WINDOW_BYTES_BUDGET = 8 << 20
 
 
 def _align(value: int, multiple: int) -> int:
@@ -332,7 +334,7 @@ TUNING = TuningContract(
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=1,
+    candidate_contract_version=2,
     parameters=_tuning_parameters,
 )
 

@@ -57,9 +57,9 @@ META = OpMeta(
     test_path="tests/experimental/b12x/test_gdp_prefill.py",
     since="1.4.0",
     notes=(
-        "SM120-verified CuTe-DSL chunked WY Gated DeltaProduct prefill "
+        "SM120- and SM121-verified CuTe-DSL chunked WY Gated DeltaProduct prefill "
         "(K=128, V=64, H=1..4, 16-token chunks, FP32 state and beta); "
-        "SM121 uses a 16 MiB window budget and is not yet hardware-verified."
+        "SM121 defaults to an 8 MiB single-window L2 workspace budget."
     ),
 )
 

@@ -1281,7 +1281,7 @@ def test_gpu_recurrence_clamps_live_seqs_and_guards_partial_chunk_checkpoints():
 
 
 def test_gpu_sm121_window_budget_geometry_parity_on_sm120():
-    """Exercise the SM121 16 MiB window-budget default_config tiling geometry on SM120."""
+    """Exercise the SM121 8 MiB window-budget default_config tiling geometry."""
     require_b12x()
     from b12x.preparation import DeviceIdentity
     from b12x.sequence.gdp_prefill._tuning import (
@@ -1382,7 +1382,7 @@ def test_cpu_default_config_v_split_selection_and_pdl_contract(monkeypatch):
     assert _default_config(_query(heads=12, max_seqs=2), sm120).v_split == 16
     assert _default_config(_query(heads=24, max_seqs=1), sm120).v_split == 16
 
-    # Unmeasured SM121, larger SM120 grids, and unknown devices retain v_split=32.
+    # SM121, larger SM120 grids, and unknown devices retain v_split=32.
     assert _default_config(_query(heads=12, max_seqs=1), sm121).v_split == 32
     assert _default_config(_query(heads=12, max_seqs=4), sm120).v_split == 32
     assert _default_config(_query(heads=24, max_seqs=2), sm120).v_split == 32
