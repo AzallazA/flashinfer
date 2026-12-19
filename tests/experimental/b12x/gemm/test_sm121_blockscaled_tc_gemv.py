@@ -25,7 +25,7 @@ from .test_blockscaled_a16 import (
         ("mxfp8", 28, 2560, 5120, 1),
         ("mxfp8", 4, 8192, 1536, 4),
         ("mxfp8", 8, 4096, 6144, 4),
-        ("mxfp8", 32, 4096, 4096, 2),
+        ("mxfp8", 32, 12288, 4096, 2),
         ("nvfp4", 1, 5120, 5120, 1),
         ("nvfp4", 4, 4096, 4096, 1),
         ("nvfp4", 8, 6144, 4096, 1),
@@ -125,7 +125,6 @@ def test_sm121_mxfp8_tc_gemv_paired_k_and_m32_defaults() -> None:
     _check(1, 2048, 1536, 4, 4)
     _check(8, 8192, 1536, 4, 4)
     _check(24, 8192, 1536, 1, 4)
-    _check(32, 8192, 1536, 1, 4)
     _check(4, 8192, 3072, 4, 12)
     _check(8, 8192, 5120, 2, 4)
     _check(1, 4096, 6144, 4, 24)
@@ -134,14 +133,26 @@ def test_sm121_mxfp8_tc_gemv_paired_k_and_m32_defaults() -> None:
     # Power-of-two multiples with chunks_per_split % 16 == 0 retain warps=8.
     _check(1, 4096, 4096, 4, 8)
     _check(8, 4096, 8192, 4, 8)
-    _check(32, 4096, 4096, 2, 8)
+    # M=32 TC-GEMV is retained on wide K%3072==0 and wide N>=12288, K>=4096 shapes.
+    _check(32, 6144, 3072, 1, 12)
+    _check(32, 9216, 3072, 1, 12)
+    _check(32, 3072, 6144, 1, 12)
     _check(32, 12288, 4096, 2, 8)
-    _check(32, 2048, 4096, 1, 8)
 
-    # Below N=2048 or K=1536 at M=32, or above M=32, SM121 stays on quantized.
+    # Narrow/moderate M=32 shapes (where evict-first FP8 DenseGemm beats BF16 TC-GEMV)
+    # and M > 32 stay on quantized.
     for m, n, k in (
         (32, 1024, 4096),
+        (32, 2048, 3072),
+        (32, 2048, 4096),
+        (32, 2560, 3072),
+        (32, 3072, 1536),
+        (32, 3072, 2048),
+        (32, 3072, 4096),
         (32, 4096, 1024),
+        (32, 4096, 3072),
+        (32, 4096, 4096),
+        (32, 8192, 1536),
         (33, 4096, 4096),
         (48, 4096, 4096),
     ):
@@ -382,13 +393,15 @@ def test_sm121_mxfp8_tc_gemv_small_n_split_k1_defaults() -> None:
             for n in (1024, 1536, 2048, 2560, 3072):
                 _check(_q(m, n, k), sm121, 1, 4)
 
-    # Negative boundaries on SM121 retain split_k=2 / split_k=4.
+    # Negative boundaries on SM121: N=2560 K=2048 retains split_k=2; N in 3072..12288 K=2048 uses split_k=4, warps=8.
     _check(_q(8, 2560, 2048), sm121, 2, 4)
-    _check(_q(8, 3072, 2048), sm121, 2, 4)
-    _check(_q(8, 4096, 2048), sm121, 2, 4)
+    _check(_q(8, 3072, 2048), sm121, 4, 8)
+    _check(_q(8, 4096, 2048), sm121, 4, 8)
     _check(_q(8, 4096, 2560), sm121, 2, 4)
     _check(_q(24, 4096, 2560), sm121, 2, 4)
-    _check(_q(32, 4096, 2560), sm121, 2, 4)
+    assert TUNING.default_config(_q(32, 4096, 2560), sm121) == BlockscaledConfig(
+        mode="quantized"
+    )
     _check(_q(8, 4096, 3584), sm121, 2, 4)
     _check(_q(8, 1024, 3072), sm121, 2, 4)
     _check(_q(8, 1024, 4096), sm121, 4, 8)
@@ -1318,5 +1331,158 @@ def test_sm121_mxfp8_tc_gemv_k_mult_3072_gpu_parity(
     torch.testing.assert_close(out.float(), ref, rtol=3e-2, atol=3e-2)
     cos = torch.nn.functional.cosine_similarity(
         out.float().flatten(), ref.flatten(), dim=0
+    ).item()
+    assert cos > 0.999, f"cosine {cos}"
+
+
+def test_sm121_mxfp8_tc_gemv_vocab_short_k768_and_k2048_defaults() -> None:
+    from dataclasses import replace
+
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        BlockscaledQuery,
+        TUNING,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+
+    def _q(m: int, n: int, k: int, ws: int | None = None) -> BlockscaledQuery:
+        return BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=m,
+            in_features=k,
+            padded_in_features=k,
+            out_features=n,
+            source_contiguous=True,
+            workspace_form="provided",
+            workspace_nbytes=ws,
+            autotune_effort="default",
+        )
+
+    def _check(q: BlockscaledQuery, dev: DeviceIdentity, sk: int, warps: int) -> None:
+        cfg = TUNING.default_config(q, dev)
+        TUNING.validate_config(q, cfg, dev)
+        assert cfg == BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=16,
+            tile_k=64,
+            split_k=sk,
+            mma_warps=warps,
+            a16_backend="tc_gemv",
+        )
+        assert cfg in {c for _, c in TUNING.choices(q, dev)}
+        assert {
+            c for _, c in TUNING.choices(replace(q, autotune_effort="off"), dev)
+        } == {cfg}
+
+    # Vocab-scale (n_blocks > 1536, sk=1, K%3072==0): warps=24 for M<=16, warps=12 for M=17..24.
+    for n in (32768, 65536, 131072, 262144):
+        for k in (3072, 6144):
+            for m in (1, 4, 8, 16):
+                _check(_q(m, n, k), sm121, 1, 24)
+            for m in (17, 24):
+                _check(_q(m, n, k), sm121, 1, 12)
+            _check(_q(32, n, k), sm121, 1, 12)
+            # SM120 remains unchanged (warps=8 at M<=16).
+            _check(_q(8, n, k), sm120, 1, 8)
+
+    # Short-K K=768 (1536 <= N <= 6144): split_k=2 warps=4 at M<=8 (and N>=4096 M<=16, N>=3072 M=17..24),
+    # split_k=1 warps=8 (6 effective warps, paired v8) on N=1536..3072 M=16 and zero-workspace fallback.
+    for n in (1536, 2048, 3072, 4096, 6144):
+        for m in (1, 4, 8):
+            _check(_q(m, n, 768), sm121, 2, 4)
+        _check(_q(8, n, 768, ws=0), sm121, 1, 8)
+    for n in (1536, 2048, 3072):
+        _check(_q(16, n, 768), sm121, 1, 8)
+    for n in (4096, 6144):
+        _check(_q(16, n, 768), sm121, 2, 4)
+    for n in (3072, 4096, 6144):
+        _check(_q(24, n, 768), sm121, 2, 4)
+    for n in (1536, 2048):
+        _check(_q(24, n, 768), sm121, 1, 8)
+    # Out-of-bounds K=768 widths retain baseline split_k=1, warps=4; SM120 unchanged.
+    _check(_q(8, 1024, 768), sm121, 1, 4)
+    _check(_q(8, 8192, 768), sm121, 1, 4)
+    _check(_q(8, 3072, 768), sm120, 1, 4)
+
+    # K=2048 (3072 <= N <= 12288, M <= 16): split_k=4, warps=8 on SM121; N <= 2048 keeps sk=1 w=8.
+    for n in (3072, 4096, 6144, 8192, 12288):
+        for m in (1, 4, 8, 16):
+            _check(_q(m, n, 2048), sm121, 4, 8)
+    _check(_q(16, 2048, 2048), sm121, 1, 8)
+    _check(_q(8, 3072, 2048), sm120, 1, 8)
+
+
+@pytest.mark.parametrize(
+    "m,n,k,exp_mode,exp_sk,exp_warps",
+    [
+        (4, 32768, 3072, "a16", 1, 24),
+        (16, 32768, 3072, "a16", 1, 24),
+        (4, 3072, 768, "a16", 2, 4),
+        (16, 3072, 768, "a16", 1, 8),
+        (16, 3072, 2048, "a16", 4, 8),
+        (32, 3072, 1536, "quantized", None, None),
+        (32, 2048, 3072, "quantized", None, None),
+    ],
+)
+def test_sm121_mxfp8_tuned_crossover_and_vocab_cudagraph_parity(
+    m: int,
+    n: int,
+    k: int,
+    exp_mode: str,
+    exp_sk: int | None,
+    exp_warps: int | None,
+) -> None:
+    from b12x.gemm.blockscaled import mm, plan, query_from_call
+    from b12x.gemm.blockscaled._a16 import _weight_parts
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device) != (12, 1):
+        pytest.skip("SM121 default-path CUDA-graph parity test")
+    torch.manual_seed(9400 + m * 31 + n + k)
+    weight, decoded, _ = make_weight("mxfp8", n, k)
+    source = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.25
+    out = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    workspace = torch.empty(32 * 1024 * 1024, dtype=torch.uint8, device=device)
+    values, scales, gain, _ = _weight_parts(weight)
+    with PreparationSession(device=device, autotune=False) as session:
+        decl = plan(query_from_call(source, weight, out=out, workspace=workspace))
+        session.prepare(
+            (
+                decl.request(
+                    name=f"mxfp8_tuned_{m}_{n}_{k}",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(
+                            source,
+                            values,
+                            scales,
+                            gain,
+                            out=out,
+                            workspace=workspace,
+                        )
+                    ),
+                ),
+            )
+        )
+        cfg = decl.selection.config
+        assert cfg.mode == exp_mode, cfg
+        if exp_mode == "a16":
+            assert cfg.split_k == exp_sk and cfg.mma_warps == exp_warps, cfg
+        mm(source, weight, plan=decl, out=out, workspace=workspace)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            mm(source, weight, plan=decl, out=out, workspace=workspace)
+        out.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    ref = torch.mm(source.float(), decoded.float().T)
+    cos = torch.nn.functional.cosine_similarity(
+        out.float().flatten(), ref.float().flatten(), dim=0
     ).item()
     assert cos > 0.999, f"cosine {cos}"

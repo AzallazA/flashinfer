@@ -80,21 +80,23 @@ def _assert_dense_contract(
 @pytest.mark.parametrize(
     ("expected_m", "n", "k", "want_tile_n", "want_unroll", "want_raster"),
     [
-        # 1024 <= expected_m < 1536, n >= 2048: (128, 128) BK64 unswizzled (M*K <= 16 MiB).
+        # 1024 <= expected_m < 1536: wave-tail guarded shapes (N=2048, N=8192 K<=8192) retain (128, 128);
+        # well-aligned shapes (N=4096, 6144, or N=8192 K>8192) select (128, 256) unswizzled.
         (1024, 2048, 2048, 128, True, False),
         (1024, 2048, 4096, 128, True, False),
-        (1024, 4096, 4096, 128, True, False),
-        (1024, 6144, 2048, 128, True, False),
+        (1024, 4096, 4096, 256, True, False),
+        (1024, 6144, 2048, 256, True, False),
         (1024, 8192, 4096, 128, True, False),
         (1024, 8192, 10240, 128, True, False),
-        # 1536 <= expected_m <= 2048: (128, 128) below M=2048 or N=1280; (128, 256) unswizzled otherwise.
+        # 1536 <= expected_m <= 2048: N < 1280 or wave-tail guarded shapes (M=1536 N=1536; M=2048 N=4096 K<=8192)
+        # retain (128, 128); (128, 256) unswizzled otherwise.
         (1536, 1024, 2048, 128, True, False),
         (1536, 1536, 4096, 128, True, False),
-        (1536, 2048, 5120, 128, True, False),
+        (1536, 2048, 5120, 256, True, False),
         (2048, 1024, 4096, 128, True, False),
         (2048, 1536, 4096, 256, True, False),
         (2048, 2048, 8192, 256, True, False),
-        (2048, 4096, 8192, 256, True, False),
+        (2048, 4096, 8192, 128, True, False),
         (2048, 4096, 10240, 256, True, False),
         (2048, 5120, 12288, 256, True, False),
         # 3072 <= expected_m < 4096: (128, 128) for N < 1280; (128, 256) swizzled for N >= 1280.
@@ -181,7 +183,7 @@ def test_low_sm_mxfp8_prefill_bk64_defaults_and_unroll_policy(
         (4096, 3792, 10240, 1, 256, 64),
         (4096, 3280, 10240, 1, 256, 64),
         (4096, 1024, 10240, 1, None, 128),
-        (1024, 4096, 12288, 1, None, 128),
+        (1024, 4096, 12288, 1, 256, 64),
         (4096, 4096, 18432, 1, 256, 64),
         # Newly broadened bands stay excluded for grouped batch > 1.
         (4096, 1024, 4096, 4, None, None),

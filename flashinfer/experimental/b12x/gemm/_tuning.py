@@ -574,10 +574,12 @@ def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
     GB10 (48 SMs, 99 KiB SMEM, 24 MiB L2) fits the 94.0 KiB Prefill128x256
     SharedStorage at 1 CTA/SM, halves activation traffic per output tile, and
     replaces power-of-two N-tile swizzling with non-power-of-two strip
-    swizzling. Retain the (128, 128) default when (128, 128) already has
-    >=8-way power-of-two swizzling with activations fitting in L2 (<= 16 MiB)
-    and (128, 256) suffers a worse 48-SM wave tail (e.g. M=4096, N=2048,
-    K<=4096: 5.33 vs 10.67 waves).
+    swizzling. Retain the (128, 128) default when (128, 256) suffers a worse
+    48-SM wave tail: either sub-2048 prefill with utilization below 0.80
+    (e.g. M=1024, N=1792/2048 or M=1536, N=1536), or K>=2048 shapes where
+    (128, 128) already has >=8-way power-of-two swizzling with activations
+    fitting in L2 (<= 16 MiB) and (128, 256) utilization falls below 0.90
+    (e.g. M=1024, N=8192; M=2048, N=4096, K<=8192; M=4096, N=2048, K<=4096).
     """
     if (
         not _is_sm121_device(device)
@@ -588,8 +590,8 @@ def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
         or query.strided_a
         or query.overrides
         or query.expected_m is None
-        or query.max_rows < 2048
-        or query.expected_m < 2048
+        or query.max_rows < 1024
+        or query.expected_m < 1024
         or query.out_features < 1280
         or query.out_features % 8 != 0
         or query.in_features < 1536
@@ -605,21 +607,25 @@ def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
         return False
     sm_count = int(raw_sm_count)
     n_tiles_128 = (query.out_features + 127) // 128
+    m_tiles = (query.expected_m + 127) // 128
+    tiles_256 = m_tiles * ((query.out_features + 255) // 256)
+    tiles_128 = m_tiles * n_tiles_128
+    waves_256 = (tiles_256 + sm_count - 1) // sm_count
+    waves_128 = (tiles_128 + sm_count - 1) // sm_count
+    util_256 = tiles_256 / (waves_256 * sm_count)
+    util_128 = tiles_128 / (waves_128 * sm_count)
+    if query.expected_m < 2048 and util_256 < 0.80 and util_128 > util_256:
+        return False
     if (
-        query.expected_m >= 3072
+        query.expected_m >= 1024
+        and query.in_features >= 2048
         and n_tiles_128 % 8 == 0
         and query.expected_m * query.in_features
         <= _module__lib_dense_gemm_config._LOW_SM_MXFP8_L2_UNROLL_MAX_BYTES
+        and util_256 < 0.90
+        and util_128 > util_256
     ):
-        m_tiles = (query.expected_m + 127) // 128
-        tiles_256 = m_tiles * ((query.out_features + 255) // 256)
-        tiles_128 = m_tiles * n_tiles_128
-        waves_256 = (tiles_256 + sm_count - 1) // sm_count
-        waves_128 = (tiles_128 + sm_count - 1) // sm_count
-        util_256 = tiles_256 / (waves_256 * sm_count)
-        util_128 = tiles_128 / (waves_128 * sm_count)
-        if util_256 < 0.90 and util_128 > util_256:
-            return False
+        return False
     return True
 
 
@@ -1229,7 +1235,7 @@ def _parameters(query, device):
         if p["tile_n"] != 256 or not _is_sm121_device(device):
             return True
         if (
-            query.max_rows < 1536
+            query.max_rows < 1024
             or query.out_features < 1280
             or query.in_features < 1536
             or p["large_m_unroll"] is not True
@@ -1333,7 +1339,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=52,
+    candidate_contract_version=53,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

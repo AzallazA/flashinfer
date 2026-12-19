@@ -385,6 +385,7 @@ def _tc_gemv_default_config(query, device=None):
                 and n_blocks >= 384
                 and ((active_k // 64) // 4) % 8 == 0
             )
+            or (active_k == 2048 and query.num_tokens <= 16 and 192 <= n_blocks <= 768)
             or (
                 active_k >= 3072
                 and query.num_tokens <= 16
@@ -404,6 +405,19 @@ def _tc_gemv_default_config(query, device=None):
         and n_blocks >= 192
     ):
         sk = 1
+    elif (
+        sm121
+        and n_per_cta == 16
+        and 2 in splits
+        and active_k == 768
+        and 96 <= n_blocks <= 384
+        and (
+            query.num_tokens <= 8
+            or (query.num_tokens <= 16 and n_blocks >= 256)
+            or (17 <= query.num_tokens <= 24 and n_blocks >= 192)
+        )
+    ):
+        sk = 2
     elif (
         sm121
         and n_per_cta == 16
@@ -456,6 +470,7 @@ def _tc_gemv_default_config(query, device=None):
         and (
             (query.num_tokens <= 8 and sk in (2, 4))
             or (query.num_tokens <= 16 and active_k >= 12288 and sk == 4)
+            or (query.num_tokens <= 16 and sk == 1 and n_blocks > 1536)
         )
     ):
         warps = 24
@@ -470,10 +485,31 @@ def _tc_gemv_default_config(query, device=None):
         and (
             (query.num_tokens <= 8 and sk in (2, 4))
             or (query.num_tokens <= 16 and active_k == 3072 and sk == 4)
+            or (17 <= query.num_tokens <= 24 and sk == 1 and n_blocks > 1536)
             or (25 <= query.num_tokens <= 32 and sk == 1)
         )
     ):
         warps = 12
+    elif (
+        sm121
+        and n_per_cta == 16
+        and (
+            (
+                sk == 4
+                and active_k == 2048
+                and query.num_tokens <= 16
+                and 192 <= n_blocks <= 768
+            )
+            or (
+                sk == 1
+                and active_k == 768
+                and chunks_per_split == 12
+                and 96 <= n_blocks <= 384
+                and query.num_tokens <= 24
+            )
+        )
+    ):
+        warps = 8
     elif (
         chunks_per_split > 4
         and chunks_per_split % warps8_div == 0
@@ -701,8 +737,19 @@ def _default_config(query, device):
             or (
                 sm121
                 and query.num_tokens <= 32
-                and query.out_features >= 2048
-                and query.in_features >= 1536
+                and (
+                    (
+                        query.in_features >= 3072
+                        and query.in_features % 3072 == 0
+                        and (
+                            query.out_features >= 6144
+                            or (
+                                query.out_features >= 3072 and query.in_features >= 6144
+                            )
+                        )
+                    )
+                    or (query.out_features >= 12288 and query.in_features >= 4096)
+                )
             )
         )
     ):

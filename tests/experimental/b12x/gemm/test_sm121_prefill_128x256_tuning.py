@@ -93,18 +93,30 @@ def _prefill_256_cfg(
 
 
 def test_dense_candidate_contract_version_bumped() -> None:
-    assert DENSE_TUNING.candidate_contract_version == 52
+    assert DENSE_TUNING.candidate_contract_version == 53
 
 
 @pytest.mark.parametrize(
     ("m", "n", "k", "want_raster"),
     [
-        # 2048 <= expected_m < 3072: unswizzled M-fast raster (preserve_raster=False).
+        # 1024 <= expected_m < 3072: unswizzled M-fast raster (preserve_raster=False).
+        (1024, 1280, 1536, False),
+        (1024, 1536, 2048, False),
+        (1024, 2560, 3072, False),
+        (1024, 3072, 1536, False),
+        (1024, 3072, 12288, False),
+        (1024, 4096, 3072, False),
+        (1024, 6144, 3072, False),
+        (1024, 9216, 3072, False),
+        (1024, 12288, 3072, False),
+        (1024, 18432, 3072, False),
+        (1536, 2048, 3072, False),
+        (1536, 3072, 1536, False),
+        (1536, 12288, 4096, False),
         (2048, 1280, 4096, False),
         (2048, 1536, 2048, False),
         (2048, 2048, 2048, False),
         (2048, 4096, 1536, False),
-        (2048, 4096, 4096, False),
         (2048, 6208, 2048, False),
         (2048, 8192, 4096, False),
         (2048, 8256, 2560, False),
@@ -165,12 +177,21 @@ def test_sm121_default_selects_prefill_128x256_in_qualified_region(
 @pytest.mark.parametrize(
     ("m", "expected_m", "n", "k", "kwargs"),
     [
-        # Below M/expected_m=2048 lower bound.
+        # Below M/expected_m=1024 lower bound.
         (512, 512, 4096, 4096, {}),
+        (768, 768, 4096, 4096, {}),
+        (512, 4096, 4096, 4096, {}),
+        (4096, 512, 4096, 4096, {}),
+        # Sub-2048 and 48-SM wave-tail guards retain (128, 128).
+        (1024, 1024, 1792, 4096, {}),
+        (1024, 1024, 2048, 1536, {}),
+        (1024, 1024, 2048, 3072, {}),
+        (1024, 1024, 8192, 2048, {}),
         (1024, 1024, 8192, 4096, {}),
-        (1536, 1536, 12288, 4096, {}),
-        (1024, 4096, 4096, 4096, {}),
-        (4096, 1024, 4096, 4096, {}),
+        (1536, 1536, 1536, 4096, {}),
+        (2048, 2048, 4096, 3072, {}),
+        (2048, 2048, 4096, 4096, {}),
+        (2048, 2048, 4096, 8192, {}),
         # expected_m=None preserves M-independent frozen-resolution reuse.
         (4096, None, 4096, 4096, {}),
         (8192, None, 8256, 2560, {}),
@@ -259,11 +280,11 @@ def test_sm121_candidate_reachability_zero_pruning_and_compile_efficiency() -> N
     assert all(c.large_m_unroll is True for c in c256)
     assert len(c256) == 6
 
-    # Non-winning SM121 shapes (M<1536, N<1280, K<1536): zero extra candidates at default effort,
+    # Non-winning SM121 shapes (M<1024, N<1280, K<1536): zero extra candidates at default effort,
     # still reachable at audit effort.
     for m, n, k in (
         (512, 4096, 4096),
-        (1024, 8192, 4096),
+        (768, 8192, 4096),
         (4096, 1024, 4096),
         (4096, 4096, 1024),
     ):
@@ -792,3 +813,77 @@ def test_sm121_prefill_128x256_blockscaled_default_and_partial_live_m_parity() -
             out_part.float().flatten(), ref_full[:live_m].float().flatten(), dim=0
         ).item()
         assert cos_part > 0.999
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k"),
+    [
+        (1024, 3072, 1536),
+        (1024, 9216, 3072),
+    ],
+)
+def test_sm121_prefill_128x256_m1024_default_cudagraph_parity(
+    m: int, n: int, k: int
+) -> None:
+    from b12x.gemm import blockscaled
+
+    device = require_b12x()
+    detected = detect_device(device)
+    ident = detected.identity
+    if ident.compute_capability != (12, 1):
+        pytest.skip("SM121 M=1024 Prefill128x256 parity test requires SM121")
+
+    gen = torch.Generator(device=device).manual_seed(1024 + n + k)
+    x_bf16 = (torch.randn((m, k), device=device, generator=gen) * 0.25).to(
+        torch.bfloat16
+    )
+    w_vals = (torch.randn((n, k), device=device, generator=gen) * 0.25).to(
+        torch.float8_e4m3fn
+    )
+    w_scales = torch.randint(
+        125, 130, (n, k // 32), device=device, generator=gen, dtype=torch.uint8
+    )
+    weight = blockscaled.pack_weight(w_vals, w_scales, recipe="mxfp8")
+    w_deq = w_vals.float() * torch.ldexp(
+        torch.ones_like(w_scales, dtype=torch.float32), w_scales.int() - 127
+    ).repeat_interleave(32, dim=-1)
+
+    out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=device)
+    ws = torch.empty(32 * 1024 * 1024, dtype=torch.uint8, device=device)
+    bq = blockscaled.query_from_call(
+        x_bf16, weight, out=out, workspace=ws, expected_m=m
+    )
+    dq = _query(m, n, k, expected_m=m, entry_point="gemm.blockscaled.mm")
+    dcfg = DENSE_TUNING.default_config(dq, ident)
+    assert (dcfg.tile_m, dcfg.tile_n, dcfg.tile_k) == (128, 256, 64)
+    assert dcfg.preserve_raster is False
+
+    pl = blockscaled.plan(bq)
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=12
+    ) as session:
+        session.prepare(
+            (
+                pl.request(
+                    name=f"sm121_m1024_{n}_{k}",
+                    prepare_call=lambda _st: PreparedCall(
+                        run=lambda: blockscaled.mm(
+                            x_bf16, weight, out=out, workspace=ws, plan=pl
+                        ),
+                        owners=(x_bf16, out, ws),
+                    ),
+                ),
+            )
+        )
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            blockscaled.mm(x_bf16, weight, out=out, workspace=ws, plan=pl)
+        out.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        ref = (x_bf16.float() @ w_deq.T).to(torch.bfloat16)
+        cos = torch.nn.functional.cosine_similarity(
+            out.float().flatten(), ref.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.999, f"cosine {cos}"

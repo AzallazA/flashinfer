@@ -37,12 +37,14 @@ GB10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
         (RTX, 33, 5128, False, False, None),
         (RTX, 33, 1024, False, False, None),
         (RTX, 64, 5128, False, False, None),
-        # SM121 (GB10): M<=28 any N; M=29..32 N>=2048 & K>=1536; M<=32 strided; tile_n=16.
+        # SM121 (GB10): M<=28 any N; M=29..32 quantized below wide K%3072==0 / N>=12288,K>=4096; M<=32 strided; tile_n=16.
         (GB10, 28, 5128, True, True, 16),
         (GB10, 28, 2560, True, True, 16),
         (GB10, 29, 1024, True, False, None),
-        (GB10, 29, 2560, True, True, 16),
-        (GB10, 32, 2560, True, True, 16),
+        (GB10, 29, 2560, True, False, None),
+        (GB10, 32, 2560, True, False, None),
+        (GB10, 29, 12288, True, True, 16),
+        (GB10, 32, 12288, True, True, 16),
         (GB10, 33, 2560, True, False, None),
         (GB10, 48, 1024, True, False, None),
         (GB10, 32, 2560, False, True, 16),
@@ -1222,7 +1224,7 @@ def test_sm121_mxfp8_and_nvfp4_tc_gemv_defaults_and_splits():
         def_gb10_m6.tile_n,
         def_gb10_m6.split_k,
         def_gb10_m6.mma_warps,
-    ) == ("tc_gemv", 16, 4, 4)
+    ) == ("tc_gemv", 16, 4, 8)
     _assert_valid_choice(q_qkvz_m6, def_gb10_m6, GB10)
     def_rtx_m6 = BLOCKSCALED_TUNING.default_config(q_qkvz_m6, RTX)
     assert (
@@ -1232,7 +1234,7 @@ def test_sm121_mxfp8_and_nvfp4_tc_gemv_defaults_and_splits():
         def_rtx_m6.mma_warps,
     ) == ("tc_gemv", 16, 1, 8)
 
-    # M=1 at K=2048 defaults to split_k=2, warps=4 on SM121.
+    # M=1 at K=2048, N=12288 defaults to split_k=4, warps=8 on SM121.
     q_qkvz_m1 = replace(q_qkvz_m6, num_tokens=1)
     def_gb10_m1 = BLOCKSCALED_TUNING.default_config(q_qkvz_m1, GB10)
     assert (
@@ -1240,7 +1242,7 @@ def test_sm121_mxfp8_and_nvfp4_tc_gemv_defaults_and_splits():
         def_gb10_m1.tile_n,
         def_gb10_m1.split_k,
         def_gb10_m1.mma_warps,
-    ) == ("tc_gemv", 16, 2, 4)
+    ) == ("tc_gemv", 16, 4, 8)
     _assert_valid_choice(q_qkvz_m1, def_gb10_m1, GB10)
 
     # K=4096 output projection [2048, 4096] defaults to split_k=4, warps=8 on SM121.
