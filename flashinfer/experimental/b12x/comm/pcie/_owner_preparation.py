@@ -249,10 +249,14 @@ def query_from_runtime(
         if scratch_indices is not None:
             controls["scratch_indices"] = _tensor_call(scratch_indices)
         if raw.get("slot") is not None:
-            slot = int(raw["slot"])
-            if slot not in (0, 1):
-                raise ValueError(f"slot must be 0 or 1, got {slot!r}")
-            controls["slot"] = slot
+            raw_slot = raw["slot"]
+            if (
+                isinstance(raw_slot, bool)
+                or not isinstance(raw_slot, int)
+                or raw_slot not in (0, 1)
+            ):
+                raise ValueError(f"slot must be 0 or 1, got {raw_slot!r}")
+            controls["slot"] = raw_slot
         setup = {
             "max_rows": int(runtime.max_rows),
             "topk": int(runtime.topk),
