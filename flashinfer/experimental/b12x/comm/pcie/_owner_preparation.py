@@ -887,6 +887,7 @@ def prepared_call(state, **actual):
         planar_index = bool(
             actual.get("planar_index", query.call.get("planar_index", False))
         )
+        blocks = actual.get("blocks", query.call.get("blocks"))
         runtime._validate_prepared_state(
             state,
             bounds_i64=bounds_i64,
@@ -907,6 +908,7 @@ def prepared_call(state, **actual):
                 local_page_bytes=local_page_bytes,
                 group_bytes=group_bytes,
                 planar_index=planar_index,
+                blocks=blocks,
             ),
             output=dst,
             capture_safe=True,
